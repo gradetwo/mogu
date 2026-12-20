@@ -1,58 +1,57 @@
 {
   "mogu_version": "0.0.25",
   "target_char_goal": 1000000,
-  "total_registered_sources": 1931,
-  "newly_added_this_run": 353,
-  "commercial_mit_safe_count": 1387,
-  "est_total_char_yield": 1854185,
-  "est_mit_safe_char_yield": 368014,
-  "million_goal_coverage_pct": 36.8,
+  "total_registered_sources": 2669,
+  "commercial_mit_safe_count": 2125,
+  "est_total_char_yield": 2778130,
+  "est_mit_safe_char_yield": 1291959,
+  "million_goal_coverage_pct": 129.2,
   "babelstone_ids_entries_local": 97680,
   "by_format": {
     "skeleton": 10,
-    "image": 1199,
-    "pdf": 722
+    "image": 1547,
+    "pdf": 1112
   },
   "by_tier": {
     "L1_skeleton_corpus": 10,
     "L2_stroke_ids_reference": 5,
     "L5_academic_dataset": 540,
     "L3_museum_cc0_scroll": 235,
-    "L4_commons_pd_rubbing": 964,
-    "L3_pd_pdf_volume": 177
+    "L4_commons_pd_rubbing": 1317,
+    "L3_pd_pdf_volume": 562
   },
   "by_script_family": {
     "shoujin": 3,
-    "kai": 154,
-    "clerical": 40,
-    "running": 462,
-    "seal": 256,
-    "cursive": 115,
+    "kai": 264,
+    "clerical": 56,
+    "running": 523,
+    "seal": 317,
+    "cursive": 133,
     "structural_ids": 5,
-    "multi_script": 896
+    "multi_script": 1368
   },
   "by_dynasty": {
-    "宋": 144,
+    "宋": 181,
     "当代合成": 1,
-    "隋唐": 135,
-    "汉": 36,
-    "先秦-秦": 226,
+    "隋唐": 142,
+    "汉": 47,
+    "先秦-秦": 345,
     "跨朝代": 7,
-    "魏晋南北朝": 55,
-    "未标注/跨朝代": 375,
-    "元": 104,
-    "明": 425,
-    "清": 423
+    "魏晋南北朝": 61,
+    "未标注/跨朝代": 782,
+    "元": 108,
+    "明": 442,
+    "清": 553
   },
   "by_medium": {
-    "ink_manuscript": 1123,
+    "ink_manuscript": 1446,
     "vector_skeleton": 6,
-    "stone_rubbing": 96,
+    "stone_rubbing": 201,
     "ids_table": 2,
-    "bronze_inscription": 31,
-    "oracle_bone": 18,
+    "bronze_inscription": 45,
+    "oracle_bone": 46,
     "印章/篆刻": 6,
-    "pdf_volume": 649
+    "pdf_volume": 917
   },
   "by_institution": {
     "Mogu Corpus (Local)": 10,
@@ -66,9 +65,11 @@
     "Cleveland Museum of Art (Open Access)": 79,
     "Wikimedia Commons": 894,
     "Art Institute of Chicago (Open Access)": 156,
-    "Wikimedia Commons (Public Domain)": 25,
+    "Wikimedia Commons (Public Domain)": 378,
     "Internet Archive (Public Domain Books/PDF)": 715,
-    "Wikimedia Commons (Stele & PDF Deep)": 45
+    "Wikimedia Commons (Stele & PDF Deep)": 45,
+    "Internet Archive (Public Domain PDF)": 87,
+    "Internet Archive (Public Domain Chinese PDF)": 298
   },
   "by_license": {
     "Public Domain / MIT": 10,
@@ -79,7 +80,7 @@
     "CC-BY-NC-4.0": 1,
     "Academic / Research": 1,
     "CC0-1.0": 235,
-    "Public Domain": 1141,
+    "Public Domain": 1879,
     "Archive Borrow/Research": 538
   }
 }
