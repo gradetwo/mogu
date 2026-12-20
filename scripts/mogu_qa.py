@@ -206,9 +206,59 @@ def check_os_and_schemas():
     return errors
 
 
+
+
+def check_bitmap_and_studio():
+    """Enforce true bitmap-grounded TTF rendering QA and 13-font studio coverage."""
+    errors = []
+    # 1. Verify bitmap_qa_report.json exists and has zero hard-reject corpus defects
+    rep_p = REPO / "features" / "bitmap_qa_report.json"
+    if not rep_p.exists():
+        errors.append("Missing features/bitmap_qa_report.json (run scripts/mogu_bitmap_qa.py)")
+    else:
+        rep = json.loads(rep_p.read_text(encoding="utf-8"))
+        hard_flags = ("bmp_clogged_blob", "bmp_shattered_islands", "bmp_undersized")
+        hard_total = 0
+        for cname, csum in rep.get("corpus_summaries", {}).items():
+            fc = csum.get("flag_counts", {})
+            for hf in hard_flags:
+                if fc.get(hf, 0) > 0:
+                    hard_total += fc[hf]
+                    errors.append(f"Bitmap QA hard defect in {cname}: {hf}={fc[hf]}")
+        print(f"  [bitmap]   corpus_glyphs={rep.get('total_corpus_glyphs')} "
+              f"flagged={rep.get('total_bmp_flagged')} hard_defects={hard_total}")
+
+    # 2. Live PIL rasterization gate on all compiled TTFs
+    sys.path.insert(0, str(REPO / "scripts"))
+    from mogu_bitmap_qa import audit_all_ttf_fonts
+    font_sum, ttf_off = audit_all_ttf_fonts()
+    total_cjk = sum(v["cjk_tested"] for v in font_sum.values())
+    total_blank = sum(v["blank_glyphs"] for v in font_sum.values())
+    total_clog = sum(v["clogged_glyphs"] for v in font_sum.values())
+    total_specks = sum(v["high_speck_glyphs"] for v in font_sum.values())
+    print(f"  [ttf-bmp]  fonts={len(font_sum)} cjk_rendered={total_cjk} "
+          f"blank={total_blank} clogged={total_clog} specks={total_specks}")
+    if total_blank > 0 or total_clog > 0:
+        errors.append(f"TTF bitmap QA failed: blank={total_blank}, clogged={total_clog}")
+
+    # 3. Verify offline studio embeds all compiled WOFF2 fonts
+    studio_p = REPO / "studio" / "mogu_live_type_studio.html"
+    if not studio_p.exists():
+        errors.append("Missing studio/mogu_live_type_studio.html")
+    else:
+        html = studio_p.read_text(encoding="utf-8")
+        faces = html.count("@font-face{")
+        expected = len(list(FONTS_DIR.glob("*.woff2")))
+        print(f"  [studio]   mogu_live_type_studio.html embedded_woff2={faces}/{expected} "
+              f"size={studio_p.stat().st_size / 1024:.1f}KB")
+        if faces != expected:
+            errors.append(f"Live studio embeds {faces} fonts, expected {expected}")
+    return errors
+
+
 def main():
     print("Running Mogu QA checks...")
-    errs = check_corpus() + check_fonts() + check_registry() + check_os_and_schemas()
+    errs = check_corpus() + check_fonts() + check_registry() + check_os_and_schemas() + check_bitmap_and_studio()
     if errs:
         print("\nQA FAILED:")
         for e in errs:
