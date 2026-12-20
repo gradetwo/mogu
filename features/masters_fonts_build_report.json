@@ -1,0 +1,60 @@
+[
+  {
+    "stem": "Mogu-Chibi-Regular",
+    "total_corpus": 84,
+    "skipped_low_conf": 0,
+    "unique_cjk": 68,
+    "total_glyphs": 135,
+    "alt1": 8,
+    "alt2": 3,
+    "gsub": [
+      "calt",
+      "ss01",
+      "ss02",
+      "vert"
+    ],
+    "os2_ver": 4,
+    "lsb_bad": 0,
+    "ttf_kb": 44.7,
+    "woff2_kb": 26.4,
+    "chars": "赤壁賦壬戌之秋七月既望蘇子與客泛舟遊於清風徐來波不興舉酒屬誦明詩歌窈窕章少焉出東上徘徊斗牛間白露橫江水光接天縱葦所如凌萬頃茫然浩乎馮虛御"
+  },
+  {
+    "stem": "Mogu-Kuaixue-Regular",
+    "total_corpus": 27,
+    "skipped_low_conf": 5,
+    "unique_cjk": 18,
+    "total_glyphs": 78,
+    "alt1": 4,
+    "alt2": 0,
+    "gsub": [
+      "calt",
+      "ss01",
+      "vert"
+    ],
+    "os2_ver": 4,
+    "lsb_bad": 0,
+    "ttf_kb": 17.0,
+    "woff2_kb": 9.5,
+    "chars": "羲之頓首快雪時安善未果為結次山陰張侯"
+  },
+  {
+    "stem": "Mogu-Yiying-Regular",
+    "total_corpus": 40,
+    "skipped_low_conf": 0,
+    "unique_cjk": 36,
+    "total_glyphs": 96,
+    "alt1": 4,
+    "alt2": 0,
+    "gsub": [
+      "calt",
+      "ss01",
+      "vert"
+    ],
+    "os2_ver": 4,
+    "lsb_bad": 0,
+    "ttf_kb": 24.1,
+    "woff2_kb": 14.2,
+    "chars": "司徒臣雄空戒稽首言魯前相瑛崇藝作春孝述經繫緯地讚特褒侯廟有掌秋饗禮財王家"
+  }
+]

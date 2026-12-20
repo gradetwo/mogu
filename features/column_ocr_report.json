@@ -1,0 +1,23 @@
+{
+  "mogu_running_chibi_zhaomengfu": {
+    "total": 84,
+    "verified": 74,
+    "corrected": 10,
+    "low_conf": 0,
+    "mean_conf": 0.6229
+  },
+  "mogu_running_kuaixue_wangxizhi": {
+    "total": 27,
+    "verified": 21,
+    "corrected": 1,
+    "low_conf": 5,
+    "mean_conf": 0.5363
+  },
+  "mogu_clerical_yiying_40": {
+    "total": 40,
+    "verified": 0,
+    "corrected": 40,
+    "low_conf": 0,
+    "mean_conf": 0.6866
+  }
+}

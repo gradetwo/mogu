@@ -1,4 +1,4 @@
-/* Mogu (墨骨) Webfont Stylesheet — 10 OpenType WOFF2 Fonts */
+/* Mogu (墨骨) Webfont Stylesheet — 13 OpenType WOFF2 Fonts */
 
 @font-face {
   font-family: "Mogu Shoujin";
@@ -75,6 +75,30 @@
 @font-face {
   font-family: "Mogu Shiguwen";
   src: url("./Mogu-Shiguwen-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Mogu Chibi";
+  src: url("./Mogu-Chibi-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Mogu Kuaixue";
+  src: url("./Mogu-Kuaixue-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "Mogu Yiying";
+  src: url("./Mogu-Yiying-Regular.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: swap;
