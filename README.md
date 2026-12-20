@@ -1,17 +1,17 @@
 # Mogu（墨骨）
 
-中文书法笔画骨架数据集、四级笔锋原子合成引擎与开源字库（当前版本 `0.0.25`）。取材自公版历代碑帖与馆藏墨迹，覆盖篆、隶、楷、瘦金、行、草六大书体，已入库 **10 份**骨架语料（**1,389 字 / 15,119 笔**）、**10 款**生产级 OpenType 字体与 **1,171 条**分级原始碑帖源索引。
+中文书法笔画骨架数据集、四级笔锋原子合成引擎与开源字库（当前版本 `0.0.25`）。取材自公版历代碑帖与馆藏墨迹，覆盖篆、隶、楷、瘦金、行、草六大书体，已入库 **13 份**骨架语料（**1,540 字 / 16,452 笔**）、**13 款**生产级 OpenType 字体与 **2,673 条**分级原始碑帖源索引。
 
 ![字库样张](assets/specimen.jpg)
 
 ## 目录结构
 
 ```text
-fonts/      10 款 OpenType 字体（TTF + WOFF2）与即用样式表 mogu.css
-corpus/     10 份 JSONL 笔画骨架数据（含中心线、笔宽、笔压与零漂移贝塞尔节点）
+fonts/      13 款 OpenType 字体（TTF + WOFF2）与即用样式表 mogu.css
+corpus/     13 份 JSONL 笔画骨架数据（含中心线、笔宽、笔压与零漂移贝塞尔节点）
 os/         Calligraphy OS 三层风格 DNA、6 套微观笔画原子库与合成试样
 schemas/    四份 JSON Schema（拓扑、风格 DNA、收割覆盖、笔画原子库）
-registry/   1,171 条分级原始碑帖与博物馆 CC0 源索引 + BabelStone IDS 全表（97,680 条）
+registry/   2,673 条分级原始碑帖与博物馆 CC0 源索引 + BabelStone IDS 全表（97,680 条）
 studio/     3 个离线单文件 HTML 预览工具（实时排版、六体运笔、四层分版与异体）
 scripts/    QA 校验、SVG 渲染、碑帖切字、四层分版与笔画原子合成脚本
 docs/       Calligraphy OS 架构规范（CALLIGRAPHY_OS_SPEC.md）
@@ -30,8 +30,11 @@ index.html  静态展示首页（可直接用于 GitHub Pages）
 | `Mogu-Jiuchenggong-Regular` | 唐楷《九成宫醴泉铭》 | 103 | `vert` | 21.7 KB |
 | `Mogu-Hanshi-Regular` | 宋行《寒食帖》 | 88 | `vert` | 15.1 KB |
 | `Mogu-Shiguwen-Regular` | 大篆《石鼓文》 | 85 | `vert` | 19.5 KB |
+| `Mogu-Chibi-Regular` | 元行《行书赤壁二赋》（赵孟頫，含重字异体） | 121 | `calt`, `ss01`, `ss02`, `vert` | 22.6 KB |
+| `Mogu-Kuaixue-Regular` | 晋行《快雪时晴帖》（王羲之，含重字异体） | 66 | `calt`, `ss01`, `vert` | 8.7 KB |
+| `Mogu-Yiying-Regular` | 汉隶《乙瑛碑》（东汉拓本，含重字异体） | 83 | `calt`, `ss01`, `vert` | 11.9 KB |
 
-全部 10 款字体采用 TrueType 二次 B 样条轮廓、OS/2 v4、严格 `hmtx` LSB 对齐与 `vhea`/`vmtx` 竖排度量。启用 `calt` 后，连续重字（如 `翩翩`、`芳芳`、`或或`、`分分`）自动切换碑帖真实异体字形。
+全部 13 款字体采用 TrueType 二次 B 样条轮廓、OS/2 v4、严格 `hmtx` LSB 对齐与 `vhea`/`vmtx` 竖排度量。启用 `calt` 后，连续重字（如 `翩翩`、`芳芳`、`或或`、`分分`）自动切换碑帖真实异体字形。
 
 ## Calligraphy OS 与笔画原子库
 
@@ -44,7 +47,7 @@ index.html  静态展示首页（可直接用于 GitHub Pages）
 
 ## 原始源索引（`registry/`）
 
-共登记 **1,171 条**原始数据源（其中 **1,165 条**为 Public Domain / CC0-1.0 / MIT 可商用安全源，6 条非商用或 copyleft 学术源已单独隔离标记），按书体拆分为 `registry/by_script/*.jsonl`，完整目录见 [registry/CATALOG.md](registry/CATALOG.md)。
+共登记 **2,673 条**原始数据源（其中 **2,128 条**为 Public Domain / CC0-1.0 / MIT 可商用安全源，其余非商用或受限学术源已单独隔离标记），按书体拆分为 `registry/by_script/*.jsonl`，完整目录见 [registry/CATALOG.md](registry/CATALOG.md)。
 
 ## 快速使用
 
