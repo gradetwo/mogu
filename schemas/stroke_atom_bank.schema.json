@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mogu.wangda.today/schemas/stroke_atom_bank.schema.json",
+  "title": "Mogu Stroke Atom & Brush-Tip Organ Bank",
+  "description": "Atomic stroke-level representation decoupling entry, body, and exit brush-tip organs (width envelope, left/right side-brush asymmetry, tip entry/exit angles, waist tension, and arch harmonics) for extraction, cross-calligrapher transfer, and continuous generalization.",
+  "type": "object",
+  "required": ["schema_version", "calligrapher_id", "script_family", "source_corpora", "total_strokes_analyzed", "atoms"],
+  "properties": {
+    "schema_version": { "const": "mogu-os/stroke-atoms/1.0" },
+    "calligrapher_id": { "type": "string" },
+    "display_name": { "type": "string" },
+    "script_family": { "type": "string" },
+    "source_corpora": { "type": "array", "items": { "type": "string" } },
+    "total_strokes_analyzed": { "type": "integer", "minimum": 1 },
+    "glyph_r_median_u": { "type": "number" },
+    "atoms": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["count", "r_median_u", "entry_organ", "body_organ", "exit_organ", "r_curve_32", "asym_curve_32"],
+        "properties": {
+          "count": { "type": "integer", "minimum": 1 },
+          "r_median_u": { "type": "number" },
+          "entry_organ": {
+            "type": "object",
+            "properties": {
+              "style": { "type": "string", "enum": ["sharp_tip", "square_chisel", "silkworm_head", "round_hidden"] },
+              "width_ratio": { "type": "number" },
+              "peak_pos_s": { "type": "number" },
+              "deflection_deg": { "type": "number" }
+            }
+          },
+          "body_organ": {
+            "type": "object",
+            "properties": {
+              "waist_ratio": { "type": "number" },
+              "arch_ratio": { "type": "number" },
+              "asymmetry_lr": { "type": "number" },
+              "slant_deg_median": { "type": "number" }
+            }
+          },
+          "exit_organ": {
+            "type": "object",
+            "properties": {
+              "style": { "type": "string", "enum": ["heavy_dunbi", "needle_tip", "swallow_tail", "hook_flick", "round_stop"] },
+              "width_ratio": { "type": "number" },
+              "flare_pos_s": { "type": "number" },
+              "deflection_deg": { "type": "number" }
+            }
+          },
+          "r_curve_32": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "number" } },
+          "asym_curve_32": { "type": "array", "minItems": 32, "maxItems": 32, "items": { "type": "number" } }
+        }
+      }
+    }
+  }
+}

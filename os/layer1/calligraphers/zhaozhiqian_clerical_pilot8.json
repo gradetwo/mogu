@@ -26,6 +26,12 @@
     "interlock_bias": {
       "lr_tuck_ratio": 0.06,
       "tb_tuck_ratio": 0.07
+    },
+    "top_bottom_ratio": 0.473,
+    "left_right_ratio": 0.48,
+    "center_of_gravity": {
+      "x": 0.505,
+      "y": 0.54
     }
   },
   "stroke_prototypes": {
