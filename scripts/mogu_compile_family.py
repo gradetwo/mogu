@@ -69,7 +69,7 @@ def get_charset(mode, chassis_map, mmh):
     return list("山殿水明清風和春芳庭中仲晴烛柏梅舟鬼鹿革语铁门马天地元人日月木火土金一二三四五六七八九十")
 
 
-def _stroke_to_shapely(st, r_scale=1.0, min_r=5.0):
+def _stroke_to_shapely(st, r_scale=1.0, min_r=6.0):
     pr = st.get("profile", [])
     if len(pr) < 2:
         return None
@@ -114,14 +114,23 @@ def _stroke_to_shapely(st, r_scale=1.0, min_r=5.0):
         return None
 
 
-def _draw_geom_to_tt_glyph(geom):
+def _draw_geom_to_tt_glyph(geom, min_hole_area=420.0):
+    from shapely.geometry.polygon import orient as _orient
     pen = TTGlyphPen(None)
     if geom is None or geom.is_empty:
         return pen.glyph()
+    try:
+        geom = geom.simplify(0.85, preserve_topology=True)
+    except Exception:
+        pass
     polys = [geom] if geom.geom_type == "Polygon" else [g for g in getattr(geom, "geoms", []) if g.geom_type == "Polygon"]
     for poly in polys:
-        if poly.area < 40.0:
+        if poly.area < 120.0:
             continue
+        try:
+            poly = _orient(poly, sign=-1.0)
+        except Exception:
+            pass
         ext = list(poly.exterior.coords)[:-1]
         if len(ext) >= 3:
             pen.moveTo((int(round(ext[0][0])), int(round(ext[0][1]))))
@@ -129,6 +138,9 @@ def _draw_geom_to_tt_glyph(geom):
                 pen.lineTo((int(round(x)), int(round(y))))
             pen.closePath()
         for interior in poly.interiors:
+            # Drop sub-pixel / 1px self-intersection pinholes while preserving real calligraphic counters
+            if abs(Polygon(interior).area) < min_hole_area:
+                continue
             hole = list(interior.coords)[:-1]
             if len(hole) >= 3:
                 pen.moveTo((int(round(hole[0][0])), int(round(hole[0][1]))))

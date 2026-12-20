@@ -61,8 +61,17 @@ def load_chassis_map():
     return m
 
 
+def load_quarantine_set(cid):
+    qp = ROOT / "os/layer2/needs_reextraction.json"
+    if not qp.exists():
+        return set()
+    data = json.loads(qp.read_text(encoding="utf-8"))
+    return {item["char"] for item in data.get("quarantined", {}).get(cid, []) if item.get("char")}
+
+
 def load_verbatim_map(cid):
     vm = {}
+    quarantined = load_quarantine_set(cid)
     for p in CORPORA_MAP.get(cid, []):
         if p.exists():
             with open(p, encoding="utf-8") as f:
@@ -70,7 +79,7 @@ def load_verbatim_map(cid):
                     if line.strip():
                         g = json.loads(line)
                         ch = g.get("char")
-                        if ch and ch not in vm:
+                        if ch and ch not in vm and ch not in quarantined:
                             vm[ch] = g
     return vm
 
@@ -610,7 +619,7 @@ def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=
                 ratio = mean_r / max(eff_target_r, 1.0)
                 if ratio > 1.10 or ratio < 0.86:
                     raw_adj = eff_target_r / max(mean_r, 1.0)
-                    r_sc = 1.0 + min(0.82, exemplar_taming * 1.65) * (max(0.66, min(1.25, raw_adj)) - 1.0)
+                    r_sc = 1.0 + min(0.88, exemplar_taming * 1.80) * (max(0.66, min(1.36, raw_adj)) - 1.0)
 
         for st in sts:
             for p in st["profile"]:
