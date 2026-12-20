@@ -1,21 +1,22 @@
 {
   "mogu_version": "0.0.25",
   "target_char_goal": 1000000,
-  "total_registered_sources": 2669,
+  "total_registered_sources": 2670,
   "commercial_mit_safe_count": 2125,
-  "est_total_char_yield": 2778130,
+  "est_total_char_yield": 3107845,
   "est_mit_safe_char_yield": 1291959,
   "million_goal_coverage_pct": 129.2,
   "babelstone_ids_entries_local": 97680,
   "by_format": {
     "skeleton": 10,
     "image": 1547,
-    "pdf": 1112
+    "pdf": 1112,
+    "lmdb_png_encrypted": 1
   },
   "by_tier": {
     "L1_skeleton_corpus": 10,
     "L2_stroke_ids_reference": 5,
-    "L5_academic_dataset": 540,
+    "L5_academic_dataset": 541,
     "L3_museum_cc0_scroll": 235,
     "L4_commons_pd_rubbing": 1317,
     "L3_pd_pdf_volume": 562
@@ -28,7 +29,7 @@
     "seal": 317,
     "cursive": 133,
     "structural_ids": 5,
-    "multi_script": 1368
+    "multi_script": 1369
   },
   "by_dynasty": {
     "宋": 181,
@@ -41,7 +42,8 @@
     "未标注/跨朝代": 782,
     "元": 108,
     "明": 442,
-    "清": 553
+    "清": 553,
+    "multi_dynasty": 1
   },
   "by_medium": {
     "ink_manuscript": 1446,
@@ -51,7 +53,8 @@
     "bronze_inscription": 45,
     "oracle_bone": 46,
     "印章/篆刻": 6,
-    "pdf_volume": 917
+    "pdf_volume": 917,
+    "isolated_char_png_lmdb": 1
   },
   "by_institution": {
     "Mogu Corpus (Local)": 10,
@@ -69,7 +72,8 @@
     "Internet Archive (Public Domain Books/PDF)": 715,
     "Wikimedia Commons (Stele & PDF Deep)": 45,
     "Internet Archive (Public Domain PDF)": 87,
-    "Internet Archive (Public Domain Chinese PDF)": 298
+    "Internet Archive (Public Domain Chinese PDF)": 298,
+    "South China University of Technology (DLVC-Lab)": 1
   },
   "by_license": {
     "Public Domain / MIT": 10,
@@ -81,6 +85,7 @@
     "Academic / Research": 1,
     "CC0-1.0": 235,
     "Public Domain": 1879,
-    "Archive Borrow/Research": 538
+    "Archive Borrow/Research": 538,
+    "CC-BY-NC-ND-4.0": 1
   }
 }
