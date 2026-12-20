@@ -1,20 +1,20 @@
 {
   "mogu_version": "0.0.25",
   "target_char_goal": 1000000,
-  "total_registered_sources": 2670,
-  "commercial_mit_safe_count": 2125,
-  "est_total_char_yield": 3107845,
-  "est_mit_safe_char_yield": 1291959,
+  "total_registered_sources": 2673,
+  "commercial_mit_safe_count": 2128,
+  "est_total_char_yield": 3107996,
+  "est_mit_safe_char_yield": 1292110,
   "million_goal_coverage_pct": 129.2,
   "babelstone_ids_entries_local": 97680,
   "by_format": {
-    "skeleton": 10,
+    "skeleton": 13,
     "image": 1547,
     "pdf": 1112,
     "lmdb_png_encrypted": 1
   },
   "by_tier": {
-    "L1_skeleton_corpus": 10,
+    "L1_skeleton_corpus": 13,
     "L2_stroke_ids_reference": 5,
     "L5_academic_dataset": 541,
     "L3_museum_cc0_scroll": 235,

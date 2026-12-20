@@ -1,12 +1,182 @@
 {
-  "total_flagged_below_90": 19,
+  "total_flagged_below_90": 79,
   "anomaly_totals": {
-    "heng_tilt_spread_gt16deg": 64,
-    "high_ink_density": 22,
+    "heng_tilt_spread_gt16deg": 100,
     "off_center_centroid": 9,
-    "excess_stroke_count": 7
+    "excess_stroke_count": 70
   },
   "top_50_priority_review": [
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "之",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "秋",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "泛",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "于",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "赤",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "之",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "下",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "清",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "風",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "舉",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "之",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "于",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "牛",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "水",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "一",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "如",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "之",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "虛",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "mogu_running_kuaixue_wangxizhi",
+      "char": "侯",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
     {
       "score": 77.0,
       "corpus": "zhaozhiqian_clerical8_pilot",
@@ -35,134 +205,227 @@
       ]
     },
     {
-      "score": 82.0,
-      "corpus": "mogu_cursive_shupu_40",
-      "char": "草08",
-      "anomalies": [
-        "high_ink_density",
-        "heng_tilt_spread_gt16deg"
-      ]
-    },
-    {
-      "score": 82.0,
-      "corpus": "mogu_running_hanshi_46",
-      "char": "竈",
-      "anomalies": [
-        "high_ink_density",
-        "heng_tilt_spread_gt16deg"
-      ]
-    },
-    {
-      "score": 82.0,
-      "corpus": "mogu_seal_shiguwen_50",
-      "char": "鯊",
-      "anomalies": [
-        "high_ink_density",
-        "heng_tilt_spread_gt16deg"
-      ]
-    },
-    {
       "score": 85.0,
-      "corpus": "zhaozhiqian_clerical8_pilot",
-      "char": "朗",
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "赤",
       "anomalies": [
         "excess_stroke_count"
       ]
     },
     {
       "score": 85.0,
-      "corpus": "zhaozhiqian_clerical8_pilot",
-      "char": "姿",
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "戌",
       "anomalies": [
         "excess_stroke_count"
       ]
     },
     {
       "score": 85.0,
-      "corpus": "zhaozhiqian_clerical8_pilot",
-      "char": "玉",
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "七",
       "anomalies": [
         "excess_stroke_count"
       ]
     },
     {
       "score": 85.0,
-      "corpus": "zhaozhiqian_clerical8_pilot",
-      "char": "暢",
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "月",
       "anomalies": [
         "excess_stroke_count"
       ]
     },
     {
       "score": 85.0,
-      "corpus": "zhaozhiqian_clerical8_pilot",
-      "char": "葉",
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "既",
       "anomalies": [
         "excess_stroke_count"
       ]
     },
     {
-      "score": 88.0,
-      "corpus": "mogu_seal_shiguwen_50",
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
       "char": "子",
       "anomalies": [
-        "off_center_centroid"
+        "excess_stroke_count"
       ]
     },
     {
-      "score": 88.0,
-      "corpus": "mogu_seal_shiguwen_50",
-      "char": "又",
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "客",
       "anomalies": [
-        "off_center_centroid"
+        "excess_stroke_count"
       ]
     },
     {
-      "score": 88.0,
-      "corpus": "mogu_seal_shiguwen_50",
-      "char": "又",
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "舟",
       "anomalies": [
-        "off_center_centroid"
+        "excess_stroke_count"
       ]
     },
     {
-      "score": 88.0,
-      "corpus": "mogu_seal_shiguwen_50",
-      "char": "又",
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "遊",
       "anomalies": [
-        "off_center_centroid"
+        "excess_stroke_count"
       ]
     },
     {
-      "score": 88.0,
-      "corpus": "mogu_shoujin_nongfang_40",
-      "char": "下",
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "壁",
       "anomalies": [
-        "off_center_centroid"
+        "excess_stroke_count"
       ]
     },
     {
-      "score": 88.0,
-      "corpus": "mogu_shoujin_qianziwen_1000",
-      "char": "西",
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "波",
       "anomalies": [
-        "off_center_centroid"
+        "excess_stroke_count"
       ]
     },
     {
-      "score": 88.0,
-      "corpus": "mogu_shoujin_qianziwen_1000",
-      "char": "甲",
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "不",
       "anomalies": [
-        "off_center_centroid"
+        "excess_stroke_count"
       ]
     },
     {
-      "score": 88.0,
-      "corpus": "mogu_shoujin_qianziwen_1000",
-      "char": "尹",
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "興",
       "anomalies": [
-        "off_center_centroid"
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "客",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "明",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "月",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "之",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "詩",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "窈",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "窕",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "少",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "月",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "之",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "上",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "徘",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "徊",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "之",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "mogu_running_chibi_zhaomengfu",
+      "char": "光",
+      "anomalies": [
+        "excess_stroke_count"
       ]
     }
   ]
