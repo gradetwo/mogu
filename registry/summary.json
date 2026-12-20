@@ -1,46 +1,58 @@
 {
   "mogu_version": "0.0.25",
-  "total_registered_sources": 1171,
-  "commercial_mit_safe_count": 1165,
+  "target_char_goal": 1000000,
+  "total_registered_sources": 1931,
+  "newly_added_this_run": 353,
+  "commercial_mit_safe_count": 1387,
+  "est_total_char_yield": 1854185,
+  "est_mit_safe_char_yield": 368014,
+  "million_goal_coverage_pct": 36.8,
   "babelstone_ids_entries_local": 97680,
+  "by_format": {
+    "skeleton": 10,
+    "image": 1199,
+    "pdf": 722
+  },
   "by_tier": {
     "L1_skeleton_corpus": 10,
     "L2_stroke_ids_reference": 5,
-    "L5_academic_dataset": 2,
+    "L5_academic_dataset": 540,
     "L3_museum_cc0_scroll": 235,
-    "L4_commons_pd_rubbing": 919
+    "L4_commons_pd_rubbing": 964,
+    "L3_pd_pdf_volume": 177
   },
   "by_script_family": {
     "shoujin": 3,
-    "kai": 149,
-    "clerical": 35,
-    "running": 419,
-    "seal": 220,
-    "cursive": 114,
+    "kai": 154,
+    "clerical": 40,
+    "running": 462,
+    "seal": 256,
+    "cursive": 115,
     "structural_ids": 5,
-    "multi_script": 226
+    "multi_script": 896
   },
   "by_dynasty": {
-    "宋": 111,
+    "宋": 144,
     "当代合成": 1,
-    "隋唐": 107,
-    "汉": 23,
-    "先秦-秦": 130,
+    "隋唐": 135,
+    "汉": 36,
+    "先秦-秦": 226,
     "跨朝代": 7,
-    "魏晋南北朝": 47,
-    "未标注/跨朝代": 143,
-    "元": 87,
-    "明": 308,
-    "清": 207
+    "魏晋南北朝": 55,
+    "未标注/跨朝代": 375,
+    "元": 104,
+    "明": 425,
+    "清": 423
   },
   "by_medium": {
-    "ink_manuscript": 1082,
+    "ink_manuscript": 1123,
     "vector_skeleton": 6,
-    "stone_rubbing": 51,
+    "stone_rubbing": 96,
     "ids_table": 2,
-    "bronze_inscription": 9,
-    "oracle_bone": 15,
-    "印章/篆刻": 6
+    "bronze_inscription": 31,
+    "oracle_bone": 18,
+    "印章/篆刻": 6,
+    "pdf_volume": 649
   },
   "by_institution": {
     "Mogu Corpus (Local)": 10,
@@ -54,7 +66,9 @@
     "Cleveland Museum of Art (Open Access)": 79,
     "Wikimedia Commons": 894,
     "Art Institute of Chicago (Open Access)": 156,
-    "Wikimedia Commons (Public Domain)": 25
+    "Wikimedia Commons (Public Domain)": 25,
+    "Internet Archive (Public Domain Books/PDF)": 715,
+    "Wikimedia Commons (Stele & PDF Deep)": 45
   },
   "by_license": {
     "Public Domain / MIT": 10,
@@ -65,6 +79,7 @@
     "CC-BY-NC-4.0": 1,
     "Academic / Research": 1,
     "CC0-1.0": 235,
-    "Public Domain": 919
+    "Public Domain": 1141,
+    "Archive Borrow/Research": 538
   }
 }

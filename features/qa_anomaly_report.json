@@ -1,0 +1,169 @@
+{
+  "total_flagged_below_90": 19,
+  "anomaly_totals": {
+    "heng_tilt_spread_gt16deg": 64,
+    "high_ink_density": 22,
+    "off_center_centroid": 9,
+    "excess_stroke_count": 7
+  },
+  "top_50_priority_review": [
+    {
+      "score": 77.0,
+      "corpus": "zhaozhiqian_clerical8_pilot",
+      "char": "遠",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 77.0,
+      "corpus": "zhaozhiqian_clerical8_pilot",
+      "char": "飛",
+      "anomalies": [
+        "heng_tilt_spread_gt16deg",
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 80.0,
+      "corpus": "mogu_cursive_shupu_40",
+      "char": "草26",
+      "anomalies": [
+        "off_center_centroid",
+        "heng_tilt_spread_gt16deg"
+      ]
+    },
+    {
+      "score": 82.0,
+      "corpus": "mogu_cursive_shupu_40",
+      "char": "草08",
+      "anomalies": [
+        "high_ink_density",
+        "heng_tilt_spread_gt16deg"
+      ]
+    },
+    {
+      "score": 82.0,
+      "corpus": "mogu_running_hanshi_46",
+      "char": "竈",
+      "anomalies": [
+        "high_ink_density",
+        "heng_tilt_spread_gt16deg"
+      ]
+    },
+    {
+      "score": 82.0,
+      "corpus": "mogu_seal_shiguwen_50",
+      "char": "鯊",
+      "anomalies": [
+        "high_ink_density",
+        "heng_tilt_spread_gt16deg"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "zhaozhiqian_clerical8_pilot",
+      "char": "朗",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "zhaozhiqian_clerical8_pilot",
+      "char": "姿",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "zhaozhiqian_clerical8_pilot",
+      "char": "玉",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "zhaozhiqian_clerical8_pilot",
+      "char": "暢",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 85.0,
+      "corpus": "zhaozhiqian_clerical8_pilot",
+      "char": "葉",
+      "anomalies": [
+        "excess_stroke_count"
+      ]
+    },
+    {
+      "score": 88.0,
+      "corpus": "mogu_seal_shiguwen_50",
+      "char": "子",
+      "anomalies": [
+        "off_center_centroid"
+      ]
+    },
+    {
+      "score": 88.0,
+      "corpus": "mogu_seal_shiguwen_50",
+      "char": "又",
+      "anomalies": [
+        "off_center_centroid"
+      ]
+    },
+    {
+      "score": 88.0,
+      "corpus": "mogu_seal_shiguwen_50",
+      "char": "又",
+      "anomalies": [
+        "off_center_centroid"
+      ]
+    },
+    {
+      "score": 88.0,
+      "corpus": "mogu_seal_shiguwen_50",
+      "char": "又",
+      "anomalies": [
+        "off_center_centroid"
+      ]
+    },
+    {
+      "score": 88.0,
+      "corpus": "mogu_shoujin_nongfang_40",
+      "char": "下",
+      "anomalies": [
+        "off_center_centroid"
+      ]
+    },
+    {
+      "score": 88.0,
+      "corpus": "mogu_shoujin_qianziwen_1000",
+      "char": "西",
+      "anomalies": [
+        "off_center_centroid"
+      ]
+    },
+    {
+      "score": 88.0,
+      "corpus": "mogu_shoujin_qianziwen_1000",
+      "char": "甲",
+      "anomalies": [
+        "off_center_centroid"
+      ]
+    },
+    {
+      "score": 88.0,
+      "corpus": "mogu_shoujin_qianziwen_1000",
+      "char": "尹",
+      "anomalies": [
+        "off_center_centroid"
+      ]
+    }
+  ]
+}
