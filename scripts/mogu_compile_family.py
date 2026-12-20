@@ -98,6 +98,17 @@ def _stroke_to_shapely(st, r_scale=1.0, min_r=5.0):
         if poly.is_empty:
             coords = [(float(p["x"]), ASCENT - float(p["y"])) for p in pr]
             poly = LineString(coords).buffer(max(min_r, 8.0 * r_scale), cap_style=1, join_style=1)
+        else:
+            # Add subtle rounded brush-tip terminal caps so stroke ends don't look chopped flat
+            from shapely.geometry import Point
+            caps = [poly]
+            for idx_end in (0, -1):
+                pe = pr[idx_end]
+                re = max(min_r, min(46.0, float(pe.get("r", 10.0)) * r_scale))
+                if re >= 6.0:
+                    caps.append(Point(float(pe["x"]), ASCENT - float(pe["y"])).buffer(re * 0.90, resolution=6))
+            if len(caps) > 1:
+                poly = unary_union(caps).buffer(0)
         return poly if not poly.is_empty else None
     except Exception:
         return None

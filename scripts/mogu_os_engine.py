@@ -124,7 +124,9 @@ def _is_radical_admissible(g_rad):
     if not g_rad:
         return False
     sts = g_rad.get("strokes", [])
-    if not sts:
+    # Single-stroke radicals (e.g., 一, 丨, 丿) lose their true aspect ratio under [0,1]x[0,1]
+    # normalization and distort when mapped into tall boxes; let Layer 1 stroke atoms render them.
+    if len(sts) < 2:
         return False
     pts_all = [pt for st in sts for pt in st.get("pts", [])]
     if len(pts_all) < 2:
@@ -354,7 +356,7 @@ def _build_synth_component_strokes(rad_ch, box, mmh, effective_dna, base, atom_b
     """Synthesize a missing component via Layer 1 DNA + multi-config brush carving into target box."""
     if not mmh or rad_ch not in mmh:
         return [], start_idx
-    g_tmp = syn.synthesize_glyph(rad_ch, mmh, effective_dna, base or {}, atom_bank or {}, verbatim_map={})
+    g_tmp = syn.synthesize_glyph(rad_ch, mmh, effective_dna, base, atom_bank or {}, verbatim_map={})
     if not g_tmp or not g_tmp.get("strokes"):
         return [], start_idx
     sts = g_tmp["strokes"]
@@ -477,7 +479,10 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
     }
 
 
-def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=0.35):
+_INHERENTLY_FLAT_CHARS = {"一", "二", "三", "四", "心", "皿", "夕", "八", "儿", "乙", "工", "匕", "山"}
+
+
+def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=0.35, target_r=None):
     """Pillar 5: Bidirectional typesetting homogenization (tame raw exemplars + inject rhythm into synth)."""
     sts = glyph.get("strokes", [])
     if not sts:
@@ -495,14 +500,45 @@ def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=
         target_span = 760.0
         cur_span = max(w, h)
         s_raw = target_span / max(cur_span, 1.0)
-        sc = 1.0 + exemplar_taming * (max(0.84, min(1.22, s_raw)) - 1.0)
+        sc_x = 1.0 + exemplar_taming * (max(0.84, min(1.22, s_raw)) - 1.0)
+        sc_y = sc_x
+        # Gently lift vertically squished multi-stroke exemplars (e.g., h < 500 with w/h > 1.48)
+        # while preserving genuinely flat characters (一, 二, 三, 四, 心, etc.)
+        ch = glyph.get("char", "")
+        if len(sts) >= 5 and ch not in _INHERENTLY_FLAT_CHARS and (w / h) > 1.48 and (h * sc_y) < 520.0:
+            lift = min(1.26, 545.0 / max(h * sc_y, 1.0))
+            sc_y *= 1.0 + min(0.85, exemplar_taming * 1.6) * (lift - 1.0)
+
         ncx = cx + exemplar_taming * (500.0 - cx)
         ncy = cy + exemplar_taming * (500.0 - cy)
+
+        # Optical gray-value (stroke-weight) taming so bold-stamp Tier-A outliers blend seamlessly with Tier B/C
+        r_sc = 1.0
+        if target_r is not None and target_r > 4.0:
+            rs = [float(p.get("r", 0.0)) for st in sts for p in st.get("profile", []) if float(p.get("r", 0.0)) > 0.5]
+            if rs:
+                mean_r = float(np.mean(rs))
+                # Slight natural stroke-count density factor: sparse 2-4 stroke chars ~1.05x, dense 10+ ~0.88x
+                n_st = len(sts)
+                dens_f = 1.05 if n_st <= 4 else max(0.86, 1.05 - 0.025 * (n_st - 4))
+                eff_target_r = target_r * dens_f
+                ratio = mean_r / max(eff_target_r, 1.0)
+                if ratio > 1.10 or ratio < 0.86:
+                    raw_adj = eff_target_r / max(mean_r, 1.0)
+                    r_sc = 1.0 + min(0.82, exemplar_taming * 1.65) * (max(0.66, min(1.25, raw_adj)) - 1.0)
+
         for st in sts:
             for p in st["profile"]:
-                p["x"] = round(max(45.0, min(955.0, ncx + (p["x"] - cx) * sc)), 2)
-                p["y"] = round(max(45.0, min(955.0, ncy + (p["y"] - cy) * sc)), 2)
-        glyph["homogenization"] = {"mode": "exemplar_tamed", "taming": exemplar_taming}
+                p["x"] = round(max(45.0, min(955.0, ncx + (p["x"] - cx) * sc_x)), 2)
+                p["y"] = round(max(45.0, min(955.0, ncy + (p["y"] - cy) * sc_y)), 2)
+                if abs(r_sc - 1.0) > 0.01:
+                    nr = max(3.2, min(40.0, float(p["r"]) * r_sc))
+                    p["r"] = round(nr, 3)
+                    if "left_r" in p:
+                        p["left_r"] = round(max(2.8, min(42.0, float(p["left_r"]) * r_sc)), 3)
+                    if "right_r" in p:
+                        p["right_r"] = round(max(2.8, min(42.0, float(p["right_r"]) * r_sc)), 3)
+        glyph["homogenization"] = {"mode": "exemplar_tamed", "taming": exemplar_taming, "r_scale": round(r_sc, 3), "sc_y": round(sc_y, 3)}
     elif (not is_exemplar) and synth_rhythm > 0.0:
         # Deterministic hash-seeded micro-rhythm so synthesized glyphs feel hand-written alongside exemplars
         h_int = int(hashlib.sha256(glyph["char"].encode("utf-8")).hexdigest()[:8], 16)
@@ -625,7 +661,7 @@ def solve_character(ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_ma
     if ch in verbatim_map:
         g = copy.deepcopy(verbatim_map[ch])
         g["provenance_tier"] = "tier_a_verbatim_exemplar"
-        apply_homogenization(g, is_exemplar=True, exemplar_taming=exemplar_taming, synth_rhythm=0.0)
+        apply_homogenization(g, is_exemplar=True, exemplar_taming=exemplar_taming, synth_rhythm=0.0, target_r=float(atom_bank.get('glyph_r_median_u', 0.0)) if atom_bank else None)
     else:
         # Tier B: Sub-Character Harvested / Cross-Slot Migrated Radical Assembly
         crec = chassis_map.get(ch)

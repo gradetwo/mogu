@@ -59,8 +59,8 @@
     "r_floor": 6.5,
     "density_base": 1.0,
     "density_knee": 5,
-    "density_slope": 0.036,
-    "density_min": 0.68,
+    "density_slope": 0.028,
+    "density_min": 0.74,
     "bone_modulation": "kai_crisp",
     "yan_bu_shuang_fei": false,
     "entry_override": {

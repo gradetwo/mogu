@@ -10,14 +10,13 @@
       "optical_size": 18,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_c_lineage_residual_atom": 34,
+        "tier_c_lineage_residual_atom": 37,
         "tier_a_verbatim_exemplar": 2,
-        "tier_b_partial_graft": 7,
-        "tier_b_subchar_harvested": 1
+        "tier_b_partial_graft": 5
       },
       "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Light.ttf",
-      "ttf_kb": 38.8,
-      "woff2_kb": 17.8
+      "ttf_kb": 46.8,
+      "woff2_kb": 20.9
     },
     {
       "calligrapher": "caoquan_clerical",
@@ -26,14 +25,13 @@
       "optical_size": 14,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_c_lineage_residual_atom": 34,
+        "tier_c_lineage_residual_atom": 37,
         "tier_a_verbatim_exemplar": 2,
-        "tier_b_partial_graft": 7,
-        "tier_b_subchar_harvested": 1
+        "tier_b_partial_graft": 5
       },
       "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Text.ttf",
-      "ttf_kb": 38.4,
-      "woff2_kb": 18.0
+      "ttf_kb": 46.5,
+      "woff2_kb": 21.1
     },
     {
       "calligrapher": "caoquan_clerical",
@@ -42,14 +40,13 @@
       "optical_size": 24,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_c_lineage_residual_atom": 34,
+        "tier_c_lineage_residual_atom": 37,
         "tier_a_verbatim_exemplar": 2,
-        "tier_b_partial_graft": 7,
-        "tier_b_subchar_harvested": 1
+        "tier_b_partial_graft": 5
       },
       "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Regular.ttf",
-      "ttf_kb": 38.1,
-      "woff2_kb": 18.1
+      "ttf_kb": 47.4,
+      "woff2_kb": 21.4
     },
     {
       "calligrapher": "caoquan_clerical",
@@ -58,14 +55,13 @@
       "optical_size": 28,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_c_lineage_residual_atom": 34,
+        "tier_c_lineage_residual_atom": 37,
         "tier_a_verbatim_exemplar": 2,
-        "tier_b_partial_graft": 7,
-        "tier_b_subchar_harvested": 1
+        "tier_b_partial_graft": 5
       },
       "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Medium.ttf",
-      "ttf_kb": 37.8,
-      "woff2_kb": 18.3
+      "ttf_kb": 48.9,
+      "woff2_kb": 22.1
     },
     {
       "calligrapher": "caoquan_clerical",
@@ -74,14 +70,13 @@
       "optical_size": 72,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_c_lineage_residual_atom": 34,
+        "tier_c_lineage_residual_atom": 37,
         "tier_a_verbatim_exemplar": 2,
-        "tier_b_partial_graft": 7,
-        "tier_b_subchar_harvested": 1
+        "tier_b_partial_graft": 5
       },
       "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Display.ttf",
-      "ttf_kb": 38.3,
-      "woff2_kb": 18.1
+      "ttf_kb": 46.7,
+      "woff2_kb": 21.2
     },
     {
       "calligrapher": "caoquan_clerical",
@@ -90,14 +85,13 @@
       "optical_size": 32,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_c_lineage_residual_atom": 34,
+        "tier_c_lineage_residual_atom": 37,
         "tier_a_verbatim_exemplar": 2,
-        "tier_b_partial_graft": 7,
-        "tier_b_subchar_harvested": 1
+        "tier_b_partial_graft": 5
       },
       "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Bold.ttf",
-      "ttf_kb": 37.2,
-      "woff2_kb": 18.2
+      "ttf_kb": 47.8,
+      "woff2_kb": 21.8
     }
   ]
 }
