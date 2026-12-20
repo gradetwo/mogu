@@ -1,0 +1,23 @@
+{
+  "schema_version": "mogu-os/layer1/1.0",
+  "dna_id": "base/yuanming_xiukai",
+  "kind": "lineage_base",
+  "display_name": "元明 · 秀雅行楷基座",
+  "era": "元明",
+  "script_family": "kai",
+  "lineage_notes": "赵孟頫、文徵明流美秀润、笔意牵丝暗连、结体平正修长",
+  "macro_metrics": {
+    "aspect_ratio": 0.9,
+    "fill_ratio": 0.79,
+    "zhonggong_tightness": 0.62,
+    "kangjian_deg": -4.6,
+    "heng_shu_width_ratio": 0.8,
+    "base_stroke_radius_u": 15.8,
+    "rhythm_jitter_u": 9.0
+  },
+  "stroke_style": {
+    "entry": "oblique_smooth",
+    "exit": "graceful_flick",
+    "corner": "fluid_turn"
+  }
+}

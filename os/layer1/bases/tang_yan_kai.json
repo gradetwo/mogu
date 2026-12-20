@@ -1,0 +1,23 @@
+{
+  "schema_version": "mogu-os/layer1/1.0",
+  "dna_id": "base/tang_yan_kai",
+  "kind": "lineage_base",
+  "display_name": "唐楷 · 颜体宽博基座",
+  "era": "盛唐",
+  "script_family": "kai",
+  "lineage_notes": "颜真卿《多宝塔》《勤礼碑》雄浑宽博、横轻竖重、外拓满格、蚕头燕尾余韵",
+  "macro_metrics": {
+    "aspect_ratio": 0.98,
+    "fill_ratio": 0.84,
+    "zhonggong_tightness": 0.42,
+    "kangjian_deg": -2.8,
+    "heng_shu_width_ratio": 0.68,
+    "base_stroke_radius_u": 22.5,
+    "rhythm_jitter_u": 6.0
+  },
+  "stroke_style": {
+    "entry": "round_heavy_dun",
+    "exit": "full_return_dun",
+    "corner": "round_turn_heavy"
+  }
+}
