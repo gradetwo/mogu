@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Mogu（墨骨）— 中文书法骨架与开源字库</title>
+  <link rel="stylesheet" href="./fonts/mogu.css">
+  <style>
+    :root { --bg: #f7f3ea; --ink: #1a1816; --muted: #6b6258; --line: #e2d9c8; --accent: #8c3420; }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif; line-height: 1.65; }
+    main { max-width: 960px; margin: 0 auto; padding: 48px 24px 72px; }
+    h1 { margin: 0 0 8px; font-family: "Mogu Shoujin", serif; font-size: 48px; font-weight: 400; letter-spacing: 0.06em; }
+    .sub { color: var(--muted); margin: 0 0 28px; font-size: 15px; }
+    .nav { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 32px; }
+    .nav a { text-decoration: none; color: var(--ink); border: 1px solid var(--line); background: #fffdf8; padding: 10px 16px; border-radius: 6px; font-size: 14px; transition: border-color 0.15s; }
+    .nav a:hover { border-color: var(--accent); color: var(--accent); }
+    .specimen { width: 100%; border: 1px solid var(--line); border-radius: 6px; display: block; margin-bottom: 32px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 32px; }
+    .card { background: #fffdf8; border: 1px solid var(--line); border-radius: 6px; padding: 18px 20px; }
+    .card h2 { margin: 0 0 6px; font-size: 15px; color: var(--accent); font-weight: 600; }
+    .sample { font-size: 32px; line-height: 1.4; margin: 8px 0 6px; }
+    .meta { font-size: 12px; color: var(--muted); }
+    footer { border-top: 1px solid var(--line); padding-top: 20px; font-size: 13px; color: var(--muted); }
+    footer a { color: var(--accent); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>墨骨 Mogu</h1>
+    <p class="sub">公版碑帖中文书法笔画骨架数据集（1,309 字，六大书体）与 10 款 OpenType 开源字库，含 `calt` 重字异体与 `vert` 竖排标点。</p>
+    <nav class="nav">
+      <a href="./studio/mogu_live_type_studio.html">实时排版工作室（横/竖排）</a>
+      <a href="./studio/mogu_brush_studio.html">六体毛笔运笔预览</a>
+      <a href="./studio/mogu_bank_selector_studio.html">四层分版与重字异体预览</a>
+      <a href="https://github.com/gradetwo/mogu">GitHub 仓库</a>
+    </nav>
+    <img class="specimen" src="./assets/specimen.jpg" alt="Mogu 字体样张">
+    <section class="grid">
+      <div class="card">
+        <h2>瘦金 · Reading / Display（含 calt）</h2>
+        <div class="sample mogu-calt" style="font-family:'Mogu Shoujin Reading',serif;">翩翩芳芳 露露丹丹</div>
+        <div class="meta">Light / Regular / Bold / Reading / Display 五版</div>
+      </div>
+      <div class="card">
+        <h2>汉隶 · 曹全碑（含 calt）</h2>
+        <div class="sample mogu-calt" style="font-family:'Mogu Caoquan Harmony',serif;">漢王安定 或或分分</div>
+        <div class="meta">Regular / Harmony 双版</div>
+      </div>
+      <div class="card">
+        <h2>唐楷 · 九成宫</h2>
+        <div class="sample" style="font-family:'Mogu Jiuchenggong',serif;">山抗殿絕 水金千巖</div>
+        <div class="meta">欧阳询《九成宫醴泉铭》</div>
+      </div>
+    </section>
+    <footer>
+      MIT License · <a href="./fonts/mogu.css">fonts/mogu.css</a> · <a href="https://github.com/gradetwo/mogu">gradetwo/mogu</a>
+    </footer>
+  </main>
+</body>
+</html>

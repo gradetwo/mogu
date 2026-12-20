@@ -7,40 +7,48 @@
 ## 目录结构
 
 ```text
-fonts/    7 款 OpenType 字体（TTF + WOFF2）
-corpus/   8 份 JSONL 笔画骨架数据（含中心线、笔宽、笔压与贝塞尔节点）
-studio/   浏览器实时排版页与毛笔运笔预览页（单文件离线可用）
-assets/   字体样张
+fonts/      10 款 OpenType 字体（TTF + WOFF2）与即用样式表 mogu.css
+corpus/     8 份 JSONL 笔画骨架数据（含中心线、笔宽、笔压与贝塞尔节点）
+studio/     3 个离线单文件 HTML 工具（实时排版、六体运笔、四层分版与异体预览）
+scripts/    全库质检脚本 mogu_qa.py、矢量 SVG 渲染脚本 mogu_render.py 与四层分版引擎
+assets/     字体样张
+index.html  静态展示首页（可直接用于 GitHub Pages）
 ```
 
 ## 字库清单
 
-| 字体文件 | 书体 / 来源 | `cmap` 映射 | WOFF2 |
-| :--- | :--- | ---: | ---: |
-| `Mogu-Shoujin-Light` / `Regular` / `Bold` | 瘦金体（宋徽宗真迹 + IDS 扩字，三字重） | 1,375 | 356–393 KB |
-| `Mogu-Jiuchenggong-Regular` | 唐楷（欧阳询《九成宫醴泉铭》） | 103 | 21.7 KB |
-| `Mogu-Caoquan-Regular` | 汉隶（东汉《曹全碑》） | 91 | 16.8 KB |
-| `Mogu-Hanshi-Regular` | 宋行（苏轼《寒食帖》） | 88 | 15.1 KB |
-| `Mogu-Shiguwen-Regular` | 大篆（吴昌硕临《石鼓文》） | 85 | 19.5 KB |
+| 字体文件 | 书体 / 特性 | `cmap` | OpenType 特性 | WOFF2 |
+| :--- | :--- | ---: | :--- | ---: |
+| `Mogu-Shoujin-Light` / `Regular` / `Bold` | 瘦金体（三字重，简繁互通 + 数字 `0-9`） | 1,375 | `vert` | 356–393 KB |
+| `Mogu-Shoujin-Reading` / `Display` | 瘦金体正文版 / 标题版（同源异体） | 1,375 | `calt`, `ss01`, `vert` | 368–375 KB |
+| `Mogu-Caoquan-Regular` | 汉隶《曹全碑》常规版 | 91 | `vert` | 16.8 KB |
+| `Mogu-Caoquan-Harmony` | 汉隶《曹全碑》谐和版（含重字异体） | 91 | `calt`, `ss01`, `ss02`, `vert` | 17.9 KB |
+| `Mogu-Jiuchenggong-Regular` | 唐楷《九成宫醴泉铭》 | 103 | `vert` | 21.7 KB |
+| `Mogu-Hanshi-Regular` | 宋行《寒食帖》 | 88 | `vert` | 15.1 KB |
+| `Mogu-Shiguwen-Regular` | 大篆《石鼓文》 | 85 | `vert` | 19.5 KB |
 
-字体均采用 TrueType 二次 B 样条轮廓、OS/2 v4、`vhea`/`vmtx` 与 `GSUB vert` 竖排标点替换，瘦金体支持常用简繁互通及等宽数字 `0-9`。
+全部 10 款字体均采用 TrueType 二次 B 样条轮廓、OS/2 v4、严格 `hmtx` LSB 对齐与 `vhea`/`vmtx` 竖排度量。启用 `calt` 后，连续重字（如 `翩翩`、`芳芳`、`或或`、`分分`）会自动切换碑帖真实异体字形。
 
 ## 使用方式
 
-网页引入 WOFF2：
+网页直接引入全套字体：
 
-```css
-@font-face {
-  font-family: "Mogu Shoujin";
-  src: url("./fonts/Mogu-Shoujin-Regular.woff2") format("woff2");
-  font-weight: 400;
-  font-display: swap;
-}
+```html
+<link rel="stylesheet" href="./fonts/mogu.css">
+<p class="mogu-calt" style="font-family: 'Mogu Shoujin Reading', serif;">翩翩芳芳，露露丹丹。</p>
 ```
 
-直接双击打开 `studio/mogu_live_type_studio.html` 可在线试打 7 款字体（支持横排与竖排切换）；`studio/mogu_brush_studio.html` 可查看六体运笔轨迹与笔序。
+运行命令行工具：
 
-骨架数据位于 `corpus/*.jsonl`，每行一个字对象，主要字段为 `char`、`script_style`、`strokes[].profile`（`x`、`y`、`r`、`r_left`、`r_right`、`pressure`）与 `strokes[].bezier_nodes`。
+```bash
+# 校验全部 8 份骨架 JSONL 与 10 款 TTF/WOFF2 二进制规范
+python3 scripts/mogu_qa.py
+
+# 将指定汉字骨架导出为可变笔宽矢量 SVG（加 --centerline 叠加中心线）
+python3 scripts/mogu_render.py 王 --corpus corpus/mogu_clerical_caoquan_48.jsonl -o wang.svg
+```
+
+直接双击打开 `studio/mogu_live_type_studio.html`、`studio/mogu_brush_studio.html` 或 `studio/mogu_bank_selector_studio.html` 即可离线试打与预览。
 
 ## 许可协议
 
