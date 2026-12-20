@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """
-Mogu Corpus & OpenType Font QA Validator.
+Mogu Full Repository QA Validator.
 Verifies:
   1. All corpus/*.jsonl skeleton files: valid JSON, non-empty strokes, zero-drift bezier_nodes,
-     sane bounding boxes, and no extreme bloated stroke radii (>48px).
+     sane bounding boxes, and no extreme bloated stroke radii.
   2. All fonts/*.ttf & fonts/*.woff2 binaries: OS/2 v4, exact hmtx LSB == xMin, quadratic
      off-curve B-splines, GSUB/vhea/vmtx tables, and matching TTF/WOFF2 pairs.
+  3. Registry integrity: raw_sources_catalog.jsonl matches summary.json, zero duplicate IDs,
+     and local BabelStone IDS reference is present.
+  4. Calligraphy OS & JSON schemas: all schemas, Layer-1 calligrapher DNA packs, stroke atom
+     banks, and synthesized pilot JSONL parse cleanly and satisfy structural invariants.
 Exits non-zero if any invariant fails (suitable for CI).
 """
 import json
@@ -17,6 +21,9 @@ from fontTools.ttLib import TTFont
 REPO = Path(__file__).resolve().parent.parent
 CORPUS_DIR = REPO / "corpus"
 FONTS_DIR = REPO / "fonts"
+REGISTRY_DIR = REPO / "registry"
+SCHEMAS_DIR = REPO / "schemas"
+OS_DIR = REPO / "os"
 
 
 def check_corpus():
@@ -51,7 +58,7 @@ def check_corpus():
                         cap = 60.0 if ("running" in fp.name or "cursive" in fp.name) else 48.0
                         if float(pt.get("r", 0.0)) > cap:
                             bloated_r += 1
-        print(f"  [corpus] {fp.name:36s} glyphs={cnt:4d}")
+        print(f"  [corpus]   {fp.name:36s} glyphs={cnt:4d}")
 
     print(f"Corpus summary: {len(files)} files, {total_glyphs} glyphs, {total_strokes} strokes, "
           f"stale_bezier={stale_bezier}, bloated_r={bloated_r}")
@@ -59,7 +66,7 @@ def check_corpus():
     if stale_bezier > 0:
         errors.append(f"Found {stale_bezier} strokes with stale bezier_nodes (>5px drift)")
     if bloated_r > 0:
-        errors.append(f"Found {bloated_r} points with bloated radius (>48px)")
+        errors.append(f"Found {bloated_r} points with bloated radius")
     return errors
 
 
@@ -96,7 +103,7 @@ def check_fonts():
                 off_pts += sum(1 for fl in flags if (fl & 1) == 0)
 
         w_kb = woff_p.stat().st_size / 1024 if woff_p.exists() else 0.0
-        print(f"  [font]   {ttf_p.stem:28s} cmap={len(cmap):4d} glyphs={non_empty:4d} "
+        print(f"  [font]     {ttf_p.stem:28s} cmap={len(cmap):4d} glyphs={non_empty:4d} "
               f"qPts={off_pts:6d} OS/2=v{os2_v} lsb_bad={lsb_bad} vert={has_vhea} "
               f"GSUB={','.join(gsub_feats) or 'none':18s} WOFF2={w_kb:5.1f}KB")
 
@@ -111,9 +118,58 @@ def check_fonts():
     return errors
 
 
+def check_registry():
+    errors = []
+    cat_p = REGISTRY_DIR / "raw_sources_catalog.jsonl"
+    sum_p = REGISTRY_DIR / "summary.json"
+    ids_p = REGISTRY_DIR / "reference/babelstone_ids.txt"
+    if not cat_p.exists() or not sum_p.exists():
+        return ["Missing registry/raw_sources_catalog.jsonl or registry/summary.json"]
+    rows = [json.loads(l) for l in cat_p.open(encoding="utf-8") if l.strip()]
+    summary = json.loads(sum_p.read_text(encoding="utf-8"))
+    ids = [r.get("id") for r in rows]
+    dups = len(ids) - len(set(ids))
+    if dups > 0:
+        errors.append(f"Registry has {dups} duplicate source IDs")
+    if len(rows) != summary.get("total_registered_sources"):
+        errors.append(f"Registry count mismatch: catalog={len(rows)} vs summary={summary.get('total_registered_sources')}")
+    if not ids_p.exists() or ids_p.stat().st_size < 1_000_000:
+        errors.append("Missing or truncated registry/reference/babelstone_ids.txt")
+    print(f"  [registry] sources={len(rows)} commercial_safe={summary.get('commercial_mit_safe_count')} "
+          f"L1={summary.get('by_tier', {}).get('L1_skeleton_corpus')} dups={dups} version={summary.get('mogu_version')}")
+    return errors
+
+
+def check_os_and_schemas():
+    errors = []
+    schemas = sorted(SCHEMAS_DIR.glob("*.json"))
+    if len(schemas) < 4:
+        errors.append(f"Expected >=4 JSON schemas in schemas/, found {len(schemas)}")
+    for sp in schemas:
+        json.loads(sp.read_text(encoding="utf-8"))
+
+    dna_files = sorted((OS_DIR / "layer1/calligraphers").glob("*.json"))
+    atom_files = sorted((OS_DIR / "layer1/stroke_atoms").glob("*.json"))
+    pilot_p = OS_DIR / "synthesized_pilot_atoms.jsonl"
+    for fp in dna_files + atom_files:
+        json.loads(fp.read_text(encoding="utf-8"))
+    pilot_cnt = 0
+    if pilot_p.exists():
+        for line in pilot_p.open(encoding="utf-8"):
+            if line.strip():
+                json.loads(line)
+                pilot_cnt += 1
+    else:
+        errors.append("Missing os/synthesized_pilot_atoms.jsonl")
+    if len(dna_files) < 6 or len(atom_files) < 6:
+        errors.append(f"Incomplete OS layer1 banks: dna={len(dna_files)}, atoms={len(atom_files)}")
+    print(f"  [os]       schemas={len(schemas)} dna_packs={len(dna_files)} atom_banks={len(atom_files)} pilot_synth={pilot_cnt}")
+    return errors
+
+
 def main():
     print("Running Mogu QA checks...")
-    errs = check_corpus() + check_fonts()
+    errs = check_corpus() + check_fonts() + check_registry() + check_os_and_schemas()
     if errs:
         print("\nQA FAILED:")
         for e in errs:

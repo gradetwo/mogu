@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Mogu（墨骨）— 中文书法骨架与开源字库</title>
+  <title>Mogu（墨骨）— 中文书法骨架、笔画原子引擎与开源字库</title>
   <link rel="stylesheet" href="./fonts/mogu.css">
   <style>
     :root { --bg: #f7f3ea; --ink: #1a1816; --muted: #6b6258; --line: #e2d9c8; --accent: #8c3420; }
@@ -15,7 +15,7 @@
     .nav { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 32px; }
     .nav a { text-decoration: none; color: var(--ink); border: 1px solid var(--line); background: #fffdf8; padding: 10px 16px; border-radius: 6px; font-size: 14px; transition: border-color 0.15s; }
     .nav a:hover { border-color: var(--accent); color: var(--accent); }
-    .specimen { width: 100%; border: 1px solid var(--line); border-radius: 6px; display: block; margin-bottom: 32px; }
+    .specimen { width: 100%; border: 1px solid var(--line); border-radius: 6px; display: block; margin-bottom: 24px; }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 32px; }
     .card { background: #fffdf8; border: 1px solid var(--line); border-radius: 6px; padding: 18px 20px; }
     .card h2 { margin: 0 0 6px; font-size: 15px; color: var(--accent); font-weight: 600; }
@@ -28,14 +28,17 @@
 <body>
   <main>
     <h1>墨骨 Mogu</h1>
-    <p class="sub">公版碑帖中文书法笔画骨架数据集（1,309 字，六大书体）与 10 款 OpenType 开源字库，含 `calt` 重字异体与 `vert` 竖排标点。</p>
+    <p class="sub">公版碑帖中文书法笔画骨架库（10 份语料 1,389 字，六大书体）、1,171 条分级源索引、Calligraphy OS 笔画原子引擎与 10 款 OpenType 开源字库（v0.0.25）。</p>
     <nav class="nav">
       <a href="./studio/mogu_live_type_studio.html">实时排版工作室（横/竖排）</a>
       <a href="./studio/mogu_brush_studio.html">六体毛笔运笔预览</a>
       <a href="./studio/mogu_bank_selector_studio.html">四层分版与重字异体预览</a>
+      <a href="https://github.com/gradetwo/mogu/blob/main/docs/CALLIGRAPHY_OS_SPEC.md">Calligraphy OS 规范</a>
+      <a href="https://github.com/gradetwo/mogu/blob/main/registry/CATALOG.md">碑帖源目录（1,171）</a>
       <a href="https://github.com/gradetwo/mogu">GitHub 仓库</a>
     </nav>
-    <img class="specimen" src="./assets/specimen.jpg" alt="Mogu 字体样张">
+    <img class="specimen" src="./assets/specimen.jpg" alt="Mogu 10 款字体样张">
+    <img class="specimen" src="./assets/os_stroke_atom_proof.jpg" alt="Calligraphy OS 笔画原子合成验证图">
     <section class="grid">
       <div class="card">
         <h2>瘦金 · Reading / Display（含 calt）</h2>
@@ -54,7 +57,7 @@
       </div>
     </section>
     <footer>
-      MIT License · <a href="./fonts/mogu.css">fonts/mogu.css</a> · <a href="https://github.com/gradetwo/mogu">gradetwo/mogu</a>
+      MIT License · v0.0.25 · <a href="./fonts/mogu.css">fonts/mogu.css</a> · <a href="https://github.com/gradetwo/mogu">gradetwo/mogu</a>
     </footer>
   </main>
 </body>

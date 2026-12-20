@@ -1,10 +1,10 @@
 {
   "mogu_version": "0.0.25",
-  "total_registered_sources": 1169,
-  "commercial_mit_safe_count": 1163,
+  "total_registered_sources": 1171,
+  "commercial_mit_safe_count": 1165,
   "babelstone_ids_entries_local": 97680,
   "by_tier": {
-    "L1_skeleton_corpus": 8,
+    "L1_skeleton_corpus": 10,
     "L2_stroke_ids_reference": 5,
     "L5_academic_dataset": 2,
     "L3_museum_cc0_scroll": 235,
@@ -13,9 +13,9 @@
   "by_script_family": {
     "shoujin": 3,
     "kai": 149,
-    "clerical": 34,
+    "clerical": 35,
     "running": 419,
-    "seal": 219,
+    "seal": 220,
     "cursive": 114,
     "structural_ids": 5,
     "multi_script": 226
@@ -31,11 +31,11 @@
     "未标注/跨朝代": 143,
     "元": 87,
     "明": 308,
-    "清": 205
+    "清": 207
   },
   "by_medium": {
     "ink_manuscript": 1082,
-    "vector_skeleton": 4,
+    "vector_skeleton": 6,
     "stone_rubbing": 51,
     "ids_table": 2,
     "bronze_inscription": 9,
@@ -43,7 +43,7 @@
     "印章/篆刻": 6
   },
   "by_institution": {
-    "Mogu Corpus (Local)": 8,
+    "Mogu Corpus (Local)": 10,
     "GitHub (mandel59/babelstone-ids)": 1,
     "GitHub (chise/ids)": 1,
     "GitHub (skishore/makemeahanzi)": 1,
@@ -57,7 +57,7 @@
     "Wikimedia Commons (Public Domain)": 25
   },
   "by_license": {
-    "Public Domain / MIT": 8,
+    "Public Domain / MIT": 10,
     "Public Reference": 1,
     "GPL-2.0-or-later": 1,
     "Arphic-PL / LGPL": 2,

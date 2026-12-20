@@ -1,6 +1,6 @@
 # Mogu（墨骨）
 
-中文书法笔画骨架数据集与开源字库，取材自公版历代碑帖与墨迹（秾芳诗卷、瘦金千字文、九成宫醴泉铭、曹全碑、寒食帖、石鼓文、书谱），覆盖篆、隶、楷、瘦金、行、草六种书体，共 1,309 字（含 32 个 IDS 部件合成瘦金扩字）。
+中文书法笔画骨架数据集、四级笔锋原子合成引擎与开源字库（当前版本 `0.0.25`）。取材自公版历代碑帖与馆藏墨迹，覆盖篆、隶、楷、瘦金、行、草六大书体，已入库 **10 份**骨架语料（**1,389 字 / 15,119 笔**）、**10 款**生产级 OpenType 字体与 **1,171 条**分级原始碑帖源索引。
 
 ![字库样张](assets/specimen.jpg)
 
@@ -8,10 +8,14 @@
 
 ```text
 fonts/      10 款 OpenType 字体（TTF + WOFF2）与即用样式表 mogu.css
-corpus/     8 份 JSONL 笔画骨架数据（含中心线、笔宽、笔压与贝塞尔节点）
-studio/     3 个离线单文件 HTML 工具（实时排版、六体运笔、四层分版与异体预览）
-scripts/    全库质检脚本 mogu_qa.py、矢量 SVG 渲染脚本 mogu_render.py 与四层分版引擎
-assets/     字体样张
+corpus/     10 份 JSONL 笔画骨架数据（含中心线、笔宽、笔压与零漂移贝塞尔节点）
+os/         Calligraphy OS 三层风格 DNA、6 套微观笔画原子库与合成试样
+schemas/    四份 JSON Schema（拓扑、风格 DNA、收割覆盖、笔画原子库）
+registry/   1,171 条分级原始碑帖与博物馆 CC0 源索引 + BabelStone IDS 全表（97,680 条）
+studio/     3 个离线单文件 HTML 预览工具（实时排版、六体运笔、四层分版与异体）
+scripts/    QA 校验、SVG 渲染、碑帖切字、四层分版与笔画原子合成脚本
+docs/       Calligraphy OS 架构规范（CALLIGRAPHY_OS_SPEC.md）
+assets/     字体全套样张与笔画原子合成验证图
 index.html  静态展示首页（可直接用于 GitHub Pages）
 ```
 
@@ -27,31 +31,41 @@ index.html  静态展示首页（可直接用于 GitHub Pages）
 | `Mogu-Hanshi-Regular` | 宋行《寒食帖》 | 88 | `vert` | 15.1 KB |
 | `Mogu-Shiguwen-Regular` | 大篆《石鼓文》 | 85 | `vert` | 19.5 KB |
 
-全部 10 款字体均采用 TrueType 二次 B 样条轮廓、OS/2 v4、严格 `hmtx` LSB 对齐与 `vhea`/`vmtx` 竖排度量。启用 `calt` 后，连续重字（如 `翩翩`、`芳芳`、`或或`、`分分`）会自动切换碑帖真实异体字形。
+全部 10 款字体采用 TrueType 二次 B 样条轮廓、OS/2 v4、严格 `hmtx` LSB 对齐与 `vhea`/`vmtx` 竖排度量。启用 `calt` 后，连续重字（如 `翩翩`、`芳芳`、`或或`、`分分`）自动切换碑帖真实异体字形。
 
-## 使用方式
+## Calligraphy OS 与笔画原子库
 
-网页直接引入全套字体：
+围绕“极小样本（39–53 字）泛化至通用字集”设计四级原子化管线（详见 [docs/CALLIGRAPHY_OS_SPEC.md](docs/CALLIGRAPHY_OS_SPEC.md)）：
+
+- **微观笔锋器官提取**（`scripts/mogu_stroke_atom_bank.py`）：从真迹骨架提取 6 套书家的起笔/行笔/收笔 32 点包络与中侧锋不对称度。
+- **零外依赖原子合成器**（`scripts/mogu_os_synthesize.py`）：支持稀缺真迹扩字、跨书家器官嫁接与连续插值泛化。
+
+![笔画原子合成验证图](assets/os_stroke_atom_proof.jpg)
+
+## 原始源索引（`registry/`）
+
+共登记 **1,171 条**原始数据源（其中 **1,165 条**为 Public Domain / CC0-1.0 / MIT 可商用安全源，6 条非商用或 copyleft 学术源已单独隔离标记），按书体拆分为 `registry/by_script/*.jsonl`，完整目录见 [registry/CATALOG.md](registry/CATALOG.md)。
+
+## 快速使用
+
+Web 直接引入样式表：
 
 ```html
-<link rel="stylesheet" href="./fonts/mogu.css">
-<p class="mogu-calt" style="font-family: 'Mogu Shoujin Reading', serif;">翩翩芳芳，露露丹丹。</p>
+<link rel="stylesheet" href="fonts/mogu.css">
+<p class="mogu-calt" style="font-family: 'Mogu Shoujin Reading', serif;">
+  翩翩芳芳，天地元黃，宇宙洪荒。
+</p>
 ```
 
-运行命令行工具：
+本地验证全库（语料、字体、源索引与 Calligraphy OS）：
 
 ```bash
-# 校验全部 8 份骨架 JSONL 与 10 款 TTF/WOFF2 二进制规范
+pip install fonttools brotli
 python3 scripts/mogu_qa.py
-
-# 将指定汉字骨架导出为可变笔宽矢量 SVG（加 --centerline 叠加中心线）
-python3 scripts/mogu_render.py 王 --corpus corpus/mogu_clerical_caoquan_48.jsonl -o wang.svg
+python3 scripts/mogu_render.py --corpus corpus/mogu_clerical_caoquan_48.jsonl --char 王 -o wang.svg
+python3 scripts/mogu_os_synthesize.py
 ```
 
-直接双击打开 `studio/mogu_live_type_studio.html`、`studio/mogu_brush_studio.html` 或 `studio/mogu_bank_selector_studio.html` 即可离线试打与预览。
+## 开源协议
 
-## 许可协议
-
-代码、预览工具及公版碑帖提取内容采用 [MIT License](LICENSE)。
-
-工整书体的标准笔顺与破损拓扑校验参考了 [Make Me a Hanzi](https://github.com/skishore/makemeahanzi) 的笔画中轴数据（上游字形数据基于 Arphic Public License）；如需商用再分发相关派生字形，请留意并保留对应开源声明。
+本项目代码、工具页与公版碑帖提取成果采用 **MIT License**（见 [LICENSE](LICENSE)）。工整书体的标准笔顺与破损拓扑修复参考了 Make Me a Hanzi 笔画中轴数据（上游字形数据基于 Arphic Public License），特此注明。
