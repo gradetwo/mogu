@@ -1,5 +1,5 @@
 {
-  "total_glyphs_extracted": 1389,
+  "total_glyphs_extracted": 1540,
   "corpora": {
     "mogu_clerical_caoquan_48": {
       "glyph_count": 48,
@@ -13,17 +13,29 @@
       "mean_ink_density": 0.349,
       "mean_zhonggong": 8.892
     },
+    "mogu_clerical_yiying_40": {
+      "glyph_count": 40,
+      "mean_qa_score": 98.3,
+      "mean_r": 23.35,
+      "waist_to_head": 0.918,
+      "pressure_mod": 0.788,
+      "mean_heng_deg": -4.69,
+      "mean_aspect_ratio": 1.183,
+      "mean_em_fill": 0.771,
+      "mean_ink_density": 0.258,
+      "mean_zhonggong": 5.215
+    },
     "mogu_cursive_shupu_40": {
       "glyph_count": 40,
-      "mean_qa_score": 95.65,
-      "mean_r": 24.61,
-      "waist_to_head": 1.022,
-      "pressure_mod": 0.777,
+      "mean_qa_score": 95.9,
+      "mean_r": 24.26,
+      "waist_to_head": 1.019,
+      "pressure_mod": 0.766,
       "mean_heng_deg": -0.9,
       "mean_aspect_ratio": 0.677,
       "mean_em_fill": 0.785,
-      "mean_ink_density": 0.405,
-      "mean_zhonggong": 7.023
+      "mean_ink_density": 0.398,
+      "mean_zhonggong": 7.008
     },
     "mogu_kai_jiuchenggong_54": {
       "glyph_count": 54,
@@ -37,17 +49,41 @@
       "mean_ink_density": 0.324,
       "mean_zhonggong": 6.864
     },
+    "mogu_running_chibi_zhaomengfu": {
+      "glyph_count": 84,
+      "mean_qa_score": 87.61,
+      "mean_r": 30.71,
+      "waist_to_head": 1.0,
+      "pressure_mod": 0.601,
+      "mean_heng_deg": -4.2,
+      "mean_aspect_ratio": 1.0,
+      "mean_em_fill": 0.749,
+      "mean_ink_density": 0.265,
+      "mean_zhonggong": 6.701
+    },
     "mogu_running_hanshi_46": {
       "glyph_count": 45,
-      "mean_qa_score": 96.84,
-      "mean_r": 29.64,
-      "waist_to_head": 1.081,
-      "pressure_mod": 0.575,
+      "mean_qa_score": 98.4,
+      "mean_r": 28.35,
+      "waist_to_head": 1.076,
+      "pressure_mod": 0.564,
       "mean_heng_deg": -2.57,
-      "mean_aspect_ratio": 0.927,
-      "mean_em_fill": 0.769,
-      "mean_ink_density": 0.432,
-      "mean_zhonggong": 8.168
+      "mean_aspect_ratio": 0.926,
+      "mean_em_fill": 0.768,
+      "mean_ink_density": 0.405,
+      "mean_zhonggong": 8.161
+    },
+    "mogu_running_kuaixue_wangxizhi": {
+      "glyph_count": 27,
+      "mean_qa_score": 94.96,
+      "mean_r": 21.71,
+      "waist_to_head": 0.967,
+      "pressure_mod": 0.935,
+      "mean_heng_deg": -5.59,
+      "mean_aspect_ratio": 0.754,
+      "mean_em_fill": 0.75,
+      "mean_ink_density": 0.306,
+      "mean_zhonggong": 7.447
     },
     "mogu_seal_lezhilun_72": {
       "glyph_count": 72,
@@ -63,15 +99,15 @@
     },
     "mogu_seal_shiguwen_50": {
       "glyph_count": 50,
-      "mean_qa_score": 96.08,
-      "mean_r": 20.09,
-      "waist_to_head": 1.038,
-      "pressure_mod": 0.682,
+      "mean_qa_score": 98.88,
+      "mean_r": 18.95,
+      "waist_to_head": 1.039,
+      "pressure_mod": 0.681,
       "mean_heng_deg": -1.65,
-      "mean_aspect_ratio": 0.633,
-      "mean_em_fill": 0.815,
-      "mean_ink_density": 0.475,
-      "mean_zhonggong": 8.543
+      "mean_aspect_ratio": 0.632,
+      "mean_em_fill": 0.814,
+      "mean_ink_density": 0.434,
+      "mean_zhonggong": 8.53
     },
     "mogu_shoujin_ids_32": {
       "glyph_count": 32,
@@ -99,7 +135,7 @@
     },
     "mogu_shoujin_qianziwen_1000": {
       "glyph_count": 1000,
-      "mean_qa_score": 99.76,
+      "mean_qa_score": 99.77,
       "mean_r": 16.87,
       "waist_to_head": 1.012,
       "pressure_mod": 0.844,
@@ -107,26 +143,25 @@
       "mean_aspect_ratio": 0.942,
       "mean_em_fill": 0.762,
       "mean_ink_density": 0.225,
-      "mean_zhonggong": 7.302
+      "mean_zhonggong": 7.304
     },
     "zhaozhiqian_clerical8_pilot": {
       "glyph_count": 8,
       "mean_qa_score": 84.88,
-      "mean_r": 30.51,
+      "mean_r": 30.5,
       "waist_to_head": 1.006,
-      "pressure_mod": 0.538,
+      "pressure_mod": 0.537,
       "mean_heng_deg": 2.43,
       "mean_aspect_ratio": 0.954,
       "mean_em_fill": 0.734,
       "mean_ink_density": 0.419,
-      "mean_zhonggong": 8.424
+      "mean_zhonggong": 8.423
     }
   },
   "anomaly_totals": {
-    "heng_tilt_spread_gt16deg": 64,
-    "high_ink_density": 22,
+    "heng_tilt_spread_gt16deg": 100,
     "off_center_centroid": 9,
-    "excess_stroke_count": 7
+    "excess_stroke_count": 70
   },
-  "flagged_below_90_count": 19
+  "flagged_below_90_count": 79
 }
