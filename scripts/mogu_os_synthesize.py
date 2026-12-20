@@ -585,6 +585,16 @@ def synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map=None):
 
     box_w = float(synth_profile["stance_box_w"])
     box_h = float(synth_profile["stance_box_h"])
+    # Preserve natural aspect ratio for genuinely flat or narrow characters (e.g. 一, 二, 丨, 川)
+    # so anisotropic [0,1]x[0,1] MMH normalization never stretches a 62px bar into a giant checkmark.
+    c_w = float(mmh[ch].get("w", 1.0))
+    c_h = float(mmh[ch].get("h", 1.0))
+    c_ar = c_w / max(c_h, 1.0)
+    b_ar = box_w / max(box_h, 1.0)
+    if c_ar > b_ar * 1.45:
+        box_h = max(48.0, box_w / (c_ar / 1.15))
+    elif c_ar < b_ar / 1.45:
+        box_w = max(80.0, box_h * (c_ar * 1.15))
     ox = (1000.0 - box_w) * 0.5
     oy = (1000.0 - box_h) * 0.5
 

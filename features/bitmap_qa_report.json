@@ -1,6 +1,6 @@
 {
   "total_corpus_glyphs": 1534,
-  "total_bmp_flagged": 13,
+  "total_bmp_flagged": 12,
   "corpus_summaries": {
     "mogu_clerical_caoquan_48": {
       "glyphs": 48,
@@ -78,12 +78,11 @@
     },
     "mogu_shoujin_nongfang_40": {
       "glyphs": 40,
-      "mean_bmp_score": 99.41,
-      "min_bmp_score": 80.0,
-      "flagged": 1,
+      "mean_bmp_score": 99.91,
+      "min_bmp_score": 96.4,
+      "flagged": 0,
       "flag_counts": {
-        "bmp_off_center": 1,
-        "bmp_micro_specks": 1
+        "bmp_off_center": 1
       }
     },
     "mogu_shoujin_qianziwen_1000": {
@@ -197,25 +196,6 @@
     }
   },
   "top_40_bitmap_offenders": [
-    {
-      "corpus": "mogu_shoujin_nongfang_40",
-      "index": 26,
-      "char": "化",
-      "strokes": 4,
-      "bmp_score": 80.0,
-      "flags": [
-        "bmp_micro_specks"
-      ],
-      "metrics": {
-        "ink_px": 3022,
-        "fill_ratio": 0.1541,
-        "bbox_span": 0.7917,
-        "centroid_err": 0.0337,
-        "islands": 2,
-        "micro_specks": 4,
-        "edge_roughness": 14.189
-      }
-    },
     {
       "corpus": "mogu_seal_shiguwen_50",
       "index": 32,

@@ -1,103 +1,103 @@
 {
-  "calligrapher": "ouyangxun_jiuchenggong",
+  "calligrapher": "caoquan_clerical",
   "charset": "proof",
   "requested_chars": 44,
   "weights_built": [
     {
-      "calligrapher": "ouyangxun_jiuchenggong",
+      "calligrapher": "caoquan_clerical",
       "weight": "Light",
       "usWeightClass": 300,
       "optical_size": 18,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_a_verbatim_exemplar": 4,
-        "tier_b_partial_graft": 12,
-        "tier_c_lineage_residual_atom": 27,
+        "tier_c_lineage_residual_atom": 34,
+        "tier_a_verbatim_exemplar": 2,
+        "tier_b_partial_graft": 7,
         "tier_b_subchar_harvested": 1
       },
-      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Light.ttf",
-      "ttf_kb": 37.2,
-      "woff2_kb": 18.0
+      "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Light.ttf",
+      "ttf_kb": 38.8,
+      "woff2_kb": 17.8
     },
     {
-      "calligrapher": "ouyangxun_jiuchenggong",
+      "calligrapher": "caoquan_clerical",
       "weight": "Text",
       "usWeightClass": 400,
       "optical_size": 14,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_a_verbatim_exemplar": 4,
-        "tier_b_partial_graft": 12,
-        "tier_c_lineage_residual_atom": 27,
+        "tier_c_lineage_residual_atom": 34,
+        "tier_a_verbatim_exemplar": 2,
+        "tier_b_partial_graft": 7,
         "tier_b_subchar_harvested": 1
       },
-      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Text.ttf",
-      "ttf_kb": 36.6,
-      "woff2_kb": 18.1
+      "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Text.ttf",
+      "ttf_kb": 38.4,
+      "woff2_kb": 18.0
     },
     {
-      "calligrapher": "ouyangxun_jiuchenggong",
+      "calligrapher": "caoquan_clerical",
       "weight": "Regular",
       "usWeightClass": 400,
       "optical_size": 24,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_a_verbatim_exemplar": 4,
-        "tier_b_partial_graft": 12,
-        "tier_c_lineage_residual_atom": 27,
+        "tier_c_lineage_residual_atom": 34,
+        "tier_a_verbatim_exemplar": 2,
+        "tier_b_partial_graft": 7,
         "tier_b_subchar_harvested": 1
       },
-      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Regular.ttf",
-      "ttf_kb": 36.4,
-      "woff2_kb": 18.2
+      "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Regular.ttf",
+      "ttf_kb": 38.1,
+      "woff2_kb": 18.1
     },
     {
-      "calligrapher": "ouyangxun_jiuchenggong",
+      "calligrapher": "caoquan_clerical",
       "weight": "Medium",
       "usWeightClass": 500,
       "optical_size": 28,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_a_verbatim_exemplar": 4,
-        "tier_b_partial_graft": 12,
-        "tier_c_lineage_residual_atom": 27,
+        "tier_c_lineage_residual_atom": 34,
+        "tier_a_verbatim_exemplar": 2,
+        "tier_b_partial_graft": 7,
         "tier_b_subchar_harvested": 1
       },
-      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Medium.ttf",
-      "ttf_kb": 35.8,
-      "woff2_kb": 18.0
+      "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Medium.ttf",
+      "ttf_kb": 37.8,
+      "woff2_kb": 18.3
     },
     {
-      "calligrapher": "ouyangxun_jiuchenggong",
+      "calligrapher": "caoquan_clerical",
       "weight": "Display",
       "usWeightClass": 600,
       "optical_size": 72,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_a_verbatim_exemplar": 4,
-        "tier_b_partial_graft": 12,
-        "tier_c_lineage_residual_atom": 27,
+        "tier_c_lineage_residual_atom": 34,
+        "tier_a_verbatim_exemplar": 2,
+        "tier_b_partial_graft": 7,
         "tier_b_subchar_harvested": 1
       },
-      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Display.ttf",
-      "ttf_kb": 36.5,
-      "woff2_kb": 18.0
+      "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Display.ttf",
+      "ttf_kb": 38.3,
+      "woff2_kb": 18.1
     },
     {
-      "calligrapher": "ouyangxun_jiuchenggong",
+      "calligrapher": "caoquan_clerical",
       "weight": "Bold",
       "usWeightClass": 700,
       "optical_size": 32,
       "glyph_count": 49,
       "tier_counts": {
-        "tier_a_verbatim_exemplar": 4,
-        "tier_b_partial_graft": 12,
-        "tier_c_lineage_residual_atom": 27,
+        "tier_c_lineage_residual_atom": 34,
+        "tier_a_verbatim_exemplar": 2,
+        "tier_b_partial_graft": 7,
         "tier_b_subchar_harvested": 1
       },
-      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Bold.ttf",
-      "ttf_kb": 35.1,
-      "woff2_kb": 17.9
+      "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Bold.ttf",
+      "ttf_kb": 37.2,
+      "woff2_kb": 18.2
     }
   ]
 }
