@@ -34,8 +34,8 @@
   },
   "sushi_hanshi": {
     "lr_prior": 0.42,
-    "lr_posterior": 0.4577,
-    "n_lr_samples": 6,
+    "lr_posterior": 0.4617,
+    "n_lr_samples": 5,
     "tb_prior": 0.45,
     "tb_posterior": 0.4082,
     "n_tb_samples": 3,

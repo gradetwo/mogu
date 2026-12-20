@@ -22,9 +22,11 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-ROOT = Path("/working_dir/c_5909c37f92c7c998/mogu")
+ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import mogu_os_synthesize as syn
+import mogu_native as nat
+from mogu_layout_tps import EmpiricalBayesTPSLayout
 
 CHASSIS_PATH = ROOT / "os/layer0/topology_chassis_10k.jsonl"
 VARIANTS_PATH = ROOT / "os/layer0/calligraphic_variants.json"
@@ -33,22 +35,21 @@ CALLIG_DIR = ROOT / "os/layer1/calligraphers"
 RADICAL_DIR = ROOT / "os/layer2/radical_banks"
 OVERRIDE_DIR = ROOT / "os/overrides"
 
-CORPORA_MAP = {
-    "huizong_shoujin_full": [
-        ROOT / "corpus/mogu_shoujin_qianziwen_1000.jsonl",
-        ROOT / "corpus/mogu_shoujin_nongfang_40.jsonl",
-    ],
-    "huizong_nongfang_scarce40": [ROOT / "corpus/mogu_shoujin_nongfang_40.jsonl"],
-    "ouyangxun_jiuchenggong": [ROOT / "corpus/mogu_kai_jiuchenggong_54.jsonl"],
-    "sushi_hanshi": [ROOT / "corpus/mogu_running_hanshi_46.jsonl"],
-    "caoquan_clerical": [ROOT / "corpus/mogu_clerical_caoquan_48.jsonl"],
-    "zhaozhiqian_clerical_pilot8": [ROOT / "corpus/zhaozhiqian_clerical8_pilot.jsonl"],
-}
+_TPS_CACHE = {}
 
-OVERRIDE_MAP = {
-    "huizong_shoujin_full": OVERRIDE_DIR / "huizong_shoujin.delta.json",
-    "huizong_nongfang_scarce40": OVERRIDE_DIR / "huizong_shoujin.delta.json",
-}
+
+def _load_calligrapher_meta(cid):
+    p = CALLIG_DIR / f"{cid}.json"
+    if p.exists():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return {}
+
+
+def get_tps_layout(cid, verbatim_map, chassis_map):
+    if cid not in _TPS_CACHE:
+        reg = EmpiricalBayesTPSLayout().fit(verbatim_map, chassis_map)
+        _TPS_CACHE[cid] = reg
+    return _TPS_CACHE[cid]
 
 
 def load_chassis_map():
@@ -72,7 +73,10 @@ def load_quarantine_set(cid):
 def load_verbatim_map(cid):
     vm = {}
     quarantined = load_quarantine_set(cid)
-    for p in CORPORA_MAP.get(cid, []):
+    meta = _load_calligrapher_meta(cid)
+    corpora = meta.get("sample_stats", {}).get("source_corpora", [])
+    for fname in corpora:
+        p = ROOT / "corpus" / fname
         if p.exists():
             with open(p, encoding="utf-8") as f:
                 for line in f:
@@ -90,8 +94,10 @@ def load_radical_bank(cid):
 
 
 def load_overrides(cid):
-    p = OVERRIDE_MAP.get(cid)
-    if not p or not p.exists():
+    meta = _load_calligrapher_meta(cid)
+    ov_name = meta.get("override_file")
+    p = (OVERRIDE_DIR / ov_name) if ov_name else (OVERRIDE_DIR / f"{cid}.delta.json")
+    if not p.exists():
         return {}
     obj = json.loads(p.read_text(encoding="utf-8"))
     return {item["char"]: item for item in obj.get("delta_overrides", [])}
@@ -177,10 +183,31 @@ def _enforce_min_gap(boxes, op, min_gap=18.0):
                 shift = (min_gap - gap) * 0.5
                 out[k] = (b0[0], max(55.0, b0[1] - shift * 0.6), b0[2], max(72.0, b0[3] - shift * 0.4))
                 out[k + 1] = (b1[0], min(885.0, b1[1] + shift * 0.6), b1[2], max(72.0, b1[3] - shift * 0.4))
+    elif op == "⿺" and len(out) == 2:
+        b0, b1 = out[0], out[1]
+        # Keep upper-right inner body clear of left/bottom sweep of 辶/廴
+        nx1 = max(b1[0], b0[0] + b0[2] * 0.24)
+        ny1_max = b0[1] + b0[3] * 0.78 - min_gap
+        nh1 = max(84.0, min(b1[3], ny1_max - b1[1]))
+        out[1] = (nx1, b1[1], max(76.0, b1[2] - max(0.0, nx1 - b1[0])), nh1)
+    elif op == "⿸" and len(out) == 2:
+        b0, b1 = out[0], out[1]
+        # Keep lower-right inner body clear of upper-left canopy of 广/厂/尸
+        nx1 = max(b1[0], b0[0] + b0[2] * 0.22)
+        ny1 = max(b1[1], b0[1] + b0[3] * 0.22)
+        out[1] = (nx1, ny1, max(76.0, b1[2] - max(0.0, nx1 - b1[0])), max(84.0, b1[3] - max(0.0, ny1 - b1[1])))
+    elif op == "⿵" and len(out) == 2:
+        b0, b1 = out[0], out[1]
+        pad_x = max(min_gap, b0[2] * 0.16)
+        pad_y = max(min_gap, b0[3] * 0.20)
+        nx1 = max(b1[0], b0[0] + pad_x)
+        ny1 = max(b1[1], b0[1] + pad_y)
+        nw1 = max(76.0, min(b1[2], (b0[0] + b0[2] - pad_x) - nx1))
+        out[1] = (nx1, ny1, nw1, b1[3])
     return out
 
 
-def _derive_canonical_component_boxes(ch, op, comps, chassis_map, mmh, synth_profile):
+def _derive_canonical_component_boxes(ch, op, comps, chassis_map, mmh, synth_profile, tps_layout=None):
     """Derive canonical component boxes from Layer 0 mmh strokes using data-driven Layer 1 stance."""
     cb_w = float(synth_profile.get("stance_box_w", 750.0))
     cb_h = float(synth_profile.get("stance_box_h", 760.0))
@@ -214,7 +241,10 @@ def _derive_canonical_component_boxes(ch, op, comps, chassis_map, mmh, synth_pro
                     cur += c_n
                 parts.append(ordered[cur:])
                 if all(len(pt) > 0 for pt in parts):
-                    return _enforce_min_gap([_bbox(pt) for pt in parts], op, min_gap=min_gap)
+                    boxes_out = [_bbox(pt) for pt in parts]
+                    if tps_layout is not None:
+                        boxes_out = tps_layout.adjust_component_boxes(boxes_out, op, cb_ox, cb_oy, cb_w, cb_h, strength=0.35)
+                    return _enforce_min_gap(boxes_out, op, min_gap=min_gap)
 
         # Fallback geometric partitioning for 2-part operators
         if n_parts == 2 and op in ("⿰", "⿱"):
@@ -223,7 +253,10 @@ def _derive_canonical_component_boxes(ch, op, comps, chassis_map, mmh, synth_pro
             p0 = [st for st in m_sts if float(np.mean([p[axis] for p in st])) < thr]
             p1 = [st for st in m_sts if float(np.mean([p[axis] for p in st])) >= thr]
             if p0 and p1:
-                return _enforce_min_gap([_bbox(p0), _bbox(p1)], op, min_gap=min_gap)
+                boxes_out = [_bbox(p0), _bbox(p1)]
+                if tps_layout is not None:
+                    boxes_out = tps_layout.adjust_component_boxes(boxes_out, op, cb_ox, cb_oy, cb_w, cb_h, strength=0.35)
+                return _enforce_min_gap(boxes_out, op, min_gap=min_gap)
 
     # Clean canonical templates for all 7 supported IDS operators
     if op == "⿰":
@@ -247,13 +280,17 @@ def _derive_canonical_component_boxes(ch, op, comps, chassis_map, mmh, synth_pro
         boxes = [(cb_ox, cb_oy, cb_w, cb_h), (cb_ox + cb_w * 0.20, cb_oy + cb_h * 0.24, cb_w * 0.60, cb_h * 0.66)]
     else:
         boxes = [(cb_ox, cb_oy, cb_w, cb_h)] * n_parts
+    if tps_layout is not None:
+        boxes = tps_layout.adjust_component_boxes(boxes, op, cb_ox, cb_oy, cb_w, cb_h, strength=0.35)
     return _enforce_min_gap(boxes, op, min_gap=min_gap)
 
 
-def _measure_bitmap_edt_halfwidth(strokes, size=256):
-    """Measure true rendered median stroke half-width via Euclidean Distance Transform."""
+def _measure_bitmap_edt_halfwidth(strokes, size=192):
+    """Measure true rendered 72nd-percentile ridge half-width via C++17 exact O(HW) EDT."""
     if not strokes:
         return 0.0
+    if nat.HAS_NATIVE:
+        return nat.strokes_edt_halfwidth(strokes, size=size)
     im = Image.new("L", (size, size), 0)
     dr = ImageDraw.Draw(im)
     sc = size / 1000.0
@@ -268,14 +305,9 @@ def _measure_bitmap_edt_halfwidth(strokes, size=256):
     mask = np.array(im) > 127
     if not mask.any():
         return 0.0
-    try:
-        from scipy.ndimage import distance_transform_edt
-        edt = distance_transform_edt(mask)
-        vals = edt[mask]
-        # Top quartile approximates ridge (centerline) half-width without skeletonization cost
-        return float(np.percentile(vals, 72))
-    except Exception:
-        return float(np.median([float(p.get("r", 12.0)) * sc for st in strokes for p in st.get("profile", [])]))
+    from scipy.ndimage import distance_transform_edt
+    edt = distance_transform_edt(mask)
+    return float(np.percentile(edt[mask], 72))
 
 
 def _calibrate_stroke_widths_edt(strokes_a, strokes_b, hairline_px=1.8, size=256):
@@ -446,7 +478,7 @@ def _radical_stroke_geom_max_err(g_rad, rad_ch, mmh):
     return max_d
 
 
-def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis_map=None, mmh=None, atom_bank=None, base=None):
+def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis_map=None, mmh=None, atom_bank=None, base=None, tps_layout=None):
     """
     Tier B (Full & Partial): Assemble an unseen character from curated real exemplar radicals.
     Supports ⿰ / ⿱ / ⿲ / ⿳ / ⿺ / ⿸ / ⿵, >=18 UPM breathing gap, bitmap EDT stroke-width
@@ -490,7 +522,7 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
         return None
 
     synth_profile = syn.resolve_synthesis_profile(dna=effective_dna, base=base, atom_bank=atom_bank)
-    boxes = _derive_canonical_component_boxes(ch, op, comps, chassis_map or {}, mmh or {}, synth_profile)
+    boxes = _derive_canonical_component_boxes(ch, op, comps, chassis_map or {}, mmh or {}, synth_profile, tps_layout=tps_layout)
 
     # Aspect-ratio compatibility gate: reject harvested radicals whose native w/h diverges >1.85x from target box
     for k, (c, g_cand, box) in enumerate(zip(comps, matched, boxes)):
@@ -549,10 +581,16 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
     if any(len(s) == 0 for s in comp_stroke_lists):
         return None
 
-    # Bitmap EDT stroke-width calibration between first component and remaining components
+    # Bitmap EDT stroke-width calibration across all grafted components against paired/synthesized anchor
     edt_ratio = None
     if len(comp_stroke_lists) >= 2:
-        edt_ratio = _calibrate_stroke_widths_edt(comp_stroke_lists[0], comp_stroke_lists[1])
+        # Prefer synthesized component as optical anchor when partial-grafting, else last component
+        anchor_idx = next((i for i, m in enumerate(matched) if m is None), len(comp_stroke_lists) - 1)
+        for i in range(len(comp_stroke_lists)):
+            if i != anchor_idx and matched[i] is not None:
+                r_i = _calibrate_stroke_widths_edt(comp_stroke_lists[i], comp_stroke_lists[anchor_idx])
+                if r_i is not None:
+                    edt_ratio = r_i
 
     all_strokes = [st for lst in comp_stroke_lists for st in lst]
     opt_scale = _apply_optical_height_alignment(
@@ -759,10 +797,11 @@ def solve_character(ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_ma
     else:
         # Tier B: Sub-Character Harvested / Cross-Slot Migrated Radical Assembly
         crec = chassis_map.get(ch)
-        g = assemble_from_radical_bank(ch, crec, rad_bank, dna, chassis_map=chassis_map, mmh=mmh, atom_bank=atom_bank, base=base) if crec else None
+        tps_layout = get_tps_layout(cid, verbatim_map, chassis_map)
+        g = assemble_from_radical_bank(ch, crec, rad_bank, dna, chassis_map=chassis_map, mmh=mmh, atom_bank=atom_bank, base=base, tps_layout=tps_layout) if crec else None
         if g is None:
             # Tier C: Lineage Base + Residual DNA + Stroke-Organ Atom Synthesis (zero print-Kai fallback!)
-            g = syn.synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map={})
+            g = syn.synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map={}, chassis_rec=crec)
             if g is not None:
                 g["provenance_tier"] = "tier_c_lineage_residual_atom"
         if g is not None:

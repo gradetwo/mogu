@@ -10,6 +10,21 @@ import numpy as np
 _LIB_PATH = Path(__file__).resolve().parent / "libmogu_native.so"
 _LIB = None
 
+ENTRY_STYLE_CODES = {
+    "round_hidden": 0,
+    "square_chisel": 1,
+    "silkworm_head": 2,
+    "sharp_tip": 3,
+}
+
+EXIT_STYLE_CODES = {
+    "round_stop": 0,
+    "heavy_dunbi": 1,
+    "swallow_tail": 2,
+    "needle_tip": 3,
+    "hook_flick": 4,
+}
+
 if _LIB_PATH.exists():
     _LIB = ctypes.CDLL(str(_LIB_PATH))
     _LIB.mogu_chamfer_pair.argtypes = [
@@ -37,6 +52,29 @@ if _LIB_PATH.exists():
         ctypes.POINTER(ctypes.c_double),
     ]
     _LIB.mogu_ribbon_polygon.restype = None
+
+    if hasattr(_LIB, "mogu_sculpt_stroke_polygon"):
+        _LIB.mogu_sculpt_stroke_polygon.argtypes = [
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+            ctypes.POINTER(ctypes.c_double), ctypes.c_int,
+            ctypes.c_int, ctypes.c_int,
+            ctypes.c_double, ctypes.c_double,
+            ctypes.POINTER(ctypes.c_double), ctypes.c_int,
+        ]
+        _LIB.mogu_sculpt_stroke_polygon.restype = ctypes.c_int
+
+    if hasattr(_LIB, "mogu_exact_edt_2d"):
+        _LIB.mogu_exact_edt_2d.argtypes = [
+            ctypes.POINTER(ctypes.c_uint8), ctypes.c_int, ctypes.c_int,
+            ctypes.POINTER(ctypes.c_double),
+        ]
+        _LIB.mogu_exact_edt_2d.restype = None
+
+    if hasattr(_LIB, "mogu_strokes_edt_halfwidth"):
+        _LIB.mogu_strokes_edt_halfwidth.argtypes = [
+            ctypes.POINTER(ctypes.c_double), ctypes.c_int, ctypes.c_int,
+        ]
+        _LIB.mogu_strokes_edt_halfwidth.restype = ctypes.c_double
 
     _LIB.mogu_ccl_stats.argtypes = [
         ctypes.POINTER(ctypes.c_uint8), ctypes.c_int, ctypes.c_int,
@@ -117,6 +155,81 @@ def ribbon_polygon(pts: np.ndarray, r_left: np.ndarray, r_right: np.ndarray) -> 
         left.append((x + nx * rl[i], y + ny * rl[i]))
         right.append((x - nx * rr[i], y - ny * rr[i]))
     return np.array(left + list(reversed(right)), dtype=np.float64)
+
+
+def sculpt_stroke_polygon(
+    pts: np.ndarray,
+    r_left: np.ndarray,
+    r_right: np.ndarray,
+    entry_style: str = "round_hidden",
+    exit_style: str = "round_stop",
+    corner_bevel: float = 0.25,
+    chisel_angle_deg: float = 45.0,
+) -> np.ndarray:
+    """
+    Build a true 2D sculpted calligraphic stroke polygon (Y-up TTF coordinates) with:
+      - Multi-config entry caps (square_chisel 45deg blade, silkworm_head, sharp_tip, round_hidden)
+      - Outer-square / inner-round corner carving on sharp turns (zhe_gou)
+      - Multi-config exit caps (heavy_dunbi, swallow_tail, needle_tip, hook_flick, round_stop)
+    """
+    pts = np.ascontiguousarray(pts, dtype=np.float64)
+    rl = np.ascontiguousarray(r_left, dtype=np.float64)
+    rr = np.ascontiguousarray(r_right, dtype=np.float64)
+    n = pts.shape[0]
+    if n < 2:
+        return np.empty((0, 2), dtype=np.float64)
+    if _LIB is not None and hasattr(_LIB, "mogu_sculpt_stroke_polygon"):
+        max_out = 4 * n + 32
+        buf = np.empty((max_out, 2), dtype=np.float64)
+        cnt = _LIB.mogu_sculpt_stroke_polygon(
+            pts.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            rl.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            rr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            n,
+            ENTRY_STYLE_CODES.get(entry_style, 0),
+            EXIT_STYLE_CODES.get(exit_style, 0),
+            float(corner_bevel),
+            float(chisel_angle_deg),
+            buf.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+            max_out,
+        )
+        return buf[:cnt].copy()
+    return ribbon_polygon(pts, rl, rr)
+
+
+def exact_edt_2d(mask: np.ndarray) -> np.ndarray:
+    """Exact O(H*W) 2D Euclidean Distance Transform via C++17 Felzenszwalb-Huttenlocher kernel."""
+    m = np.ascontiguousarray(mask > 0, dtype=np.uint8)
+    H, W = m.shape
+    if _LIB is not None and hasattr(_LIB, "mogu_exact_edt_2d"):
+        out = np.empty((H, W), dtype=np.float64)
+        _LIB.mogu_exact_edt_2d(
+            m.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)), H, W,
+            out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        )
+        return out
+    from scipy.ndimage import distance_transform_edt
+    return distance_transform_edt(m > 0)
+
+
+def strokes_edt_halfwidth(strokes, size: int = 192) -> float:
+    """Measure true rendered 72nd-percentile EDT ridge half-width natively in C++17."""
+    sc = size / 1000.0
+    segs = []
+    for st in strokes:
+        pr = st.get("profile", [])
+        for i in range(len(pr) - 1):
+            p0, p1 = pr[i], pr[i + 1]
+            r = max(0.8, float(p0.get("r", 12.0)) * sc)
+            segs.append((float(p0["x"]) * sc, float(p0["y"]) * sc, float(p1["x"]) * sc, float(p1["y"]) * sc, r))
+    if not segs:
+        return 0.0
+    arr = np.ascontiguousarray(segs, dtype=np.float64)
+    if _LIB is not None and hasattr(_LIB, "mogu_strokes_edt_halfwidth"):
+        return float(_LIB.mogu_strokes_edt_halfwidth(
+            arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)), len(segs), int(size)
+        ))
+    return float(np.median(arr[:, 4]))
 
 
 def ccl_stats(mask: np.ndarray) -> tuple:

@@ -114,7 +114,12 @@
     "exit_override": {},
     "target_gap_upm": 22.0,
     "optical_height_tol": 0.09,
-    "primary_extension_pct": 0.03,
-    "stacked_heng_compress": 0.95
+    "primary_extension_pct": 0.05,
+    "stacked_heng_compress": 0.95,
+    "corner_bevel": 0.34,
+    "chisel_angle_deg": 45.0,
+    "shoulder_lift_u": 8.0,
+    "lr_balance": -0.035,
+    "stacked_heng_rhythm": 0.035
   }
 }

@@ -1,20 +1,240 @@
 {
-  "calligrapher": "zhaozhiqian_clerical_pilot8",
-  "charset": "gb2312",
-  "requested_chars": 500,
-  "weights_built": [
+  "schema": "mogu_os_production_build_v2",
+  "builds": [
+    {
+      "calligrapher": "huizong_shoujin_full",
+      "weight": "Regular",
+      "usWeightClass": 400,
+      "optical_size": 24,
+      "glyph_count": 617,
+      "cjk_count": 500,
+      "tier_counts": {
+        "tier_b_partial_graft": 208,
+        "tier_a_verbatim_exemplar": 79,
+        "tier_c_lineage_residual_atom": 158,
+        "tier_b_subchar_harvested": 55
+      },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_family/MoguOS-huizongshoujinfull-Regular.ttf",
+      "ttf_kb": 365.8,
+      "woff2_kb": 206.8,
+      "elapsed_sec": 5.57
+    },
+    {
+      "calligrapher": "ouyangxun_jiuchenggong",
+      "weight": "Light",
+      "usWeightClass": 300,
+      "optical_size": 18,
+      "glyph_count": 617,
+      "cjk_count": 500,
+      "tier_counts": {
+        "tier_c_lineage_residual_atom": 340,
+        "tier_b_partial_graft": 154,
+        "tier_a_verbatim_exemplar": 5,
+        "tier_b_subchar_harvested": 1
+      },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Light.ttf",
+      "ttf_kb": 340.2,
+      "woff2_kb": 192.7,
+      "elapsed_sec": 3.22
+    },
+    {
+      "calligrapher": "ouyangxun_jiuchenggong",
+      "weight": "Text",
+      "usWeightClass": 400,
+      "optical_size": 14,
+      "glyph_count": 617,
+      "cjk_count": 500,
+      "tier_counts": {
+        "tier_c_lineage_residual_atom": 340,
+        "tier_b_partial_graft": 154,
+        "tier_a_verbatim_exemplar": 5,
+        "tier_b_subchar_harvested": 1
+      },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Text.ttf",
+      "ttf_kb": 347.1,
+      "woff2_kb": 198.6,
+      "elapsed_sec": 3.3
+    },
+    {
+      "calligrapher": "ouyangxun_jiuchenggong",
+      "weight": "Regular",
+      "usWeightClass": 400,
+      "optical_size": 24,
+      "glyph_count": 617,
+      "cjk_count": 500,
+      "tier_counts": {
+        "tier_c_lineage_residual_atom": 340,
+        "tier_b_partial_graft": 154,
+        "tier_a_verbatim_exemplar": 5,
+        "tier_b_subchar_harvested": 1
+      },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Regular.ttf",
+      "ttf_kb": 350.4,
+      "woff2_kb": 199.7,
+      "elapsed_sec": 3.26
+    },
+    {
+      "calligrapher": "ouyangxun_jiuchenggong",
+      "weight": "Medium",
+      "usWeightClass": 500,
+      "optical_size": 28,
+      "glyph_count": 617,
+      "cjk_count": 500,
+      "tier_counts": {
+        "tier_c_lineage_residual_atom": 340,
+        "tier_b_partial_graft": 154,
+        "tier_a_verbatim_exemplar": 5,
+        "tier_b_subchar_harvested": 1
+      },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Medium.ttf",
+      "ttf_kb": 354.4,
+      "woff2_kb": 202.6,
+      "elapsed_sec": 3.39
+    },
+    {
+      "calligrapher": "ouyangxun_jiuchenggong",
+      "weight": "Display",
+      "usWeightClass": 600,
+      "optical_size": 72,
+      "glyph_count": 617,
+      "cjk_count": 500,
+      "tier_counts": {
+        "tier_c_lineage_residual_atom": 340,
+        "tier_b_partial_graft": 154,
+        "tier_a_verbatim_exemplar": 5,
+        "tier_b_subchar_harvested": 1
+      },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Display.ttf",
+      "ttf_kb": 362.0,
+      "woff2_kb": 205.1,
+      "elapsed_sec": 3.33
+    },
+    {
+      "calligrapher": "ouyangxun_jiuchenggong",
+      "weight": "Bold",
+      "usWeightClass": 700,
+      "optical_size": 32,
+      "glyph_count": 617,
+      "cjk_count": 500,
+      "tier_counts": {
+        "tier_c_lineage_residual_atom": 340,
+        "tier_b_partial_graft": 154,
+        "tier_a_verbatim_exemplar": 5,
+        "tier_b_subchar_harvested": 1
+      },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_family/MoguOS-ouyangxunjiuchenggong-Bold.ttf",
+      "ttf_kb": 355.5,
+      "woff2_kb": 203.5,
+      "elapsed_sec": 3.34
+    },
+    {
+      "calligrapher": "caoquan_clerical",
+      "weight": "Regular",
+      "usWeightClass": 400,
+      "optical_size": 24,
+      "glyph_count": 617,
+      "cjk_count": 500,
+      "tier_counts": {
+        "tier_c_lineage_residual_atom": 410,
+        "tier_b_partial_graft": 84,
+        "tier_a_verbatim_exemplar": 4,
+        "tier_b_subchar_harvested": 2
+      },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_family/MoguOS-caoquanclerical-Regular.ttf",
+      "ttf_kb": 334.6,
+      "woff2_kb": 187.4,
+      "elapsed_sec": 3.24
+    },
+    {
+      "calligrapher": "sushi_hanshi",
+      "weight": "Regular",
+      "usWeightClass": 400,
+      "optical_size": 24,
+      "glyph_count": 617,
+      "cjk_count": 500,
+      "tier_counts": {
+        "tier_c_lineage_residual_atom": 498,
+        "tier_b_partial_graft": 1,
+        "tier_a_verbatim_exemplar": 1
+      },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_family/MoguOS-sushihanshi-Regular.ttf",
+      "ttf_kb": 340.5,
+      "woff2_kb": 195.9,
+      "elapsed_sec": 3.19
+    },
+    {
+      "calligrapher": "huizong_nongfang_scarce40",
+      "weight": "Regular",
+      "usWeightClass": 400,
+      "optical_size": 24,
+      "glyph_count": 617,
+      "cjk_count": 500,
+      "tier_counts": {
+        "tier_c_lineage_residual_atom": 427,
+        "tier_b_partial_graft": 72,
+        "tier_a_verbatim_exemplar": 1
+      },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_family/MoguOS-huizongnongfangscarce40-Regular.ttf",
+      "ttf_kb": 385.4,
+      "woff2_kb": 214.8,
+      "elapsed_sec": 3.62
+    },
     {
       "calligrapher": "zhaozhiqian_clerical_pilot8",
       "weight": "Regular",
       "usWeightClass": 400,
       "optical_size": 24,
-      "glyph_count": 505,
+      "glyph_count": 617,
+      "cjk_count": 500,
       "tier_counts": {
         "tier_c_lineage_residual_atom": 500
       },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
       "ttf_path": "fonts/os_family/MoguOS-zhaozhiqianclericalpilot8-Regular.ttf",
-      "ttf_kb": 378.5,
-      "woff2_kb": 204.3
+      "ttf_kb": 328.0,
+      "woff2_kb": 184.5,
+      "elapsed_sec": 3.12
+    },
+    {
+      "calligrapher": "ouyangxun_jiuchenggong",
+      "weight": "Regular",
+      "usWeightClass": 400,
+      "optical_size": 24,
+      "glyph_count": 6898,
+      "cjk_count": 6763,
+      "tier_counts": {
+        "tier_c_lineage_residual_atom": 4862,
+        "tier_b_partial_graft": 1843,
+        "tier_a_verbatim_exemplar": 35,
+        "tier_b_subchar_harvested": 23
+      },
+      "calt_alternates": 20,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_full_gb2312/MoguOS-ouyangxunjiuchenggong-Regular.ttf",
+      "ttf_kb": 4755.5,
+      "woff2_kb": 2559.6,
+      "elapsed_sec": 48.03
     }
   ]
 }
