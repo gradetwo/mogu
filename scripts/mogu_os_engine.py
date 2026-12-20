@@ -116,7 +116,12 @@ def _is_cjk(ch_s):
     if not ch_s or len(ch_s) != 1:
         return False
     cp = ord(ch_s)
-    return (0x2E80 <= cp <= 0x9FFF) or (0xF900 <= cp <= 0xFAFF) or (0x20000 <= cp <= 0x2FFFF)
+    return (
+        (0x3400 <= cp <= 0x4DBF)
+        or (0x4E00 <= cp <= 0x9FFF)
+        or (0xF900 <= cp <= 0xFAFF)
+        or (0x20000 <= cp <= 0x2FFFF)
+    )
 
 
 def _is_radical_admissible(g_rad):
@@ -388,6 +393,50 @@ def _build_synth_component_strokes(rad_ch, box, mmh, effective_dna, base, atom_b
     return out, idx
 
 
+def _radical_stroke_geom_max_err(g_rad, rad_ch, mmh):
+    """Max per-stroke normalized bbox deviation between harvested radical and canonical mmh reference."""
+    if not mmh or rad_ch not in mmh:
+        return 0.0
+    m_sts = mmh[rad_ch].get("strokes", [])
+    r_sts = g_rad.get("strokes", [])
+    if len(m_sts) != len(r_sts) or not m_sts:
+        return 999.0
+    m_pts = [pt for st in m_sts for pt in st]
+    if not m_pts:
+        return 0.0
+    mx0, mx1 = min(pt[0] for pt in m_pts), max(pt[0] for pt in m_pts)
+    my0, my1 = min(pt[1] for pt in m_pts), max(pt[1] for pt in m_pts)
+    mw, mh = max(mx1 - mx0, 1.0), max(my1 - my0, 1.0)
+    m_boxes = []
+    for st in m_sts:
+        xs = [(pt[0] - mx0) / mw for pt in st]
+        ys = [(my1 - pt[1]) / mh for pt in st]
+        m_boxes.append((min(xs), max(xs), min(ys), max(ys)))
+    r_boxes = []
+    for st in r_sts:
+        pts = st.get("pts", [])
+        if not pts:
+            return 999.0
+        xs = [float(pt[0]) for pt in pts]
+        ys = [float(pt[1]) for pt in pts]
+        r_boxes.append((min(xs), max(xs), min(ys), max(ys)))
+    used = set()
+    max_d = 0.0
+    for mb in m_boxes:
+        best_d, best_j = 999.0, -1
+        for j, rb in enumerate(r_boxes):
+            if j in used:
+                continue
+            d = 0.25 * (abs(mb[0] - rb[0]) + abs(mb[1] - rb[1]) + abs(mb[2] - rb[2]) + abs(mb[3] - rb[3]))
+            if d < best_d:
+                best_d, best_j = d, j
+        if best_j >= 0:
+            used.add(best_j)
+        if best_d > max_d:
+            max_d = best_d
+    return max_d
+
+
 def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis_map=None, mmh=None, atom_bank=None, base=None):
     """
     Tier B (Full & Partial): Assemble an unseen character from curated real exemplar radicals.
@@ -402,14 +451,51 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
     if not all(_is_cjk(c.get("radical", "")) for c in comps):
         return None
 
+    _H_SLOTS = {"top", "bottom"}
+    _V_SLOTS = {"left", "right"}
+
     matched = []
     for c in comps:
         r_ch, slot = c["radical"], c.get("slot", "single")
-        g_cand = rads.get(f"{r_ch}@{slot}") or rads.get(f"{r_ch}@single")
+        g_exact = rads.get(f"{r_ch}@{slot}")
+        used_single_fb = (g_exact is None and slot != "single")
+        g_cand = g_exact or rads.get(f"{r_ch}@single")
         if g_cand is not None and _is_radical_admissible(g_cand):
-            matched.append(g_cand)
+            # Reject cross-axis migrated radicals (e.g. flat bottom 土/女/示 migrated into narrow left slot)
+            mig = g_cand.get("migrated_from_slot")
+            if mig and ((mig in _H_SLOTS and slot in _V_SLOTS) or (mig in _V_SLOTS and slot in _H_SLOTS)):
+                g_cand = None
+            # Reject harvested radicals whose stroke count diverges from canonical reference
+            elif mmh and r_ch in mmh and len(g_cand.get("strokes", [])) != len(mmh[r_ch].get("strokes", [])):
+                g_cand = None
+            # Reject @single fallbacks with broken/severely distorted stroke geometry vs canonical reference
+            elif used_single_fb and _radical_stroke_geom_max_err(g_cand, r_ch, mmh) > 0.26:
+                g_cand = None
         else:
-            matched.append(None)
+            g_cand = None
+        matched.append(g_cand)
+
+    if not any(m is not None for m in matched):
+        return None
+
+    synth_profile = syn.resolve_synthesis_profile(dna=effective_dna, base=base, atom_bank=atom_bank)
+    boxes = _derive_canonical_component_boxes(ch, op, comps, chassis_map or {}, mmh or {}, synth_profile)
+
+    # Aspect-ratio compatibility gate: reject harvested radicals whose native w/h diverges >1.85x from target box
+    for k, (c, g_cand, box) in enumerate(zip(comps, matched, boxes)):
+        if g_cand is None:
+            continue
+        bx, by, bw, bh = box
+        box_aspect = max(bw, 1.0) / max(bh, 1.0)
+        rad_aspect = float(g_cand.get("aspect", 0.0) or 0.0)
+        if rad_aspect <= 0.05:
+            pts_all = [pt for st in g_cand.get("strokes", []) for pt in st.get("pts", [])]
+            xs_r = [float(pt[0]) for pt in pts_all]
+            ys_r = [float(pt[1]) for pt in pts_all]
+            rad_aspect = max(max(xs_r) - min(xs_r), 0.05) / max(max(ys_r) - min(ys_r), 0.05)
+        ratio = max(rad_aspect / max(box_aspect, 0.05), box_aspect / max(rad_aspect, 0.05))
+        if ratio > 1.85:
+            matched[k] = None
 
     n_matched = sum(1 for m in matched if m is not None)
     if n_matched == 0:
@@ -420,9 +506,6 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
     if not is_full_tier_b:
         if not mmh or any((m is None and c["radical"] not in mmh) for m, c in zip(matched, comps)):
             return None
-
-    synth_profile = syn.resolve_synthesis_profile(dna=effective_dna, base=base, atom_bank=atom_bank)
-    boxes = _derive_canonical_component_boxes(ch, op, comps, chassis_map or {}, mmh or {}, synth_profile)
 
     r_max = float(synth_profile.get("r_max", 34.0))
     r_floor = float(synth_profile.get("r_floor", 14.0))
