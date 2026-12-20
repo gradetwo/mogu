@@ -1,0 +1,67 @@
+{
+  "mogu_version": "0.0.25",
+  "total_registered_sources": 988,
+  "commercial_mit_safe_count": 982,
+  "babelstone_ids_entries_local": 97680,
+  "by_tier": {
+    "L1_skeleton_corpus": 8,
+    "L2_stroke_ids_reference": 5,
+    "L5_academic_dataset": 2,
+    "L3_museum_cc0_scroll": 79,
+    "L4_commons_pd_rubbing": 894
+  },
+  "by_script_family": {
+    "shoujin": 3,
+    "kai": 145,
+    "clerical": 19,
+    "running": 419,
+    "seal": 211,
+    "cursive": 114,
+    "structural_ids": 5,
+    "multi_script": 72
+  },
+  "by_dynasty": {
+    "宋": 109,
+    "当代合成": 1,
+    "隋唐": 99,
+    "汉": 16,
+    "先秦-秦": 55,
+    "跨朝代": 7,
+    "魏晋南北朝": 44,
+    "未标注/跨朝代": 78,
+    "元": 82,
+    "明": 292,
+    "清": 205
+  },
+  "by_medium": {
+    "ink_manuscript": 922,
+    "vector_skeleton": 4,
+    "stone_rubbing": 43,
+    "ids_table": 2,
+    "bronze_inscription": 2,
+    "oracle_bone": 15
+  },
+  "by_institution": {
+    "Mogu Corpus (Local)": 8,
+    "GitHub (mandel59/babelstone-ids)": 1,
+    "GitHub (chise/ids)": 1,
+    "GitHub (skishore/makemeahanzi)": 1,
+    "GitHub (parsimohni/animCJK)": 1,
+    "KanjiVG": 1,
+    "HuggingFace (Tongji209/HCSU)": 1,
+    "GitHub (lhl322001/DiffACR)": 1,
+    "Cleveland Museum of Art (Open Access)": 79,
+    "Wikimedia Commons": 894
+  },
+  "by_license": {
+    "Public Domain / MIT": 8,
+    "Public Reference": 1,
+    "GPL-2.0-or-later": 1,
+    "Arphic-PL / LGPL": 2,
+    "CC-BY-SA-3.0": 1,
+    "CC-BY-NC-4.0": 1,
+    "Academic / Research": 1,
+    "CC0-1.0": 79,
+    "Public Domain": 894
+  }
+}
