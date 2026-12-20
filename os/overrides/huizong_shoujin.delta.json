@@ -4,85 +4,95 @@
   "delta_overrides": [
     {
       "char": "之",
-      "note": "首点居中略高、平捺一波三折伸展至右缘",
+      "note": "首点居中上提，平捺尾锋加重一波三折收势",
       "ops": [
         {
           "op": "shift_component",
           "target": "stroke:0",
           "params": {
-            "dx_u": 12,
-            "dy_u": -18
+            "dx_u": 26,
+            "dy_u": -36
           }
         },
         {
           "op": "tweak_pressure",
           "target": "stroke:2",
           "params": {
-            "exit_flare": 1.18
+            "exit_flare": 1.38
           }
         }
       ]
     },
     {
       "char": "為",
-      "note": "四点底紧凑收敛并强化外折钩张力",
+      "note": "底部四点聚拢收敛并上托，强化整体重心稳定",
       "ops": [
         {
           "op": "scale_component",
           "target": "bottom",
           "params": {
-            "scale_x": 0.9,
-            "scale_y": 0.88
+            "scale_x": 0.84,
+            "scale_y": 0.82
           }
         },
         {
-          "op": "adjust_kangjian",
-          "target": "stroke:4",
+          "op": "shift_component",
+          "target": "bottom",
           "params": {
-            "delta_deg": -2.0
+            "dx_u": 0,
+            "dy_u": -22
           }
         }
       ]
     },
     {
       "char": "風",
-      "note": "外几字框舒展，内部虫字略微上提避让右钩",
+      "note": "外几字框保持不动，仅内部虫字收紧上提避让右钩",
       "ops": [
         {
           "op": "scale_component",
           "target": "inner",
           "params": {
-            "scale_x": 0.86,
-            "scale_y": 0.86
+            "scale_x": 0.82,
+            "scale_y": 0.82
           }
         },
         {
           "op": "shift_component",
           "target": "inner",
           "params": {
-            "dx_u": -14,
-            "dy_u": -20
+            "dx_u": -18,
+            "dy_u": -34
           }
         }
       ]
     },
     {
       "char": "柏",
-      "note": "木字旁收窄抗肩，白字底横严密封口",
+      "note": "左侧木字旁收窄上提抗肩，右侧白字略放舒展",
       "ops": [
         {
           "op": "scale_component",
           "target": "left",
           "params": {
-            "scale_x": 0.92,
-            "scale_y": 1.0
+            "scale_x": 0.86,
+            "scale_y": 0.96
           }
         },
         {
-          "op": "adjust_kangjian",
+          "op": "shift_component",
           "target": "left",
           "params": {
-            "delta_deg": -1.5
+            "dx_u": -16,
+            "dy_u": -18
+          }
+        },
+        {
+          "op": "scale_component",
+          "target": "right",
+          "params": {
+            "scale_x": 1.06,
+            "scale_y": 1.0
           }
         }
       ]

@@ -161,9 +161,48 @@ def check_os_and_schemas():
                 pilot_cnt += 1
     else:
         errors.append("Missing os/synthesized_pilot_atoms.jsonl")
+    # Layer 0 10k chassis & variants
+    chassis_p = OS_DIR / "layer0/topology_chassis_10k.jsonl"
+    variants_p = OS_DIR / "layer0/calligraphic_variants.json"
+    bases_files = sorted((OS_DIR / "layer1/bases").glob("*.json"))
+    rad_banks = sorted((OS_DIR / "layer2/radical_banks").glob("*.radicals.json"))
+    ov_files = sorted((OS_DIR / "overrides").glob("*.delta.json"))
+
+    chassis_cnt = 0
+    if chassis_p.exists():
+        with chassis_p.open(encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    chassis_cnt += 1
+        if chassis_cnt < 10000:
+            errors.append(f"Layer 0 chassis has {chassis_cnt} chars (<10000)")
+    else:
+        errors.append("Missing os/layer0/topology_chassis_10k.jsonl")
+
+    var_cnt = simp_cnt = 0
+    if variants_p.exists():
+        vobj = json.loads(variants_p.read_text(encoding="utf-8"))
+        var_cnt = len(vobj.get("calligraphic_variants", vobj.get("variants", {})))
+        simp_cnt = len(vobj.get("trad_to_simp_radicals", []))
+        if var_cnt < 12 or simp_cnt < 30:
+            errors.append(f"Expected >=12 variants and >=30 trad_to_simp_radicals, got {var_cnt}/{simp_cnt}")
+    else:
+        errors.append("Missing os/layer0/calligraphic_variants.json")
+
+    for fp in bases_files + rad_banks + ov_files:
+        json.loads(fp.read_text(encoding="utf-8"))
+    if len(bases_files) < 9:
+        errors.append(f"Expected >=9 historical lineage bases, found {len(bases_files)}")
+    if len(rad_banks) < 6:
+        errors.append(f"Expected >=6 real sub-character radical banks, found {len(rad_banks)}")
+    if len(ov_files) < 1:
+        errors.append("Missing os/overrides/*.delta.json")
     if len(dna_files) < 6 or len(atom_files) < 6:
         errors.append(f"Incomplete OS layer1 banks: dna={len(dna_files)}, atoms={len(atom_files)}")
-    print(f"  [os]       schemas={len(schemas)} dna_packs={len(dna_files)} atom_banks={len(atom_files)} pilot_synth={pilot_cnt}")
+
+    print(f"  [os]       schemas={len(schemas)} chassis={chassis_cnt} variants={var_cnt} trad2simp={simp_cnt} "
+          f"bases={len(bases_files)} dna={len(dna_files)} atoms={len(atom_files)} rad_banks={len(rad_banks)} "
+          f"overrides={len(ov_files)} pilot_synth={pilot_cnt}")
     return errors
 
 

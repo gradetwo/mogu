@@ -276,15 +276,51 @@ def apply_stroke_atom(pts_1000, cls, atom_bank, global_scale=1.0, is_major_heng=
         # Gentle upward-right sweep for clerical wave
         pts[:, 1] -= tail_mask * min(24.0, chord_len * 0.055)
 
-    # Base radius from atom bank (clamped to QA-safe <= 42u)
-    base_r = float(atom.get("r_median_u", atom_bank.get("glyph_r_median_u", 20.0))) * global_scale
-    base_r = max(6.5, min(36.0, base_r))
+    # Base radius from atom bank (clamped to QA-safe <= 36u, with script-aware optical weight)
+    cid = str(atom_bank.get("calligrapher_id", ""))
+    is_shoujin = ("shoujin" in cid) or ("nongfang" in cid)
+    is_clerical = "clerical" in cid
+
+    raw_base_r = float(atom.get("r_median_u", atom_bank.get("glyph_r_median_u", 20.0)))
+    if is_clerical:
+        # Prevent over-thick Han Clerical blobs so inner counters stay crisp and open
+        raw_base_r = min(raw_base_r, 21.5)
+    elif is_shoujin:
+        # Lift spindly scarce-sample radius slightly to match real Nongfang optical ink mass
+        raw_base_r = max(raw_base_r, 14.5) * 1.08
+
+    base_r = max(6.5, min(34.0, raw_base_r * global_scale))
 
     r_curve = np.array(atom["r_curve_32"], dtype=float)
     asym_curve = np.array(atom["asym_curve_32"], dtype=float)
 
+    # Script-specific calligraphic bone modulation (eliminates ballpoint uniformity)
+    s_arr = np.linspace(0.0, 1.0, k)
+    if is_shoujin and cls in ("heng", "shu", "zhe_gou", "na"):
+        # Authentic Song Huizong bamboo-joint rhythm: crisp entry press -> taut slender waist -> bold dunbi exit
+        waist = 0.72 + 0.28 * np.abs(2.0 * s_arr - 1.0) ** 1.35
+        entry_bulb = 0.34 * np.exp(-((s_arr - 0.08) / 0.075) ** 2)
+        exit_bulb = 0.46 * np.exp(-((s_arr - 0.90) / 0.085) ** 2)
+        r_curve = r_curve * waist + entry_bulb + exit_bulb
+    elif is_clerical and (is_major_heng or cls == "na"):
+        # Authentic Han Clerical silkworm head + smooth flat body + graceful swallow-tail flare
+        silkworm = 0.24 * np.exp(-((s_arr - 0.06) / 0.07) ** 2)
+        wave_swell = 0.36 * np.exp(-((s_arr - 0.80) / 0.09) ** 2)
+        r_curve = np.clip(r_curve * 0.90 + silkworm + wave_swell, 0.25, 1.55)
+    elif is_clerical:
+        # Secondary clerical strokes stay calm, uniform, and uncluttered (avoid double swallow-tails: 雁不双飞)
+        r_curve = np.clip(0.55 * r_curve + 0.45 * 0.88, 0.35, 1.15)
+
     # Enforce natural tip tapering for pointed/swallow-tail exits and sharp entries
     entry_style = atom["entry_organ"].get("style", "round_hidden")
+    if is_shoujin and cls in ("heng", "shu"):
+        entry_style = "square_chisel"
+        exit_style = "heavy_dunbi"
+    elif is_clerical and not (is_major_heng or cls == "na"):
+        # 雁不双飞: only primary heng / na carries swallow_tail
+        if exit_style == "swallow_tail":
+            exit_style = "round_stop"
+
     if entry_style == "sharp_tip":
         r_curve[0] = min(r_curve[0], 0.42)
         r_curve[1] = min(r_curve[1], 0.65)
@@ -293,8 +329,8 @@ def apply_stroke_atom(pts_1000, cls, atom_bank, global_scale=1.0, is_major_heng=
         r_curve[-2] = min(r_curve[-2], 0.45)
         r_curve[-3] = min(r_curve[-3], 0.65)
     elif exit_style == "swallow_tail":
-        r_curve[-1] = min(r_curve[-1], 0.30)
-        r_curve[-2] = min(r_curve[-2], 0.55)
+        r_curve[-1] = min(r_curve[-1], 0.28)
+        r_curve[-2] = min(r_curve[-2], 0.54)
 
     # Build Mogu profile
     prof = []
@@ -345,26 +381,44 @@ def synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map=None):
     zg = float(eff_struct["zhonggong_ratio"])
     kc = eff_struct["kangjian_curve"]
 
-    # Map normalized [0,1]x[0,1] into 1000x1000 box respecting aspect ratio & zhonggong
-    # aspect = w / h (narrow tall Shoujin ~0.78, wide flat Caoquan ~1.12)
-    box_h = 760.0 if aspect <= 1.0 else 760.0 / min(aspect, 1.25)
-    box_w = box_h * max(0.68, min(1.22, aspect))
-    # Clamp inside safe canvas
-    if box_w > 780.0:
-        scale = 780.0 / box_w
-        box_w *= scale
-        box_h *= scale
+    cid = str(atom_bank.get("calligrapher_id", ""))
+    is_clerical = "clerical" in cid
+    is_shoujin = ("shoujin" in cid) or ("nongfang" in cid)
+
+    # Map normalized [0,1]x[0,1] into 1000x1000 box respecting script-authentic aspect ratio & zhonggong
+    if is_clerical:
+        # Authentic Han Clerical (曹全碑): wide, flat, poised horizontal stance (~1.26:1)
+        box_w = 815.0
+        box_h = 645.0
+    elif is_shoujin:
+        # Authentic Song Huizong Shoujin: tall, slender, taut vertical stance (~0.84:1)
+        box_h = 795.0
+        box_w = 675.0
+    else:
+        box_h = 770.0 if aspect <= 1.0 else 770.0 / min(aspect, 1.25)
+        box_w = box_h * max(0.74, min(1.18, aspect))
+        if box_w > 790.0:
+            scale = 790.0 / box_w
+            box_w *= scale
+            box_h *= scale
     ox = (1000.0 - box_w) * 0.5
     oy = (1000.0 - box_h) * 0.5
 
-    # Zhonggong radial warp strength (zg < 0.70 pulls inner strokes tightly toward center)
-    zg_gamma = max(0.84, min(1.16, 1.0 + (0.72 - zg) * 0.9))
+    # Coherent global kangjian horizontal shear (preserves 100% locked T/L/box corners!)
+    if is_clerical:
+        shear_deg = 0.0  # Han Clerical horizontals stay strictly level
+    else:
+        raw_kj = float(eff_struct.get("kangjian_deg_mean", -4.5))
+        shear_deg = max(-7.0, min(2.0, raw_kj * 0.75))
+    shear_tan = math.tan(math.radians(shear_deg))
+
+    # Zhonggong radial warp strength (gentle so inner boxes never collapse)
+    zg_gamma = max(0.90, min(1.10, 1.0 + (0.72 - zg) * 0.55))
 
     raw_strokes = []
     for st in mmh[ch]["strokes"]:
         pts = []
         for nx, ny in st:
-            # Center-relative warp for zhonggong
             cx, cy = nx - 0.5, ny - 0.5
             rad = math.hypot(cx, cy)
             if rad > 1e-4:
@@ -373,8 +427,19 @@ def synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map=None):
                 cy *= scale_r
             x = ox + (cx + 0.5) * box_w
             y = oy + (cy + 0.5) * box_h
-            pts.append((x, y))
+            # Apply continuous affine horizontal shear so all box corners remain 100% sealed
+            y = y + (x - 500.0) * shear_tan
+            pts.append((max(55.0, min(945.0, x)), max(55.0, min(945.0, y))))
         raw_strokes.append(pts)
+
+    # Stroke-count-adaptive optical density scaling (prevents dense 9-14 stroke chars from clogging black!)
+    n_st = len(raw_strokes)
+    if is_clerical:
+        density_scale = 1.0 if n_st <= 4 else max(0.60, 1.0 - 0.045 * (n_st - 4))
+    elif is_shoujin:
+        density_scale = 1.05 if n_st <= 5 else max(0.80, 1.05 - 0.025 * (n_st - 5))
+    else:
+        density_scale = 1.0 if n_st <= 5 else max(0.68, 1.0 - 0.036 * (n_st - 5))
 
     # Find longest horizontal stroke (candidate for clerical wave / major heng)
     heng_lens = []
@@ -384,37 +449,15 @@ def synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map=None):
             heng_lens.append((math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]), i))
     major_heng_idx = max(heng_lens)[1] if heng_lens else -1
 
-    # Apply zone-aware kangjian tilt on horizontal strokes
+    # Synthesize each stroke with preserved topological connectivity (no isolated per-stroke rotation!)
     out_strokes = []
     for i, (pts, cls) in enumerate(zip(raw_strokes, classes)):
         pts_arr = np.array(pts, dtype=float)
-        if cls == "heng":
-            y_mid = float(np.mean(pts_arr[:, 1]))
-            if y_mid < 360.0:
-                target_deg = float(kc.get("top_deg", eff_struct["kangjian_deg_mean"]))
-            elif y_mid < 640.0:
-                target_deg = float(kc.get("mid_deg", eff_struct["kangjian_deg_mean"]))
-            else:
-                target_deg = float(kc.get("bottom_deg", eff_struct["kangjian_deg_mean"]))
-
-            # Blend with empirical heng slant from atom bank
-            atom_slant = float(get_atom_for_class(atom_bank, "heng")["body_organ"].get("slant_deg_median", target_deg))
-            # Negative deg = tilts upward to the right (standard kangjian)
-            desired_deg = 0.5 * target_deg + 0.5 * atom_slant
-            cur_deg = math.degrees(math.atan2(pts_arr[-1, 1] - pts_arr[0, 1], pts_arr[-1, 0] - pts_arr[0, 0]))
-            delta_rad = math.radians(max(-14.0, min(14.0, desired_deg - cur_deg)))
-            mx, my = np.mean(pts_arr, axis=0)
-            c, s_ang = math.cos(delta_rad), math.sin(delta_rad)
-            dx = pts_arr[:, 0] - mx
-            dy = pts_arr[:, 1] - my
-            pts_arr[:, 0] = mx + dx * c - dy * s_ang
-            pts_arr[:, 1] = my + dx * s_ang + dy * c
-
         st_obj = apply_stroke_atom(
             pts_arr,
             cls,
             atom_bank,
-            global_scale=1.0,
+            global_scale=density_scale,
             is_major_heng=(i == major_heng_idx),
         )
         st_obj["stroke_index"] = i
@@ -488,19 +531,21 @@ def render_stroke_polygon(draw, prof, scale, ox, oy, entry_style="round_hidden",
     tx1, ty1 = p1.get("tx", 1.0), p1.get("ty", 0.0)
     r1 = float(p1.get("r", 12.0)) * scale
     exit_cap = []
+    st_len = math.hypot(prof[-1]["x"] - prof[0]["x"], prof[-1]["y"] - prof[0]["y"]) * scale
+    cap_amp = min(1.0, st_len / max(r1 * 4.5, 1e-3))
     if exit_style == "heavy_dunbi":
-        # Iconic press-down teardrop/diamond dunbi (Shoujin / Ouyang)
+        # Iconic press-down teardrop/diamond dunbi (Shoujin / Ouyang), scaled cleanly on short strokes
         nx1, ny1 = -ty1, tx1
         exit_cap = [
-            (x1 + tx1 * r1 * 0.45 + nx1 * r1 * 0.55, y1 + ty1 * r1 * 0.45 + ny1 * r1 * 0.55),
-            (x1 + tx1 * r1 * 0.88 - nx1 * r1 * 0.45, y1 + ty1 * r1 * 0.88 - ny1 * r1 * 0.45),
-            (x1 + tx1 * r1 * 0.10 - nx1 * r1 * 0.95, y1 + ty1 * r1 * 0.10 - ny1 * r1 * 0.95),
+            (x1 + (tx1 * 0.38 + nx1 * 0.50) * r1 * cap_amp, y1 + (ty1 * 0.38 + ny1 * 0.50) * r1 * cap_amp),
+            (x1 + (tx1 * 0.72 - nx1 * 0.42) * r1 * cap_amp, y1 + (ty1 * 0.72 - ny1 * 0.42) * r1 * cap_amp),
+            (x1 + (tx1 * 0.08 - nx1 * 0.82) * r1 * cap_amp, y1 + (ty1 * 0.08 - ny1 * 0.82) * r1 * cap_amp),
         ]
     elif exit_style == "swallow_tail":
-        # Iconic clerical upward-swept sharp swallow tail
+        # Graceful clerical upward-swept swallow tail
         nx1, ny1 = -ty1, tx1
         exit_cap = [
-            (x1 + tx1 * r1 * 2.2 + nx1 * r1 * 0.35, y1 + ty1 * r1 * 2.2 + ny1 * r1 * 0.35 - r1 * 1.05),
+            (x1 + (tx1 * 1.65 + nx1 * 0.25) * r1 * cap_amp, y1 + (ty1 * 1.65 + ny1 * 0.25) * r1 * cap_amp - r1 * 0.75 * cap_amp),
         ]
     elif exit_style in ("needle_tip", "hook_flick"):
         exit_cap = [(x1 + tx1 * r1 * 1.3, y1 + ty1 * r1 * 1.3)]

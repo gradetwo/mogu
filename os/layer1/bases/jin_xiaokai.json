@@ -1,0 +1,23 @@
+{
+  "schema_version": "mogu-os/layer1/1.0",
+  "dna_id": "base/jin_xiaokai",
+  "kind": "lineage_base",
+  "display_name": "魏晋 · 晋人小楷基座",
+  "era": "魏晋",
+  "script_family": "kai",
+  "lineage_notes": "钟繇、王羲之《乐毅论》《黄庭经》扁方古拙、隶意未褪、舒朗温润",
+  "macro_metrics": {
+    "aspect_ratio": 1.08,
+    "fill_ratio": 0.76,
+    "zhonggong_tightness": 0.56,
+    "kangjian_deg": -2.2,
+    "heng_shu_width_ratio": 0.84,
+    "base_stroke_radius_u": 16.5,
+    "rhythm_jitter_u": 10.5
+  },
+  "stroke_style": {
+    "entry": "gentle_exposed_tip",
+    "exit": "crisp_taper",
+    "corner": "soft_fold"
+  }
+}
