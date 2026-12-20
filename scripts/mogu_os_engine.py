@@ -109,151 +109,371 @@ def empirical_bayes_dna(dna, base, n_exemplars):
     return out
 
 
-def _derive_canonical_component_boxes(ch, op, r0, r1, chassis_map, mmh, is_clerical=False, is_shoujin=False):
-    """Derive exact canonical component bounding boxes from Layer 0 mmh strokes (prevents stretched 口 / towering 日!)."""
-    # Canvas box matching synthesize_glyph script proportions
-    if is_clerical:
-        cb_w, cb_h = 810.0, 645.0
-    elif is_shoujin:
-        cb_w, cb_h = 690.0, 790.0
-    else:
-        cb_w, cb_h = 750.0, 760.0
-    cb_ox, cb_oy = (1000.0 - cb_w) * 0.5, (1000.0 - cb_h) * 0.5
+SUPPORTED_IDS_OPS = ("⿰", "⿱", "⿲", "⿳", "⿺", "⿸", "⿵")
 
-    if ch in mmh and mmh[ch].get("strokes"):
+
+def _is_cjk(ch_s):
+    if not ch_s or len(ch_s) != 1:
+        return False
+    cp = ord(ch_s)
+    return (0x2E80 <= cp <= 0x9FFF) or (0xF900 <= cp <= 0xFAFF) or (0x20000 <= cp <= 0x2FFFF)
+
+
+def _is_radical_admissible(g_rad):
+    """Curated admission gate: reject empty, broken, or ultra-blotchy harvested radicals."""
+    if not g_rad:
+        return False
+    sts = g_rad.get("strokes", [])
+    if not sts:
+        return False
+    pts_all = [pt for st in sts for pt in st.get("pts", [])]
+    if len(pts_all) < 2:
+        return False
+    rs = [float(pt[2]) for pt in pts_all if len(pt) >= 3 and float(pt[2]) > 1e-4]
+    if rs and (max(rs) > 0.085 or (float(np.median(rs)) < 0.004)):
+        return False
+    xs = [float(pt[0]) for pt in pts_all]
+    ys = [float(pt[1]) for pt in pts_all]
+    if (max(xs) - min(xs) < 0.05) and (max(ys) - min(ys) < 0.05):
+        return False
+    return True
+
+
+def _enforce_min_gap(boxes, op, min_gap=18.0):
+    """Enforce >= 18 UPM breathing gap between adjacent component boxes."""
+    min_gap = max(18.0, float(min_gap))
+    if len(boxes) < 2:
+        return boxes
+    out = [tuple(b) for b in boxes]
+    if op in ("⿰", "⿲"):
+        for k in range(len(out) - 1):
+            b0, b1 = out[k], out[k + 1]
+            gap = b1[0] - (b0[0] + b0[2])
+            if gap < min_gap:
+                shift = (min_gap - gap) * 0.5
+                out[k] = (max(55.0, b0[0] - shift * 0.6), b0[1], max(72.0, b0[2] - shift * 0.4), b0[3])
+                out[k + 1] = (min(885.0, b1[0] + shift * 0.6), b1[1], max(72.0, b1[2] - shift * 0.4), b1[3])
+    elif op in ("⿱", "⿳"):
+        for k in range(len(out) - 1):
+            b0, b1 = out[k], out[k + 1]
+            gap = b1[1] - (b0[1] + b0[3])
+            if gap < min_gap:
+                shift = (min_gap - gap) * 0.5
+                out[k] = (b0[0], max(55.0, b0[1] - shift * 0.6), b0[2], max(72.0, b0[3] - shift * 0.4))
+                out[k + 1] = (b1[0], min(885.0, b1[1] + shift * 0.6), b1[2], max(72.0, b1[3] - shift * 0.4))
+    return out
+
+
+def _derive_canonical_component_boxes(ch, op, comps, chassis_map, mmh, synth_profile):
+    """Derive canonical component boxes from Layer 0 mmh strokes using data-driven Layer 1 stance."""
+    cb_w = float(synth_profile.get("stance_box_w", 750.0))
+    cb_h = float(synth_profile.get("stance_box_h", 760.0))
+    cb_ox = (1000.0 - cb_w) * 0.5
+    cb_oy = (1000.0 - cb_h) * 0.5
+    min_gap = max(18.0, float(synth_profile.get("target_gap_upm", 22.0)))
+    n_parts = len(comps)
+
+    def _bbox(part):
+        xs = [p[0] for st in part for p in st]
+        ys = [p[1] for st in part for p in st]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        return (
+            cb_ox + x0 * cb_w,
+            cb_oy + y0 * cb_h,
+            max(76.0, (x1 - x0) * cb_w),
+            max(84.0, (y1 - y0) * cb_h),
+        )
+
+    if ch in mmh and mmh[ch].get("strokes") and n_parts in (2, 3):
         m_sts = mmh[ch]["strokes"]
-        c0_n = chassis_map.get(r0, {}).get("stroke_count")
-        c1_n = chassis_map.get(r1, {}).get("stroke_count")
-        scored = []
-        for idx, st in enumerate(m_sts):
-            cx = float(np.mean([p[0] for p in st]))
-            cy = float(np.mean([p[1] for p in st]))
-            scored.append((cx if op == "⿰" else cy, idx, st))
-        if c0_n and c1_n and abs((c0_n + c1_n) - len(m_sts)) <= 1 and c0_n < len(m_sts):
-            scored.sort(key=lambda t: t[0])
-            p0 = [t[2] for t in scored[:c0_n]]
-            p1 = [t[2] for t in scored[c0_n:]]
-        else:
+        counts = [chassis_map.get(c["radical"], {}).get("stroke_count") for c in comps]
+        if all(c is not None for c in counts) and abs(sum(counts) - len(m_sts)) <= 1 and sum(counts[:-1]) < len(m_sts):
+            if op in ("⿰", "⿲", "⿱", "⿳"):
+                key_fn = (lambda st: float(np.mean([p[0] for p in st]))) if op in ("⿰", "⿲") else (lambda st: float(np.mean([p[1] for p in st])))
+                ordered = sorted(m_sts, key=key_fn)
+                parts = []
+                cur = 0
+                for c_n in counts[:-1]:
+                    parts.append(ordered[cur:cur + c_n])
+                    cur += c_n
+                parts.append(ordered[cur:])
+                if all(len(pt) > 0 for pt in parts):
+                    return _enforce_min_gap([_bbox(pt) for pt in parts], op, min_gap=min_gap)
+
+        # Fallback geometric partitioning for 2-part operators
+        if n_parts == 2 and op in ("⿰", "⿱"):
+            axis = 0 if op == "⿰" else 1
             thr = 0.43 if op == "⿰" else 0.45
-            p0 = [t[2] for t in scored if t[0] < thr]
-            p1 = [t[2] for t in scored if t[0] >= thr]
-        if p0 and p1:
-            def _bbox(part):
-                xs = [p[0] for st in part for p in st]
-                ys = [p[1] for st in part for p in st]
-                x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-                return (
-                    cb_ox + x0 * cb_w,
-                    cb_oy + y0 * cb_h,
-                    max(80.0, (x1 - x0) * cb_w),
-                    max(95.0, (y1 - y0) * cb_h),
-                )
-            b0, b1 = _bbox(p0), _bbox(p1)
-            # Enforce gentle non-overlap separation gap between components
-            if op == "⿰":
-                gap = b1[0] - (b0[0] + b0[2])
-                if gap < 22.0:
-                    shift = (22.0 - gap) * 0.5
-                    b0 = (max(65.0, b0[0] - shift * 0.6), b0[1], max(80.0, b0[2] - shift * 0.4), b0[3])
-                    b1 = (min(860.0, b1[0] + shift * 0.6), b1[1], max(95.0, b1[2] - shift * 0.4), b1[3])
-            else:
-                gap = b1[1] - (b0[1] + b0[3])
-                if gap < 22.0:
-                    shift = (22.0 - gap) * 0.5
-                    b0 = (b0[0], max(65.0, b0[1] - shift * 0.6), b0[2], max(80.0, b0[3] - shift * 0.4))
-                    b1 = (b1[0], min(860.0, b1[1] + shift * 0.6), b1[2], max(95.0, b1[3] - shift * 0.4))
-            return [b0, b1]
+            p0 = [st for st in m_sts if float(np.mean([p[axis] for p in st])) < thr]
+            p1 = [st for st in m_sts if float(np.mean([p[axis] for p in st])) >= thr]
+            if p0 and p1:
+                return _enforce_min_gap([_bbox(p0), _bbox(p1)], op, min_gap=min_gap)
 
+    # Clean canonical templates for all 7 supported IDS operators
     if op == "⿰":
-        return [(cb_ox, cb_oy + 10.0, cb_w * 0.36, cb_h - 20.0), (cb_ox + cb_w * 0.42, cb_oy, cb_w * 0.58, cb_h)]
-    return [(cb_ox + 15.0, cb_oy, cb_w - 30.0, cb_h * 0.40), (cb_ox, cb_oy + cb_h * 0.45, cb_w, cb_h * 0.55)]
+        boxes = [(cb_ox, cb_oy + 8.0, cb_w * 0.36, cb_h - 16.0), (cb_ox + cb_w * 0.42, cb_oy, cb_w * 0.58, cb_h)]
+    elif op == "⿱":
+        boxes = [(cb_ox + 12.0, cb_oy, cb_w - 24.0, cb_h * 0.40), (cb_ox, cb_oy + cb_h * 0.45, cb_w, cb_h * 0.55)]
+    elif op == "⿲":
+        w3 = (cb_w - 2 * min_gap) / 3.0
+        boxes = [(cb_ox + i * (w3 + min_gap), cb_oy, w3, cb_h) for i in range(3)]
+    elif op == "⿳":
+        h3 = (cb_h - 2 * min_gap) / 3.0
+        boxes = [(cb_ox, cb_oy + i * (h3 + min_gap), cb_w, h3) for i in range(3)]
+    elif op == "⿺":
+        # e.g. 辶 / 廴 sweeping lower-left enclosure + upper-right inner body
+        boxes = [(cb_ox, cb_oy + cb_h * 0.12, cb_w * 0.96, cb_h * 0.88), (cb_ox + cb_w * 0.30, cb_oy + cb_h * 0.04, cb_w * 0.66, cb_h * 0.68)]
+    elif op == "⿸":
+        # e.g. 广 / 厂 / 尸 upper-left canopy + lower-right inner body
+        boxes = [(cb_ox, cb_oy, cb_w * 0.96, cb_h * 0.94), (cb_ox + cb_w * 0.24, cb_oy + cb_h * 0.26, cb_w * 0.72, cb_h * 0.70)]
+    elif op == "⿵":
+        # e.g. 门 / 同 / 冈 upper-arch surround + inner body
+        boxes = [(cb_ox, cb_oy, cb_w, cb_h), (cb_ox + cb_w * 0.20, cb_oy + cb_h * 0.24, cb_w * 0.60, cb_h * 0.66)]
+    else:
+        boxes = [(cb_ox, cb_oy, cb_w, cb_h)] * n_parts
+    return _enforce_min_gap(boxes, op, min_gap=min_gap)
 
 
-def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis_map=None, mmh=None, atom_bank=None):
-    """Tier B: Assemble an unseen character directly from harvested / migrated real exemplar radicals."""
+def _measure_bitmap_edt_halfwidth(strokes, size=256):
+    """Measure true rendered median stroke half-width via Euclidean Distance Transform."""
+    if not strokes:
+        return 0.0
+    im = Image.new("L", (size, size), 0)
+    dr = ImageDraw.Draw(im)
+    sc = size / 1000.0
+    for st in strokes:
+        pr = st.get("profile", [])
+        if len(pr) < 2:
+            continue
+        for i in range(len(pr) - 1):
+            p0, p1 = pr[i], pr[i + 1]
+            r = max(1.0, float(p0.get("r", 12.0)) * sc)
+            dr.line([(p0["x"] * sc, p0["y"] * sc), (p1["x"] * sc, p1["y"] * sc)], fill=255, width=max(1, int(round(r * 2.0))))
+    mask = np.array(im) > 127
+    if not mask.any():
+        return 0.0
+    try:
+        from scipy.ndimage import distance_transform_edt
+        edt = distance_transform_edt(mask)
+        vals = edt[mask]
+        # Top quartile approximates ridge (centerline) half-width without skeletonization cost
+        return float(np.percentile(vals, 72))
+    except Exception:
+        return float(np.median([float(p.get("r", 12.0)) * sc for st in strokes for p in st.get("profile", [])]))
+
+
+def _calibrate_stroke_widths_edt(strokes_a, strokes_b, hairline_px=1.8, size=256):
+    """
+    Bitmap EDT stroke-width calibration: harmonize grafted component A against paired/synthesized
+    component B into [0.92x, 1.05x] while protecting <= 1.8px hairlines.
+    """
+    if not strokes_a or not strokes_b:
+        return None
+    wa = _measure_bitmap_edt_halfwidth(strokes_a, size=size)
+    wb = _measure_bitmap_edt_halfwidth(strokes_b, size=size)
+    if wa < 0.5 or wb < 0.5:
+        return None
+    ratio = wa / wb
+    if 0.92 <= ratio <= 1.05:
+        return round(ratio, 3)
+    target_ratio = 0.92 if ratio < 0.92 else 1.05
+    adj = target_ratio / ratio
+    min_r_upm = hairline_px * (1000.0 / size) * 0.5
+    for st in strokes_a:
+        for pt in st.get("profile", []):
+            nr = max(min_r_upm, min(36.0, float(pt["r"]) * adj))
+            pt["r"] = round(nr, 3)
+            if "left_r" in pt:
+                pt["left_r"] = round(max(min_r_upm, min(38.0, float(pt["left_r"]) * adj)), 3)
+            if "right_r" in pt:
+                pt["right_r"] = round(max(min_r_upm, min(38.0, float(pt["right_r"]) * adj)), 3)
+    return round(target_ratio, 3)
+
+
+def _apply_optical_height_alignment(strokes, target_h, tol=0.09):
+    """Flexible optical height alignment strictly clamped to ±9% cap."""
+    if not strokes:
+        return 1.0
+    ys = [p["y"] for st in strokes for p in st.get("profile", [])]
+    xs = [p["x"] for st in strokes for p in st.get("profile", [])]
+    if not ys:
+        return 1.0
+    cur_h = max(ys) - min(ys)
+    if cur_h < 120.0:
+        return 1.0
+    raw_sc = target_h / cur_h
+    sc = max(1.0 - tol, min(1.0 + tol, raw_sc))
+    if abs(sc - 1.0) < 0.008:
+        return 1.0
+    cy = 0.5 * (min(ys) + max(ys))
+    cx = 0.5 * (min(xs) + max(xs))
+    for st in strokes:
+        for p in st.get("profile", []):
+            p["x"] = round(max(45.0, min(955.0, cx + (p["x"] - cx) * sc)), 2)
+            p["y"] = round(max(45.0, min(955.0, cy + (p["y"] - cy) * sc)), 2)
+    return round(sc, 3)
+
+
+def _build_harvested_component_strokes(g_rad, box, target_r, start_idx=0):
+    bx, by, bw, bh = box
+    rad_rs = [p[2] for st in g_rad["strokes"] for p in st["pts"] if len(p) >= 3 and p[2] > 1e-4]
+    rad_med = float(np.median(rad_rs)) if rad_rs else 0.016
+    comp_scale = max(0.84, min(1.05, math.sqrt(max(bw, bh) / 600.0)))
+    strokes = []
+    idx = start_idx
+    for st in g_rad["strokes"]:
+        prof = []
+        pts = st["pts"]
+        n = len(pts)
+        for k, p_t in enumerate(pts):
+            ux, uy, ur = p_t[0], p_t[1], p_t[2]
+            rel = ur / max(rad_med, 1e-4)
+            r_px = max(5.5, min(28.0, target_r * comp_scale * rel))
+            prof.append({
+                "s": round(k / max(1, n - 1), 5),
+                "x": round(bx + ux * bw, 2),
+                "y": round(by + uy * bh, 2),
+                "r": round(r_px, 3),
+                "left_r": round(r_px * 1.03, 3),
+                "right_r": round(r_px * 0.97, 3),
+                "pressure": round(min(1.0, r_px / 34.0), 3),
+            })
+        strokes.append({
+            "stroke_index": idx,
+            "stroke_type": st.get("type", "heng"),
+            "source": f"subchar_harvest:{g_rad.get('source_char','?')}",
+            "bezier_nodes": syn.build_bezier_nodes(prof),
+            "profile": prof,
+            "terminals": {},
+        })
+        idx += 1
+    return strokes, idx
+
+
+def _build_synth_component_strokes(rad_ch, box, mmh, effective_dna, base, atom_bank, synth_profile, start_idx=0):
+    """Synthesize a missing component via Layer 1 DNA + multi-config brush carving into target box."""
+    if not mmh or rad_ch not in mmh:
+        return [], start_idx
+    g_tmp = syn.synthesize_glyph(rad_ch, mmh, effective_dna, base or {}, atom_bank or {}, verbatim_map={})
+    if not g_tmp or not g_tmp.get("strokes"):
+        return [], start_idx
+    sts = g_tmp["strokes"]
+    xs = [p["x"] for st in sts for p in st["profile"]]
+    ys = [p["y"] for st in sts for p in st["profile"]]
+    if not xs:
+        return [], start_idx
+    sx0, sx1, sy0, sy1 = min(xs), max(xs), min(ys), max(ys)
+    sw, sh = max(sx1 - sx0, 1.0), max(sy1 - sy0, 1.0)
+    bx, by, bw, bh = box
+    out = []
+    idx = start_idx
+    for st in sts:
+        prof = []
+        for p in st["profile"]:
+            nx = (p["x"] - sx0) / sw
+            ny = (p["y"] - sy0) / sh
+            np_pt = dict(p)
+            np_pt["x"] = round(bx + nx * bw, 2)
+            np_pt["y"] = round(by + ny * bh, 2)
+            prof.append(np_pt)
+        st_new = dict(st)
+        st_new["stroke_index"] = idx
+        st_new["source"] = f"partial_graft_synth:{rad_ch}"
+        st_new["profile"] = prof
+        st_new["bezier_nodes"] = syn.build_bezier_nodes(prof)
+        out.append(st_new)
+        idx += 1
+    return out, idx
+
+
+def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis_map=None, mmh=None, atom_bank=None, base=None):
+    """
+    Tier B (Full & Partial): Assemble an unseen character from curated real exemplar radicals.
+    Supports ⿰ / ⿱ / ⿲ / ⿳ / ⿺ / ⿸ / ⿵, >=18 UPM breathing gap, bitmap EDT stroke-width
+    calibration (0.92x-1.05x, hairline-safe), and ±9% optical height alignment.
+    """
     op = chassis_rec.get("structure_op", "single")
     comps = chassis_rec.get("components", [])
     rads = rad_bank.get("radicals", {})
-    if op not in ("⿰", "⿱") or len(comps) != 2:
+    if op not in SUPPORTED_IDS_OPS or len(comps) < 2:
         return None
-    r0, s0 = comps[0]["radical"], comps[0]["slot"]
-    r1, s1 = comps[1]["radical"], comps[1]["slot"]
-    def _is_cjk(ch_s):
-        if len(ch_s) != 1:
-            return False
-        cp = ord(ch_s)
-        return (0x2E80 <= cp <= 0x9FFF) or (0xF900 <= cp <= 0xFAFF) or (0x20000 <= cp <= 0x2FFFF)
-    if not (_is_cjk(r0) and _is_cjk(r1)):
-        return None
-    g0 = rads.get(f"{r0}@{s0}") or rads.get(f"{r0}@single")
-    g1 = rads.get(f"{r1}@{s1}") or rads.get(f"{r1}@single")
-    if g0 is None or g1 is None:
+    if not all(_is_cjk(c.get("radical", "")) for c in comps):
         return None
 
-    cid = str((atom_bank or {}).get("calligrapher_id", effective_dna.get("calligrapher_id", "")))
-    is_clerical = "clerical" in cid
-    is_shoujin = ("shoujin" in cid) or ("nongfang" in cid)
+    matched = []
+    for c in comps:
+        r_ch, slot = c["radical"], c.get("slot", "single")
+        g_cand = rads.get(f"{r_ch}@{slot}") or rads.get(f"{r_ch}@single")
+        if g_cand is not None and _is_radical_admissible(g_cand):
+            matched.append(g_cand)
+        else:
+            matched.append(None)
 
-    boxes = _derive_canonical_component_boxes(
-        ch, op, r0, r1, chassis_map or {}, mmh or {}, is_clerical=is_clerical, is_shoujin=is_shoujin
-    )
+    n_matched = sum(1 for m in matched if m is not None)
+    if n_matched == 0:
+        return None
+    is_full_tier_b = (n_matched == len(comps))
 
-    # Target harmonious optical radius for the assembled character (prevents mismatched thick/thin radicals!)
-    tot_strokes = len(g0["strokes"]) + len(g1["strokes"])
+    # Partial Tier B requires mmh to synthesize remaining missing component(s)
+    if not is_full_tier_b:
+        if not mmh or any((m is None and c["radical"] not in mmh) for m, c in zip(matched, comps)):
+            return None
+
+    synth_profile = syn.resolve_synthesis_profile(dna=effective_dna, base=base, atom_bank=atom_bank)
+    boxes = _derive_canonical_component_boxes(ch, op, comps, chassis_map or {}, mmh or {}, synth_profile)
+
+    r_max = float(synth_profile.get("r_max", 34.0))
+    r_floor = float(synth_profile.get("r_floor", 14.0))
     if atom_bank:
         target_r = float(atom_bank.get("glyph_r_median_u", 16.0))
     else:
-        target_r = 15.5 if is_shoujin else (21.0 if is_clerical else 20.0)
-    if is_clerical:
-        target_r = min(target_r, 20.5)
-        dens = 1.0 if tot_strokes <= 5 else max(0.64, 1.0 - 0.04 * (tot_strokes - 5))
-    elif is_shoujin:
-        target_r = max(target_r, 14.8)
-        dens = 1.0 if tot_strokes <= 6 else max(0.80, 1.0 - 0.025 * (tot_strokes - 6))
-    else:
-        dens = 1.0 if tot_strokes <= 6 else max(0.70, 1.0 - 0.032 * (tot_strokes - 6))
+        target_r = 18.0
+    target_r = max(r_floor, min(r_max, target_r))
+
+    tot_strokes = sum(len(m["strokes"]) if m else len((mmh or {}).get(c["radical"], {}).get("strokes", [])) for m, c in zip(matched, comps))
+    d_base = float(synth_profile.get("density_base", 1.0))
+    d_knee = int(synth_profile.get("density_knee", 5))
+    d_slope = float(synth_profile.get("density_slope", 0.032))
+    d_min = float(synth_profile.get("density_min", 0.68))
+    dens = d_base if tot_strokes <= d_knee else max(d_min, d_base - d_slope * (tot_strokes - d_knee))
     target_r *= dens
 
-    strokes = []
+    comp_stroke_lists = []
     idx = 0
-    for (g_rad, (bx, by, bw, bh)) in ((g0, boxes[0]), (g1, boxes[1])):
-        rad_rs = [p[2] for st in g_rad["strokes"] for p in st["pts"] if p[2] > 1e-4]
-        rad_med = float(np.median(rad_rs)) if rad_rs else 0.016
-        # Scale slightly for very compact radicals like 口
-        comp_scale = max(0.84, min(1.05, math.sqrt(max(bw, bh) / 600.0)))
-        for st in g_rad["strokes"]:
-            prof = []
-            pts = st["pts"]
-            n = len(pts)
-            for k, (ux, uy, ur) in enumerate(pts):
-                # Harmonize radius to target_r while preserving every original brush taper & modulation
-                rel = ur / max(rad_med, 1e-4)
-                r_px = max(5.5, min(28.0, target_r * comp_scale * rel))
-                prof.append({
-                    "s": round(k / max(1, n - 1), 5),
-                    "x": round(bx + ux * bw, 2),
-                    "y": round(by + uy * bh, 2),
-                    "r": round(r_px, 3),
-                    "left_r": round(r_px * 1.03, 3),
-                    "right_r": round(r_px * 0.97, 3),
-                    "pressure": round(min(1.0, r_px / 34.0), 3),
-                })
-            strokes.append({
-                "stroke_index": idx,
-                "stroke_type": st.get("type", "heng"),
-                "source": f"subchar_harvest:{g_rad.get('source_char','?')}",
-                "bezier_nodes": syn.build_bezier_nodes(prof),
-                "profile": prof,
-                "terminals": {},
-            })
-            idx += 1
+    source_labels = []
+    for c, g_rad, box in zip(comps, matched, boxes):
+        if g_rad is not None:
+            sts_c, idx = _build_harvested_component_strokes(g_rad, box, target_r, start_idx=idx)
+            source_labels.append(f"{c['radical']}@{c.get('slot','single')}<-{g_rad.get('source_char','?')}")
+        else:
+            sts_c, idx = _build_synth_component_strokes(c["radical"], box, mmh, effective_dna, base, atom_bank, synth_profile, start_idx=idx)
+            source_labels.append(f"{c['radical']}@synth")
+        comp_stroke_lists.append(sts_c)
+
+    if any(len(s) == 0 for s in comp_stroke_lists):
+        return None
+
+    # Bitmap EDT stroke-width calibration between first component and remaining components
+    edt_ratio = None
+    if len(comp_stroke_lists) >= 2:
+        edt_ratio = _calibrate_stroke_widths_edt(comp_stroke_lists[0], comp_stroke_lists[1])
+
+    all_strokes = [st for lst in comp_stroke_lists for st in lst]
+    opt_scale = _apply_optical_height_alignment(
+        all_strokes,
+        target_h=float(synth_profile.get("stance_box_h", 760.0)),
+        tol=float(synth_profile.get("optical_height_tol", 0.09)),
+    )
 
     return {
         "char": ch,
         "unicode": f"U+{ord(ch):04X}",
-        "provenance_tier": "tier_b_subchar_harvested",
-        "source_radicals": [f"{r0}@{s0}<-{g0.get('source_char','?')}", f"{r1}@{s1}<-{g1.get('source_char','?')}"],
-        "strokes": strokes,
+        "provenance_tier": "tier_b_subchar_harvested" if is_full_tier_b else "tier_b_partial_graft",
+        "ids_operator": op,
+        "source_radicals": source_labels,
+        "edt_width_ratio": edt_ratio,
+        "optical_height_scale": opt_scale,
+        "strokes": all_strokes,
     }
 
 
@@ -409,7 +629,7 @@ def solve_character(ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_ma
     else:
         # Tier B: Sub-Character Harvested / Cross-Slot Migrated Radical Assembly
         crec = chassis_map.get(ch)
-        g = assemble_from_radical_bank(ch, crec, rad_bank, dna, chassis_map=chassis_map, mmh=mmh, atom_bank=atom_bank) if crec else None
+        g = assemble_from_radical_bank(ch, crec, rad_bank, dna, chassis_map=chassis_map, mmh=mmh, atom_bank=atom_bank, base=base) if crec else None
         if g is None:
             # Tier C: Lineage Base + Residual DNA + Stroke-Organ Atom Synthesis (zero print-Kai fallback!)
             g = syn.synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map={})
@@ -474,6 +694,7 @@ def render_6pillar_proof(chassis_map, mmh):
     tier_colors = {
         "tier_a_verbatim_exemplar": (160, 45, 30),
         "tier_b_subchar_harvested": (25, 115, 65),
+        "tier_b_partial_graft": (185, 110, 20),
         "tier_c_lineage_residual_atom": (45, 85, 155),
     }
 

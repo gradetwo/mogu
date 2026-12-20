@@ -19,5 +19,38 @@
     "entry": "oblique_smooth",
     "exit": "graceful_flick",
     "corner": "fluid_turn"
+  },
+  "synthesis_profile": {
+    "stance_box_w": 750.0,
+    "stance_box_h": 760.0,
+    "shear_scale": 0.75,
+    "shear_clamp": [
+      -7.0,
+      2.0
+    ],
+    "zhonggong_target": 0.72,
+    "zhonggong_gamma_strength": 0.55,
+    "zhonggong_gamma_clamp": [
+      0.9,
+      1.1
+    ],
+    "r_min": 6.5,
+    "r_max": 34.0,
+    "r_scale": 1.0,
+    "r_floor": 6.5,
+    "density_base": 1.0,
+    "density_knee": 5,
+    "density_slope": 0.036,
+    "density_min": 0.68,
+    "bone_modulation": "kai_crisp",
+    "yan_bu_shuang_fei": false,
+    "entry_override": {
+      "heng": "square_chisel"
+    },
+    "exit_override": {},
+    "target_gap_upm": 22.0,
+    "optical_height_tol": 0.09,
+    "primary_extension_pct": 0.03,
+    "stacked_heng_compress": 0.95
   }
 }
