@@ -1,0 +1,80 @@
+{
+  "schema_version": "mogu-os/layer1/1.0",
+  "dna_id": "calligrapher/caoquan_clerical",
+  "kind": "calligrapher_dna",
+  "display_name": "东汉 · 曹全碑（48字样本）",
+  "era": "Eastern Han",
+  "script_family": "clerical",
+  "inherits_base": "base/han_caoquan_clerical",
+  "sample_stats": {
+    "verbatim_glyph_count": 43,
+    "residual_shrinkage_lambda": 0.35,
+    "source_corpora": [
+      "mogu_clerical_caoquan_48.jsonl"
+    ]
+  },
+  "structure": {
+    "aspect_ratio_mean": 1.284,
+    "aspect_ratio_std": 0.394,
+    "zhonggong_ratio": 0.389,
+    "kangjian_deg_mean": -2.97,
+    "kangjian_curve": {
+      "top_deg": -2.82,
+      "mid_deg": -3.36,
+      "bottom_deg": -2.5
+    },
+    "interlock_bias": {
+      "lr_tuck_ratio": 0.06,
+      "tb_tuck_ratio": 0.07
+    }
+  },
+  "stroke_prototypes": {
+    "heng": {
+      "r_median_u": 27.15,
+      "r_ratio_to_glyph": 0.984
+    },
+    "na": {
+      "r_median_u": 20.27,
+      "r_ratio_to_glyph": 0.734
+    },
+    "other": {
+      "r_median_u": 20.1,
+      "r_ratio_to_glyph": 0.728
+    },
+    "pie": {
+      "r_median_u": 23.98,
+      "r_ratio_to_glyph": 0.869
+    },
+    "shu": {
+      "r_median_u": 25.81,
+      "r_ratio_to_glyph": 0.935
+    },
+    "shugou_or_zhe": {
+      "r_median_u": 28.81,
+      "r_ratio_to_glyph": 1.044
+    },
+    "ti": {
+      "r_median_u": 28.8,
+      "r_ratio_to_glyph": 1.044
+    },
+    "zhe_gou": {
+      "r_median_u": 25.53,
+      "r_ratio_to_glyph": 0.925
+    }
+  },
+  "topology_bindings": {
+    "辶": "chuo_stele_2dot"
+  },
+  "harmonization": {
+    "verbatim_taming": {
+      "center_pull": 0.88,
+      "optical_size_align": 0.85,
+      "density_equalize": 0.8
+    },
+    "inferred_jitter": {
+      "centroid_jitter_u": 6.0,
+      "slant_jitter_deg": 0.6,
+      "pressure_variance": 0.08
+    }
+  }
+}

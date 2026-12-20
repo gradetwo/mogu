@@ -1,0 +1,91 @@
+{
+  "schema_version": "mogu-os/layer2/1.0",
+  "calligrapher_dna_id": "calligrapher/huizong_shoujin_full",
+  "delta_overrides": [
+    {
+      "char": "之",
+      "note": "首点居中略高、平捺一波三折伸展至右缘",
+      "ops": [
+        {
+          "op": "shift_component",
+          "target": "stroke:0",
+          "params": {
+            "dx_u": 12,
+            "dy_u": -18
+          }
+        },
+        {
+          "op": "tweak_pressure",
+          "target": "stroke:2",
+          "params": {
+            "exit_flare": 1.18
+          }
+        }
+      ]
+    },
+    {
+      "char": "為",
+      "note": "四点底紧凑收敛并强化外折钩张力",
+      "ops": [
+        {
+          "op": "scale_component",
+          "target": "bottom",
+          "params": {
+            "scale_x": 0.9,
+            "scale_y": 0.88
+          }
+        },
+        {
+          "op": "adjust_kangjian",
+          "target": "stroke:4",
+          "params": {
+            "delta_deg": -2.0
+          }
+        }
+      ]
+    },
+    {
+      "char": "風",
+      "note": "外几字框舒展，内部虫字略微上提避让右钩",
+      "ops": [
+        {
+          "op": "scale_component",
+          "target": "inner",
+          "params": {
+            "scale_x": 0.86,
+            "scale_y": 0.86
+          }
+        },
+        {
+          "op": "shift_component",
+          "target": "inner",
+          "params": {
+            "dx_u": -14,
+            "dy_u": -20
+          }
+        }
+      ]
+    },
+    {
+      "char": "柏",
+      "note": "木字旁收窄抗肩，白字底横严密封口",
+      "ops": [
+        {
+          "op": "scale_component",
+          "target": "left",
+          "params": {
+            "scale_x": 0.92,
+            "scale_y": 1.0
+          }
+        },
+        {
+          "op": "adjust_kangjian",
+          "target": "left",
+          "params": {
+            "delta_deg": -1.5
+          }
+        }
+      ]
+    }
+  ]
+}

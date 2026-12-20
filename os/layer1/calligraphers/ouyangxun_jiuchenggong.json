@@ -1,0 +1,80 @@
+{
+  "schema_version": "mogu-os/layer1/1.0",
+  "dna_id": "calligrapher/ouyangxun_jiuchenggong",
+  "kind": "calligrapher_dna",
+  "display_name": "欧阳询 · 九成宫（54字样本）",
+  "era": "Tang",
+  "script_family": "kai",
+  "inherits_base": "base/tang_ou_kai",
+  "sample_stats": {
+    "verbatim_glyph_count": 53,
+    "residual_shrinkage_lambda": 0.398,
+    "source_corpora": [
+      "mogu_kai_jiuchenggong_54.jsonl"
+    ]
+  },
+  "structure": {
+    "aspect_ratio_mean": 0.994,
+    "aspect_ratio_std": 0.197,
+    "zhonggong_ratio": 0.385,
+    "kangjian_deg_mean": -8.99,
+    "kangjian_curve": {
+      "top_deg": -9.01,
+      "mid_deg": -9.5,
+      "bottom_deg": -6.0
+    },
+    "interlock_bias": {
+      "lr_tuck_ratio": 0.06,
+      "tb_tuck_ratio": 0.07
+    }
+  },
+  "stroke_prototypes": {
+    "dian": {
+      "r_median_u": 27.76,
+      "r_ratio_to_glyph": 1.095
+    },
+    "heng": {
+      "r_median_u": 23.3,
+      "r_ratio_to_glyph": 0.919
+    },
+    "na": {
+      "r_median_u": 19.22,
+      "r_ratio_to_glyph": 0.758
+    },
+    "pie": {
+      "r_median_u": 23.4,
+      "r_ratio_to_glyph": 0.923
+    },
+    "shu": {
+      "r_median_u": 23.0,
+      "r_ratio_to_glyph": 0.907
+    },
+    "shugou_or_zhe": {
+      "r_median_u": 26.65,
+      "r_ratio_to_glyph": 1.051
+    },
+    "ti": {
+      "r_median_u": 24.82,
+      "r_ratio_to_glyph": 0.979
+    },
+    "zhe_gou": {
+      "r_median_u": 24.4,
+      "r_ratio_to_glyph": 0.962
+    }
+  },
+  "topology_bindings": {
+    "辶": "chuo_stele_2dot"
+  },
+  "harmonization": {
+    "verbatim_taming": {
+      "center_pull": 0.88,
+      "optical_size_align": 0.85,
+      "density_equalize": 0.8
+    },
+    "inferred_jitter": {
+      "centroid_jitter_u": 6.0,
+      "slant_jitter_deg": 0.6,
+      "pressure_variance": 0.08
+    }
+  }
+}

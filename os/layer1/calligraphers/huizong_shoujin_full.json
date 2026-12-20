@@ -1,0 +1,85 @@
+{
+  "schema_version": "mogu-os/layer1/1.0",
+  "dna_id": "calligrapher/huizong_shoujin_full",
+  "kind": "calligrapher_dna",
+  "display_name": "宋徽宗 · 瘦金全库",
+  "era": "Northern Song",
+  "script_family": "shoujin",
+  "inherits_base": "base/tang_chu_slender",
+  "sample_stats": {
+    "verbatim_glyph_count": 1020,
+    "residual_shrinkage_lambda": 0.927,
+    "source_corpora": [
+      "mogu_shoujin_qianziwen_1000.jsonl",
+      "mogu_shoujin_nongfang_40.jsonl"
+    ]
+  },
+  "structure": {
+    "aspect_ratio_mean": 0.947,
+    "aspect_ratio_std": 0.272,
+    "zhonggong_ratio": 0.385,
+    "kangjian_deg_mean": -11.76,
+    "kangjian_curve": {
+      "top_deg": -11.62,
+      "mid_deg": -12.41,
+      "bottom_deg": -9.02
+    },
+    "interlock_bias": {
+      "lr_tuck_ratio": 0.1,
+      "tb_tuck_ratio": 0.07
+    }
+  },
+  "stroke_prototypes": {
+    "dian": {
+      "r_median_u": 17.35,
+      "r_ratio_to_glyph": 1.1
+    },
+    "heng": {
+      "r_median_u": 13.73,
+      "r_ratio_to_glyph": 0.87
+    },
+    "na": {
+      "r_median_u": 11.51,
+      "r_ratio_to_glyph": 0.73
+    },
+    "other": {
+      "r_median_u": 19.75,
+      "r_ratio_to_glyph": 1.252
+    },
+    "pie": {
+      "r_median_u": 13.73,
+      "r_ratio_to_glyph": 0.87
+    },
+    "shu": {
+      "r_median_u": 14.8,
+      "r_ratio_to_glyph": 0.938
+    },
+    "shugou_or_zhe": {
+      "r_median_u": 18.25,
+      "r_ratio_to_glyph": 1.157
+    },
+    "ti": {
+      "r_median_u": 15.13,
+      "r_ratio_to_glyph": 0.959
+    },
+    "zhe_gou": {
+      "r_median_u": 16.16,
+      "r_ratio_to_glyph": 1.024
+    }
+  },
+  "topology_bindings": {
+    "辶": "chuo_shoujin_crisp"
+  },
+  "harmonization": {
+    "verbatim_taming": {
+      "center_pull": 0.88,
+      "optical_size_align": 0.85,
+      "density_equalize": 0.8
+    },
+    "inferred_jitter": {
+      "centroid_jitter_u": 6.0,
+      "slant_jitter_deg": 0.6,
+      "pressure_variance": 0.08
+    }
+  }
+}

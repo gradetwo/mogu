@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gradetwo.github.io/mogu/schemas/layer1_style_dna.schema.json",
+  "title": "Mogu Layer 1 — Calligrapher Style DNA & Historical Base Inheritance",
+  "description": "Lightweight style profile supporting historical heritage base inheritance + scarce-sample residual adaptation + verbatim/inferred harmonization.",
+  "type": "object",
+  "required": ["schema_version", "dna_id", "kind", "script_family", "structure", "stroke_prototypes", "harmonization"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "mogu-os/layer1/1.0" },
+    "dna_id": { "type": "string" },
+    "kind": { "type": "string", "enum": ["historical_base", "calligrapher_dna"] },
+    "display_name": { "type": "string" },
+    "era": { "type": "string" },
+    "script_family": { "type": "string", "enum": ["seal", "clerical", "kai", "shoujin", "running", "cursive"] },
+    "inherits_base": {
+      "type": ["string", "null"],
+      "description": "Parent historical base dna_id (e.g. base/tang_chu_slender). Null for root historical bases."
+    },
+    "sample_stats": {
+      "type": "object",
+      "properties": {
+        "verbatim_glyph_count": { "type": "integer", "minimum": 0 },
+        "residual_shrinkage_lambda": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Effective weight on target calligrapher residual vs inherited base: N / (N + k_prior)"
+        },
+        "source_corpora": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "structure": {
+      "type": "object",
+      "required": ["aspect_ratio_mean", "zhonggong_ratio", "kangjian_deg_mean"],
+      "properties": {
+        "aspect_ratio_mean": { "type": "number", "description": "Width / Height mean across glyphs" },
+        "aspect_ratio_std": { "type": "number" },
+        "zhonggong_ratio": { "type": "number", "description": "Inner core compactness (0.45 tight .. 0.78 open)" },
+        "kangjian_deg_mean": { "type": "number", "description": "Horizontal upward slant in degrees (negative = upward right)" },
+        "kangjian_curve": {
+          "type": "object",
+          "description": "Position-dependent horizontal slant offsets (top / middle / bottom)",
+          "properties": {
+            "top_deg": { "type": "number" },
+            "mid_deg": { "type": "number" },
+            "bottom_deg": { "type": "number" }
+          }
+        },
+        "interlock_bias": {
+          "type": "object",
+          "description": "Left-right and top-bottom component tuck/overlap tendencies",
+          "properties": {
+            "lr_tuck_ratio": { "type": "number" },
+            "tb_tuck_ratio": { "type": "number" }
+          }
+        }
+      }
+    },
+    "stroke_prototypes": {
+      "type": "object",
+      "description": "Per-stroke-type width, pressure, arch, and terminal parameters",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "r_median_u": { "type": "number" },
+          "r_ratio_to_glyph": { "type": "number" },
+          "arch_bias_u": { "type": "number" },
+          "entry_style": { "type": "string" },
+          "exit_style": { "type": "string" }
+        }
+      }
+    },
+    "topology_bindings": {
+      "type": "object",
+      "description": "Binds radicals (e.g. 辶, 艹, 門) to preferred Layer 0 calligraphic variant IDs",
+      "additionalProperties": { "type": "string" }
+    },
+    "harmonization": {
+      "type": "object",
+      "required": ["verbatim_taming", "inferred_jitter"],
+      "properties": {
+        "verbatim_taming": {
+          "type": "object",
+          "description": "Controls gentle typesetting alignment of historical verbatim glyphs",
+          "properties": {
+            "center_pull": { "type": "number", "minimum": 0, "maximum": 1 },
+            "optical_size_align": { "type": "number", "minimum": 0, "maximum": 1 },
+            "density_equalize": { "type": "number", "minimum": 0, "maximum": 1 }
+          }
+        },
+        "inferred_jitter": {
+          "type": "object",
+          "description": "Injects subtle organic calligraphic rhythm into inferred glyphs so they blend with verbatim glyphs",
+          "properties": {
+            "centroid_jitter_u": { "type": "number", "minimum": 0, "maximum": 40 },
+            "slant_jitter_deg": { "type": "number", "minimum": 0, "maximum": 4 },
+            "pressure_variance": { "type": "number", "minimum": 0, "maximum": 0.25 }
+          }
+        }
+      }
+    }
+  }
+}

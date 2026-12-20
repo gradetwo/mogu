@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gradetwo.github.io/mogu/schemas/layer0_topology.schema.json",
+  "title": "Mogu Layer 0 — Universal Calligraphic Topology Chassis",
+  "description": "Shared structural chassis for all calligraphers: IDS component trees, stroke constraint graphs, primary/secondary stroke roles, historical variant topologies, and radical-level Trad-to-Simp style mappings.",
+  "type": "object",
+  "required": ["schema_version", "glyphs", "calligraphic_variants", "trad_to_simp_radicals"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "mogu-os/layer0/1.0" },
+    "glyphs": {
+      "type": "object",
+      "description": "Map keyed by single Han character",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["unicode", "ids", "default_topology"],
+        "properties": {
+          "unicode": { "type": "string", "pattern": "^U\\+[0-9A-F]{4,6}$" },
+          "ids": { "type": "string", "description": "Unicode IDS decomposition string (e.g. ⿰氵可)" },
+          "ids_tree": { "$ref": "#/$defs/idsNode" },
+          "default_topology": { "$ref": "#/$defs/strokeGraph" },
+          "variant_topologies": {
+            "type": "object",
+            "description": "Named historical stele/manuscript topology alternatives",
+            "additionalProperties": { "$ref": "#/$defs/strokeGraph" }
+          }
+        }
+      }
+    },
+    "calligraphic_variants": {
+      "type": "object",
+      "description": "Reusable radical-level historical variant topologies (e.g. 辶, 艹, 雨, 貝, 鳥, 馬, 門, 心)",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["radical", "variants"],
+        "properties": {
+          "radical": { "type": "string" },
+          "variants": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["variant_id", "era_scripts", "stroke_count", "description"],
+              "properties": {
+                "variant_id": { "type": "string" },
+                "era_scripts": { "type": "array", "items": { "type": "string" } },
+                "stroke_count": { "type": "integer", "minimum": 1 },
+                "description": { "type": "string" },
+                "stroke_order_ops": { "type": "array", "items": { "type": "string" } }
+              }
+            }
+          }
+        }
+      }
+    },
+    "trad_to_simp_radicals": {
+      "type": "array",
+      "description": "Radical-level style-preserving Traditional-to-Simplified dimensional reduction rules",
+      "items": {
+        "type": "object",
+        "required": ["trad", "simp", "slots", "inherited_features", "reduction_rule"],
+        "properties": {
+          "trad": { "type": "string" },
+          "simp": { "type": "string" },
+          "slots": { "type": "array", "items": { "type": "string" } },
+          "inherited_features": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Style parameters transferred from traditional specimen (e.g. kangjian_deg, entry_dunbi, hook_angle)"
+          },
+          "reduction_rule": { "type": "string" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "idsNode": {
+      "type": "object",
+      "required": ["op"],
+      "properties": {
+        "op": { "type": "string", "description": "IDC operator (⿰,⿱,⿲,⿳,⿴,⿵,⿶,⿷,⿸,⿹,⿺,⿻) or leaf" },
+        "char": { "type": "string" },
+        "slot": { "type": "string", "enum": ["standalone", "left", "right", "top", "bottom", "middle", "surround", "inner"] },
+        "children": { "type": "array", "items": { "$ref": "#/$defs/idsNode" } }
+      }
+    },
+    "strokeGraph": {
+      "type": "object",
+      "required": ["strokes", "constraints"],
+      "properties": {
+        "strokes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "type", "role"],
+            "properties": {
+              "id": { "type": "integer", "minimum": 0 },
+              "type": { "type": "string", "enum": ["heng", "shu", "pie", "na", "dian", "ti", "zhe_gou", "wan_gou"] },
+              "role": { "type": "string", "enum": ["primary_axis", "primary_span", "secondary", "enclosure", "hook_anchor", "accent_dot"] },
+              "component_ref": { "type": "string" }
+            }
+          }
+        },
+        "constraints": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["src", "dst", "rel"],
+            "properties": {
+              "src": { "type": "integer" },
+              "dst": { "type": "integer" },
+              "rel": { "type": "string", "enum": ["touch_start", "touch_end", "cross", "parallel", "enclose", "align_x", "align_y", "interlock_tuck"] },
+              "weight": { "type": "number", "minimum": 0, "maximum": 1 }
+            }
+          }
+        }
+      }
+    }
+  }
+}

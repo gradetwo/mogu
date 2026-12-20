@@ -1,0 +1,1567 @@
+{
+  "schema_version": "mogu-os/layer2/1.0",
+  "calligrapher_dna_id": "calligrapher/ouyangxun_jiuchenggong",
+  "verbatim_count": 53,
+  "harvested_unique_radicals": 149,
+  "derived_simp_radicals": [
+    "见",
+    "贝",
+    "钅",
+    "门"
+  ],
+  "eval_pool_size": 10000,
+  "full_radical_coverage_unseen": 569,
+  "partial_radical_coverage_unseen": 6529,
+  "amplification_ratio_partial": 134.9,
+  "sample_fully_synthesizable": [
+    "一",
+    "丄",
+    "丅",
+    "丆",
+    "丌",
+    "丒",
+    "业",
+    "丨",
+    "个",
+    "丫",
+    "中",
+    "丶",
+    "丷",
+    "丹",
+    "主",
+    "丿",
+    "乊",
+    "书",
+    "二",
+    "亜"
+  ],
+  "harvested_radicals": [
+    {
+      "radical": "木",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left"
+      ],
+      "source_chars": [
+        "架",
+        "棟",
+        "楹",
+        "榭",
+        "相"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "山",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "山",
+        "崢",
+        "嶸",
+        "巖"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "一",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "下",
+        "百"
+      ],
+      "confidence": 0.85,
+      "transfer_targets": []
+    },
+    {
+      "radical": "亠",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "交",
+        "高"
+      ],
+      "confidence": 0.85,
+      "transfer_targets": []
+    },
+    {
+      "radical": "亻",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "仞",
+        "仰"
+      ],
+      "confidence": 0.85,
+      "transfer_targets": []
+    },
+    {
+      "radical": "刀",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "right"
+      ],
+      "source_chars": [
+        "分",
+        "絕"
+      ],
+      "confidence": 0.85,
+      "transfer_targets": []
+    },
+    {
+      "radical": "口",
+      "slot": "middle",
+      "observed_slots": [
+        "middle"
+      ],
+      "source_chars": [
+        "尋",
+        "高"
+      ],
+      "confidence": 0.85,
+      "transfer_targets": [
+        {
+          "target_slot": "left",
+          "scale_x": 0.36,
+          "scale_y": 0.52,
+          "kangjian_delta_deg": 2.0,
+          "last_stroke_tuck": false
+        },
+        {
+          "target_slot": "bottom",
+          "scale_x": 0.55,
+          "scale_y": 0.36,
+          "kangjian_delta_deg": 0.0,
+          "last_stroke_tuck": false
+        }
+      ]
+    },
+    {
+      "radical": "土",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "壁",
+        "壑"
+      ],
+      "confidence": 0.85,
+      "transfer_targets": [
+        {
+          "target_slot": "left",
+          "scale_x": 0.4,
+          "scale_y": 0.88,
+          "kangjian_delta_deg": 3.0,
+          "last_stroke_tuck": true
+        }
+      ]
+    },
+    {
+      "radical": "工",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "middle"
+      ],
+      "source_chars": [
+        "尋",
+        "差"
+      ],
+      "confidence": 0.85,
+      "transfer_targets": []
+    },
+    {
+      "radical": "日",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "映",
+        "暉"
+      ],
+      "confidence": 0.85,
+      "transfer_targets": [
+        {
+          "target_slot": "top",
+          "scale_x": 0.72,
+          "scale_y": 0.36,
+          "kangjian_delta_deg": 0.0,
+          "last_stroke_tuck": false
+        }
+      ]
+    },
+    {
+      "radical": "灬",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "surround"
+      ],
+      "source_chars": [
+        "為",
+        "照"
+      ],
+      "confidence": 0.85,
+      "transfer_targets": []
+    },
+    {
+      "radical": "辶",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "迢",
+        "遞"
+      ],
+      "confidence": 0.85,
+      "transfer_targets": []
+    },
+    {
+      "radical": "門",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "閣",
+        "闕"
+      ],
+      "confidence": 0.85,
+      "transfer_targets": []
+    },
+    {
+      "radical": "⺆",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "周"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "⺶",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "差"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "㇇",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "水"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "㇒",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "千"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "㐱",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "參"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "㕡",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "壑"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "下",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "下"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "丨",
+      "slot": "inner",
+      "observed_slots": [
+        "inner"
+      ],
+      "source_chars": [
+        "山"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "丶",
+      "slot": "inner",
+      "observed_slots": [
+        "inner"
+      ],
+      "source_chars": [
+        "為"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "丷",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "金"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "丿",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "為"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "也",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "池"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "于",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "宇"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "云",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "雲"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "亢",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "抗"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "交",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "交"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "仞",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "仞"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "仰",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "仰"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "八",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "分"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "冋",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "高"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "冖",
+      "slot": "middle",
+      "observed_slots": [
+        "middle"
+      ],
+      "source_chars": [
+        "臺"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "凵",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "山"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "刂",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "則"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "刃",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "仞"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "分",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "分"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "則",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "則"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "加",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "架"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "勺",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "灼"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "十",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "千"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "千",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "千"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "卜",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "下"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "卬",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "仰"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "厽",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "參"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "參",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "參"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "召",
+      "slot": "inner",
+      "observed_slots": [
+        "inner"
+      ],
+      "source_chars": [
+        "迢"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "各",
+      "slot": "inner",
+      "observed_slots": [
+        "inner"
+      ],
+      "source_chars": [
+        "閣"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "吉",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "臺"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "周",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "周"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "品",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "臨"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "嚴",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "巖"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "壁",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "壁"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "壑",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "壑"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "央",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "映"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "夸",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "跨"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "宀",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "宇"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "宇",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "宇"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "寸",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "尋"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "射",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "榭"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "尋",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "尋"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "崢",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "崢"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "嶸",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "嶸"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "巖",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "巖"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "差",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "差"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "己",
+      "slot": "inner",
+      "observed_slots": [
+        "inner"
+      ],
+      "source_chars": [
+        "起"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "巴",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "絕"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "广",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "廊"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "廊",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "廊"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "廴",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "建"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "建",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "建"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "扌",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "抗"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "抗",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "抗"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "映",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "映"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "昭",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "照"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "暉",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "暉"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "曷",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "葛"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "朱",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "珠"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "束",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "竦"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "東",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "棟"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "架",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "架"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "棟",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "棟"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "楹",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "楹"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "榭",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "榭"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "榮",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "嶸"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "欮",
+      "slot": "inner",
+      "observed_slots": [
+        "inner"
+      ],
+      "source_chars": [
+        "闕"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "殳",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "殿"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "殿",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "殿"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "水",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "水"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": [
+        {
+          "target_slot": "left",
+          "scale_x": 0.34,
+          "scale_y": 0.92,
+          "kangjian_delta_deg": 2.0,
+          "last_stroke_tuck": false
+        }
+      ]
+    },
+    {
+      "radical": "氵",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "池"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "池",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "池"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "火",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "灼"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": [
+        {
+          "target_slot": "bottom",
+          "scale_x": 0.9,
+          "scale_y": 0.46,
+          "kangjian_delta_deg": 0.0,
+          "last_stroke_tuck": false
+        }
+      ]
+    },
+    {
+      "radical": "灼",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "灼"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "為",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "為"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "照",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "照"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "爭",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "崢"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "父",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "交"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "王",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "金"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": [
+        {
+          "target_slot": "left",
+          "scale_x": 0.4,
+          "scale_y": 0.9,
+          "kangjian_delta_deg": 3.0,
+          "last_stroke_tuck": true
+        }
+      ]
+    },
+    {
+      "radical": "珀",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "碧"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "珠",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "珠"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "白",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "百"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "百",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "百"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "盈",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "楹"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "目",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "相"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "相",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "相"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "石",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "碧"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": [
+        {
+          "target_slot": "left",
+          "scale_x": 0.42,
+          "scale_y": 0.86,
+          "kangjian_delta_deg": 2.0,
+          "last_stroke_tuck": false
+        }
+      ]
+    },
+    {
+      "radical": "碧",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "碧"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "礻",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "視"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "立",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "竦"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "竦",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "竦"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "糹",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "絕"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "絕",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "絕"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "聿",
+      "slot": "inner",
+      "observed_slots": [
+        "inner"
+      ],
+      "source_chars": [
+        "建"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "臣",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "臨"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "臨",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "臨"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "至",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "臺"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "臺",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "臺"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "艹",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "葛"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    },
+    {
+      "radical": "葛",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone"
+      ],
+      "source_chars": [
+        "葛"
+      ],
+      "confidence": 0.75,
+      "transfer_targets": []
+    }
+  ]
+}

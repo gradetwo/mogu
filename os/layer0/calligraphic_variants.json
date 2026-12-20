@@ -1,0 +1,392 @@
+{
+  "schema_version": "mogu-os/layer0/1.0",
+  "ids_source": "registry/reference/babelstone_ids.txt",
+  "calligraphic_variants": {
+    "辶": {
+      "radical": "辶",
+      "variants": [
+        {
+          "variant_id": "chuo_stele_2dot",
+          "era_scripts": [
+            "tang_kai",
+            "wei_stele"
+          ],
+          "stroke_count": 4,
+          "description": "唐楷/魏碑双点走之底，捺脚一波三折"
+        },
+        {
+          "variant_id": "chuo_shoujin_crisp",
+          "era_scripts": [
+            "song_shoujin"
+          ],
+          "stroke_count": 3,
+          "description": "瘦金单点利落折挑，平捺细腰重按"
+        },
+        {
+          "variant_id": "chuo_running_s",
+          "era_scripts": [
+            "song_running",
+            "jin_running"
+          ],
+          "stroke_count": 2,
+          "description": "行书连笔 S 形走之底"
+        }
+      ]
+    },
+    "艹": {
+      "radical": "艹",
+      "variants": [
+        {
+          "variant_id": "cao_4stroke_stele",
+          "era_scripts": [
+            "han_clerical",
+            "tang_kai"
+          ],
+          "stroke_count": 4,
+          "description": "古碑双横断开四笔草字头（十+十）"
+        },
+        {
+          "variant_id": "cao_3stroke_kai",
+          "era_scripts": [
+            "song_shoujin",
+            "ming_kai"
+          ],
+          "stroke_count": 3,
+          "description": "三笔通横草字头"
+        },
+        {
+          "variant_id": "cao_2stroke_run",
+          "era_scripts": [
+            "song_running"
+          ],
+          "stroke_count": 2,
+          "description": "行书两笔连带草字头"
+        }
+      ]
+    },
+    "雨": {
+      "radical": "雨",
+      "variants": [
+        {
+          "variant_id": "yu_kai_4dot",
+          "era_scripts": [
+            "tang_kai",
+            "song_shoujin"
+          ],
+          "stroke_count": 8,
+          "description": "楷书四点分明雨字头"
+        },
+        {
+          "variant_id": "yu_run_2dot",
+          "era_scripts": [
+            "song_running"
+          ],
+          "stroke_count": 6,
+          "description": "行书省并为左右连点"
+        }
+      ]
+    },
+    "貝": {
+      "radical": "貝",
+      "variants": [
+        {
+          "variant_id": "bei_kai_full",
+          "era_scripts": [
+            "tang_kai",
+            "song_shoujin"
+          ],
+          "stroke_count": 7,
+          "description": "楷书目字三横+撇点"
+        },
+        {
+          "variant_id": "bei_run_compact",
+          "era_scripts": [
+            "song_running"
+          ],
+          "stroke_count": 5,
+          "description": "行楷内横连带省并"
+        }
+      ]
+    },
+    "馬": {
+      "radical": "馬",
+      "variants": [
+        {
+          "variant_id": "ma_kai_4dot",
+          "era_scripts": [
+            "tang_kai",
+            "song_shoujin"
+          ],
+          "stroke_count": 10,
+          "description": "正楷四点底马字"
+        },
+        {
+          "variant_id": "ma_run_wave",
+          "era_scripts": [
+            "song_running"
+          ],
+          "stroke_count": 6,
+          "description": "行书四点化作波浪连横"
+        }
+      ]
+    },
+    "鳥": {
+      "radical": "鳥",
+      "variants": [
+        {
+          "variant_id": "niao_kai_full",
+          "era_scripts": [
+            "tang_kai",
+            "song_shoujin"
+          ],
+          "stroke_count": 11,
+          "description": "正楷四点底鸟字"
+        },
+        {
+          "variant_id": "niao_run_wave",
+          "era_scripts": [
+            "song_running"
+          ],
+          "stroke_count": 7,
+          "description": "行书四点连横省并"
+        }
+      ]
+    },
+    "門": {
+      "radical": "門",
+      "variants": [
+        {
+          "variant_id": "men_kai_sym",
+          "era_scripts": [
+            "tang_kai",
+            "song_shoujin"
+          ],
+          "stroke_count": 8,
+          "description": "正楷左右双户八笔门框"
+        },
+        {
+          "variant_id": "men_run_bridge",
+          "era_scripts": [
+            "song_running"
+          ],
+          "stroke_count": 4,
+          "description": "行草简笔拱门结构"
+        }
+      ]
+    },
+    "心": {
+      "radical": "心",
+      "variants": [
+        {
+          "variant_id": "xin_kai_level",
+          "era_scripts": [
+            "tang_kai",
+            "song_shoujin"
+          ],
+          "stroke_count": 4,
+          "description": "楷书卧钩沉稳三点呼应"
+        },
+        {
+          "variant_id": "xin_tie_elevated",
+          "era_scripts": [
+            "song_running",
+            "jin_kai"
+          ],
+          "stroke_count": 3,
+          "description": "帖学卧钩轻挑、中右两点连带"
+        }
+      ]
+    }
+  },
+  "trad_to_simp_radicals": [
+    {
+      "trad": "言",
+      "simp": "讠",
+      "slots": [
+        "left"
+      ],
+      "inherited_features": [
+        "top_dot_angle",
+        "kangjian_deg",
+        "ti_exit_angle"
+      ],
+      "reduction_rule": "compress 言 3 horizontals + 口 into single dot + zhe_ti inheriting 言's vertical spine & lift"
+    },
+    {
+      "trad": "金",
+      "simp": "钅",
+      "slots": [
+        "left"
+      ],
+      "inherited_features": [
+        "pie_curve",
+        "kangjian_deg",
+        "shu_ti_hook"
+      ],
+      "reduction_rule": "preserve top pie sweep & 2 short horizontals from 金, replace lower dots with crisp shu_ti"
+    },
+    {
+      "trad": "糸",
+      "simp": "纟",
+      "slots": [
+        "left"
+      ],
+      "inherited_features": [
+        "pie_zhe_angle",
+        "ti_exit_angle",
+        "r_ratio"
+      ],
+      "reduction_rule": "preserve double pie_zhe rhythm of 糸 and unify lower 3 dots into single upward ti"
+    },
+    {
+      "trad": "門",
+      "simp": "门",
+      "slots": [
+        "surround",
+        "standalone"
+      ],
+      "inherited_features": [
+        "left_shu_lean",
+        "right_zhe_gou_tension",
+        "top_dot_weight"
+      ],
+      "reduction_rule": "keep outer door frame of 門, reduce inner double-耳 bars to top-left accent dot"
+    },
+    {
+      "trad": "馬",
+      "simp": "马",
+      "slots": [
+        "left",
+        "right",
+        "standalone"
+      ],
+      "inherited_features": [
+        "zhe_gou_curve",
+        "bottom_heng_kangjian"
+      ],
+      "reduction_rule": "inherit outer zhe_gou silhouette of 馬 and collapse 4 bottom dots into single taut heng"
+    },
+    {
+      "trad": "鳥",
+      "simp": "鸟",
+      "slots": [
+        "right",
+        "standalone"
+      ],
+      "inherited_features": [
+        "top_pie_angle",
+        "zhe_gou_belly",
+        "bottom_heng_kangjian"
+      ],
+      "reduction_rule": "preserve bird head dot/zhe_gou contour of 鳥 and collapse 4 dots into single heng"
+    },
+    {
+      "trad": "貝",
+      "simp": "贝",
+      "slots": [
+        "left",
+        "right",
+        "bottom",
+        "standalone"
+      ],
+      "inherited_features": [
+        "outer_frame_ratio",
+        "pie_na_balance"
+      ],
+      "reduction_rule": "remove inner 2 horizontals of 目 in 貝, center vertical pie + accent dot"
+    },
+    {
+      "trad": "車",
+      "simp": "车",
+      "slots": [
+        "left",
+        "right",
+        "standalone"
+      ],
+      "inherited_features": [
+        "kangjian_deg",
+        "central_shu_taper"
+      ],
+      "reduction_rule": "collapse 日 box of 車 into single pie_zhe + horizontal crossbar"
+    },
+    {
+      "trad": "頁",
+      "simp": "页",
+      "slots": [
+        "right",
+        "standalone"
+      ],
+      "inherited_features": [
+        "top_heng_kangjian",
+        "bei_frame_ratio"
+      ],
+      "reduction_rule": "preserve top heng+pie of 頁 and apply 貝->贝 inner reduction"
+    },
+    {
+      "trad": "風",
+      "simp": "风",
+      "slots": [
+        "surround",
+        "standalone"
+      ],
+      "inherited_features": [
+        "ji_frame_sweep",
+        "inner_cross_angle"
+      ],
+      "reduction_rule": "preserve outer 几 sweep of 風 verbatim, replace inner 虫 with crisp pie+dian cross"
+    },
+    {
+      "trad": "食",
+      "simp": "饣",
+      "slots": [
+        "left"
+      ],
+      "inherited_features": [
+        "pie_sweep",
+        "zhe_gou_crispness"
+      ],
+      "reduction_rule": "preserve top pie of 食 and condense lower 良 into heng_gou + shu_ti"
+    },
+    {
+      "trad": "見",
+      "simp": "见",
+      "slots": [
+        "right",
+        "standalone"
+      ],
+      "inherited_features": [
+        "wan_gou_sweep",
+        "outer_frame_ratio"
+      ],
+      "reduction_rule": "apply 目->门-frame reduction while preserving bottom pie + shu_wan_gou verbatim"
+    },
+    {
+      "trad": "韋",
+      "simp": "韦",
+      "slots": [
+        "right",
+        "standalone"
+      ],
+      "inherited_features": [
+        "kangjian_deg",
+        "shu_spine"
+      ],
+      "reduction_rule": "collapse upper/lower boxes of 韋 into dual horizontals + heng_zhe_gou + central shu"
+    },
+    {
+      "trad": "魚",
+      "simp": "鱼",
+      "slots": [
+        "left",
+        "right",
+        "standalone"
+      ],
+      "inherited_features": [
+        "top_dao_angle",
+        "tian_box_ratio",
+        "bottom_heng_kangjian"
+      ],
+      "reduction_rule": "preserve top ⺈ + 田 of 魚 verbatim, collapse 4 bottom dots into single heng"
+    }
+  ]
+}

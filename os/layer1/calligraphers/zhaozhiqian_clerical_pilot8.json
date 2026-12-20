@@ -1,0 +1,76 @@
+{
+  "schema_version": "mogu-os/layer1/1.0",
+  "dna_id": "calligrapher/zhaozhiqian_clerical_pilot8",
+  "kind": "calligrapher_dna",
+  "display_name": "赵之谦 · 隶书（8字超稀缺样本）",
+  "era": "Qing",
+  "script_family": "clerical",
+  "inherits_base": "base/han_caoquan_clerical",
+  "sample_stats": {
+    "verbatim_glyph_count": 8,
+    "residual_shrinkage_lambda": 0.091,
+    "source_corpora": [
+      "zhaozhiqian_clerical8_pilot.jsonl"
+    ]
+  },
+  "structure": {
+    "aspect_ratio_mean": 0.97,
+    "aspect_ratio_std": 0.25,
+    "zhonggong_ratio": 0.43,
+    "kangjian_deg_mean": 2.8,
+    "kangjian_curve": {
+      "top_deg": 3.53,
+      "mid_deg": 3.83,
+      "bottom_deg": 1.07
+    },
+    "interlock_bias": {
+      "lr_tuck_ratio": 0.06,
+      "tb_tuck_ratio": 0.07
+    }
+  },
+  "stroke_prototypes": {
+    "dian": {
+      "r_median_u": 42.9,
+      "r_ratio_to_glyph": 1.074
+    },
+    "heng": {
+      "r_median_u": 42.75,
+      "r_ratio_to_glyph": 1.07
+    },
+    "na": {
+      "r_median_u": 32.94,
+      "r_ratio_to_glyph": 0.824
+    },
+    "pie": {
+      "r_median_u": 38.72,
+      "r_ratio_to_glyph": 0.969
+    },
+    "shu": {
+      "r_median_u": 39.84,
+      "r_ratio_to_glyph": 0.997
+    },
+    "ti": {
+      "r_median_u": 43.0,
+      "r_ratio_to_glyph": 1.076
+    },
+    "zhe_gou": {
+      "r_median_u": 36.95,
+      "r_ratio_to_glyph": 0.925
+    }
+  },
+  "topology_bindings": {
+    "辶": "chuo_stele_2dot"
+  },
+  "harmonization": {
+    "verbatim_taming": {
+      "center_pull": 0.88,
+      "optical_size_align": 0.85,
+      "density_equalize": 0.8
+    },
+    "inferred_jitter": {
+      "centroid_jitter_u": 6.0,
+      "slant_jitter_deg": 0.6,
+      "pressure_variance": 0.08
+    }
+  }
+}

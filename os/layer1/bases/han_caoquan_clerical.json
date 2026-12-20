@@ -1,0 +1,40 @@
+{
+  "schema_version": "mogu-os/layer1/1.0",
+  "dna_id": "base/han_caoquan_clerical",
+  "kind": "historical_base",
+  "display_name": "东汉 · 秀逸汉隶基座",
+  "era": "Han",
+  "script_family": "clerical",
+  "inherits_base": null,
+  "structure": {
+    "aspect_ratio_mean": 1.18,
+    "aspect_ratio_std": 0.12,
+    "zhonggong_ratio": 0.64,
+    "kangjian_deg_mean": -0.5,
+    "kangjian_curve": {
+      "top_deg": -1.3,
+      "mid_deg": -0.5,
+      "bottom_deg": -0.25
+    },
+    "interlock_bias": {
+      "lr_tuck_ratio": 0.04,
+      "tb_tuck_ratio": 0.06
+    }
+  },
+  "stroke_prototypes": {},
+  "topology_bindings": {
+    "艹": "cao_4stroke_stele"
+  },
+  "harmonization": {
+    "verbatim_taming": {
+      "center_pull": 0.85,
+      "optical_size_align": 0.8,
+      "density_equalize": 0.75
+    },
+    "inferred_jitter": {
+      "centroid_jitter_u": 8.0,
+      "slant_jitter_deg": 0.8,
+      "pressure_variance": 0.06
+    }
+  }
+}

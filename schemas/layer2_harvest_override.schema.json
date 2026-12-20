@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gradetwo.github.io/mogu/schemas/layer2_harvest_override.schema.json",
+  "title": "Mogu Layer 2 — Sub-Character Radical Harvesting & Lossless Delta Overrides",
+  "description": "Covers high-priority verbatim glyphs, sub-character harvested radical banks with cross-position transfer rules, and non-destructive semantic delta patches.",
+  "type": "object",
+  "required": ["schema_version", "calligrapher_dna_id"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "mogu-os/layer2/1.0" },
+    "calligrapher_dna_id": { "type": "string" },
+    "harvested_radicals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["radical", "slot", "source_chars", "transfer_targets"],
+        "properties": {
+          "radical": { "type": "string" },
+          "slot": { "type": "string", "enum": ["standalone", "left", "right", "top", "bottom", "surround", "inner"] },
+          "source_chars": { "type": "array", "items": { "type": "string" } },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "transfer_targets": {
+            "type": "array",
+            "description": "Cross-position transfers (e.g. standalone 木 -> left 木 with width compression & kangjian boost)",
+            "items": {
+              "type": "object",
+              "required": ["target_slot", "scale_x", "scale_y"],
+              "properties": {
+                "target_slot": { "type": "string" },
+                "scale_x": { "type": "number" },
+                "scale_y": { "type": "number" },
+                "kangjian_delta_deg": { "type": "number" },
+                "last_stroke_tuck": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "delta_overrides": {
+      "type": "array",
+      "description": "Lossless semantic manual refinements replayed cleanly after any engine or weight upgrade",
+      "items": {
+        "type": "object",
+        "required": ["char", "ops"],
+        "properties": {
+          "char": { "type": "string" },
+          "note": { "type": "string" },
+          "ops": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["op"],
+              "properties": {
+                "op": {
+                  "type": "string",
+                  "enum": [
+                    "scale_component",
+                    "shift_component",
+                    "replace_stroke_prototype",
+                    "adjust_kangjian",
+                    "swap_topology_variant",
+                    "tweak_pressure"
+                  ]
+                },
+                "target": { "type": "string", "description": "Component slot/radical or stroke index (e.g. 'left', 'stroke:2')" },
+                "params": { "type": "object" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

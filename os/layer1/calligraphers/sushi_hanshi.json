@@ -1,0 +1,84 @@
+{
+  "schema_version": "mogu-os/layer1/1.0",
+  "dna_id": "calligrapher/sushi_hanshi",
+  "kind": "calligrapher_dna",
+  "display_name": "苏轼 · 寒食帖（46字样本）",
+  "era": "Northern Song",
+  "script_family": "running",
+  "inherits_base": "base/song_shangyi_running",
+  "sample_stats": {
+    "verbatim_glyph_count": 39,
+    "residual_shrinkage_lambda": 0.328,
+    "source_corpora": [
+      "mogu_running_hanshi_46.jsonl"
+    ]
+  },
+  "structure": {
+    "aspect_ratio_mean": 0.93,
+    "aspect_ratio_std": 0.384,
+    "zhonggong_ratio": 0.385,
+    "kangjian_deg_mean": -2.42,
+    "kangjian_curve": {
+      "top_deg": -6.13,
+      "mid_deg": -5.79,
+      "bottom_deg": 4.85
+    },
+    "interlock_bias": {
+      "lr_tuck_ratio": 0.06,
+      "tb_tuck_ratio": 0.07
+    }
+  },
+  "stroke_prototypes": {
+    "dian": {
+      "r_median_u": 52.06,
+      "r_ratio_to_glyph": 1.433
+    },
+    "heng": {
+      "r_median_u": 41.14,
+      "r_ratio_to_glyph": 1.133
+    },
+    "na": {
+      "r_median_u": 36.43,
+      "r_ratio_to_glyph": 1.003
+    },
+    "other": {
+      "r_median_u": 27.07,
+      "r_ratio_to_glyph": 0.745
+    },
+    "pie": {
+      "r_median_u": 38.59,
+      "r_ratio_to_glyph": 1.062
+    },
+    "shu": {
+      "r_median_u": 37.51,
+      "r_ratio_to_glyph": 1.033
+    },
+    "shugou_or_zhe": {
+      "r_median_u": 35.64,
+      "r_ratio_to_glyph": 0.981
+    },
+    "ti": {
+      "r_median_u": 37.55,
+      "r_ratio_to_glyph": 1.034
+    },
+    "zhe_gou": {
+      "r_median_u": 33.88,
+      "r_ratio_to_glyph": 0.933
+    }
+  },
+  "topology_bindings": {
+    "辶": "chuo_running_s"
+  },
+  "harmonization": {
+    "verbatim_taming": {
+      "center_pull": 0.88,
+      "optical_size_align": 0.85,
+      "density_equalize": 0.8
+    },
+    "inferred_jitter": {
+      "centroid_jitter_u": 10.0,
+      "slant_jitter_deg": 1.2,
+      "pressure_variance": 0.08
+    }
+  }
+}

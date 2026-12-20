@@ -1,0 +1,2431 @@
+{
+  "schema_version": "mogu-os/layer2/1.0",
+  "calligrapher_dna_id": "calligrapher/huizong_shoujin_full",
+  "verbatim_count": 1020,
+  "harvested_unique_radicals": 1566,
+  "derived_simp_radicals": [
+    "纟",
+    "见",
+    "讠",
+    "贝",
+    "车",
+    "钅",
+    "门",
+    "韦",
+    "页",
+    "风",
+    "饣",
+    "马",
+    "鱼",
+    "鸟"
+  ],
+  "eval_pool_size": 10000,
+  "full_radical_coverage_unseen": 5705,
+  "partial_radical_coverage_unseen": 3634,
+  "amplification_ratio_partial": 10.2,
+  "sample_fully_synthesizable": [
+    "七",
+    "丄",
+    "丅",
+    "丆",
+    "万",
+    "丈",
+    "三",
+    "丌",
+    "丏",
+    "丕",
+    "丗",
+    "丘",
+    "业",
+    "丛",
+    "丞",
+    "丟",
+    "丠",
+    "丢",
+    "两",
+    "丨"
+  ],
+  "harvested_radicals": [
+    {
+      "radical": "亻",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left"
+      ],
+      "source_chars": [
+        "仁",
+        "仕",
+        "仙",
+        "仰",
+        "任",
+        "伊",
+        "伏",
+        "伐"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "一",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "middle",
+        "standalone",
+        "surround",
+        "top"
+      ],
+      "source_chars": [
+        "一",
+        "丁",
+        "上",
+        "下",
+        "丙",
+        "丹",
+        "二",
+        "五"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "木",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "來",
+        "困",
+        "床",
+        "木",
+        "本",
+        "李",
+        "杜",
+        "束"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "口",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "middle",
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "中",
+        "兄",
+        "口",
+        "古",
+        "可",
+        "史",
+        "右",
+        "合"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "氵",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "池",
+        "沉",
+        "沙",
+        "沛",
+        "河",
+        "治",
+        "法",
+        "洛"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "日",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "卑",
+        "日",
+        "旦",
+        "早",
+        "昃",
+        "昆",
+        "明",
+        "易"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "宀",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "字",
+        "宅",
+        "宇",
+        "守",
+        "安",
+        "宗",
+        "官",
+        "宙"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "艹",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "芥",
+        "芳",
+        "若",
+        "英",
+        "茂",
+        "茲",
+        "草",
+        "荒"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "訁",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "訓",
+        "設",
+        "詠",
+        "詩",
+        "詳",
+        "誅",
+        "誚",
+        "語"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "辶",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "近",
+        "迴",
+        "迷",
+        "退",
+        "逍",
+        "逐",
+        "途",
+        "通"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "糹",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "約",
+        "紈",
+        "納",
+        "紙",
+        "紛",
+        "紡",
+        "終",
+        "組"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "土",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "去",
+        "土",
+        "在",
+        "地",
+        "坐",
+        "垢",
+        "垣",
+        "城"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "丨",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "left",
+        "middle",
+        "right",
+        "top"
+      ],
+      "source_chars": [
+        "不",
+        "中",
+        "也",
+        "修",
+        "典",
+        "川",
+        "巾",
+        "弔"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "丶",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "middle",
+        "right",
+        "top"
+      ],
+      "source_chars": [
+        "不",
+        "丸",
+        "丹",
+        "主",
+        "之",
+        "令",
+        "以",
+        "夕"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "心",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "心",
+        "必",
+        "志",
+        "忘",
+        "忠",
+        "念",
+        "思",
+        "恐"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": [
+        {
+          "target_slot": "left",
+          "scale_x": 0.34,
+          "scale_y": 0.9,
+          "kangjian_delta_deg": 1.5,
+          "last_stroke_tuck": false
+        }
+      ]
+    },
+    {
+      "radical": "禾",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "top"
+      ],
+      "source_chars": [
+        "利",
+        "和",
+        "委",
+        "嵇",
+        "秉",
+        "秋",
+        "秦",
+        "移"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "㇒",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "middle",
+        "top"
+      ],
+      "source_chars": [
+        "千",
+        "升",
+        "卑",
+        "呂",
+        "少",
+        "心",
+        "必",
+        "我"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "丿",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "middle",
+        "surround",
+        "top"
+      ],
+      "source_chars": [
+        "乃",
+        "亦",
+        "八",
+        "力",
+        "勿",
+        "卑",
+        "史",
+        "四"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "八",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "middle",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "亦",
+        "八",
+        "公",
+        "兵",
+        "其",
+        "具",
+        "典",
+        "分"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "扌",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "left"
+      ],
+      "source_chars": [
+        "我",
+        "扶",
+        "投",
+        "抗",
+        "抽",
+        "招",
+        "拱",
+        "持"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "阝",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "right"
+      ],
+      "source_chars": [
+        "邙",
+        "郡",
+        "都",
+        "阮",
+        "阿",
+        "陋",
+        "陛",
+        "陟"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "亠",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "亡",
+        "交",
+        "亦",
+        "京",
+        "充",
+        "商",
+        "夜",
+        "市"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "女",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "standalone"
+      ],
+      "source_chars": [
+        "女",
+        "好",
+        "如",
+        "妍",
+        "妙",
+        "妾",
+        "始",
+        "姑"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "𥫗",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "笑",
+        "笙",
+        "筆",
+        "等",
+        "筍",
+        "答",
+        "策",
+        "筵"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "攵",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "啟",
+        "收",
+        "攸",
+        "改",
+        "政",
+        "故",
+        "效",
+        "敕"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "十",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "top"
+      ],
+      "source_chars": [
+        "克",
+        "千",
+        "卑",
+        "南",
+        "古",
+        "土",
+        "早",
+        "木"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "忄",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "性",
+        "恃",
+        "恆",
+        "恬",
+        "悅",
+        "悚",
+        "情",
+        "惟"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "广",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "唐",
+        "席",
+        "床",
+        "府",
+        "庭",
+        "庶",
+        "康",
+        "庸"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "彳",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "彼",
+        "往",
+        "律",
+        "後",
+        "徑",
+        "得",
+        "從",
+        "御"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "貝",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left"
+      ],
+      "source_chars": [
+        "則",
+        "寶",
+        "貞",
+        "貢",
+        "貴",
+        "貽",
+        "資",
+        "賊"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "車",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "middle",
+        "standalone"
+      ],
+      "source_chars": [
+        "斬",
+        "車",
+        "軍",
+        "軻",
+        "載",
+        "輕",
+        "輦",
+        "輶"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "囗",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "四",
+        "回",
+        "因",
+        "困",
+        "國",
+        "園",
+        "圓",
+        "圖"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "耳",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "standalone"
+      ],
+      "source_chars": [
+        "取",
+        "恥",
+        "敢",
+        "最",
+        "耳",
+        "耽",
+        "聆",
+        "聞"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "二",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "middle",
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "二",
+        "云",
+        "仁",
+        "夫",
+        "手",
+        "拜",
+        "月",
+        "毛"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "冂",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "surround",
+        "top"
+      ],
+      "source_chars": [
+        "內",
+        "兩",
+        "制",
+        "南",
+        "同",
+        "巾",
+        "禹",
+        "罔"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "力",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "力",
+        "功",
+        "助",
+        "劭",
+        "勉",
+        "勒",
+        "動",
+        "勞"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "子",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "好",
+        "子",
+        "孔",
+        "字",
+        "存",
+        "孝",
+        "孟",
+        "孤"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "山",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left",
+        "right",
+        "top"
+      ],
+      "source_chars": [
+        "仙",
+        "密",
+        "岫",
+        "岱",
+        "崑",
+        "崗",
+        "嵇",
+        "嶽"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "月",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "left",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "明",
+        "月",
+        "服",
+        "朗",
+        "朝",
+        "肥",
+        "腸",
+        "膳"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": [
+        {
+          "target_slot": "bottom",
+          "scale_x": 0.65,
+          "scale_y": 0.5,
+          "kangjian_delta_deg": 0.0,
+          "last_stroke_tuck": false
+        }
+      ]
+    },
+    {
+      "radical": "灬",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "surround"
+      ],
+      "source_chars": [
+        "庶",
+        "為",
+        "烹",
+        "無",
+        "照",
+        "熟",
+        "熱",
+        "羔"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "白",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left",
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "伯",
+        "樂",
+        "白",
+        "百",
+        "的",
+        "皆",
+        "皇",
+        "皋"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "隹",
+      "slot": "right",
+      "observed_slots": [
+        "right",
+        "top"
+      ],
+      "source_chars": [
+        "帷",
+        "惟",
+        "推",
+        "維",
+        "誰",
+        "雅",
+        "集",
+        "雞"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "馬",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left"
+      ],
+      "source_chars": [
+        "篤",
+        "馳",
+        "駒",
+        "駕",
+        "駭",
+        "騾",
+        "驅",
+        "驚"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "冖",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "middle",
+        "top"
+      ],
+      "source_chars": [
+        "冠",
+        "冥",
+        "受",
+        "壹",
+        "帶",
+        "愛",
+        "軍",
+        "轂"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "寸",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "守",
+        "寸",
+        "封",
+        "射",
+        "將",
+        "尊",
+        "尋",
+        "對"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "田",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "middle",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "思",
+        "田",
+        "男",
+        "畏",
+        "留",
+        "異",
+        "當",
+        "累"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "目",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left",
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "目",
+        "相",
+        "省",
+        "眠",
+        "眺",
+        "睦",
+        "瞻",
+        "自"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "礻",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "祀",
+        "祐",
+        "祗",
+        "神",
+        "祿",
+        "禍",
+        "福",
+        "禪"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "雨",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "雨",
+        "雲",
+        "零",
+        "霄",
+        "霑",
+        "霜",
+        "霞",
+        "露"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "刂",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "刑",
+        "列",
+        "別",
+        "利",
+        "制",
+        "刻",
+        "則",
+        "劍"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "巾",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "standalone"
+      ],
+      "source_chars": [
+        "巾",
+        "市",
+        "布",
+        "帝",
+        "席",
+        "帳",
+        "帶",
+        "帷"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "止",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "止",
+        "正",
+        "此",
+        "步",
+        "武",
+        "歲",
+        "歷",
+        "歸"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "火",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "火",
+        "煌",
+        "煒",
+        "煥",
+        "煩",
+        "燭",
+        "爛",
+        "秋"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": [
+        {
+          "target_slot": "bottom",
+          "scale_x": 0.9,
+          "scale_y": 0.46,
+          "kangjian_delta_deg": 0.0,
+          "last_stroke_tuck": false
+        }
+      ]
+    },
+    {
+      "radical": "王",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "standalone"
+      ],
+      "source_chars": [
+        "主",
+        "匡",
+        "玉",
+        "王",
+        "皇",
+        "聖",
+        "金",
+        "閏"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": [
+        {
+          "target_slot": "left",
+          "scale_x": 0.4,
+          "scale_y": 0.9,
+          "kangjian_delta_deg": 3.0,
+          "last_stroke_tuck": true
+        }
+      ]
+    },
+    {
+      "radical": "皿",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom"
+      ],
+      "source_chars": [
+        "孟",
+        "盈",
+        "益",
+        "盛",
+        "盜",
+        "盟",
+        "盡",
+        "盤"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "羽",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "扇",
+        "羽",
+        "習",
+        "翔",
+        "翠",
+        "翦",
+        "翩",
+        "翳"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "頁",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "煩",
+        "頓",
+        "頗",
+        "領",
+        "願",
+        "顙",
+        "顛",
+        "顧"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "𠆢",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "middle",
+        "right",
+        "top"
+      ],
+      "source_chars": [
+        "令",
+        "斡",
+        "木",
+        "禽",
+        "舍",
+        "谷",
+        "金",
+        "食"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "𤣩",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "玩",
+        "珍",
+        "珠",
+        "理",
+        "璇",
+        "璣",
+        "環",
+        "聽"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "丷",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "middle",
+        "top"
+      ],
+      "source_chars": [
+        "乎",
+        "商",
+        "平",
+        "并",
+        "弟",
+        "金",
+        "首"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "寺",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "right"
+      ],
+      "source_chars": [
+        "侍",
+        "恃",
+        "持",
+        "時",
+        "特",
+        "等",
+        "詩"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "工",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "middle",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "功",
+        "尋",
+        "工",
+        "左",
+        "巧",
+        "空",
+        "貢"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "弓",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "left",
+        "right"
+      ],
+      "source_chars": [
+        "弔",
+        "引",
+        "弗",
+        "弦",
+        "弱",
+        "張",
+        "躬"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "立",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "位",
+        "妾",
+        "立",
+        "章",
+        "竭",
+        "端",
+        "音"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "糸",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "right"
+      ],
+      "source_chars": [
+        "素",
+        "索",
+        "紫",
+        "累",
+        "絜",
+        "絲",
+        "縻"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "亅",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "right"
+      ],
+      "source_chars": [
+        "丁",
+        "事",
+        "亦",
+        "手",
+        "竹",
+        "赤"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "士",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "仕",
+        "吉",
+        "士",
+        "壹",
+        "志",
+        "轂"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "大",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "因",
+        "大",
+        "天",
+        "奄",
+        "矢",
+        "美"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "廿",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "surround",
+        "top"
+      ],
+      "source_chars": [
+        "世",
+        "席",
+        "帶",
+        "庶",
+        "甘",
+        "黃"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "斤",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "left",
+        "right"
+      ],
+      "source_chars": [
+        "所",
+        "斬",
+        "斯",
+        "新",
+        "欣",
+        "近"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "方",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "房",
+        "方",
+        "於",
+        "施",
+        "紡",
+        "芳"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "欠",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "吹",
+        "次",
+        "欣",
+        "欲",
+        "歌",
+        "歡"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "米",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "left"
+      ],
+      "source_chars": [
+        "氣",
+        "精",
+        "糟",
+        "糠",
+        "糧",
+        "迷"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "釒",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "釣",
+        "鈞",
+        "鉅",
+        "銀",
+        "銘",
+        "鍾"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "門",
+      "slot": "standalone",
+      "observed_slots": [
+        "standalone",
+        "surround"
+      ],
+      "source_chars": [
+        "問",
+        "聞",
+        "門",
+        "閏",
+        "閒",
+        "闕"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "非",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "匪",
+        "悲",
+        "罪",
+        "裴",
+        "非",
+        "靡"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "𠂇",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "surround"
+      ],
+      "source_chars": [
+        "友",
+        "右",
+        "左",
+        "布",
+        "戎",
+        "有"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "𫩠",
+      "slot": "top",
+      "observed_slots": [
+        "top"
+      ],
+      "source_chars": [
+        "嘗",
+        "堂",
+        "棠",
+        "當",
+        "裳",
+        "賞"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "⺝",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left"
+      ],
+      "source_chars": [
+        "散",
+        "有",
+        "育",
+        "背",
+        "青"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "䒑",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "middle",
+        "top"
+      ],
+      "source_chars": [
+        "並",
+        "善",
+        "益",
+        "立",
+        "羊"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "乚",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "left",
+        "right"
+      ],
+      "source_chars": [
+        "孔",
+        "心",
+        "比",
+        "毛",
+        "羌"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "人",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "standalone",
+        "surround"
+      ],
+      "source_chars": [
+        "人",
+        "以",
+        "大",
+        "夫",
+        "幾"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": [
+        {
+          "target_slot": "left",
+          "scale_x": 0.36,
+          "scale_y": 0.94,
+          "kangjian_delta_deg": 1.5,
+          "last_stroke_tuck": false
+        },
+        {
+          "target_slot": "top",
+          "scale_x": 0.88,
+          "scale_y": 0.38,
+          "kangjian_delta_deg": 0.0,
+          "last_stroke_tuck": false
+        }
+      ]
+    },
+    {
+      "radical": "儿",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "top"
+      ],
+      "source_chars": [
+        "兄",
+        "兒",
+        "帶",
+        "竟",
+        "見"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "冫",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "right"
+      ],
+      "source_chars": [
+        "凊",
+        "凋",
+        "凌",
+        "弱",
+        "次"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "厶",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "middle",
+        "top"
+      ],
+      "source_chars": [
+        "云",
+        "公",
+        "去",
+        "弁",
+        "育"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "又",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "right"
+      ],
+      "source_chars": [
+        "友",
+        "叔",
+        "取",
+        "受",
+        "最"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "可",
+      "slot": "right",
+      "observed_slots": [
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "何",
+        "可",
+        "河",
+        "軻",
+        "阿"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "歹",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "left"
+      ],
+      "source_chars": [
+        "列",
+        "夙",
+        "殆",
+        "殊",
+        "殘"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "殳",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "投",
+        "殿",
+        "毀",
+        "設",
+        "轂"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "犬",
+      "slot": "middle",
+      "observed_slots": [
+        "middle",
+        "right"
+      ],
+      "source_chars": [
+        "伏",
+        "器",
+        "猷",
+        "獸",
+        "默"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "矢",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "standalone"
+      ],
+      "source_chars": [
+        "矢",
+        "知",
+        "矩",
+        "短",
+        "矯"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "石",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "left",
+        "standalone"
+      ],
+      "source_chars": [
+        "石",
+        "碑",
+        "碣",
+        "磨",
+        "磻"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "羊",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "善",
+        "羊",
+        "群",
+        "翔",
+        "詳"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "谷",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "俗",
+        "容",
+        "欲",
+        "浴",
+        "谷"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "青",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "凊",
+        "情",
+        "精",
+        "青",
+        "靜"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "飠",
+      "slot": "left",
+      "observed_slots": [
+        "left"
+      ],
+      "source_chars": [
+        "飢",
+        "飫",
+        "飯",
+        "飽",
+        "餘"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "𠂉",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "right",
+        "top"
+      ],
+      "source_chars": [
+        "年",
+        "每",
+        "矢",
+        "竹",
+        "臨"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "𦍌",
+      "slot": "left",
+      "observed_slots": [
+        "left",
+        "top"
+      ],
+      "source_chars": [
+        "對",
+        "美",
+        "羔",
+        "義",
+        "養"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "⺆",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "surround"
+      ],
+      "source_chars": [
+        "丹",
+        "周",
+        "月",
+        "用"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "丁",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "standalone",
+        "surround"
+      ],
+      "source_chars": [
+        "丁",
+        "亭",
+        "可",
+        "寧"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "且",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "且",
+        "助",
+        "宜",
+        "組"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "也",
+      "slot": "right",
+      "observed_slots": [
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "也",
+        "地",
+        "池",
+        "馳"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "亘",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "inner",
+        "right"
+      ],
+      "source_chars": [
+        "垣",
+        "宣",
+        "桓",
+        "車"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "令",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "令",
+        "聆",
+        "零",
+        "領"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "共",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "right",
+        "top"
+      ],
+      "source_chars": [
+        "恭",
+        "拱",
+        "洪",
+        "異"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "刀",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "right",
+        "top"
+      ],
+      "source_chars": [
+        "分",
+        "切",
+        "初",
+        "留"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "匚",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "匡",
+        "匪",
+        "巨",
+        "臣"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "厂",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "厥",
+        "厭",
+        "辰",
+        "雁"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "叔",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "俶",
+        "叔",
+        "寂",
+        "淑"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "古",
+      "slot": "inner",
+      "observed_slots": [
+        "inner",
+        "left",
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "古",
+        "姑",
+        "居",
+        "故"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "台",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "始",
+        "殆",
+        "治",
+        "貽"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "同",
+      "slot": "right",
+      "observed_slots": [
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "同",
+        "桐",
+        "洞",
+        "興"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "夕",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "名",
+        "夕",
+        "外",
+        "多"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "少",
+      "slot": "right",
+      "observed_slots": [
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "妙",
+        "少",
+        "沙",
+        "省"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "尸",
+      "slot": "surround",
+      "observed_slots": [
+        "surround"
+      ],
+      "source_chars": [
+        "尺",
+        "居",
+        "履",
+        "屬"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "巠",
+      "slot": "right",
+      "observed_slots": [
+        "right"
+      ],
+      "source_chars": [
+        "徑",
+        "涇",
+        "經",
+        "輕"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "巴",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "right"
+      ],
+      "source_chars": [
+        "杷",
+        "肥",
+        "色",
+        "邑"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "幾",
+      "slot": "right",
+      "observed_slots": [
+        "right",
+        "standalone"
+      ],
+      "source_chars": [
+        "幾",
+        "機",
+        "璣",
+        "譏"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "开",
+      "slot": "bottom",
+      "observed_slots": [
+        "bottom",
+        "left",
+        "right"
+      ],
+      "source_chars": [
+        "刑",
+        "妍",
+        "并",
+        "形"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    },
+    {
+      "radical": "成",
+      "slot": "right",
+      "observed_slots": [
+        "right",
+        "standalone",
+        "top"
+      ],
+      "source_chars": [
+        "城",
+        "成",
+        "盛",
+        "誠"
+      ],
+      "confidence": 1.0,
+      "transfer_targets": []
+    }
+  ]
+}
