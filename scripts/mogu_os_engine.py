@@ -463,13 +463,15 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
         if g_cand is not None and _is_radical_admissible(g_cand):
             # Reject cross-axis migrated radicals (e.g. flat bottom 土/女/示 migrated into narrow left slot)
             mig = g_cand.get("migrated_from_slot")
-            if mig and ((mig in _H_SLOTS and slot in _V_SLOTS) or (mig in _V_SLOTS and slot in _H_SLOTS)):
+            is_running = effective_dna.get("script_family") in ("running", "cursive")
+            geom_err = _radical_stroke_geom_max_err(g_cand, r_ch, mmh)
+            if mig and (is_running or (mig in _H_SLOTS and slot in _V_SLOTS) or (mig in _V_SLOTS and slot in _H_SLOTS)):
                 g_cand = None
             # Reject harvested radicals whose stroke count diverges from canonical reference
             elif mmh and r_ch in mmh and len(g_cand.get("strokes", [])) != len(mmh[r_ch].get("strokes", [])):
                 g_cand = None
-            # Reject @single fallbacks with broken/severely distorted stroke geometry vs canonical reference
-            elif used_single_fb and _radical_stroke_geom_max_err(g_cand, r_ch, mmh) > 0.26:
+            # Reject distorted stroke geometry vs canonical reference (stricter for running script & @single fallbacks)
+            elif (used_single_fb and geom_err > 0.26) or (is_running and geom_err > 0.22) or (geom_err > 0.34):
                 g_cand = None
         else:
             g_cand = None
