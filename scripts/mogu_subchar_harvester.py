@@ -142,11 +142,12 @@ def slice_component_strokes(glyph, chassis_rec, chassis_map):
         part0 = [t[2] for t in scored if t[0] < thresh]
         part1 = [t[2] for t in scored if t[0] >= thresh]
 
-    if part0 and len(r0_ch) == 1:
+    # Strict canonical stroke-count quality gate: never harvest cursive/merged/broken partial radicals
+    if part0 and len(r0_ch) == 1 and (c0_n is None or len(part0) == c0_n):
         n0 = normalize_strokes(part0)
         if n0:
             results.append((r0_ch, comps[0]["slot"], n0))
-    if part1 and len(r1_ch) == 1:
+    if part1 and len(r1_ch) == 1 and (c1_n is None or len(part1) == c1_n):
         n1 = normalize_strokes(part1)
         if n1:
             results.append((r1_ch, comps[1]["slot"], n1))

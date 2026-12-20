@@ -109,7 +109,67 @@ def empirical_bayes_dna(dna, base, n_exemplars):
     return out
 
 
-def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna):
+def _derive_canonical_component_boxes(ch, op, r0, r1, chassis_map, mmh, is_clerical=False, is_shoujin=False):
+    """Derive exact canonical component bounding boxes from Layer 0 mmh strokes (prevents stretched 口 / towering 日!)."""
+    # Canvas box matching synthesize_glyph script proportions
+    if is_clerical:
+        cb_w, cb_h = 810.0, 645.0
+    elif is_shoujin:
+        cb_w, cb_h = 690.0, 790.0
+    else:
+        cb_w, cb_h = 750.0, 760.0
+    cb_ox, cb_oy = (1000.0 - cb_w) * 0.5, (1000.0 - cb_h) * 0.5
+
+    if ch in mmh and mmh[ch].get("strokes"):
+        m_sts = mmh[ch]["strokes"]
+        c0_n = chassis_map.get(r0, {}).get("stroke_count")
+        c1_n = chassis_map.get(r1, {}).get("stroke_count")
+        scored = []
+        for idx, st in enumerate(m_sts):
+            cx = float(np.mean([p[0] for p in st]))
+            cy = float(np.mean([p[1] for p in st]))
+            scored.append((cx if op == "⿰" else cy, idx, st))
+        if c0_n and c1_n and abs((c0_n + c1_n) - len(m_sts)) <= 1 and c0_n < len(m_sts):
+            scored.sort(key=lambda t: t[0])
+            p0 = [t[2] for t in scored[:c0_n]]
+            p1 = [t[2] for t in scored[c0_n:]]
+        else:
+            thr = 0.43 if op == "⿰" else 0.45
+            p0 = [t[2] for t in scored if t[0] < thr]
+            p1 = [t[2] for t in scored if t[0] >= thr]
+        if p0 and p1:
+            def _bbox(part):
+                xs = [p[0] for st in part for p in st]
+                ys = [p[1] for st in part for p in st]
+                x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+                return (
+                    cb_ox + x0 * cb_w,
+                    cb_oy + y0 * cb_h,
+                    max(80.0, (x1 - x0) * cb_w),
+                    max(95.0, (y1 - y0) * cb_h),
+                )
+            b0, b1 = _bbox(p0), _bbox(p1)
+            # Enforce gentle non-overlap separation gap between components
+            if op == "⿰":
+                gap = b1[0] - (b0[0] + b0[2])
+                if gap < 22.0:
+                    shift = (22.0 - gap) * 0.5
+                    b0 = (max(65.0, b0[0] - shift * 0.6), b0[1], max(80.0, b0[2] - shift * 0.4), b0[3])
+                    b1 = (min(860.0, b1[0] + shift * 0.6), b1[1], max(95.0, b1[2] - shift * 0.4), b1[3])
+            else:
+                gap = b1[1] - (b0[1] + b0[3])
+                if gap < 22.0:
+                    shift = (22.0 - gap) * 0.5
+                    b0 = (b0[0], max(65.0, b0[1] - shift * 0.6), b0[2], max(80.0, b0[3] - shift * 0.4))
+                    b1 = (b1[0], min(860.0, b1[1] + shift * 0.6), b1[2], max(95.0, b1[3] - shift * 0.4))
+            return [b0, b1]
+
+    if op == "⿰":
+        return [(cb_ox, cb_oy + 10.0, cb_w * 0.36, cb_h - 20.0), (cb_ox + cb_w * 0.42, cb_oy, cb_w * 0.58, cb_h)]
+    return [(cb_ox + 15.0, cb_oy, cb_w - 30.0, cb_h * 0.40), (cb_ox, cb_oy + cb_h * 0.45, cb_w, cb_h * 0.55)]
+
+
+def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis_map=None, mmh=None, atom_bank=None):
     """Tier B: Assemble an unseen character directly from harvested / migrated real exemplar radicals."""
     op = chassis_rec.get("structure_op", "single")
     comps = chassis_rec.get("components", [])
@@ -130,28 +190,52 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna):
     if g0 is None or g1 is None:
         return None
 
-    # Layout two harvested radical skeletons cleanly into [110, 890] x [110, 890]
-    if op == "⿰":
-        boxes = [(110.0, 125.0, 310.0, 750.0), (415.0, 115.0, 475.0, 770.0)]
+    cid = str((atom_bank or {}).get("calligrapher_id", effective_dna.get("calligrapher_id", "")))
+    is_clerical = "clerical" in cid
+    is_shoujin = ("shoujin" in cid) or ("nongfang" in cid)
+
+    boxes = _derive_canonical_component_boxes(
+        ch, op, r0, r1, chassis_map or {}, mmh or {}, is_clerical=is_clerical, is_shoujin=is_shoujin
+    )
+
+    # Target harmonious optical radius for the assembled character (prevents mismatched thick/thin radicals!)
+    tot_strokes = len(g0["strokes"]) + len(g1["strokes"])
+    if atom_bank:
+        target_r = float(atom_bank.get("glyph_r_median_u", 16.0))
     else:
-        boxes = [(135.0, 110.0, 730.0, 320.0), (115.0, 445.0, 770.0, 445.0)]
+        target_r = 15.5 if is_shoujin else (21.0 if is_clerical else 20.0)
+    if is_clerical:
+        target_r = min(target_r, 20.5)
+        dens = 1.0 if tot_strokes <= 5 else max(0.64, 1.0 - 0.04 * (tot_strokes - 5))
+    elif is_shoujin:
+        target_r = max(target_r, 14.8)
+        dens = 1.0 if tot_strokes <= 6 else max(0.80, 1.0 - 0.025 * (tot_strokes - 6))
+    else:
+        dens = 1.0 if tot_strokes <= 6 else max(0.70, 1.0 - 0.032 * (tot_strokes - 6))
+    target_r *= dens
 
     strokes = []
     idx = 0
     for (g_rad, (bx, by, bw, bh)) in ((g0, boxes[0]), (g1, boxes[1])):
+        rad_rs = [p[2] for st in g_rad["strokes"] for p in st["pts"] if p[2] > 1e-4]
+        rad_med = float(np.median(rad_rs)) if rad_rs else 0.016
+        # Scale slightly for very compact radicals like 口
+        comp_scale = max(0.84, min(1.05, math.sqrt(max(bw, bh) / 600.0)))
         for st in g_rad["strokes"]:
             prof = []
             pts = st["pts"]
             n = len(pts)
             for k, (ux, uy, ur) in enumerate(pts):
-                r_px = max(6.5, min(32.0, ur * 1000.0 * 0.92))
+                # Harmonize radius to target_r while preserving every original brush taper & modulation
+                rel = ur / max(rad_med, 1e-4)
+                r_px = max(5.5, min(28.0, target_r * comp_scale * rel))
                 prof.append({
                     "s": round(k / max(1, n - 1), 5),
                     "x": round(bx + ux * bw, 2),
                     "y": round(by + uy * bh, 2),
                     "r": round(r_px, 3),
-                    "r_left": round(r_px * 1.03, 3),
-                    "r_right": round(r_px * 0.97, 3),
+                    "left_r": round(r_px * 1.03, 3),
+                    "right_r": round(r_px * 0.97, 3),
                     "pressure": round(min(1.0, r_px / 34.0), 3),
                 })
             strokes.append({
@@ -235,8 +319,12 @@ def select_target_strokes(glyph, target):
     gw, gh = max(gx1 - gx0, 1.0), max(gy1 - gy0, 1.0)
     picked = []
     for i, st in enumerate(sts):
-        cx = (float(np.mean([p["x"] for p in st["profile"]])) - gx0) / gw
-        cy = (float(np.mean([p["y"] for p in st["profile"]])) - gy0) / gh
+        sxs = [p["x"] for p in st["profile"]]
+        sys_p = [p["y"] for p in st["profile"]]
+        cx = (float(np.mean(sxs)) - gx0) / gw
+        cy = (float(np.mean(sys_p)) - gy0) / gh
+        sw = (max(sxs) - min(sxs)) / gw
+        sh = (max(sys_p) - min(sys_p)) / gh
         if target == "left" and cx < 0.45:
             picked.append(i)
         elif target == "right" and cx >= 0.45:
@@ -245,7 +333,7 @@ def select_target_strokes(glyph, target):
             picked.append(i)
         elif target == "bottom" and cy >= 0.45:
             picked.append(i)
-        elif target == "inner" and (0.20 <= cx <= 0.80 and 0.22 <= cy <= 0.85):
+        elif target == "inner" and (0.20 <= cx <= 0.85 and 0.22 <= cy <= 0.90) and (sw <= 0.65 and sh <= 0.65):
             picked.append(i)
     return picked
 
@@ -299,6 +387,10 @@ def apply_semantic_delta_override(glyph, override_rec):
                         w = (k - 0.65 * n) / max(1.0, 0.35 * n)
                         sc = 1.0 + w * (flare - 1.0)
                         p["r"] = round(min(42.0, p["r"] * sc), 3)
+                        if "left_r" in p:
+                            p["left_r"] = round(min(44.0, p["left_r"] * sc), 3)
+                        if "right_r" in p:
+                            p["right_r"] = round(min(44.0, p["right_r"] * sc), 3)
             applied += 1
     if applied > 0:
         for st in sts:
@@ -317,7 +409,7 @@ def solve_character(ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_ma
     else:
         # Tier B: Sub-Character Harvested / Cross-Slot Migrated Radical Assembly
         crec = chassis_map.get(ch)
-        g = assemble_from_radical_bank(ch, crec, rad_bank, dna) if crec else None
+        g = assemble_from_radical_bank(ch, crec, rad_bank, dna, chassis_map=chassis_map, mmh=mmh, atom_bank=atom_bank) if crec else None
         if g is None:
             # Tier C: Lineage Base + Residual DNA + Stroke-Organ Atom Synthesis (zero print-Kai fallback!)
             g = syn.synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map={})
