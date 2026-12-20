@@ -1,45 +1,46 @@
 {
   "mogu_version": "0.0.25",
-  "total_registered_sources": 988,
-  "commercial_mit_safe_count": 982,
+  "total_registered_sources": 1169,
+  "commercial_mit_safe_count": 1163,
   "babelstone_ids_entries_local": 97680,
   "by_tier": {
     "L1_skeleton_corpus": 8,
     "L2_stroke_ids_reference": 5,
     "L5_academic_dataset": 2,
-    "L3_museum_cc0_scroll": 79,
-    "L4_commons_pd_rubbing": 894
+    "L3_museum_cc0_scroll": 235,
+    "L4_commons_pd_rubbing": 919
   },
   "by_script_family": {
     "shoujin": 3,
-    "kai": 145,
-    "clerical": 19,
+    "kai": 149,
+    "clerical": 34,
     "running": 419,
-    "seal": 211,
+    "seal": 219,
     "cursive": 114,
     "structural_ids": 5,
-    "multi_script": 72
+    "multi_script": 226
   },
   "by_dynasty": {
-    "宋": 109,
+    "宋": 111,
     "当代合成": 1,
-    "隋唐": 99,
-    "汉": 16,
-    "先秦-秦": 55,
+    "隋唐": 107,
+    "汉": 23,
+    "先秦-秦": 130,
     "跨朝代": 7,
-    "魏晋南北朝": 44,
-    "未标注/跨朝代": 78,
-    "元": 82,
-    "明": 292,
+    "魏晋南北朝": 47,
+    "未标注/跨朝代": 143,
+    "元": 87,
+    "明": 308,
     "清": 205
   },
   "by_medium": {
-    "ink_manuscript": 922,
+    "ink_manuscript": 1082,
     "vector_skeleton": 4,
-    "stone_rubbing": 43,
+    "stone_rubbing": 51,
     "ids_table": 2,
-    "bronze_inscription": 2,
-    "oracle_bone": 15
+    "bronze_inscription": 9,
+    "oracle_bone": 15,
+    "印章/篆刻": 6
   },
   "by_institution": {
     "Mogu Corpus (Local)": 8,
@@ -51,7 +52,9 @@
     "HuggingFace (Tongji209/HCSU)": 1,
     "GitHub (lhl322001/DiffACR)": 1,
     "Cleveland Museum of Art (Open Access)": 79,
-    "Wikimedia Commons": 894
+    "Wikimedia Commons": 894,
+    "Art Institute of Chicago (Open Access)": 156,
+    "Wikimedia Commons (Public Domain)": 25
   },
   "by_license": {
     "Public Domain / MIT": 8,
@@ -61,7 +64,7 @@
     "CC-BY-SA-3.0": 1,
     "CC-BY-NC-4.0": 1,
     "Academic / Research": 1,
-    "CC0-1.0": 79,
-    "Public Domain": 894
+    "CC0-1.0": 235,
+    "Public Domain": 919
   }
 }
