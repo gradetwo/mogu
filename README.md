@@ -1,8 +1,8 @@
 # Mogu（墨骨）
 
-中文书法笔画骨架数据集、四级笔锋原子合成引擎与开源字库（当前版本 `0.0.25`）。取材自公版历代碑帖与馆藏墨迹，覆盖篆、隶、楷、瘦金、行、草六大书体，已入库 **13 份**骨架语料（**1,540 字 / 16,452 笔**）、**13 款**生产级 OpenType 字体与 **2,673 条**分级原始碑帖源索引。
+中文书法笔画骨架数据集、四级笔锋原子合成引擎与开源字库（当前版本 `0.0.25`）。取材自公版历代碑帖与馆藏墨迹，覆盖篆、隶、楷、瘦金、行、草六大书体，已入库 **13 份**骨架语料（**1,534 字 / 15,694 笔**）、**13 款**生产级 OpenType 字体与 **2,673 条**分级原始碑帖源索引。
 
-![字库样张](assets/specimen.jpg)
+![字库样张](assets/mogu_all13_specimen.jpg)
 
 ## 目录结构
 
@@ -30,9 +30,9 @@ index.html  静态展示首页（可直接用于 GitHub Pages）
 | `Mogu-Jiuchenggong-Regular` | 唐楷《九成宫醴泉铭》 | 103 | `vert` | 21.7 KB |
 | `Mogu-Hanshi-Regular` | 宋行《寒食帖》 | 88 | `vert` | 15.1 KB |
 | `Mogu-Shiguwen-Regular` | 大篆《石鼓文》 | 85 | `vert` | 19.5 KB |
-| `Mogu-Chibi-Regular` | 元行《行书赤壁二赋》（赵孟頫，含重字异体） | 121 | `calt`, `ss01`, `ss02`, `vert` | 22.6 KB |
-| `Mogu-Kuaixue-Regular` | 晋行《快雪时晴帖》（王羲之，含重字异体） | 66 | `calt`, `ss01`, `vert` | 8.7 KB |
-| `Mogu-Yiying-Regular` | 汉隶《乙瑛碑》（东汉拓本，含重字异体） | 83 | `calt`, `ss01`, `vert` | 11.9 KB |
+| `Mogu-Chibi-Regular` | 元行《行书赤壁二赋》（赵孟頫，含重字异体） | 122 | `calt`, `ss01`, `ss02`, `vert` | 24.6 KB |
+| `Mogu-Kuaixue-Regular` | 晋行《快雪时晴帖》（王羲之，含重字异体） | 65 | `calt`, `ss01`, `vert` | 8.5 KB |
+| `Mogu-Yiying-Regular` | 汉隶《乙瑛碑》（东汉拓本，含重字异体） | 83 | `calt`, `ss01`, `vert` | 17.2 KB |
 
 全部 13 款字体采用 TrueType 二次 B 样条轮廓、OS/2 v4、严格 `hmtx` LSB 对齐与 `vhea`/`vmtx` 竖排度量。启用 `calt` 后，连续重字（如 `翩翩`、`芳芳`、`或或`、`分分`）自动切换碑帖真实异体字形。
 
