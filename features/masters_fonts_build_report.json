@@ -1,11 +1,11 @@
 [
   {
     "stem": "Mogu-Chibi-Regular",
-    "total_corpus": 84,
+    "total_corpus": 83,
     "skipped_low_conf": 0,
-    "unique_cjk": 68,
+    "unique_cjk": 69,
     "total_glyphs": 135,
-    "alt1": 8,
+    "alt1": 7,
     "alt2": 3,
     "gsub": [
       "calt",
@@ -15,16 +15,16 @@
     ],
     "os2_ver": 4,
     "lsb_bad": 0,
-    "ttf_kb": 37.8,
-    "woff2_kb": 22.6,
-    "chars": "赤壁賦壬戌之秋七月既望蘇子與客泛舟遊於清風徐來波不興舉酒屬誦明詩歌窈窕章少焉出東上徘徊斗牛間白露橫江水光接天縱葦所如凌萬頃茫然浩乎馮虛御"
+    "ttf_kb": 41.6,
+    "woff2_kb": 24.6,
+    "chars": "赤壁賦壬戌之秋七月既望蘇子與客泛舟遊於清風徐來波不興舉酒屬誦明詩歌窈窕章少焉出東山上徘徊斗牛間白露橫江水光接天縱葦所如凌萬頃茫然浩乎馮虛御"
   },
   {
     "stem": "Mogu-Kuaixue-Regular",
-    "total_corpus": 27,
-    "skipped_low_conf": 5,
-    "unique_cjk": 18,
-    "total_glyphs": 78,
+    "total_corpus": 22,
+    "skipped_low_conf": 1,
+    "unique_cjk": 17,
+    "total_glyphs": 77,
     "alt1": 4,
     "alt2": 0,
     "gsub": [
@@ -34,9 +34,9 @@
     ],
     "os2_ver": 4,
     "lsb_bad": 0,
-    "ttf_kb": 15.5,
-    "woff2_kb": 8.7,
-    "chars": "羲之頓首快雪時安善未果為結次山陰張侯"
+    "ttf_kb": 15.2,
+    "woff2_kb": 8.5,
+    "chars": "羲之頓首雪時晴安善未果為結次山陰張"
   },
   {
     "stem": "Mogu-Yiying-Regular",
@@ -53,8 +53,8 @@
     ],
     "os2_ver": 4,
     "lsb_bad": 0,
-    "ttf_kb": 20.1,
-    "woff2_kb": 11.9,
+    "ttf_kb": 30.0,
+    "woff2_kb": 17.2,
     "chars": "司徒臣雄空戒稽首言魯前相瑛崇藝作春孝述經繫緯地讚特褒侯廟有掌秋饗禮財王家"
   }
 ]
