@@ -2,28 +2,28 @@
   "schema_version": "1.0.0",
   "stage": 2,
   "stage_name": "Stage 2: Script-Specific Prior Optimization",
-  "timestamp_utc": "2026-12-21T04:28:19.564804+00:00",
+  "timestamp_utc": "2026-12-21T05:15:01.577229+00:00",
   "decision": "PASS",
   "veto_active": false,
-  "overall_visual_score": 94.4,
+  "overall_visual_score": 94.2,
   "confidence": 0.96,
   "script_rules_applied": "multi_script",
   "role_verdicts": {
     "StructureAuditAgent": {
       "decision": "PASS",
-      "score": 94.4,
+      "score": 94.2,
       "confidence": 0.96,
-      "notes": "Fixed 3 reversed strokes, stabilized 1600 H/V + 2090 corner sub-segments, pruned 9 micro-fragments."
+      "notes": "Fixed 3 reversed strokes, stabilized 723 H/V + 357 corner sub-segments, pruned 9 micro-fragments."
     },
     "BrushworkAuditAgent": {
       "decision": "PASS",
-      "score": 94.2,
+      "score": 94.0,
       "confidence": 0.95,
-      "notes": "Orthodox wobble RMS reduced 3.21px -> 0.79px while preserving quadratic arch."
+      "notes": "Orthodox wobble RMS reduced 3.27px -> 0.98px while preserving quadratic arch."
     },
     "StyleFidelityAgent": {
       "decision": "PASS",
-      "score": 94.3,
+      "score": 94.1,
       "confidence": 0.95,
       "notes": "Running & Cursive bypass H/V flattening (1088 ligatures preserved)."
     },
@@ -35,7 +35,7 @@
     },
     "RegressionAgent": {
       "decision": "PASS",
-      "score": 94.4,
+      "score": 94.2,
       "confidence": 0.96,
       "notes": "Clean Before-vs-After & 2x zoomed proof sheets generated for visual verification."
     }
@@ -44,30 +44,30 @@
   "fix_suggestions": [],
   "numeric_aux_metrics": {
     "schema_version": "1.1.0",
-    "generated_utc": "2026-12-21T04:28:04.156815+00:00",
+    "generated_utc": "2026-12-21T05:14:46.389662+00:00",
     "calligraphers_indexed": 11,
     "feature_point_layers": 3,
     "glyphs_processed": 1500,
     "reversed_strokes_fixed": 3,
-    "hv_stabilized_strokes": 1600,
-    "corner_subseg_stabilized": 2090,
+    "hv_stabilized_strokes": 723,
+    "corner_subseg_stabilized": 357,
     "micro_fragments_pruned": 9,
     "ligatures_preserved": 1088,
-    "wobble_rms_before_px": 3.21,
-    "wobble_rms_after_px": 0.79,
+    "wobble_rms_before_px": 3.27,
+    "wobble_rms_after_px": 0.98,
     "residual_reversed_after": 0,
-    "residual_wavy_after": 281,
+    "residual_wavy_after": 8,
     "by_category": {
       "kai": {
         "glyphs": 1094,
         "rev_fixed": 0,
-        "hv_stab": 1313,
+        "hv_stab": 627,
         "lig_pres": 758
       },
       "clerical": {
         "glyphs": 96,
         "rev_fixed": 0,
-        "hv_stab": 122,
+        "hv_stab": 64,
         "lig_pres": 58
       },
       "running": {
@@ -79,7 +79,7 @@
       "seal": {
         "glyphs": 120,
         "rev_fixed": 0,
-        "hv_stab": 165,
+        "hv_stab": 32,
         "lig_pres": 87
       },
       "cursive": {

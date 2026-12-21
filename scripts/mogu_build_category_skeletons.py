@@ -143,11 +143,11 @@ def classify_stroke_geom(pr):
     ang = math.degrees(math.atan2(dy, dx))
     if chord < 115.0 and 15.0 <= ang <= 75.0:
         return "dian"
-    if -22.0 <= ang <= 22.0 and chord >= 90.0:
+    if -20.0 <= ang <= 18.0 and chord >= 90.0:
         return "heng"
-    if 68.0 <= ang <= 112.0 and chord >= 90.0:
+    if 78.0 <= ang <= 102.0 and chord >= 90.0:
         return "shu"
-    if 112.0 < ang <= 165.0 and chord >= 85.0:
+    if 102.0 < ang <= 165.0 and chord >= 85.0:
         return "pie"
     if 22.0 < ang < 68.0 and chord >= 115.0:
         return "na"
@@ -307,7 +307,10 @@ def extract_balanced_macro_metrics(by_work):
             if xs:
                 bw = max(1.0, max(xs) - min(xs))
                 bh = max(1.0, max(ys) - min(ys))
-                w_aspect[wid].append(bw / bh)
+                ar = bw / bh
+                # Exclude single-stroke horizontal-bar outliers (e.g. '一' ar=9.4) & extreme slivers from macro aspect
+                if len(g.get("strokes", [])) >= 2 and 0.35 <= ar <= 2.20:
+                    w_aspect[wid].append(ar)
                 w_r[wid].append(float(np.median(rs)))
                 w_zg[wid].append(core_cnt / max(1, tot_cnt))
 
@@ -584,7 +587,7 @@ def render_stage3_visual_pack(cat_masters, substyle_masters, full_stats):
         draw.text((40, y0 + 8), label, fill=(24, 24, 28), font=f_sec)
         fs_txt = f"Full-Charset: {full_stats[key]['total_chars']} chars" if key in full_stats else "Substyle under: kai (running_affinity=0.22)"
         draw.text((40, y0 + 34), fs_txt, fill=accent, font=f_sm)
-        draw.text((40, y0 + 54), f"Works={mm['work_count']} | Glyphs={mm['glyph_count']} | Radicals={len(data['radicals'])}", fill=(55, 55, 62), font=f_sm)
+        draw.text((40, y0 + 54), f"Works={mm['work_count']} | Glyphs={mm['glyph_count']} | " + (f"Specimens={len(data.get('specimens', {}))}" if key == "cursive" else f"Radicals={len(data['radicals'])}"), fill=(55, 55, 62), font=f_sm)
         draw.text((40, y0 + 74), f"Aspect={mm['aspect_mean']:.2f} (±{math.sqrt(mm['aspect_var']):.2f}) | 中宫={mm['zhonggong_mean']:.2f}", fill=(55, 55, 62), font=f_sm)
         draw.text((40, y0 + 94), f"扛肩={mm['kangjian_mean_deg']:+.1f}° (±{math.sqrt(mm['kangjian_var_deg']):.1f}°) | Conf={mm['confidence']:.2f}", fill=(55, 55, 62), font=f_sm)
         draw.text((40, y0 + 114), "Stage 3 Visual Gate: PASS", fill=(24, 118, 66), font=f_sm)
@@ -630,6 +633,17 @@ def main():
         atoms = extract_balanced_atoms(by_work)
         macro = extract_balanced_macro_metrics(by_work)
         rads = pool_radicals(CATEGORY_RAD_BANKS[cat], by_work)
+        specimens = {}
+        if cat == "cursive":
+            for wid, glyphs in by_work.items():
+                for g in glyphs:
+                    ch = g.get("char", "")
+                    pts_x = [float(p["x"]) for st in g.get("strokes", []) for p in st.get("profile", [])]
+                    pts_y = [float(p["y"]) for st in g.get("strokes", []) for p in st.get("profile", [])]
+                    if pts_x and pts_y:
+                        ar = (max(pts_x) - min(pts_x)) / max(1.0, max(pts_y) - min(pts_y))
+                        if ar >= 0.38:  # filter out stacked multi-char vertical strips
+                            specimens[ch] = {"char": ch, "source_work": wid, "strokes": g.get("strokes", [])}
         payload = {
             "schema_version": "2.0.0",
             "script_category": cat,
@@ -640,6 +654,7 @@ def main():
             "macro_metrics": macro,
             "stroke_atoms": atoms,
             "radicals": rads,
+            **({"specimens": specimens} if specimens else {}),
         }
         (OUT_CAT_DIR / f"{cat}.master_skeleton.json").write_text(
             json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"

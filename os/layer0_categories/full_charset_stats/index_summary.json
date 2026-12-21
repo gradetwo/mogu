@@ -21,19 +21,19 @@
       "total_chars": 10200,
       "gb2312_chars": 6763,
       "direct_exemplar_hits": 121,
-      "category_confidence": 0.924
+      "category_confidence": 0.921
     },
     "cursive": {
       "total_chars": 10200,
       "gb2312_chars": 6763,
       "direct_exemplar_hits": 0,
-      "category_confidence": 0.631
+      "category_confidence": 0.619
     },
     "clerical": {
       "total_chars": 10200,
       "gb2312_chars": 6763,
       "direct_exemplar_hits": 84,
-      "category_confidence": 0.843
+      "category_confidence": 0.838
     },
     "seal": {
       "total_chars": 10200,

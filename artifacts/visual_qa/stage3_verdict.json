@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "stage": 3,
   "stage_name": "Stage 3: 5-Category Full-Charset Skeletons & Master Assets",
-  "timestamp_utc": "2026-12-21T04:28:19.564983+00:00",
+  "timestamp_utc": "2026-12-21T05:15:01.581067+00:00",
   "decision": "PASS",
   "veto_active": false,
   "overall_visual_score": 94.0,
@@ -75,19 +75,19 @@
         "total_chars": 10200,
         "gb2312_chars": 6763,
         "direct_exemplar_hits": 121,
-        "category_confidence": 0.924
+        "category_confidence": 0.921
       },
       "cursive": {
         "total_chars": 10200,
         "gb2312_chars": 6763,
         "direct_exemplar_hits": 0,
-        "category_confidence": 0.631
+        "category_confidence": 0.619
       },
       "clerical": {
         "total_chars": 10200,
         "gb2312_chars": 6763,
         "direct_exemplar_hits": 84,
-        "category_confidence": 0.843
+        "category_confidence": 0.838
       },
       "seal": {
         "total_chars": 10200,

@@ -98,14 +98,19 @@ def detect_turn_points(xs, ys, rs, script_category="kai"):
     if n < 9:
         return [], [], 1.0
     win = max(2, n // 10)  # ~3 on k=32
-    angle_thresh = 42.0 if script_category in ("running", "cursive") else 38.0
+    if script_category in ("running", "cursive"):
+        angle_thresh = 50.0
+    elif script_category == "seal":
+        angle_thresh = 48.0
+    else:
+        angle_thresh = 42.0
     angles = np.zeros(n, dtype=float)
     for i in range(win, n - win):
         v1x, v1y = xs[i] - xs[i - win], ys[i] - ys[i - win]
         v2x, v2y = xs[i + win] - xs[i], ys[i + win] - ys[i]
         l1 = math.hypot(v1x, v1y)
         l2 = math.hypot(v2x, v2y)
-        if l1 < 18.0 or l2 < 18.0:
+        if l1 < 22.0 or l2 < 22.0:
             continue
         cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
         angles[i] = math.degrees(math.acos(cos_a))
@@ -185,6 +190,18 @@ def compute_straight_wobble_rms(xs, ys):
     return float(np.sqrt(np.mean(resid ** 2)))
 
 
+def _end_tangent_bend_deg(xs, ys):
+    """Signed angular sweep (degrees) from entry third to exit third; positive = sweeps leftward/clockwise in screen coords."""
+    n = len(xs)
+    if n < 6:
+        return 0.0
+    k = max(2, n // 3)
+    a1 = math.degrees(math.atan2(float(ys[k] - ys[0]), float(xs[k] - xs[0])))
+    a2 = math.degrees(math.atan2(float(ys[-1] - ys[-1 - k]), float(xs[-1] - xs[-1 - k])))
+    diff = (a2 - a1 + 180.0) % 360.0 - 180.0
+    return diff
+
+
 def classify_stroke_rich(xs, ys, turns):
     dx, dy = float(xs[-1] - xs[0]), float(ys[-1] - ys[0])
     chord = math.hypot(dx, dy)
@@ -192,6 +209,7 @@ def classify_stroke_rich(xs, ys, turns):
     if chord < 14.0:
         return "dian"
     ang = math.degrees(math.atan2(dy, dx))
+    bend = _end_tangent_bend_deg(xs, ys)
     if len(turns) >= 1 and arc / max(1.0, chord) > 1.22:
         if -35.0 <= ang <= 135.0:
             return "zhe"
@@ -201,13 +219,16 @@ def classify_stroke_rich(xs, ys, turns):
     # Rising ti (-68..-14 for short/medium; -68..-18 for longer) — separated cleanly from heng!
     if (-68.0 <= ang < -14.0 and chord < 145.0) or (-68.0 <= ang < -18.0 and chord >= 45.0):
         return "ti"
-    if -18.0 <= ang <= 18.0 and chord >= 75.0:
+    if -18.0 <= ang <= 16.0 and chord >= 75.0:
         return "heng"
-    if 66.0 <= ang <= 114.0 and chord >= 75.0:
-        return "shu"
-    if 114.0 < ang <= 168.0 and chord >= 68.0:
+    # Distinguish vertical-pie (竖撇: starts vertical, sweeps left at bottom) from true vertical shu (竖)
+    if 94.0 <= ang <= 114.0 and bend > 20.0 and dx < -25.0 and chord >= 75.0:
         return "pie"
-    if 18.0 < ang < 66.0 and chord >= 95.0:
+    if 78.0 <= ang <= 102.0 and abs(bend) <= 24.0 and chord >= 75.0:
+        return "shu"
+    if 102.0 < ang <= 168.0 and chord >= 68.0:
+        return "pie"
+    if 16.0 < ang < 78.0 and chord >= 95.0:
         return "na"
     return "complex"
 
@@ -339,25 +360,36 @@ def apply_stage2_script_prior(glyph, script_category):
             ligatures_preserved += 1
         prev_end = (float(xs[-1]), float(ys[-1]))
 
-        # Rule B: Orthodox waviness damping (straight H/V strokes + corner-pinned sub-segments)
+        # Rule B: Orthodox waviness damping (true straight H/V strokes; protects 竖撇 and Seal 圆转 curves!)
         if is_orthodox:
-            max_ac = 1.08 if script_category == "seal" else 1.12
-            if len(turns) == 0 and chord >= 75.0 and arc / max(1.0, chord) < max_ac:
-                if -20.0 <= ang <= 20.0 or 68.0 <= ang <= 112.0:
-                    wb = compute_straight_wobble_rms(xs, ys)
-                    if wb >= 1.2:
-                        wobble_before_list.append(wb)
-                        sx, sy = _stabilize_straight_segment(xs, ys, damp=damp)
-                        wa = compute_straight_wobble_rms(sx, sy)
-                        wobble_after_list.append(wa)
-                        for i in range(1, len(new_pr) - 1):
-                            new_pr[i]["x"] = round(float(sx[i]), 2)
-                            new_pr[i]["y"] = round(float(sy[i]), 2)
-                        hv_stabilized += 1
-            elif 1 <= len(turn_idx32) <= 2 and len(new_pr) >= 8:
-                # Map k=32 turn indices onto original polyline indices and stabilize straight sub-segments
+            bend = abs(_end_tangent_bend_deg(xs32, ys32))
+            max_ac = 1.05 if script_category == "seal" else 1.10
+            max_bend = 16.0 if script_category == "seal" else 22.0
+            eff_damp = 0.45 if script_category == "seal" else damp
+            is_true_hv = (-18.0 <= ang <= 16.0) or (79.0 <= ang <= 101.0)
+            if len(turns) == 0 and chord >= 75.0 and arc / max(1.0, chord) < max_ac and is_true_hv and bend <= max_bend:
+                wb = compute_straight_wobble_rms(xs, ys)
+                if wb >= 1.5:
+                    wobble_before_list.append(wb)
+                    sx, sy = _stabilize_straight_segment(xs, ys, damp=eff_damp)
+                    wa = compute_straight_wobble_rms(sx, sy)
+                    wobble_after_list.append(wa)
+                    for i in range(1, len(new_pr) - 1):
+                        new_pr[i]["x"] = round(float(sx[i]), 2)
+                        new_pr[i]["y"] = round(float(sy[i]), 2)
+                    hv_stabilized += 1
+            elif script_category in ("kai", "clerical") and 1 <= len(turn_idx32) <= 2 and len(new_pr) >= 8:
+                # Map k=32 turn indices onto original polyline by true cumulative arc-length (never crush Seal loops!)
                 n_orig = len(new_pr)
-                split_pts = [0] + [max(2, min(n_orig - 3, int(round(ti * (n_orig - 1) / 31.0)))) for ti in turn_idx32] + [n_orig - 1]
+                seg_l = np.hypot(np.diff(xs), np.diff(ys))
+                cum_l = np.concatenate([[0.0], np.cumsum(seg_l)])
+                tot_l = max(1e-6, float(cum_l[-1]))
+                mapped = []
+                for ti in turn_idx32:
+                    target_l = (ti / 31.0) * tot_l
+                    orig_i = int(np.argmin(np.abs(cum_l - target_l)))
+                    mapped.append(max(2, min(n_orig - 3, orig_i)))
+                split_pts = [0] + sorted(set(mapped)) + [n_orig - 1]
                 changed_sub = False
                 for a_i, b_i in zip(split_pts[:-1], split_pts[1:]):
                     if b_i - a_i < 4:
@@ -368,15 +400,17 @@ def apply_stage2_script_prior(glyph, script_category):
                     schord = math.hypot(sdx, sdy)
                     sarc = float(np.sum(np.hypot(np.diff(sub_x), np.diff(sub_y))))
                     sang = math.degrees(math.atan2(sdy, sdx)) if schord > 1e-3 else 0.0
-                    if schord >= 70.0 and sarc / max(1.0, schord) < 1.14 and (-20.0 <= sang <= 20.0 or 68.0 <= sang <= 112.0):
+                    sbend = abs(_end_tangent_bend_deg(sub_x, sub_y))
+                    if schord >= 75.0 and sarc / max(1.0, schord) < 1.09 and sbend <= 20.0 and (-18.0 <= sang <= 16.0 or 79.0 <= sang <= 101.0):
                         wb = compute_straight_wobble_rms(sub_x, sub_y)
-                        wobble_before_list.append(wb)
-                        sx, sy = _stabilize_straight_segment(sub_x, sub_y, damp=damp * 0.85)
-                        wobble_after_list.append(compute_straight_wobble_rms(sx, sy))
-                        for k_i in range(1, len(sx) - 1):
-                            new_pr[a_i + k_i]["x"] = round(float(sx[k_i]), 2)
-                            new_pr[a_i + k_i]["y"] = round(float(sy[k_i]), 2)
-                        changed_sub = True
+                        if wb >= 1.8:
+                            wobble_before_list.append(wb)
+                            sx, sy = _stabilize_straight_segment(sub_x, sub_y, damp=eff_damp * 0.82)
+                            wobble_after_list.append(compute_straight_wobble_rms(sx, sy))
+                            for k_i in range(1, len(sx) - 1):
+                                new_pr[a_i + k_i]["x"] = round(float(sx[k_i]), 2)
+                                new_pr[a_i + k_i]["y"] = round(float(sy[k_i]), 2)
+                            changed_sub = True
                 if changed_sub:
                     subseg_stabilized += 1
 
@@ -404,6 +438,7 @@ def extract_glyph_feature_points(g, cid, script_category, substyle="", provenanc
     stroke_kps = []
     all_x, all_y, all_w, all_r = [], [], [], []
     heng_angles = []
+    short_heng_angles = []
     arch_ratios = []
     pause_indices = []
     prev_exit = None
@@ -439,11 +474,15 @@ def extract_glyph_feature_points(g, cid, script_category, substyle="", provenanc
         else:
             arch = 0.0
 
-        # Only clean long straight horizontals contribute to kangjian
-        if s_cls == "heng" and chord >= 110.0 and arc / max(1.0, chord) < 1.15 and len(turns) == 0:
+        # Clean straight horizontals contribute to kangjian (with short-heng fallback recorded separately)
+        if s_cls == "heng" and chord >= 110.0 and arc / max(1.0, chord) < 1.12 and len(turns) == 0:
             heng_angles.append(ang)
             arch_ratios.append(arch)
-        if s_cls in ("heng", "shu") and chord >= 75.0 and arc / max(1.0, chord) < 1.15 and len(turns) == 0:
+        elif -18.0 <= ang <= 16.0 and 65.0 <= chord < 110.0 and arc / max(1.0, chord) < 1.12 and len(turns) == 0:
+            short_heng_angles.append(ang)
+        # Only flag residual waviness on orthodox straight H/V strokes (running/cursive intentionally preserve curves)
+        bend_deg = abs(_end_tangent_bend_deg(xs32, ys32))
+        if script_category in ("kai", "clerical", "seal") and s_cls in ("heng", "shu") and chord >= 75.0 and arc / max(1.0, chord) < 1.12 and len(turns) == 0 and bend_deg <= 22.0:
             wb = compute_straight_wobble_rms(xs32, ys32)
             wobble_vals.append(wb)
             if wb > 6.5:
@@ -573,7 +612,7 @@ def extract_glyph_feature_points(g, cid, script_category, substyle="", provenanc
         },
         "stroke_keypoints": stroke_kps,
         "style_keypoints": {
-            "kangjian_deg": round(float(np.median(heng_angles)), 2) if heng_angles else 0.0,
+            "kangjian_deg": round(float(np.median(heng_angles or short_heng_angles)), 2) if (heng_angles or short_heng_angles) else 0.0,
             "arch_ratio": round(float(np.median(arch_ratios)), 4) if arch_ratios else 0.0,
             "thick_thin_ratio": round(thick_thin, 3),
             "ligature_rate": round(lig_rate, 3),
@@ -847,9 +886,9 @@ def main():
                 by_cat_report[cat]["lig_pres"] += log2["ligatures_preserved"]
 
                 if log2["reversed_strokes_fixed"] > 0:
-                    zoom_rev_cands.append((log2["reversed_strokes_fixed"], cat, cid, {"raw": g_raw, "opt": g_opt, "log": log2, "label": f"{meta['work'][:6]}({cat})"}))
+                    zoom_rev_cands.append((log2["reversed_strokes_fixed"], cat, cid, {"raw": g_raw, "opt": g_opt, "log": log2, "label": f"{meta['work'].split('（')[0].split('(')[0].strip()[:6]}({cat})"}))
                 if log2["wobble_rms_before"] - log2["wobble_rms_after"] > 2.5:
-                    zoom_wob_cands.append((log2["wobble_rms_before"] - log2["wobble_rms_after"], cat, cid, {"raw": g_raw, "opt": g_opt, "log": log2, "label": f"{meta['work'][:6]}({cat})"}))
+                    zoom_wob_cands.append((log2["wobble_rms_before"] - log2["wobble_rms_after"], cat, cid, {"raw": g_raw, "opt": g_opt, "log": log2, "label": f"{meta['work'].split('（')[0].split('(')[0].strip()[:6]}({cat})"}))
 
                 prov = {
                     "source_type": src_type,
