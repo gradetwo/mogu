@@ -60,6 +60,7 @@ def ingest_fit_run(
     provenance_grade: str = ProvenanceGrade.AUTHENTIC.value,
     expected_image_sha256: str | None = None,
     run_id: str | None = None,
+    allow_update: bool = False,
 ) -> dict[str, Any]:
     """Validate and ingest single-glyph or PlateIR JSON files from a yanshi-fit run directory."""
     rdir = Path(run_dir)
@@ -133,7 +134,7 @@ def ingest_fit_run(
                 src["crop_sha256"] = crop_sha
 
             existing = repo.find_duplicate_glyph(master_id, work_id, ch, crop_sha)
-            if existing is not None:
+            if existing is not None and not allow_update:
                 skipped_duplicates.append(existing["glyph_id"])
                 continue
 

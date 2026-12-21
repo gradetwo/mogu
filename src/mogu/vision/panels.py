@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw
-from scipy.ndimage import binary_dilation, label
+from scipy.ndimage import binary_dilation, binary_opening, label
 
 STROKE_PALETTE = [
     (220, 38, 38),
@@ -31,19 +31,56 @@ def _sha256_file(path: Path) -> str:
 
 
 def _normalize_square(image_path: Path, size: int = 1024) -> Image.Image:
-    """Resize preserving aspect ratio onto a clean white square canvas."""
+    """Resize preserving aspect ratio onto a background-matched square canvas (handles dark rubbings)."""
     img = Image.open(image_path).convert("RGB")
     w, h = img.size
+    arr = np.asarray(img, dtype=np.uint8)
+    # Match letterbox fill to border/background median so dark stone rubbings don't get white bars
+    border = np.concatenate([arr[0, :, :], arr[-1, :, :], arr[:, 0, :], arr[:, -1, :]], axis=0)
+    bg_rgb = tuple(int(round(v)) for v in np.median(border, axis=0))
+    fill_rgb = bg_rgb if float(np.mean(bg_rgb)) < 110.0 else (255, 255, 255)
     scale = min(size / max(1, w), size / max(1, h))
     nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
     resized = img.resize((nw, nh), Image.Resampling.BILINEAR)
-    canvas = Image.new("RGB", (size, size), (255, 255, 255))
+    canvas = Image.new("RGB", (size, size), fill_rgb)
     canvas.paste(resized, ((size - nw) // 2, (size - nh) // 2))
     return canvas
 
 
+def _otsu_threshold(arr: np.ndarray) -> float:
+    hist, _ = np.histogram(arr.ravel(), bins=256, range=(0, 256))
+    total = float(hist.sum())
+    if total <= 0:
+        return 128.0
+    bins = np.arange(256, dtype=np.float64)
+    sum_all = float(np.dot(hist, bins))
+    w_b = 0.0
+    sum_b = 0.0
+    max_var = -1.0
+    best_t = 128.0
+    for t in range(256):
+        w_b += float(hist[t])
+        if w_b == 0:
+            continue
+        w_f = total - w_b
+        if w_f == 0:
+            break
+        sum_b += t * float(hist[t])
+        m_b = sum_b / w_b
+        m_f = (sum_all - sum_b) / w_f
+        var_between = w_b * w_f * (m_b - m_f) ** 2
+        if var_between > max_var:
+            max_var = var_between
+            best_t = float(t)
+    return best_t
+
+
 def _ink_mask(img: Image.Image, threshold: int = 180) -> np.ndarray:
     gray = np.asarray(img.convert("L"), dtype=np.uint8)
+    # Auto-handle dark-ground white-character stone rubbings
+    if float(np.median(gray)) < 110.0:
+        otsu = _otsu_threshold(gray)
+        return gray > max(otsu, float(np.median(gray)) + 45.0)
     return gray < threshold
 
 
@@ -165,17 +202,25 @@ def detect_auto_crop_boxes(
     work = img.resize((ww, wh), Image.Resampling.BILINEAR) if work_scale < 1.0 else img
     arr = np.asarray(work, dtype=np.float32)
 
-    # Detect ink polarity automatically (dark ink on light paper vs. white-on-black stele rubbing).
+    # Detect ink polarity automatically using Otsu + median margin (handles noisy stone rubbings).
     median_val = float(np.median(arr))
+    otsu = _otsu_threshold(arr)
     if median_val < 110.0:
-        ink = arr > min(220.0, median_val + 45.0)
+        thr = min(225.0, max(otsu, median_val + 55.0))
+        ink = arr > thr
     else:
-        ink = arr < max(35.0, median_val - 45.0)
+        thr = max(30.0, min(otsu, median_val - 45.0))
+        ink = arr < thr
 
     if not np.any(ink):
         return []
 
-    # Mild morphological dilation groups nearby strokes of the same glyph.
+    # Remove isolated stone speckles / dust before grouping strokes.
+    cleaned = binary_opening(ink, structure=np.ones((3, 3), dtype=bool))
+    if np.any(cleaned):
+        ink = cleaned
+
+    # Mild morphological dilation groups nearby strokes of the same glyph without bridging columns.
     dil_radius = max(2, int(round(min(ww, wh) * 0.008)))
     struct = np.ones((2 * dil_radius + 1, 2 * dil_radius + 1), dtype=bool)
     grouped = binary_dilation(ink, structure=struct)
@@ -183,8 +228,9 @@ def detect_auto_crop_boxes(
     if num_features == 0:
         return []
 
-    min_dim = max(8.0, min(ww, wh) * min_box_ratio)
-    raw_boxes: list[tuple[int, int, int, int]] = []
+    min_dim = max(12.0, min(ww, wh) * max(min_box_ratio, 0.025))
+    min_ink_px = max(25, int(ww * wh * 0.00025))
+    work_boxes: list[tuple[int, int, int, int]] = []
     for comp_id in range(1, num_features + 1):
         ys, xs = np.where(labeled == comp_id)
         if ys.size < 16:
@@ -194,7 +240,79 @@ def detect_auto_crop_boxes(
         bw, bh = x1 - x0, y1 - y0
         if bw < min_dim and bh < min_dim:
             continue
-        # Map back to original plate coordinates with padding.
+        if int(ink[y0:y1, x0:x1].sum()) < min_ink_px:
+            continue
+        work_boxes.append((x0, y0, x1, y1))
+
+    if not work_boxes:
+        return []
+
+    # Merge nearby radical fragments that belong to the same character cell (small horizontal/vertical gap)
+    # without merging across full column or row gutters.
+    med_h = float(np.median([b[3] - b[1] for b in work_boxes]))
+    med_w = float(np.median([b[2] - b[0] for b in work_boxes]))
+    char_span = max(med_h, med_w)
+
+    # Split vertically merged multi-character boxes along horizontal ink projection valleys.
+    split_boxes: list[tuple[int, int, int, int]] = []
+    for (x0, y0, x1, y1) in work_boxes:
+        bh = y1 - y0
+        bw = x1 - x0
+        if bh > max(char_span * 1.65, bw * 1.65):
+            n_parts = max(2, int(round(bh / max(1.0, bw))))
+            row_proj = ink[y0:y1, x0:x1].sum(axis=1)
+            cuts = [0]
+            for k in range(1, n_parts):
+                ideal = int(round(k * bh / n_parts))
+                win = max(4, int(bh / (n_parts * 3)))
+                lo = max(cuts[-1] + 4, ideal - win)
+                hi = min(bh - 4, ideal + win)
+                if lo < hi:
+                    local_min = lo + int(np.argmin(row_proj[lo:hi]))
+                    cuts.append(local_min)
+            cuts.append(bh)
+            for a, b_cut in zip(cuts[:-1], cuts[1:]):
+                sub = ink[y0 + a : y0 + b_cut, x0:x1]
+                sys_i, sxs_i = np.where(sub)
+                if sys_i.size >= min_ink_px // 2:
+                    split_boxes.append(
+                        (
+                            x0 + int(sxs_i.min()),
+                            y0 + a + int(sys_i.min()),
+                            x0 + int(sxs_i.max()) + 1,
+                            y0 + a + int(sys_i.max()) + 1,
+                        )
+                    )
+        else:
+            split_boxes.append((x0, y0, x1, y1))
+
+    # Merge overlapping or contained radical fragments (e.g., left radical '亻'/'氵' overlapping right body)
+    # when the union stays within a plausible single-character bounding span.
+    merged_work: list[tuple[int, int, int, int]] = []
+    for box in sorted(split_boxes, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]), reverse=True):
+        bx0, by0, bx1, by1 = box
+        ba = max(1, (bx1 - bx0) * (by1 - by0))
+        absorbed = False
+        for idx, (mx0, my0, mx1, my1) in enumerate(merged_work):
+            ix0, iy0 = max(bx0, mx0), max(by0, my0)
+            ix1, iy1 = min(bx1, mx1), min(by1, my1)
+            inter = max(0, ix1 - ix0) * max(0, iy1 - iy0)
+            y_overlap = max(0, iy1 - iy0) / float(max(1, min(by1 - by0, my1 - my0)))
+            x_gap = max(0, max(bx0, mx0) - min(bx1, mx1))
+            ux0, uy0, ux1, uy1 = min(bx0, mx0), min(by0, my0), max(bx1, mx1), max(by1, my1)
+            # Absorb if contained/overlapping OR narrow left/right radical closely adjacent on same row
+            if (inter / float(ba) >= 0.15) or (
+                y_overlap >= 0.55 and x_gap <= char_span * 0.12 and (ux1 - ux0) <= char_span * 1.45
+            ):
+                if (ux1 - ux0) <= char_span * 1.55 and (uy1 - uy0) <= char_span * 1.55:
+                    merged_work[idx] = (ux0, uy0, ux1, uy1)
+                    absorbed = True
+                    break
+        if not absorbed:
+            merged_work.append(box)
+
+    raw_boxes: list[tuple[int, int, int, int]] = []
+    for (x0, y0, x1, y1) in merged_work:
         ox0 = max(0, int(round(x0 / work_scale)) - padding_px)
         oy0 = max(0, int(round(y0 / work_scale)) - padding_px)
         ox1 = min(orig_w, int(round(x1 / work_scale)) + padding_px)

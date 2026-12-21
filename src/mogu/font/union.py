@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 import pathops
-from shapely.geometry import Polygon
+from shapely.geometry import MultiPolygon, Polygon
 
 
 class OutlineValidationError(ValueError):
@@ -56,17 +56,37 @@ def union_and_validate_polygons(
 
     builder = pathops.OpBuilder()
     added = 0
+    def _iter_valid_rings(pts_in: list[tuple[float, float]]) -> list[list[tuple[float, float]]]:
+        if len(pts_in) < 3:
+            return []
+        try:
+            g = Polygon(pts_in)
+            if not g.is_valid:
+                g = g.buffer(0)
+            if g.is_empty:
+                return []
+            polys = list(g.geoms) if isinstance(g, MultiPolygon) else ([g] if isinstance(g, Polygon) else [])
+            rings: list[list[tuple[float, float]]] = []
+            for pg in polys:
+                if pg.is_empty or pg.area < 1.0:
+                    continue
+                ext = [(float(x), float(y)) for x, y in list(pg.exterior.coords)[:-1]]
+                if len(ext) >= 3:
+                    rings.append(ext)
+            return rings or [pts_in]
+        except Exception:  # noqa: BLE001
+            return [pts_in]
+
     for poly in polygons:
-        if len(poly) < 3:
-            continue
-        sp = pathops.Path()
-        sp.fillType = pathops.FillType.WINDING
-        sp.moveTo(poly[0][0], poly[0][1])
-        for x, y in poly[1:]:
-            sp.lineTo(x, y)
-        sp.close()
-        builder.add(sp, pathops.PathOp.UNION)
-        added += 1
+        for clean_ring in _iter_valid_rings(poly):
+            sp = pathops.Path()
+            sp.fillType = pathops.FillType.WINDING
+            sp.moveTo(clean_ring[0][0], clean_ring[0][1])
+            for x, y in clean_ring[1:]:
+                sp.lineTo(x, y)
+            sp.close()
+            builder.add(sp, pathops.PathOp.UNION)
+            added += 1
 
     if added == 0:
         raise OutlineValidationError("No valid stroke polygons (>= 3 points) provided")
@@ -110,10 +130,33 @@ def union_and_validate_polygons(
             f"Glyph ink area ratio {area_ratio:.4f} outside allowed [{min_area_ratio}, {max_area_ratio}]"
         )
 
+    validated_contours: list[list[tuple[float, float]]] = []
     for idx, contour in enumerate(contours):
         poly = Polygon(contour)
         if not poly.is_valid:
-            raise OutlineValidationError(f"Contour {idx} failed Shapely validity / self-intersection check")
+            repaired = poly.buffer(0)
+            orig_sign = 1.0 if _polygon_area(contour) >= 0 else -1.0
+            rep_polys = (
+                list(repaired.geoms)
+                if isinstance(repaired, MultiPolygon)
+                else ([repaired] if isinstance(repaired, Polygon) else [])
+            )
+            valid_added = False
+            for rp in rep_polys:
+                if rp.is_empty or rp.area < 1.0 or not rp.is_valid:
+                    continue
+                coords = [(round(float(x), 2), round(float(y), 2)) for x, y in list(rp.exterior.coords)[:-1]]
+                if len(coords) < 3:
+                    continue
+                if (_polygon_area(coords) >= 0) != (orig_sign >= 0):
+                    coords.reverse()
+                validated_contours.append(coords)
+                valid_added = True
+            if not valid_added:
+                raise OutlineValidationError(f"Contour {idx} failed Shapely validity / self-intersection check")
+        else:
+            validated_contours.append(contour)
+    contours = validated_contours
 
     stats = {
         "contour_count": len(contours),

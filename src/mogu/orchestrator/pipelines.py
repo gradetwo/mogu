@@ -179,7 +179,8 @@ def run_plate_pipeline(
                             master_id=master_id,
                             work_id=work_id,
                             provenance_grade=provenance_grade,
-                                        )
+                            allow_update=True,
+                        )
                         new_t, new_r = _find_glyph_images(current_out, gid, row["char"])
                         if new_t and new_r:
                             t_path, r_path = new_t, new_r
