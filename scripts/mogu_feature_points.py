@@ -1108,17 +1108,38 @@ def main():
     summary = {}
     for cid, fps in by_cid_fps.items():
         meta = by_cid_meta[cid]
-        kjs = [x["style_keypoints"]["kangjian_deg"] for x in fps if x["style_keypoints"]["kangjian_deg"] != 0.0]
-        zgs = [x["structural_keypoints"]["zhonggong_ratio"] for x in fps]
-        tts = [x["style_keypoints"]["thick_thin_ratio"] for x in fps]
+        def _trimmed_mean(vals, lo=10, hi=90):
+            if not vals:
+                return 0.0
+            if len(vals) < 6:
+                return float(np.median(vals))
+            a = np.asarray(vals, dtype=float)
+            p_lo, p_hi = np.percentile(a, [lo, hi])
+            t = a[(a >= p_lo) & (a <= p_hi)]
+            return float(np.mean(t)) if len(t) > 0 else float(np.median(a))
+
+        # Flag explicit has_horizontal_stroke so downstream never confuses 'no horizontal' with 0.0° tilt
+        for x in fps:
+            sk = x["style_keypoints"]
+            has_h = any(s.get("type") == "heng" for s in x.get("stroke_keypoints", [])) or (sk.get("kangjian_deg", 0.0) != 0.0)
+            sk["has_horizontal_stroke"] = bool(has_h)
+            sk["kangjian_deg_raw"] = sk["kangjian_deg"] if has_h else None
+
+        kjs_all = [x["style_keypoints"]["kangjian_deg"] for x in fps if x["style_keypoints"]["has_horizontal_stroke"] and x["style_keypoints"]["kangjian_deg"] != 0.0]
+        # Exclude extreme slant outliers (> 18° upward or > 10° downward) from calligrapher DNA mean
+        kjs = [v for v in kjs_all if -18.0 <= v <= 10.0] or kjs_all
+        zgs = [x["structural_keypoints"]["zhonggong_ratio"] for x in fps if 0.25 <= x["structural_keypoints"]["zhonggong_ratio"] <= 0.98]
+        tts = [x["style_keypoints"]["thick_thin_ratio"] for x in fps if x["style_keypoints"]["thick_thin_ratio"] > 0.0]
         lgs = [x["style_keypoints"]["ligature_rate"] for x in fps]
         c_stats = {
             "kangjian_mean": round(float(np.median(kjs)), 2) if kjs else 0.0,
             "kangjian_var": round(float(np.var(kjs)), 2) if kjs else 0.0,
-            "zhonggong_mean": round(float(np.mean(zgs)), 3),
-            "zhonggong_var": round(float(np.var(zgs)), 4),
-            "thick_thin_mean": round(float(np.mean(tts)), 3),
-            "ligature_rate_mean": round(float(np.mean(lgs)), 3),
+            "kangjian_valid_count": len(kjs),
+            "kangjian_valid_pct": round(100.0 * len(kjs_all) / max(1, len(fps)), 1),
+            "zhonggong_mean": round(_trimmed_mean(zgs), 3),
+            "zhonggong_var": round(float(np.var(zgs)), 4) if zgs else 0.0,
+            "thick_thin_mean": round(_trimmed_mean(tts), 3),
+            "ligature_rate_mean": round(_trimmed_mean(lgs), 3),
             "weak_dna_mode": len(fps) <= 50,
         }
         (FP_DIR / f"{cid}.keypoints.json").write_text(

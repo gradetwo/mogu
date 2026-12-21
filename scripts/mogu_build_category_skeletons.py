@@ -251,7 +251,7 @@ def balanced_mean_var(work_samples_dict):
     return round(mean, 4), round(var, 4), len(vals)
 
 
-def extract_balanced_atoms(by_work):
+def extract_balanced_atoms(by_work, category="kai"):
     """Extract 6 primitive stroke atoms with work-balanced mean, variance, and confidence (C++17 accelerated)."""
     c = _get_stage2_cache()
     wids = list(by_work.keys())
@@ -306,7 +306,7 @@ def extract_balanced_atoms(by_work):
                     "angle_var_deg": round(float(ang_v[t]), 2),
                     "confidence": conf,
                 }
-            return atoms
+            return stabilize_category_atoms(atoms, category)
 
     per_type_work_perp = defaultdict(lambda: defaultdict(list))
     per_type_work_r = defaultdict(lambda: defaultdict(list))
@@ -371,6 +371,90 @@ def extract_balanced_atoms(by_work):
             "r_norm": [round(float(x), 3) for x in r_mean],
             "angle_mean_deg": round(ang_mean, 2), "angle_var_deg": round(ang_var, 2), "confidence": conf,
         }
+    return stabilize_category_atoms(atoms, category)
+
+
+
+
+def _smooth_dperp_pinned(dp, passes=2):
+    arr = [float(v) for v in dp]
+    n = len(arr)
+    if n < 3:
+        return arr
+    arr[0] = 0.0
+    arr[-1] = 0.0
+    for _ in range(passes):
+        nxt = arr[:]
+        for i in range(1, n - 1):
+            nxt[i] = 0.25 * arr[i - 1] + 0.50 * arr[i] + 0.25 * arr[i + 1]
+        arr = nxt
+        arr[0] = 0.0
+        arr[-1] = 0.0
+    return arr
+
+
+def stabilize_category_atoms(atoms, category="kai"):
+    """Upstream Stage 3 empirical-Bayes shrinkage & straight-axis bow cap for stroke atoms.
+
+    Prevents low-N / noisy stroke atoms (e.g., seal/clerical/kai 'ti', clerical 'shu' bulge)
+    from propagating upturned tails or mid-stroke bulges into Stage 4-5 synthesis.
+    """
+    cat_key = str(category or "kai").lower()
+    if cat_key == "shoujin_under_kai":
+        cat_key = "kai"
+
+    shu_cap = {"seal": 0.014, "clerical": 0.020, "kai": 0.024}.get(cat_key)
+    heng_cap = {"seal": 0.012, "clerical": 0.020, "kai": 0.020}.get(cat_key)
+
+    for st_type, at in atoms.items():
+        dp = list(at.get("d_perp_mean", at.get("d_perp", [])))
+        if not dp:
+            continue
+        raw_max = max(abs(float(v)) for v in dp)
+        n = int(at.get("sample_count", 0))
+        modified = False
+        dp_work = [float(v) for v in dp]
+
+        if st_type == "ti":
+            if n < 15:
+                # Empirical-Bayes shrinkage toward clean flat canonical ti spine (zero bow)
+                shrink = min(1.0, max(0.0, n / 15.0))
+                dp_work = [v * shrink for v in dp_work]
+                modified = True
+            if max(abs(v) for v in dp_work) > 0.042:
+                cap = 0.042
+                peak = max(abs(v) for v in dp_work)
+                scale = cap / max(1e-6, peak)
+                dp_work = [v * scale for v in dp_work]
+                modified = True
+            if modified:
+                dp_work = _smooth_dperp_pinned(dp_work, passes=2)
+
+        elif st_type == "shu" and shu_cap is not None:
+            if max(abs(v) for v in dp_work) > shu_cap:
+                peak = max(abs(v) for v in dp_work)
+                scale = shu_cap / max(1e-6, peak)
+                dp_work = [v * scale for v in dp_work]
+                dp_work = _smooth_dperp_pinned(dp_work, passes=2)
+                modified = True
+
+        elif st_type == "heng" and heng_cap is not None:
+            if max(abs(v) for v in dp_work) > heng_cap:
+                peak = max(abs(v) for v in dp_work)
+                scale = heng_cap / max(1e-6, peak)
+                dp_work = [v * scale for v in dp_work]
+                dp_work = _smooth_dperp_pinned(dp_work, passes=2)
+                modified = True
+
+        if modified:
+            dp_work[0] = 0.0
+            dp_work[-1] = 0.0
+            dp_r = [round(float(v), 4) for v in dp_work]
+            at["d_perp_mean"] = dp_r
+            at["d_perp"] = dp_r
+            at["stabilized"] = True
+            at["raw_max_abs_d_perp"] = round(raw_max, 4)
+            at["max_abs_d_perp"] = round(max(abs(v) for v in dp_r), 4)
     return atoms
 
 
@@ -785,7 +869,7 @@ def main():
     cat_masters = {}
     for cat in CANONICAL_5_CATEGORIES:
         by_work = load_work_glyphs(CATEGORY_WORKS[cat], allow_unlabeled_cursive=(cat == "cursive"))
-        atoms = extract_balanced_atoms(by_work)
+        atoms = extract_balanced_atoms(by_work, category=cat)
         macro = extract_balanced_macro_metrics(by_work)
         rads = pool_radicals(CATEGORY_RAD_BANKS[cat], by_work)
         specimens = {}
@@ -819,7 +903,7 @@ def main():
     substyle_masters = {}
     for sub_id, cfg in SUBSTYLE_WORKS.items():
         by_work = load_work_glyphs(cfg["works"])
-        atoms = extract_balanced_atoms(by_work)
+        atoms = extract_balanced_atoms(by_work, category=sub_id)
         macro = extract_balanced_macro_metrics(by_work)
         rads = pool_radicals(SUBSTYLE_RAD_BANKS.get(sub_id, []), by_work)
         payload = {

@@ -1,0 +1,268 @@
+{
+  "schema_version": "1.0.0",
+  "generated_utc": "2026-12-21T06:36:02.647873+00:00",
+  "stage4_candidates": [
+    {
+      "cid": "ouyangxun_jiuchenggong",
+      "char": "天",
+      "status": "AGENT-REVIEW",
+      "c1_score": 94.5,
+      "c2_score": 94.5,
+      "c3_score": 93.6,
+      "margin": 0.0,
+      "metrics": {
+        "kj": -11.43,
+        "zg": 0.586,
+        "cx": 484.4,
+        "cy": 445.1,
+        "bbox": [
+          155.8,
+          144.1,
+          846.6,
+          869.5
+        ],
+        "n_strokes": 4
+      },
+      "flags": [
+        "TIGHT-MARGIN"
+      ]
+    },
+    {
+      "cid": "huizong_shoujin_full",
+      "char": "泉",
+      "status": "AGENT-REVIEW",
+      "c1_score": 97.8,
+      "c2_score": 95.3,
+      "c3_score": 94.4,
+      "margin": 2.47,
+      "metrics": {
+        "kj": -11.55,
+        "zg": 0.641,
+        "cx": 467.8,
+        "cy": 491.9,
+        "bbox": [
+          177.6,
+          104.0,
+          823.6,
+          898.0
+        ],
+        "n_strokes": 9
+      },
+      "flags": [
+        "STEEP-TILT"
+      ]
+    },
+    {
+      "cid": "sushi_hanshi",
+      "char": "赤",
+      "status": "AUTO-PASS",
+      "c1_score": 97.8,
+      "c2_score": 96.8,
+      "c3_score": 94.7,
+      "margin": 1.01,
+      "metrics": {
+        "kj": -4.19,
+        "zg": 0.754,
+        "cx": 493.5,
+        "cy": 509.9,
+        "bbox": [
+          137.6,
+          139.7,
+          865.7,
+          859.8
+        ],
+        "n_strokes": 7
+      },
+      "flags": [
+        "WEAK-DNA"
+      ]
+    },
+    {
+      "cid": "zhaozhiqian_clerical_pilot8",
+      "char": "漢",
+      "status": "AGENT-REVIEW",
+      "c1_score": 96.1,
+      "c2_score": 96.1,
+      "c3_score": 95.3,
+      "margin": 0.0,
+      "metrics": {
+        "kj": -6.06,
+        "zg": 0.67,
+        "cx": 446.9,
+        "cy": 471.1,
+        "bbox": [
+          114.2,
+          178.9,
+          893.1,
+          820.9
+        ],
+        "n_strokes": 14
+      },
+      "flags": [
+        "TIGHT-MARGIN",
+        "WEAK-DNA"
+      ]
+    }
+  ],
+  "stage5_forensics": [
+    {
+      "label": "Ouyang Xun Kai (GB2312)",
+      "file": "MoguOS-ouyangxunjiuchenggong-Regular.ttf",
+      "id_match": true,
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "ink_mean": 0.068,
+      "blanks": 0,
+      "clogs": 0,
+      "clips": 0,
+      "status": "PASS"
+    },
+    {
+      "label": "Ouyang Xun Kai (Light)",
+      "file": "MoguOS-ouyangxunjiuchenggong-Light.ttf",
+      "id_match": true,
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "ink_mean": 0.046,
+      "blanks": 0,
+      "clogs": 0,
+      "clips": 0,
+      "status": "PASS"
+    },
+    {
+      "label": "Ouyang Xun Kai (Bold)",
+      "file": "MoguOS-ouyangxunjiuchenggong-Bold.ttf",
+      "id_match": true,
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "ink_mean": 0.091,
+      "blanks": 0,
+      "clogs": 0,
+      "clips": 0,
+      "status": "PASS"
+    },
+    {
+      "label": "Huizong Shoujin (Regular)",
+      "file": "MoguOS-huizongshoujinfull-Regular.ttf",
+      "id_match": true,
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "ink_mean": 0.049,
+      "blanks": 0,
+      "clogs": 0,
+      "clips": 0,
+      "status": "PASS"
+    },
+    {
+      "label": "Caoquan Clerical (Regular)",
+      "file": "MoguOS-caoquanclerical-Regular.ttf",
+      "id_match": true,
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "ink_mean": 0.067,
+      "blanks": 0,
+      "clogs": 0,
+      "clips": 0,
+      "status": "PASS"
+    }
+  ],
+  "stage6_summary": {
+    "stages_pass": 7,
+    "stages_total": 7
+  },
+  "agent_review_queue": [
+    {
+      "origin_stage": 1,
+      "item_id": "sunguoting_shupu:草01..草40",
+      "status": "AGENT-REVIEW",
+      "reason": "NON-SINGLE-CHAR-ID",
+      "metrics": {
+        "count": 40
+      },
+      "suggested_action": "Map sequential IDs to Unicode codepoints when transcription table is ready."
+    },
+    {
+      "origin_stage": 3,
+      "item_id": "Kai (楷书):ti",
+      "status": "STABILIZED+REVIEW",
+      "reason": "LOW-N,LOW-CONF",
+      "metrics": {
+        "n": 2,
+        "conf": 0.39,
+        "max_abs_d_perp": 0.004
+      },
+      "suggested_action": "Bow capped via empirical-Bayes shrinkage; add real exemplars to raise sample count >=15."
+    },
+    {
+      "origin_stage": 3,
+      "item_id": "Clerical (隶书):ti",
+      "status": "STABILIZED+REVIEW",
+      "reason": "LOW-N,LOW-CONF",
+      "metrics": {
+        "n": 8,
+        "conf": 0.48,
+        "max_abs_d_perp": 0.02
+      },
+      "suggested_action": "Bow capped via empirical-Bayes shrinkage; add real exemplars to raise sample count >=15."
+    },
+    {
+      "origin_stage": 3,
+      "item_id": "Seal (篆书):ti",
+      "status": "STABILIZED+REVIEW",
+      "reason": "LOW-N,LOW-CONF",
+      "metrics": {
+        "n": 9,
+        "conf": 0.49,
+        "max_abs_d_perp": 0.042
+      },
+      "suggested_action": "Bow capped via empirical-Bayes shrinkage; add real exemplars to raise sample count >=15."
+    },
+    {
+      "origin_stage": 4,
+      "item_id": "ouyangxun_jiuchenggong:天",
+      "status": "AGENT-REVIEW",
+      "reason": "TIGHT-MARGIN",
+      "metrics": {
+        "score": 94.45,
+        "margin": 0.0,
+        "kj_deg": -11.43,
+        "zg": 0.586
+      },
+      "board_image": "artifacts/visual_qa/agent_s4_candidate_diff_matrix.jpg",
+      "suggested_action": "Visually inspect Candidate #1 vs #2 diff tile; confirm tilt/spacing is authentic or adjust DNA/override."
+    },
+    {
+      "origin_stage": 4,
+      "item_id": "huizong_shoujin_full:泉",
+      "status": "AGENT-REVIEW",
+      "reason": "STEEP-TILT",
+      "metrics": {
+        "score": 97.79,
+        "margin": 2.47,
+        "kj_deg": -11.55,
+        "zg": 0.641
+      },
+      "board_image": "artifacts/visual_qa/agent_s4_candidate_diff_matrix.jpg",
+      "suggested_action": "Visually inspect Candidate #1 vs #2 diff tile; confirm tilt/spacing is authentic or adjust DNA/override."
+    },
+    {
+      "origin_stage": 4,
+      "item_id": "zhaozhiqian_clerical_pilot8:漢",
+      "status": "AGENT-REVIEW",
+      "reason": "TIGHT-MARGIN,WEAK-DNA",
+      "metrics": {
+        "score": 96.13,
+        "margin": 0.0,
+        "kj_deg": -6.06,
+        "zg": 0.67
+      },
+      "board_image": "artifacts/visual_qa/agent_s4_candidate_diff_matrix.jpg",
+      "suggested_action": "Visually inspect Candidate #1 vs #2 diff tile; confirm tilt/spacing is authentic or adjust DNA/override."
+    }
+  ]
+}

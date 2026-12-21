@@ -239,10 +239,9 @@ def run_stage5_ttf_visual_qa_and_feedback():
     Stage 5 Real TTF Multi-Size / Multi-Weight / Vertical / Punctuation / Latin-Mixed Visual QA
     + Automated Defect Feedback Loop (`os/layer2/defect_feedback.json`).
     """
-    full_gb = ROOT / "fonts" / "os_full_gb2312" / "MoguOS-ouyangxunjiuchenggong-Regular-GB2312.ttf"
+    full_gb = ROOT / "fonts" / "os_full_gb2312" / "MoguOS-ouyangxunjiuchenggong-Regular.ttf"
     if not full_gb.exists():
-        cands_gb = sorted((ROOT / "fonts" / "os_full_gb2312").glob("*.ttf"))
-        full_gb = cands_gb[0] if cands_gb else (ROOT / "fonts" / "os_family" / "MoguOS-ouyangxunjiuchenggong-Regular.ttf")
+        full_gb = ROOT / "fonts" / "os_family" / "MoguOS-ouyangxunjiuchenggong-Regular.ttf"
     font_specs = [
         ("Ouyang Xun Kai (Full GB2312)", full_gb),
         ("Ouyang Xun Kai (Light)",       ROOT / "fonts" / "os_family" / "MoguOS-ouyangxunjiuchenggong-Light.ttf"),

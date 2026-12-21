@@ -1,0 +1,475 @@
+{
+  "stage1": {
+    "files": {
+      "caoquan_clerical": {
+        "glyphs": 88,
+        "kj_zero_count": 4,
+        "kj_zero_pct": 4.5,
+        "agg_kangjian_mean": -3.43,
+        "nonzero_kangjian_mean": -3.26,
+        "kj_dilution_deg": -0.17,
+        "non_single_char_count": 0
+      },
+      "huizong_nongfang_scarce40": {
+        "glyphs": 40,
+        "kj_zero_count": 2,
+        "kj_zero_pct": 5.0,
+        "agg_kangjian_mean": -8.66,
+        "nonzero_kangjian_mean": -8.34,
+        "kj_dilution_deg": -0.32,
+        "non_single_char_count": 0
+      },
+      "huizong_shoujin_full": {
+        "glyphs": 1000,
+        "kj_zero_count": 74,
+        "kj_zero_pct": 7.4,
+        "agg_kangjian_mean": -10.58,
+        "nonzero_kangjian_mean": -9.31,
+        "kj_dilution_deg": -1.27,
+        "non_single_char_count": 0
+      },
+      "ouyangxun_jiuchenggong": {
+        "glyphs": 54,
+        "kj_zero_count": 9,
+        "kj_zero_pct": 16.7,
+        "agg_kangjian_mean": -7.8,
+        "nonzero_kangjian_mean": -6.45,
+        "kj_dilution_deg": -1.35,
+        "non_single_char_count": 0
+      },
+      "seal_lezhilun": {
+        "glyphs": 72,
+        "kj_zero_count": 20,
+        "kj_zero_pct": 27.8,
+        "agg_kangjian_mean": -0.79,
+        "nonzero_kangjian_mean": -1.0,
+        "kj_dilution_deg": 0.21,
+        "non_single_char_count": 0
+      },
+      "sunguoting_shupu": {
+        "glyphs": 40,
+        "kj_zero_count": 11,
+        "kj_zero_pct": 27.5,
+        "agg_kangjian_mean": 2.17,
+        "nonzero_kangjian_mean": 1.5,
+        "kj_dilution_deg": 0.67,
+        "non_single_char_count": 40
+      },
+      "sushi_hanshi": {
+        "glyphs": 45,
+        "kj_zero_count": 21,
+        "kj_zero_pct": 46.7,
+        "agg_kangjian_mean": -3.71,
+        "nonzero_kangjian_mean": -2.99,
+        "kj_dilution_deg": -0.72,
+        "non_single_char_count": 0
+      },
+      "wangxizhi_kuaixue": {
+        "glyphs": 22,
+        "kj_zero_count": 17,
+        "kj_zero_pct": 77.3,
+        "agg_kangjian_mean": -3.93,
+        "nonzero_kangjian_mean": -4.87,
+        "kj_dilution_deg": 0.94,
+        "non_single_char_count": 0
+      },
+      "wuchangshuo_shiguwen": {
+        "glyphs": 48,
+        "kj_zero_count": 8,
+        "kj_zero_pct": 16.7,
+        "agg_kangjian_mean": 0.15,
+        "nonzero_kangjian_mean": -0.86,
+        "kj_dilution_deg": 1.01,
+        "non_single_char_count": 0
+      },
+      "zhaomengfu_chibi": {
+        "glyphs": 83,
+        "kj_zero_count": 29,
+        "kj_zero_pct": 34.9,
+        "agg_kangjian_mean": -5.96,
+        "nonzero_kangjian_mean": -5.87,
+        "kj_dilution_deg": -0.09,
+        "non_single_char_count": 0
+      },
+      "zhaozhiqian_clerical_pilot8": {
+        "glyphs": 8,
+        "kj_zero_count": 1,
+        "kj_zero_pct": 12.5,
+        "agg_kangjian_mean": -5.18,
+        "nonzero_kangjian_mean": -3.92,
+        "kj_dilution_deg": -1.26,
+        "non_single_char_count": 0
+      }
+    },
+    "fake_zero_kj_total": 196,
+    "total_glyphs": 1500,
+    "extreme_tt": [
+      {
+        "calligrapher_id": "wangxizhi_kuaixue",
+        "char": "羲",
+        "tt": 3.385
+      },
+      {
+        "calligrapher_id": "wangxizhi_kuaixue",
+        "char": "首",
+        "tt": 3.301
+      }
+    ],
+    "extreme_zg": [
+      {
+        "calligrapher_id": "huizong_shoujin_full",
+        "char": "巨",
+        "zg": 0.322
+      },
+      {
+        "calligrapher_id": "huizong_shoujin_full",
+        "char": "己",
+        "zg": 0.281
+      },
+      {
+        "calligrapher_id": "seal_lezhilun",
+        "char": "山",
+        "zg": 0.275
+      },
+      {
+        "calligrapher_id": "seal_lezhilun",
+        "char": "車",
+        "zg": 0.941
+      },
+      {
+        "calligrapher_id": "sushi_hanshi",
+        "char": "三",
+        "zg": 0.298
+      },
+      {
+        "calligrapher_id": "zhaomengfu_chibi",
+        "char": "泛",
+        "zg": 1.0
+      },
+      {
+        "calligrapher_id": "zhaomengfu_chibi",
+        "char": "馮",
+        "zg": 0.294
+      }
+    ],
+    "non_single_char": [
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草01"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草02"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草03"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草04"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草05"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草06"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草07"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草08"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草09"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草10"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草11"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草12"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草13"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草14"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草15"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草16"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草17"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草18"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草19"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草20"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草21"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草22"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草23"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草24"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草25"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草26"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草27"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草28"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草29"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草30"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草31"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草32"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草33"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草34"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草35"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草36"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草37"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草38"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草39"
+      },
+      {
+        "calligrapher_id": "sunguoting_shupu",
+        "char": "草40"
+      }
+    ]
+  },
+  "stage2_true_diff": {
+    "modified_glyphs_found": 132,
+    "top_diff_rows": [
+      {
+        "calligrapher_id": "huizong_nongfang_scarce40",
+        "category": "kai",
+        "char": "霞",
+        "mean_disp_u": 12.61,
+        "pixel_iou": 1.0,
+        "removed_px": 0,
+        "added_px": 0,
+        "reversed_fixed": 0,
+        "hv_stabilized": 0,
+        "hairpins_fixed": 0,
+        "wobble_before": 0.0,
+        "wobble_after": 0.0
+      },
+      {
+        "calligrapher_id": "caoquan_clerical",
+        "category": "clerical",
+        "char": "世",
+        "mean_disp_u": 2.83,
+        "pixel_iou": 0.935,
+        "removed_px": 205,
+        "added_px": 175,
+        "reversed_fixed": 0,
+        "hv_stabilized": 0,
+        "hairpins_fixed": 0,
+        "wobble_before": 0.0,
+        "wobble_after": 0.0
+      },
+      {
+        "calligrapher_id": "huizong_shoujin_full",
+        "category": "kai",
+        "char": "孔",
+        "mean_disp_u": 59.74,
+        "pixel_iou": 0.988,
+        "removed_px": 23,
+        "added_px": 13,
+        "reversed_fixed": 0,
+        "hv_stabilized": 0,
+        "hairpins_fixed": 0,
+        "wobble_before": 0.0,
+        "wobble_after": 0.0
+      },
+      {
+        "calligrapher_id": "seal_lezhilun",
+        "category": "seal",
+        "char": "孥",
+        "mean_disp_u": 48.16,
+        "pixel_iou": 0.995,
+        "removed_px": 11,
+        "added_px": 13,
+        "reversed_fixed": 0,
+        "hv_stabilized": 0,
+        "hairpins_fixed": 0,
+        "wobble_before": 0.0,
+        "wobble_after": 0.0
+      },
+      {
+        "calligrapher_id": "zhaomengfu_chibi",
+        "category": "running",
+        "char": "望",
+        "mean_disp_u": 34.07,
+        "pixel_iou": 1.0,
+        "removed_px": 0,
+        "added_px": 0,
+        "reversed_fixed": 0,
+        "hv_stabilized": 0,
+        "hairpins_fixed": 0,
+        "wobble_before": 0.0,
+        "wobble_after": 0.0
+      },
+      {
+        "calligrapher_id": "huizong_shoujin_full",
+        "category": "kai",
+        "char": "拱",
+        "mean_disp_u": 33.11,
+        "pixel_iou": 1.0,
+        "removed_px": 0,
+        "added_px": 0,
+        "reversed_fixed": 0,
+        "hv_stabilized": 0,
+        "hairpins_fixed": 0,
+        "wobble_before": 0.0,
+        "wobble_after": 0.0
+      },
+      {
+        "calligrapher_id": "zhaomengfu_chibi",
+        "category": "running",
+        "char": "馮",
+        "mean_disp_u": 28.93,
+        "pixel_iou": 1.0,
+        "removed_px": 0,
+        "added_px": 0,
+        "reversed_fixed": 0,
+        "hv_stabilized": 0,
+        "hairpins_fixed": 0,
+        "wobble_before": 0.0,
+        "wobble_after": 0.0
+      },
+      {
+        "calligrapher_id": "huizong_shoujin_full",
+        "category": "kai",
+        "char": "捕",
+        "mean_disp_u": 25.42,
+        "pixel_iou": 0.954,
+        "removed_px": 121,
+        "added_px": 91,
+        "reversed_fixed": 0,
+        "hv_stabilized": 0,
+        "hairpins_fixed": 0,
+        "wobble_before": 0.0,
+        "wobble_after": 0.0
+      }
+    ]
+  },
+  "stage3_atoms": {
+    "atom_warnings": [
+      {
+        "category": "Kai (楷书)",
+        "stroke_type": "ti",
+        "n": 2,
+        "conf": 0.39,
+        "ang_deg": -48.1,
+        "max_abs_d_perp": 0.004,
+        "flags": [
+          "LOW-N",
+          "LOW-CONF"
+        ]
+      },
+      {
+        "category": "Clerical (隶书)",
+        "stroke_type": "ti",
+        "n": 8,
+        "conf": 0.48,
+        "ang_deg": -34.2,
+        "max_abs_d_perp": 0.02,
+        "flags": [
+          "LOW-N",
+          "LOW-CONF"
+        ]
+      },
+      {
+        "category": "Seal (篆书)",
+        "stroke_type": "ti",
+        "n": 9,
+        "conf": 0.49,
+        "ang_deg": -38.0,
+        "max_abs_d_perp": 0.042,
+        "flags": [
+          "LOW-N",
+          "LOW-CONF"
+        ]
+      }
+    ]
+  }
+}
