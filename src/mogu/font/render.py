@@ -17,7 +17,7 @@ def verify_ttf_raster_ink(
     *,
     chars: list[str] | None = None,
     size: int = 64,
-    max_check: int = 200,
+    max_check: int | None = None,
 ) -> dict[str, Any]:
     """Rasterize compiled TTF glyphs via FreeType and verify non-zero ink pixel coverage."""
     if chars is None:
@@ -26,7 +26,7 @@ def verify_ttf_raster_ink(
         chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20]
         tt.close()
 
-    checked = chars[:max_check]
+    checked = chars if max_check is None else chars[:max_check]
     fnt = ImageFont.truetype(str(ttf_path), size=size)
     blank_chars: list[str] = []
     ink_ratios: list[float] = []

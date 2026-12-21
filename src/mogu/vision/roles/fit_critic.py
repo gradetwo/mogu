@@ -41,7 +41,7 @@ def run_fit_critic(
         "glyph_id": glyph_id,
         "text": ir_doc.get("char", ""),
         "script": ir_doc.get("script", ""),
-        "master": ir_doc.get("master", ""),
+        "master": (ir_doc.get("provenance") or {}).get("master_id") or ir_doc.get("master", ""),
         "round": round_num,
         "stroke_count": len(ir_doc.get("strokes", [])),
         "residual_hint_only": residual_summary or {},

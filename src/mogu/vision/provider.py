@@ -49,6 +49,8 @@ def _sha256_file(path: Path) -> str:
             h.update(chunk)
     digest = h.hexdigest()
     with _SHA256_LOCK:
+        if len(_SHA256_CACHE) >= 4096:
+            _SHA256_CACHE.pop(next(iter(_SHA256_CACHE)))
         _SHA256_CACHE[stat_key] = digest
     return digest
 

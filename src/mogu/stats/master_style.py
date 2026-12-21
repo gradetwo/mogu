@@ -279,11 +279,15 @@ def build_master_style_pack(
     yanshi_vers = sorted({str(ir["provenance"].get("yanshi_version", "unknown")) for _, ir, _, _ in kept})
     soft_ious = [float(ir.get("metrics", {}).get("soft_iou", 0.0)) for _, ir, _, _ in kept if "soft_iou" in ir.get("metrics", {})]
     confs = [float(r["confidence"]) for r, _, _, _ in kept]
-    agent_scores = [
-        float(ir.get("quality", {}).get("agent_review", {}).get("overall_score", 0.0))
-        for _, ir, _, _ in kept
-        if isinstance(ir.get("quality", {}).get("agent_review"), dict)
-    ]
+    agent_scores = []
+    for _, ir, _, _ in kept:
+        ar = (ir.get("quality") or {}).get("agent_review")
+        if isinstance(ar, dict):
+            sc = (ar.get("scores") or {}).get("overall")
+            if sc is None:
+                sc = ar.get("overall_score")
+            if isinstance(sc, (int, float)):
+                agent_scores.append(float(sc))
 
     style_pack = {
         "schema_version": "1.0",

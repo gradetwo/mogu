@@ -504,7 +504,7 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 render_only=bool(args.render_only),
             )
             _print_json(res)
-            return 0 if res["qa_status"] in ("passed", "pending_qa") else 2
+            return 0 if (res["qa_status"] == "passed" or (args.render_only and res["qa_status"] == "pending_qa")) else 2
         return 1
     finally:
         repo.close()

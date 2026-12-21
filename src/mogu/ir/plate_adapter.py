@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+import numpy as np
+
 from mogu.ir.canonical import canonical_script, make_glyph_id, sha256_json
 
 
@@ -25,26 +27,116 @@ def _affine_to_2x3(raw: Any) -> list[list[float]]:
         sx = float(raw.get("scale_x", raw.get("scale", 1.0)) or 1.0)
         sy = float(raw.get("scale_y", raw.get("scale", 1.0)) or 1.0)
         rot = math.radians(float(raw.get("rotation_deg", 0.0) or 0.0))
+        shear = float(raw.get("shear", 0.0) or 0.0)
         tx = float(raw.get("tx", raw.get("offset_x", 0.0)) or 0.0)
         ty = float(raw.get("ty", raw.get("offset_y", 0.0)) or 0.0)
         c, s = math.cos(rot), math.sin(rot)
         return [
-            [round(sx * c, 6), round(-sy * s, 6), round(tx, 4)],
+            [round(sx * c + shear * sy * s, 6), round(-sy * s + shear * sx * c, 6), round(tx, 4)],
             [round(sx * s, 6), round(sy * c, 6), round(ty, 4)],
         ]
     return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
 
 
-def _extract_stroke(raw_stroke: dict[str, Any], idx: int) -> dict[str, Any]:
+def _parse_confidence(raw_conf: Any, default: float = 0.8) -> float:
+    """Parse confidence as float or yanshi dict {geometry, width, kinematics}."""
+    if isinstance(raw_conf, (int, float)):
+        return max(0.0, min(1.0, float(raw_conf)))
+    if isinstance(raw_conf, dict):
+        if isinstance(raw_conf.get("geometry"), (int, float)):
+            return max(0.0, min(1.0, float(raw_conf["geometry"])))
+        vals = [float(v) for v in raw_conf.values() if isinstance(v, (int, float))]
+        if vals:
+            return max(0.0, min(1.0, sum(vals) / len(vals)))
+    return default
+
+
+def _resample_series(vals: list[float], n_dst: int, samples_s: list[float] | None = None) -> list[float]:
+    if not vals:
+        return [16.0] * n_dst
+    if len(vals) == n_dst:
+        return [float(v) for v in vals]
+    if len(vals) == 1:
+        return [float(vals[0])] * n_dst
+    if samples_s and len(samples_s) == len(vals):
+        src_x = np.asarray([float(s) for s in samples_s], dtype=np.float64)
+        # Ensure monotonic non-decreasing for np.interp
+        if np.all(np.diff(src_x) >= 0) and src_x[-1] > src_x[0]:
+            dst_x = np.linspace(src_x[0], src_x[-1], n_dst)
+            return [float(v) for v in np.interp(dst_x, src_x, np.asarray(vals, dtype=np.float64))]
+    src_x = np.linspace(0.0, 1.0, len(vals))
+    dst_x = np.linspace(0.0, 1.0, n_dst)
+    return [float(v) for v in np.interp(dst_x, src_x, np.asarray(vals, dtype=np.float64))]
+
+
+def _flatten_material(raw_mat: Any) -> dict[str, Any]:
+    """Flatten yanshi material envelope {fitted_material:{brush_name,...}, fitted_nib_angle_deg,...}."""
+    if not isinstance(raw_mat, dict):
+        return {}
+    out: dict[str, Any] = {}
+    fitted = raw_mat.get("fitted_material")
+    if isinstance(fitted, dict):
+        for k, v in fitted.items():
+            out[k] = v
+    for k, v in raw_mat.items():
+        if k == "fitted_material":
+            continue
+        out.setdefault(k, v)
+    return out
+
+
+def _resolve_component_info(
+    raw_stroke: dict[str, Any],
+    slot_lookup: dict[str, str],
+) -> tuple[str | None, str | None]:
+    raw_slot = raw_stroke.get("component_slot")
+    raw_comp = raw_stroke.get("component_id")
+    slot_str = str(raw_slot) if raw_slot is not None and str(raw_slot) != "" else None
+    comp_str = str(raw_comp) if raw_comp is not None and str(raw_comp) != "" else None
+    if comp_str is None and slot_str is not None and slot_str in slot_lookup:
+        comp_str = slot_lookup[slot_str]
+    return comp_str, slot_str
+
+
+def _extract_stroke(
+    raw_stroke: dict[str, Any],
+    idx: int,
+    slot_lookup: dict[str, str],
+) -> dict[str, Any]:
     """Convert a yanshi-fit StrokeIR object into canonical single-glyph StrokeIR."""
     centerline = raw_stroke.get("centerline_em")
+    knot_wl: list[float] = []
+    knot_wr: list[float] = []
+    knot_w: list[float] = []
+    knot_nib_angles: list[float] = []
+    knot_nib_ars: list[float] = []
+    knot_tilts: list[float] = []
+    knot_rolls: list[float] = []
+
+    cl_obj = raw_stroke.get("centerline")
     if not centerline:
-        cl_obj = raw_stroke.get("centerline")
         if isinstance(cl_obj, dict) and isinstance(cl_obj.get("knots"), list):
             pts = []
             for k in cl_obj["knots"]:
                 if isinstance(k, dict):
-                    pts.append([float(k.get("x", 0.0)), float(k.get("y", 0.0))])
+                    # Real yanshi uses x_em / y_em; fallback to x / y for simplified fixtures
+                    x_val = k.get("x_em", k.get("x", 0.0))
+                    y_val = k.get("y_em", k.get("y", 0.0))
+                    pts.append([float(x_val), float(y_val)])
+                    if isinstance(k.get("width_left_em"), (int, float)):
+                        knot_wl.append(float(k["width_left_em"]))
+                    if isinstance(k.get("width_right_em"), (int, float)):
+                        knot_wr.append(float(k["width_right_em"]))
+                    if isinstance(k.get("width_em", k.get("width")), (int, float)):
+                        knot_w.append(float(k.get("width_em", k.get("width"))))
+                    if isinstance(k.get("nib_angle_deg"), (int, float)):
+                        knot_nib_angles.append(float(k["nib_angle_deg"]))
+                    if isinstance(k.get("nib_ar"), (int, float)):
+                        knot_nib_ars.append(float(k["nib_ar"]))
+                    if isinstance(k.get("tilt_angle_deg"), (int, float)):
+                        knot_tilts.append(float(k["tilt_angle_deg"]))
+                    if isinstance(k.get("roll_deg"), (int, float)):
+                        knot_rolls.append(float(k["roll_deg"]))
                 elif isinstance(k, (list, tuple)) and len(k) >= 2:
                     pts.append([float(k[0]), float(k[1])])
             centerline = pts
@@ -53,12 +145,33 @@ def _extract_stroke(raw_stroke: dict[str, Any], idx: int) -> dict[str, Any]:
     if not centerline or len(centerline) < 2:
         centerline = [[200.0, 500.0], [800.0, 500.0]]
 
+    n_pts = len(centerline)
     widths = raw_stroke.get("widths_em")
     width_left = raw_stroke.get("width_left_em")
     width_right = raw_stroke.get("width_right_em")
+
     if not widths:
         wp = raw_stroke.get("width_profile")
-        if isinstance(wp, list) and wp:
+        if isinstance(wp, dict):
+            # Real yanshi width_profile object: {samples_s, width_left_em[], width_right_em[], mean_width_em}
+            samples_s = wp.get("samples_s") if isinstance(wp.get("samples_s"), list) else None
+            wp_wl = wp.get("width_left_em") if isinstance(wp.get("width_left_em"), list) else None
+            wp_wr = wp.get("width_right_em") if isinstance(wp.get("width_right_em"), list) else None
+            wp_w = wp.get("widths_em") if isinstance(wp.get("widths_em"), list) else None
+            if wp_wl and wp_wr:
+                width_left = [max(1.0, v) for v in _resample_series([float(x) for x in wp_wl], n_pts, samples_s)]
+                width_right = [max(1.0, v) for v in _resample_series([float(x) for x in wp_wr], n_pts, samples_s)]
+                widths = [max(2.0, l_v + r_v) for l_v, r_v in zip(width_left, width_right)]
+            elif wp_w:
+                widths = [max(2.0, v) for v in _resample_series([float(x) for x in wp_w], n_pts, samples_s)]
+                width_left = [w * 0.5 for w in widths]
+                width_right = [w * 0.5 for w in widths]
+            else:
+                mean_w = float(wp.get("mean_width_em", 32.0) or 32.0)
+                widths = [max(2.0, mean_w)] * n_pts
+                width_left = [max(1.0, mean_w * 0.5)] * n_pts
+                width_right = [max(1.0, mean_w * 0.5)] * n_pts
+        elif isinstance(wp, list) and wp:
             widths = []
             wl_list = []
             wr_list = []
@@ -79,17 +192,22 @@ def _extract_stroke(raw_stroke: dict[str, Any], idx: int) -> dict[str, Any]:
                 width_left = wl_list
             if width_right is None:
                 width_right = wr_list
+        elif len(knot_wl) == n_pts and len(knot_wr) == n_pts:
+            width_left = [max(1.0, v) for v in knot_wl]
+            width_right = [max(1.0, v) for v in knot_wr]
+            widths = [max(2.0, l_v + r_v) for l_v, r_v in zip(width_left, width_right)]
+        elif len(knot_w) == n_pts:
+            widths = [max(2.0, v) for v in knot_w]
+            width_left = [w * 0.5 for w in widths]
+            width_right = [w * 0.5 for w in widths]
         else:
-            widths = [32.0] * len(centerline)
+            widths = [32.0] * n_pts
 
-    # Resample widths to match centerline length if needed
-    if len(widths) != len(centerline):
-        n_src = len(widths)
-        n_dst = len(centerline)
-        widths = [
-            float(widths[min(n_src - 1, int(round(i * (n_src - 1) / max(1, n_dst - 1))))])
-            for i in range(n_dst)
-        ]
+    widths = _resample_series([float(w) for w in widths], n_pts)
+    if width_left is not None:
+        width_left = _resample_series([float(w) for w in width_left], n_pts)
+    if width_right is not None:
+        width_right = _resample_series([float(w) for w in width_right], n_pts)
 
     tips = raw_stroke.get("tips") or {}
     entry_style = raw_stroke.get("entry_style") or (tips.get("entry", {}) or {}).get("style") or "round"
@@ -103,16 +221,36 @@ def _extract_stroke(raw_stroke: dict[str, Any], idx: int) -> dict[str, Any]:
         "entry_style": str(entry_style),
         "exit_style": str(exit_style),
         "corner_style": str(raw_stroke.get("corner_style", "none")),
-        "confidence": float(raw_stroke.get("confidence", 0.8)),
+        "confidence": round(_parse_confidence(raw_stroke.get("confidence"), 0.8), 4),
     }
-    if width_left and len(width_left) == len(centerline):
+    if width_left and len(width_left) == n_pts:
         out["width_left_em"] = [round(max(1.0, float(w)), 3) for w in width_left]
-    if width_right and len(width_right) == len(centerline):
+    if width_right and len(width_right) == n_pts:
         out["width_right_em"] = [round(max(1.0, float(w)), 3) for w in width_right]
-    if raw_stroke.get("component_id"):
-        out["component_id"] = str(raw_stroke["component_id"])
-    if raw_stroke.get("component_slot"):
-        out["component_slot"] = str(raw_stroke["component_slot"])
+
+    # Map stroke-level or knot-median nib/kinematics fields so downstream L2 stats are populated
+    nib_angle = raw_stroke.get("nib_angle_deg")
+    if nib_angle is None and knot_nib_angles:
+        nib_angle = float(np.median(knot_nib_angles))
+    if isinstance(nib_angle, (int, float)):
+        out["nib_angle_deg"] = round(float(nib_angle), 3)
+
+    nib_ar = raw_stroke.get("nib_ar")
+    if nib_ar is None and knot_nib_ars:
+        nib_ar = float(np.median(knot_nib_ars))
+    if isinstance(nib_ar, (int, float)):
+        out["nib_ar"] = round(float(nib_ar), 4)
+
+    if knot_tilts:
+        out["tilt_angle_deg"] = round(float(np.median(knot_tilts)), 3)
+    if knot_rolls:
+        out["roll_deg"] = round(float(np.median(knot_rolls)), 3)
+
+    comp_id, comp_slot = _resolve_component_info(raw_stroke, slot_lookup)
+    if comp_id:
+        out["component_id"] = comp_id
+    if comp_slot:
+        out["component_slot"] = comp_slot
     return out
 
 
@@ -128,7 +266,7 @@ def split_plate_ir_to_glyph_irs(
         return [plate_doc]
 
     plate_source = plate_doc.get("source") or {}
-    plate_material = plate_doc.get("material") or {}
+    plate_material = _flatten_material(plate_doc.get("material") or {})
     producer = plate_doc.get("producer") or {}
 
     master_id = str(plate_source.get("master_id") or default_master_id)
@@ -146,9 +284,29 @@ def split_plate_ir_to_glyph_irs(
         grade = str(g_prov.get("provenance_grade") or g_prov.get("grade") or default_provenance_grade)
         g_quality = g.get("quality") or {}
         g_metrics = g_quality.get("metrics") or g.get("metrics") or {}
-        g_source_crop = g.get("source_crop") or {}
+        g_geom = g.get("geometry") or {}
+        g_source_crop = g.get("source_crop") or g_geom.get("source_crop") or {}
 
-        # Build collision-proof crop_sha256 fallback when yanshi leaves image_sha256 empty
+        # Build slot->component_id lookup from glyph.structure.component_slots or glyph.components
+        slot_lookup: dict[str, str] = {}
+        g_struct = g.get("structure") or {}
+        raw_slots = g_struct.get("component_slots") or g.get("components") or []
+        if isinstance(raw_slots, list):
+            for s_idx, slot_item in enumerate(raw_slots):
+                if isinstance(slot_item, dict):
+                    s_key = str(slot_item.get("slot_id", slot_item.get("slot", s_idx)))
+                    c_name = slot_item.get("component_id") or slot_item.get("component") or slot_item.get("char")
+                    if c_name:
+                        slot_lookup[s_key] = str(c_name)
+        elif isinstance(raw_slots, dict):
+            for k, v in raw_slots.items():
+                if isinstance(v, dict):
+                    c_name = v.get("component_id") or v.get("component") or v.get("char")
+                    if c_name:
+                        slot_lookup[str(k)] = str(c_name)
+                elif v:
+                    slot_lookup[str(k)] = str(v)
+
         crop_sha = str(g_source_crop.get("crop_sha256") or "")
         if not crop_sha:
             crop_sha = sha256_json(
@@ -159,7 +317,15 @@ def split_plate_ir_to_glyph_irs(
                 }
             )[:32]
 
-        strokes = [_extract_stroke(st, s_i) for s_i, st in enumerate(g.get("strokes") or [])]
+        strokes = [_extract_stroke(st, s_i, slot_lookup) for s_i, st in enumerate(g.get("strokes") or [])]
+
+        # Read em_size & source_to_em from glyph.geometry first (real yanshi layout), then top-level
+        em_size = int(g_geom.get("em_size", g.get("em_size", 1000)) or 1000)
+        raw_affine = g_geom.get("source_to_em") if g_geom.get("source_to_em") is not None else g.get("source_to_em")
+
+        # Merge flattened plate material + per-glyph material
+        g_mat = dict(plate_material)
+        g_mat.update(_flatten_material(g.get("material") or {}))
 
         canonical: dict[str, Any] = {
             "schema_version": "callig-ir/2.0",
@@ -167,9 +333,9 @@ def split_plate_ir_to_glyph_irs(
             "char": ch,
             "script": script,
             "variant": str(g.get("variant") or "traditional"),
-            "em_size": int(g.get("em_size", 1000)),
-            "source_to_em": _affine_to_2x3(g.get("source_to_em")),
-            "material": dict(g.get("material") or plate_material),
+            "em_size": em_size,
+            "source_to_em": _affine_to_2x3(raw_affine),
+            "material": g_mat,
             "strokes": strokes,
             "source": {
                 "plate_id": plate_id,
@@ -184,14 +350,16 @@ def split_plate_ir_to_glyph_irs(
                 "work_id": str(g_prov.get("work_id") or work_id),
                 "provenance_grade": grade,
                 "license": str(g_prov.get("license") or "MITNC-1.0"),
-                "render_replay_sha256": str(g_prov.get("render_replay_sha256") or ""),
+                "render_replay_sha256": str(g_prov.get("render_replay_sha256") or g_quality.get("render_replay_sha256") or ""),
             },
             "metrics": dict(g_metrics),
             "quality": {
-                "accepted": bool(g_quality.get("accepted", False)),
-                "confidence": float(g_quality.get("confidence", g_metrics.get("confidence", 0.0))),
+                "accepted": g_quality.get("accepted") if isinstance(g_quality.get("accepted"), bool) else None,
+                "confidence": round(_parse_confidence(g_quality.get("confidence", g_metrics.get("confidence", 0.0)), 0.0), 4),
                 "metrics": dict(g_metrics),
             },
         }
+        if g_struct:
+            canonical["structure"] = dict(g_struct)
         out_glyphs.append(canonical)
     return out_glyphs

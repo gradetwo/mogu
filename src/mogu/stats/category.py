@@ -228,10 +228,14 @@ def build_category_skeleton(
                 aligned_curves: list[list[np.ndarray]] = [[c] for c, _ in ref_resampled]
                 aligned_widths: list[list[float]] = [[float(np.mean(w))] for _, w in ref_resampled]
 
+                aligned_weights: list[list[float]] = [
+                    [float(obs_irs[0].get("_weight", 1.0))] for _ in ref_strokes
+                ]
                 for ir in obs_irs[1:]:
                     cand_strokes = ir["strokes"]
                     if not cand_strokes:
                         continue
+                    ir_w = max(0.05, float(ir.get("_weight", 1.0)))
                     cand_resampled = [
                         resample_centerline(st["centerline_em"], st["widths_em"], k=16) for st in cand_strokes
                     ]
@@ -246,6 +250,7 @@ def build_category_skeleton(
                     for r_idx, c_idx, _cost in matches:
                         aligned_curves[r_idx].append(cand_curves[c_idx])
                         aligned_widths[r_idx].append(float(np.mean(cand_resampled[c_idx][1])))
+                        aligned_weights[r_idx].append(ir_w)
 
                 out_strokes = []
                 char_mean_stack = []
@@ -254,23 +259,42 @@ def build_category_skeleton(
                 for s_idx, ref_st in enumerate(ref_strokes):
                     curves = aligned_curves[s_idx]
                     widths = aligned_widths[s_idx]
+                    swts = np.asarray(aligned_weights[s_idx], dtype=np.float64)
+                    swts_norm = swts / max(1e-9, float(np.sum(swts)))
                     pca = compute_pca_modes(curves, max_modes=4)
-                    w_mean = round(float(np.mean(widths)), 2) if widths else 24.0
+                    # Provenance-weighted centerline mean & stroke width
+                    w_mean = round(float(np.dot(np.asarray(widths, dtype=np.float64), swts_norm)), 2) if widths else 24.0
+                    weighted_cl = np.tensordot(swts_norm, np.stack(curves, axis=0), axes=(0, 0)) if curves else None
+                    cl_mean_out = (
+                        [[round(float(x), 2), round(float(y), 2)] for x, y in weighted_cl]
+                        if weighted_cl is not None
+                        else pca["mean"]
+                    )
                     out_strokes.append({
                         "index": s_idx + 1,
                         "kind": ref_st["kind"],
                         "slot": ref_st.get("component_slot", 0),
                         "n": len(curves),
-                        "centerline_mean_em": pca["mean"],
+                        "n_eff": round(float((np.sum(swts) ** 2) / max(1e-9, float(np.sum(swts ** 2)))), 3),
+                        "centerline_mean_em": cl_mean_out,
                         "centerline_std_em": pca["std"],
                         "width_mean_em": w_mean,
-                        "pca_modes": [{"mode": m["mode"], "var": m["var"]} for m in pca["pca_modes"]],
+                        "pca_modes": [
+                            {
+                                "mode": m["mode"],
+                                "var": m["var"],
+                                "basis": [round(float(v), 5) for v in m.get("basis", [])],
+                            }
+                            for m in pca["pca_modes"]
+                        ],
                     })
-                    if pca["mean"]:
-                        char_mean_stack.append(np.asarray(pca["mean"], dtype=np.float32))
+                    if cl_mean_out:
+                        char_mean_stack.append(np.asarray(cl_mean_out, dtype=np.float32))
                         char_widths.append(w_mean)
                         char_stds.append(float(pca["std"]))
-                mean_conf = float(np.mean([ir.get("quality", {}).get("confidence", 0.75) for ir in obs_irs]))
+                obs_wts = np.asarray([max(0.05, float(ir.get("_weight", 1.0))) for ir in obs_irs], dtype=np.float64)
+                obs_confs = np.asarray([float(ir.get("quality", {}).get("confidence", 0.75)) for ir in obs_irs], dtype=np.float64)
+                mean_conf = float(np.dot(obs_confs, obs_wts) / max(1e-9, float(np.sum(obs_wts))))
                 confidence = round(min(0.98, 0.65 + 0.25 * (1.0 - math.exp(-n_obs / 4.0)) + 0.08 * mean_conf), 4)
                 if char_mean_stack:
                     npz_chars.append(ch)

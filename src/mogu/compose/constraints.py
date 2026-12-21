@@ -180,3 +180,62 @@ def build_agent_constraints(
     validate_constraints(constraints_doc)
     needs_review = len(dropped_hints) > 0
     return constraints_doc, needs_review
+
+
+_MOGU_TO_YANSHI_ACTION: dict[str, str] = {
+    "shorten_exit": "shorten",
+    "shorten_entry": "shorten",
+    "narrow": "thin",
+    "shift_anchor": "shift",
+    "sharpen_corner": "set_corner_style",
+    "adjust_arch": "curve",
+    "rotate_nib": "set_nib",
+}
+
+
+def to_yanshi_agent_constraints(constraints_doc: dict[str, Any]) -> dict[str, Any]:
+    """Convert canonical mogu agent_constraints.json into yanshi-fit AgentConstraints serde layout.
+
+    yanshi `callig_fit_ir.rs::AgentConstraints` expects:
+      - `stroke_hints`: list of stroke hint objects
+      - `weight_map`: Option<String>
+      - `global_hints`: Vec<GlobalHint> (array, NOT object!)
+    """
+    stroke_hints: list[dict[str, Any]] = []
+    for item in constraints_doc.get("stroke_constraints") or []:
+        raw_act = str(item.get("action", ""))
+        y_act = _MOGU_TO_YANSHI_ACTION.get(raw_act, raw_act)
+        hint: dict[str, Any] = {
+            "stroke_id": int(item.get("stroke_id", 0)),
+            "action": y_act,
+        }
+        if "delta_em" in item and isinstance(item["delta_em"], list) and len(item["delta_em"]) == 2:
+            hint["delta_em"] = [float(item["delta_em"][0]), float(item["delta_em"][1])]
+        if "scale" in item and item["scale"] is not None:
+            hint["scale"] = float(item["scale"])
+        if "angle_delta_deg" in item and item["angle_delta_deg"] is not None:
+            hint["angle_delta_deg"] = float(item["angle_delta_deg"])
+        if "value" in item and item["value"] is not None:
+            hint["value"] = item["value"]
+        stroke_hints.append(hint)
+
+    raw_global = constraints_doc.get("global_hints")
+    global_hints_arr: list[dict[str, Any]] = []
+    if isinstance(raw_global, dict):
+        for k, v in raw_global.items():
+            global_hints_arr.append({"kind": str(k), "value": v})
+    elif isinstance(raw_global, list):
+        for g_item in raw_global:
+            if isinstance(g_item, dict):
+                global_hints_arr.append(dict(g_item))
+
+    return {
+        "schema_version": str(constraints_doc.get("schema_version", "agent-constraints/1.0")),
+        "glyph_id": str(constraints_doc.get("glyph_id", "")),
+        "round": int(constraints_doc.get("round", 1)),
+        "weight_map": constraints_doc.get("weight_map_path") or constraints_doc.get("weight_map"),
+        "hard_veto": list(constraints_doc.get("hard_veto") or []),
+        "stroke_hints": stroke_hints,
+        "topology_actions": list(constraints_doc.get("topology_actions") or []),
+        "global_hints": global_hints_arr,
+    }

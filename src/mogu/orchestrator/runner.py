@@ -9,6 +9,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from PIL import Image
+
+from mogu.compose.constraints import to_yanshi_agent_constraints
 from mogu.config import YanshiConfig
 from mogu.ir.validate import validate_ir_or_plate
 
@@ -154,12 +157,14 @@ class YanshiFitRunner:
         constraints_path: Path | None = None,
         layout: str | None = None,
         work_size: int | None = None,
+        master: str | None = None,
     ) -> YanshiRunResult:
-        """Invoke real yanshi-fit `fit-plate` CLI with `--image/--text/--script/--out-ir`."""
+        """Invoke real yanshi-fit `fit-plate` CLI with `--image/--text/--script/--out-ir/--out-compare`."""
         run_dir.mkdir(parents=True, exist_ok=True)
         out_dir = run_dir / "fit-plate_out"
         out_dir.mkdir(parents=True, exist_ok=True)
         out_ir = out_dir / "plate_ir.json"
+        out_compare = out_dir / "compare.png"
         residual_dir = out_dir / "residuals"
         residual_dir.mkdir(parents=True, exist_ok=True)
 
@@ -176,10 +181,14 @@ class YanshiFitRunner:
             str(work_size or self.cfg.work_size),
             "--out-ir",
             str(out_ir),
+            "--out-compare",
+            str(out_compare),
             "--validate-ir",
             "--out-residual-dir",
             str(residual_dir),
         ]
+        if master:
+            cmd.extend(["--master", master])
         if layout:
             cmd.extend(["--layout", layout])
         if constraints_path is not None:
@@ -201,6 +210,7 @@ class YanshiFitRunner:
         *,
         plate_image: Path | None = None,
         script: str = "kai",
+        master: str | None = None,
         constraints_doc: dict[str, Any] | None = None,
     ) -> YanshiRunResult:
         proto = self.detect_protocol()
@@ -215,13 +225,15 @@ class YanshiFitRunner:
             if constraints_doc is not None:
                 run_dir.mkdir(parents=True, exist_ok=True)
                 constraints_path = run_dir / "agent_constraints.json"
-                constraints_path.write_text(json.dumps(constraints_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                yanshi_doc = to_yanshi_agent_constraints(constraints_doc)
+                constraints_path.write_text(json.dumps(yanshi_doc, ensure_ascii=False, indent=2), encoding="utf-8")
             return self.fit_plate_cli(
                 plate_image=plate_image,
                 text=text or "永",
                 script=script,
                 run_dir=run_dir,
                 constraints_path=constraints_path,
+                master=master,
             )
         return self._run_v2_request("fit-plate", "crop_manifest.json", crop_manifest, run_dir)
 
@@ -233,18 +245,33 @@ class YanshiFitRunner:
         plate_image: Path | None = None,
         char: str = "",
         script: str = "kai",
+        master: str | None = None,
+        crop_box: dict[str, Any] | None = None,
     ) -> YanshiRunResult:
         proto = self.detect_protocol()
         if proto == "yanshi_cli" and plate_image is not None:
             run_dir.mkdir(parents=True, exist_ok=True)
             c_path = run_dir / "agent_constraints.json"
-            c_path.write_text(json.dumps(constraints_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            yanshi_doc = to_yanshi_agent_constraints(constraints_doc)
+            c_path.write_text(json.dumps(yanshi_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            target_img = plate_image
+            if isinstance(crop_box, dict) and all(k in crop_box for k in ("x", "y", "w", "h")):
+                img = Image.open(plate_image).convert("RGB")
+                iw, ih = img.size
+                x0 = max(0, int(round(float(crop_box["x"]))))
+                y0 = max(0, int(round(float(crop_box["y"]))))
+                x1 = min(iw, max(x0 + 4, x0 + int(round(float(crop_box["w"])))))
+                y1 = min(ih, max(y0 + 4, y0 + int(round(float(crop_box["h"])))))
+                roi_path = run_dir / "refine_roi.png"
+                img.crop((x0, y0, x1, y1)).save(roi_path)
+                target_img = roi_path
             return self.fit_plate_cli(
-                plate_image=plate_image,
+                plate_image=target_img,
                 text=char or "永",
                 script=script,
                 run_dir=run_dir,
                 constraints_path=c_path,
+                master=master,
             )
         return self._run_v2_request("refine", "agent_constraints.json", constraints_doc, run_dir)
 

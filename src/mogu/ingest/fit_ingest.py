@@ -147,7 +147,17 @@ def ingest_fit_run(
             qual.setdefault("agent_review", None)
 
             ev_blobs: dict[str, str] = {}
-            for img_p in sorted(ir_file.parent.glob("*.png")):
+            safe_gid_prefix = ir["glyph_id"].replace("/", "__")
+            all_pngs = sorted(ir_file.parent.glob("*.png"))
+            is_multi = len(glyph_docs) > 1
+            for img_p in all_pngs:
+                if is_multi and not (
+                    safe_gid_prefix in img_p.name
+                    or f"u{ord(ch):04X}" in img_p.name
+                    or img_p.name.startswith(f"{ch}_")
+                    or img_p.name == "compare.png"
+                ):
+                    continue
                 digest, _ = blobs.put_file(img_p)
                 ev_blobs[img_p.name] = digest
             if ev_blobs:

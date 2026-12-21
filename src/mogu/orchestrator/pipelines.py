@@ -1,4 +1,4 @@
-"""End-to-end production pipelines: plate fitting, unseen character composition, and font compilation."""
+"""Production orchestrator pipelines: plate ingestion/critic/refine, unseen compose/rank, and font build/QA."""
 
 from __future__ import annotations
 
@@ -8,15 +8,26 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from mogu.compose.candidates import CandidateRecord
+from PIL import Image, ImageDraw
+
+from mogu.compose.candidates import (
+    CandidateRecord,
+    collect_and_deduplicate_candidates,
+    compute_dhash,
+    dhash_similarity,
+    pixel_similarity,
+)
 from mogu.compose.constraints import build_agent_constraints
 from mogu.compose.request_builder import build_style_fit_request
 from mogu.config import MoguConfig
 from mogu.font.builder import build_ttf_font
 from mogu.font.coverage import analyze_ttf_coverage
+from mogu.font.outlines import glyph_ir_to_stroke_polygons
 from mogu.font.render import render_font_qa_sheets
 from mogu.ingest.curator import consume_crop_manifest
 from mogu.ingest.fit_ingest import ingest_fit_run
+from mogu.ir.canonical import canonical_script, make_glyph_id
+from mogu.ir.validate import validate_ir
 from mogu.orchestrator.jobs import JobStateMachine
 from mogu.orchestrator.runner import YanshiFitRunner
 from mogu.store.blobs import BlobStore
@@ -30,23 +41,155 @@ from mogu.vision.roles.font_qa import run_font_qa
 from mogu.vision.roles.style_auditor import run_style_auditor
 
 
-def _find_glyph_images(run_out_dir: Path, glyph_id: str, char: str) -> tuple[Path | None, Path | None]:
-    """Locate target crop and rendered fit PNG for a glyph inside a yanshi-fit output directory."""
-    target_candidates = [
-        run_out_dir / f"{glyph_id}_target.png",
-        run_out_dir / "target.png",
-        run_out_dir / "residuals" / f"{glyph_id}_target.png",
-        run_out_dir / "residuals" / f"{char}_target.png",
+def _render_ir_preview(ir_doc: dict[str, Any], out_path: Path, size: int = 512) -> Path:
+    """Deterministically render a GlyphIR to a clean white-background PNG for visual QA."""
+    polys = glyph_ir_to_stroke_polygons(ir_doc)
+    img = Image.new("RGB", (size, size), (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    s = size / 1000.0
+    for poly in polys:
+        if len(poly) >= 3:
+            pts = [(p[0] * s, p[1] * s) for p in poly]
+            draw.polygon(pts, fill=(18, 18, 18))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path)
+    return out_path
+
+
+def _extract_crop_box(ir_doc: dict[str, Any]) -> dict[str, Any] | None:
+    src = ir_doc.get("source") or {}
+    sc = src.get("source_crop") or {}
+    if isinstance(sc, dict):
+        if all(k in sc for k in ("x", "y", "w", "h")):
+            return sc
+        cb = sc.get("crop_box")
+        if isinstance(cb, dict) and all(k in cb for k in ("x", "y", "w", "h")):
+            return cb
+        bbox = sc.get("bbox_px")
+        if isinstance(bbox, list) and len(bbox) == 4:
+            return {"x": bbox[0], "y": bbox[1], "w": bbox[2], "h": bbox[3]}
+    return None
+
+
+def _find_glyph_images(out_dir: Path, glyph_id: str, char: str) -> tuple[Path | None, Path | None]:
+    """Locate target and render PNGs for a glyph inside a yanshi-fit output directory."""
+    safe_gid = glyph_id.replace("/", "__")
+    candidates = [
+        (out_dir / f"{safe_gid}_target.png", out_dir / f"{safe_gid}_render.png"),
+        (out_dir / f"{glyph_id}_target.png", out_dir / f"{glyph_id}_render.png"),
+        (out_dir / "target.png", out_dir / "render.png"),
+        (out_dir / "target_1024.png", out_dir / "render_1024.png"),
+        (out_dir / f"{char}_target.png", out_dir / f"{char}_render.png"),
     ]
-    render_candidates = [
-        run_out_dir / f"{glyph_id}_render.png",
-        run_out_dir / "render.png",
-        run_out_dir / "residuals" / f"{glyph_id}_render.png",
-        run_out_dir / "residuals" / f"{char}_render.png",
-    ]
-    t_path = next((p for p in target_candidates if p.exists()), None)
-    r_path = next((p for p in render_candidates if p.exists()), None)
-    return t_path, r_path
+    for t_path, r_path in candidates:
+        if t_path.exists() and r_path.exists():
+            return t_path, r_path
+    return None, None
+
+
+def _ensure_glyph_evidence_images(
+    out_dir: Path,
+    glyph_id: str,
+    ir_doc: dict[str, Any],
+    plate_image: Path | None,
+    evidence_cache_dir: Path,
+) -> tuple[Path | None, Path | None]:
+    """Find yanshi-emitted target/render PNGs, or synthesize them deterministically from plate crop + IR."""
+    ch = str(ir_doc.get("char") or "")
+    t_path, r_path = _find_glyph_images(out_dir, glyph_id, ch)
+    if t_path is not None and r_path is not None:
+        return t_path, r_path
+
+    evidence_cache_dir.mkdir(parents=True, exist_ok=True)
+    if t_path is None and plate_image is not None and plate_image.exists():
+        cb = _extract_crop_box(ir_doc)
+        if cb is not None:
+            img = Image.open(plate_image).convert("RGB")
+            iw, ih = img.size
+            x0 = max(0, int(round(float(cb["x"]))))
+            y0 = max(0, int(round(float(cb["y"]))))
+            x1 = min(iw, max(x0 + 4, x0 + int(round(float(cb["w"])))))
+            y1 = min(ih, max(y0 + 4, y0 + int(round(float(cb["h"])))))
+            t_path = evidence_cache_dir / "auto_target.png"
+            img.crop((x0, y0, x1, y1)).save(t_path)
+
+    if r_path is None and ir_doc.get("strokes"):
+        r_path = _render_ir_preview(ir_doc, evidence_cache_dir / "auto_render.png")
+
+    if t_path is not None and r_path is not None:
+        return t_path, r_path
+    return None, None
+
+
+def _load_residual_summary(out_dir: Path, idx: int) -> dict[str, Any] | None:
+    """Read yanshi-fit residual JSON if present in out_dir or out_dir/residuals."""
+    for cand in (
+        out_dir / "residuals" / f"glyph_{idx}_residual.json",
+        out_dir / f"glyph_{idx}_residual.json",
+        out_dir / "residual.json",
+    ):
+        if cand.exists():
+            try:
+                return json.loads(cand.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                return None
+    return None
+
+
+def _discover_unseen_candidates(out_dir: Path, char: str) -> tuple[list[CandidateRecord], list[CandidateRecord]]:
+    """Collect and deduplicate style-fit candidates, excluding request/metadata JSON files."""
+    kept, dups = collect_and_deduplicate_candidates(out_dir)
+    if kept or dups:
+        return kept, dups
+
+    raw_records: list[CandidateRecord] = []
+    ir_files = sorted(out_dir.glob("cand_*_ir.json"))
+    if not ir_files:
+        excluded = {"style_fit_request.json", "manifest.json", "energy.json", "evidence.json"}
+        ir_files = [p for p in sorted(out_dir.glob("cand_*.json")) if p.name not in excluded]
+    for idx, ir_file in enumerate(ir_files):
+        stem = ir_file.stem.replace("_ir", "")
+        png_file = out_dir / f"{stem}.png"
+        if not png_file.exists():
+            png_file = out_dir / f"{stem}_render.png"
+        if not png_file.exists():
+            continue
+        energy_val = 0.0
+        breakdown: dict[str, float] = {}
+        e_file = out_dir / f"{stem}_energy.json"
+        if e_file.exists():
+            meta = json.loads(e_file.read_text(encoding="utf-8"))
+            energy_val = float(meta.get("total_energy", 0.0))
+            breakdown = {k: float(v) for k, v in (meta.get("breakdown") or {}).items()}
+        raw_records.append(
+            CandidateRecord(
+                candidate_id=f"{char}_c{idx + 1}",
+                ir_path=ir_file,
+                render_path=png_file,
+                energy=energy_val,
+                dhash=compute_dhash(png_file),
+                energy_breakdown=breakdown,
+            )
+        )
+
+    raw_records.sort(key=lambda r: (r.energy, r.candidate_id))
+    kept_flat: list[CandidateRecord] = []
+    dups_flat: list[CandidateRecord] = []
+    for rec in raw_records:
+        dup_of: str | None = None
+        for existing in kept_flat:
+            if (
+                dhash_similarity(rec.dhash, existing.dhash) >= 0.98
+                and pixel_similarity(rec.render_path, existing.render_path) >= 0.98
+            ):
+                dup_of = existing.candidate_id
+                break
+        if dup_of is not None:
+            rec.duplicate_of = dup_of
+            dups_flat.append(rec)
+        else:
+            kept_flat.append(rec)
+    return kept_flat, dups_flat
 
 
 def run_plate_pipeline(
@@ -99,7 +242,13 @@ def run_plate_pipeline(
         # 2. Initial fit-plate
         sm.transition("fit_queued", payload={"glyph_count": len(manifest.get("chars") or manifest.get("glyphs") or [])})
         sm.transition("fitting", payload={"round": 1})
-        fit_res = fit_runner.fit_plate(manifest, run_dir / "round_1", plate_image=plate_image, script=script)
+        fit_res = fit_runner.fit_plate(
+            manifest,
+            run_dir / "round_1",
+            plate_image=plate_image,
+            script=script,
+            master=master_id,
+        )
         sm.transition("fit_done", payload={"out_dir": str(fit_res.out_dir), "protocol": fit_res.protocol})
 
         # 3. Ingest round 1
@@ -113,7 +262,7 @@ def run_plate_pipeline(
             provenance_grade=provenance_grade,
         )
 
-        # 4. FitCritic <-> Refine loop on ingested glyphs
+        # 4. FitCritic <-> Refine loop on ingested glyphs (NEVER auto-accept if critic/evidence is missing!)
         verdicts: list[dict[str, Any]] = []
         escalated_glyphs: list[str] = []
         critic = critic_provider
@@ -123,34 +272,61 @@ def run_plate_pipeline(
             )
 
         sm.transition("critic_reviewing", payload={"ingested": ingest_summary["ingested"]})
-        if critic is not None:
-            ingested_ids = set(ingest_summary.get("ingested", []))
-            all_master_rows = repo.query_glyphs(master_id=master_id)
-            glyph_rows = [r for r in all_master_rows if not ingested_ids or r["glyph_id"] in ingested_ids]
+        ingested_ids = list(ingest_summary.get("ingested", []))
+        ingested_set = set(ingested_ids)
+        all_master_rows = repo.query_glyphs(master_id=master_id)
+        glyph_rows = [r for r in all_master_rows if not ingested_set or r["glyph_id"] in ingested_set]
+
+        if critic is None:
             for row in glyph_rows:
                 gid = row["glyph_id"]
+                escalated_glyphs.append(gid)
+                queue.enqueue(
+                    glyph_id=gid,
+                    reason="vision_critic_not_configured",
+                    evidence_paths=[str(fit_res.out_dir)],
+                    agent_verdict_id=None,
+                    metadata={"item_type": "fit_critic_missing_provider", "run_id": run_id},
+                )
+        else:
+            for g_idx, row in enumerate(glyph_rows):
+                gid = row["glyph_id"]
+                safe_gid = gid.replace("/", "_")
                 ir_doc = repo.load_ir(row)
-                t_path, r_path = _find_glyph_images(fit_res.out_dir, gid, row["char"])
+                t_path, r_path = _ensure_glyph_evidence_images(
+                    fit_res.out_dir, gid, ir_doc, plate_image, run_dir / "evidence_cache" / safe_gid / "r1"
+                )
                 if t_path is None or r_path is None:
+                    escalated_glyphs.append(gid)
+                    queue.enqueue(
+                        glyph_id=gid,
+                        reason="missing_evidence_images",
+                        evidence_paths=[str(fit_res.out_dir)],
+                        agent_verdict_id=None,
+                        metadata={"item_type": "fit_critic_missing_evidence", "run_id": run_id},
+                    )
                     continue
+
                 current_out = fit_res.out_dir
                 passed = False
                 prev_overall = None
                 for r_num in range(1, rounds_limit + 1):
+                    res_summary = _load_residual_summary(current_out, g_idx)
                     v, decision, _panel_info = run_fit_critic(
                         critic,
                         glyph_id=gid,
                         ir_doc=ir_doc,
                         target_path=t_path,
                         render_path=r_path,
-                        out_dir=run_dir / "critic" / gid / f"r{r_num}",
+                        out_dir=run_dir / "critic" / safe_gid / f"r{r_num}",
                         gates=cfg.gates,
                         round_num=r_num,
+                        residual_summary=res_summary,
                         prev_overall=prev_overall,
                     )
                     prev_overall = float((v.get("scores") or {}).get("overall", 0.0))
                     verdicts.append(v)
-                    repo.set_verdict(v, evidence_dir=str(run_dir / "critic" / gid / f"r{r_num}"))
+                    repo.set_verdict(v, evidence_dir=str(run_dir / "critic" / safe_gid / f"r{r_num}"))
                     if decision.action == "pass":
                         repo.mark_accepted(gid, True, agent_review=v)
                         passed = True
@@ -158,17 +334,19 @@ def run_plate_pipeline(
                     if decision.action in ("revise", "re_review") and r_num < rounds_limit:
                         sm.transition("revise", payload={"glyph_id": gid, "round": r_num})
                         sm.transition("refining", payload={"glyph_id": gid, "round": r_num + 1})
-                        constraints, _is_noop = build_agent_constraints(
+                        constraints, _needs_rev = build_agent_constraints(
                             v,
                             ir_doc,
-                            run_dir / f"refine_{gid}_r{r_num + 1}" / "weight_map.png",
+                            run_dir / f"refine_{safe_gid}_r{r_num + 1}" / "weight_map.png",
                         )
                         ref_res = fit_runner.refine(
                             constraints,
-                            run_dir / f"refine_{gid}_r{r_num + 1}",
+                            run_dir / f"refine_{safe_gid}_r{r_num + 1}",
                             plate_image=plate_image,
                             char=row["char"],
                             script=row["script"],
+                            master=master_id,
+                            crop_box=_extract_crop_box(ir_doc),
                         )
                         current_out = ref_res.out_dir
                         ingest_fit_run(
@@ -181,12 +359,15 @@ def run_plate_pipeline(
                             provenance_grade=provenance_grade,
                             allow_update=True,
                         )
-                        new_t, new_r = _find_glyph_images(current_out, gid, row["char"])
+                        # Reload exact glyph_id row so next round never reviews stale IR
+                        exact_rows = [r for r in repo.query_glyphs(master_id=master_id, char=row["char"]) if r["glyph_id"] == gid]
+                        if exact_rows:
+                            ir_doc = repo.load_ir(exact_rows[0])
+                        new_t, new_r = _ensure_glyph_evidence_images(
+                            current_out, gid, ir_doc, plate_image, run_dir / "evidence_cache" / safe_gid / f"r{r_num + 1}"
+                        )
                         if new_t and new_r:
                             t_path, r_path = new_t, new_r
-                        updated_rows = repo.query_glyphs(master_id=master_id, char=row["char"])
-                        if updated_rows:
-                            ir_doc = repo.load_ir(updated_rows[0])
                         sm.transition("critic_reviewing", payload={"glyph_id": gid, "round": r_num + 1})
                         continue
                     break
@@ -196,12 +377,12 @@ def run_plate_pipeline(
                     queue.enqueue(
                         glyph_id=gid,
                         reason=f"Did not pass FitCritic within {rounds_limit} rounds",
-                        evidence_paths=[str(run_dir / "critic" / gid)],
+                        evidence_paths=[str(run_dir / "critic" / safe_gid)],
                         agent_verdict_id=verdicts[-1]["verdict_id"] if verdicts else None,
                         metadata={"item_type": "fit_critic_escalation", "run_id": run_id},
                     )
 
-        final_state = "human_queue" if escalated_glyphs else "accepted"
+        final_state = "human_queue" if (escalated_glyphs or not glyph_rows) else "accepted"
         sm.transition(final_state, payload={"ingested": ingest_summary["ingested"], "escalated": len(escalated_glyphs)})
         return {
             "run_id": run_id,
@@ -233,7 +414,7 @@ def run_unseen_pipeline(
     style_auditor_provider: VLMProvider | None = None,
     reference_paths: list[Path] | None = None,
 ) -> dict[str, Any]:
-    """Full unseen character pipeline: StyleFitRequest -> yanshi-fit style-fit -> BlindRank -> StyleAuditor."""
+    """Full unseen character pipeline: StyleFitRequest -> style-fit -> Dedup -> BlindRank -> Persist -> StyleAuditor."""
     cfg.ensure_dirs()
     run_id = f"unseen_{master_id}_{uuid.uuid4().hex[:8]}"
     run_dir = cfg.paths.runs / run_id
@@ -241,17 +422,29 @@ def run_unseen_pipeline(
     sm = JobStateMachine(repo, kind="unseen", run_id=run_id)
     queue = HumanReviewQueue(cfg.paths.review_queue_path)
     fit_runner = runner or YanshiFitRunner(cfg.yanshi)
-    refs = reference_paths or []
+
+    # Resolve authentic reference images (never self-compare against newly generated candidates!)
+    refs = list(reference_paths or [])
+    if not refs:
+        auth_rows = repo.query_glyphs(master_id=master_id, accepted=True)
+        auth_ref_dir = run_dir / "authentic_refs"
+        for a_idx, a_row in enumerate(auth_rows[:4]):
+            if a_row.get("provenance_grade") == "synthetic":
+                continue
+            a_ir = repo.load_ir(a_row)
+            if a_ir.get("strokes"):
+                refs.append(_render_ir_preview(a_ir, auth_ref_dir / f"ref_{a_idx + 1}.png"))
 
     results: list[dict[str, Any]] = []
     accepted_renders: list[Path] = []
+    accepted_glyph_ids: list[str] = []
     escalated: list[str] = []
 
     try:
         sm.transition("composed", payload={"master_id": master_id, "char_count": len(chars)})
         sm.transition("style_fit_queued", payload={"chars": "".join(chars)})
 
-        per_char_cands: list[tuple[str, dict[str, Any], Path, list[CandidateRecord]]] = []
+        per_char_cands: list[tuple[str, dict[str, Any], Path, list[CandidateRecord], int]] = []
         for ch in chars:
             req = build_style_fit_request(
                 cfg,
@@ -263,35 +456,36 @@ def run_unseen_pipeline(
             )
             char_dir = run_dir / f"u{ord(ch):04X}"
             fit_res = fit_runner.style_fit(req, char_dir)
-
-            cand_records: list[CandidateRecord] = []
-            ir_files = sorted(fit_res.out_dir.glob("cand_*_ir.json")) or sorted(fit_res.out_dir.glob("*.json"))
-            for idx, ir_file in enumerate(ir_files):
-                stem = ir_file.stem.replace("_ir", "")
-                png_file = fit_res.out_dir / f"{stem}.png"
-                if not png_file.exists():
-                    png_file = fit_res.out_dir / f"{stem}_render.png"
-                if not png_file.exists():
-                    continue
-                cand_records.append(
-                    CandidateRecord(
-                        candidate_id=f"{ch}_c{idx + 1}",
-                        ir_path=ir_file,
-                        render_path=png_file,
-                        energy=0.0,
-                        dhash="",
-                        energy_breakdown={},
-                    )
-                )
-            per_char_cands.append((ch, req, char_dir, cand_records))
+            kept_cands, dup_cands = _discover_unseen_candidates(fit_res.out_dir, ch)
+            per_char_cands.append((ch, req, char_dir, kept_cands, len(dup_cands)))
 
         sm.transition("candidates_ready", payload={"total_chars": len(per_char_cands)})
         sm.transition("blind_ranking", payload={"master_id": master_id})
 
-        for ch, req, char_dir, cand_records in per_char_cands:
+        for ch, req, char_dir, cand_records, dup_count in per_char_cands:
             winner_id: str | None = None
             verdict_id: str | None = None
-            if cand_records and (blind_rank_provider is not None or cfg.vision.model_blind_rank):
+            persisted_gid: str | None = None
+
+            if not cand_records:
+                escalated.append(ch)
+                queue.enqueue(
+                    glyph_id=f"unseen:{master_id}:{ch}",
+                    reason="no_valid_style_fit_candidates",
+                    evidence_paths=[str(char_dir)],
+                    agent_verdict_id=None,
+                    metadata={"item_type": "blind_rank_no_candidates", "run_id": run_id},
+                )
+            elif blind_rank_provider is None and not cfg.vision.model_blind_rank:
+                escalated.append(ch)
+                queue.enqueue(
+                    glyph_id=f"unseen:{master_id}:{ch}",
+                    reason="blind_rank_provider_not_configured",
+                    evidence_paths=[str(char_dir)],
+                    agent_verdict_id=None,
+                    metadata={"item_type": "blind_rank_missing_provider", "run_id": run_id},
+                )
+            else:
                 br_prov = blind_rank_provider or create_vlm_provider(
                     cfg.vision, role="blind_rank", cache_dir=cfg.vision.cache_dir, raw_log_dir=run_dir / "vlm_raw"
                 )
@@ -305,11 +499,31 @@ def run_unseen_pipeline(
                     out_dir=char_dir / "blind_rank",
                 )
                 verdict_id = v["verdict_id"]
-                repo.set_verdict(v)
+                repo.set_verdict(v, evidence_dir=str(char_dir / "blind_rank"))
                 if winner_id:
                     win_rec = next((c for c in cand_records if c.candidate_id == winner_id), None)
                     if win_rec:
                         accepted_renders.append(win_rec.render_path)
+                        # Persist winning unseen IR into Repository & mark_accepted so font pipeline can use it!
+                        win_ir = json.loads(win_rec.ir_path.read_text(encoding="utf-8"))
+                        win_ir["char"] = ch
+                        win_ir["script"] = canonical_script(win_ir.get("script") or script)
+                        persisted_gid = make_glyph_id(master_id, "unseen_synth", ch, 0)
+                        win_ir["glyph_id"] = persisted_gid
+                        prov = win_ir.setdefault("provenance", {})
+                        prov["master_id"] = master_id
+                        prov["work_id"] = "unseen_synth"
+                        prov["provenance_grade"] = "synthetic"
+                        prov.setdefault("license", cfg.fonts.license)
+                        qual = win_ir.setdefault("quality", {})
+                        qual["accepted"] = True
+                        qual["agent_review"] = v
+                        validate_ir(win_ir)
+                        safe_name = persisted_gid.replace("/", "__") + ".json"
+                        dest_path = cfg.paths.glyphs_dir / master_id / "unseen_synth" / safe_name
+                        repo.insert_glyph(win_ir, dest_path, fit_run_id=run_id)
+                        repo.mark_accepted(persisted_gid, True, agent_review=v)
+                        accepted_glyph_ids.append(persisted_gid)
                 else:
                     escalated.append(ch)
                     queue.enqueue(
@@ -324,37 +538,67 @@ def run_unseen_pipeline(
                     "char": ch,
                     "request_sha256": req["request_sha256"],
                     "candidate_count": len(cand_records),
+                    "deduplicated_count": dup_count,
                     "winner_id": winner_id,
+                    "persisted_glyph_id": persisted_gid,
                     "verdict_id": verdict_id,
                 }
             )
 
         audit_verdict: dict[str, Any] | None = None
+        audit_blocked = False
         if accepted_renders and (style_auditor_provider is not None or cfg.vision.model_style_auditor):
-            sa_prov = style_auditor_provider or create_vlm_provider(
-                cfg.vision, role="style_auditor", cache_dir=cfg.vision.cache_dir, raw_log_dir=run_dir / "vlm_raw"
-            )
-            audit_verdict = run_style_auditor(
-                sa_prov,
-                master_id=master_id,
-                script=script,
-                sample_paths=accepted_renders,
-                reference_paths=refs or accepted_renders[:4],
-                factual_stats={"accepted_count": len(accepted_renders), "total_requested": len(chars)},
-                out_dir=run_dir / "style_audit",
-            )
-            repo.set_verdict(audit_verdict)
+            if not refs:
+                audit_blocked = True
+                queue.enqueue(
+                    glyph_id=f"style_audit:{master_id}:{run_id}",
+                    reason="no_authentic_references_for_style_audit",
+                    evidence_paths=[str(run_dir)],
+                    agent_verdict_id=None,
+                    metadata={"item_type": "style_audit_missing_refs", "run_id": run_id},
+                )
+            else:
+                sa_prov = style_auditor_provider or create_vlm_provider(
+                    cfg.vision, role="style_auditor", cache_dir=cfg.vision.cache_dir, raw_log_dir=run_dir / "vlm_raw"
+                )
+                audit_verdict = run_style_auditor(
+                    sa_prov,
+                    master_id=master_id,
+                    script=script,
+                    sample_paths=accepted_renders,
+                    reference_paths=refs,
+                    factual_stats={"accepted_count": len(accepted_renders), "total_requested": len(chars)},
+                    out_dir=run_dir / "style_audit",
+                )
+                repo.set_verdict(audit_verdict, evidence_dir=str(run_dir / "style_audit"))
+                if str(audit_verdict.get("verdict", "")).lower() != "pass":
+                    audit_blocked = True
+                    # Roll back acceptance of synthetic batch when StyleAuditor rejects style consistency
+                    for gid in accepted_glyph_ids:
+                        repo.mark_accepted(gid, False, agent_review=audit_verdict)
+                    queue.enqueue(
+                        glyph_id=f"style_audit:{master_id}:{run_id}",
+                        reason=f"StyleAuditor blocked batch: verdict={audit_verdict.get('verdict')}",
+                        evidence_paths=[str(run_dir / "style_audit")],
+                        agent_verdict_id=audit_verdict.get("verdict_id"),
+                        metadata={"item_type": "style_audit_rejection", "run_id": run_id},
+                    )
 
-        final_state = "human_queue" if escalated else "accepted"
-        sm.transition(final_state, payload={"chars": len(chars), "accepted": len(accepted_renders)})
+        final_state = "human_queue" if (escalated or audit_blocked) else "accepted"
+        sm.transition(
+            final_state,
+            payload={"chars": len(chars), "accepted": len(accepted_glyph_ids), "audit_blocked": audit_blocked},
+        )
         return {
             "run_id": run_id,
             "state": final_state,
             "master_id": master_id,
             "script": script,
             "results": results,
+            "accepted_glyph_ids": accepted_glyph_ids,
             "escalated_chars": escalated,
             "style_audit": audit_verdict,
+            "audit_blocked": audit_blocked,
         }
     except Exception as exc:  # noqa: BLE001
         if sm.state not in ("accepted", "human_queue"):
@@ -372,8 +616,9 @@ def run_font_pipeline(
     charset: str = "gb2312",
     qa_provider: VLMProvider | None = None,
     render_only: bool = False,
+    max_pages_per_qa_batch: int = 4,
 ) -> dict[str, Any]:
-    """Full font release pipeline: Collect -> Build TTF -> DB register -> Specimens -> FontQA -> Persist."""
+    """Full font release pipeline: Collect -> Build TTF -> DB register -> Specimens -> Raster Veto -> Batched FontQA."""
     cfg.ensure_dirs()
     sm = JobStateMachine(repo, kind="font")
     try:
@@ -406,35 +651,60 @@ def run_font_pipeline(
         build_dir = res.manifest_path.parent
         sheets = render_font_qa_sheets(res.ttf_path, build_dir / "qa_sheets")
         coverage = analyze_ttf_coverage(res.ttf_path)
+        raster_check = sheets.get("raster_check") or {}
 
         qa_verdict: dict[str, Any] | None = None
         qa_status = "pending_qa"
-        if not render_only and (qa_provider is not None or cfg.vision.model_font_qa):
+
+        # Hard-veto immediately if FreeType rasterization found any blank glyphs!
+        if int(raster_check.get("blank_count", 0)) > 0:
+            qa_status = "failed"
+            manifest_data = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+            manifest_data["qa_status"] = qa_status
+            manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
+            manifest_data["raster_check"] = raster_check
+            manifest_data["qa_failure_reason"] = f"blank_glyphs_detected:{raster_check.get('blank_chars', [])[:10]}"
+            res.manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            repo.update_font_qa_status(res.build_id, qa_status)
+            sm.transition("failed", payload={"qa_status": qa_status, "blank_count": raster_check.get("blank_count")})
+        elif not render_only and (qa_provider is not None or cfg.vision.model_font_qa):
             sm.transition("font_qa_reviewing", payload={"build_id": res.build_id})
             prov = qa_provider or create_vlm_provider(
                 cfg.vision, role="font_qa", cache_dir=cfg.vision.cache_dir, raw_log_dir=build_dir / "vlm_raw"
             )
             manifest_data = json.loads(res.manifest_path.read_text(encoding="utf-8"))
-            specimen_paths = [Path(sheets["multisize_path"]), Path(sheets["vertical_path"])] + [
-                Path(p) for p in sheets["overview_paths"]
+            overview_paths = [Path(p) for p in sheets["overview_paths"]]
+            base_sheets = [Path(sheets["multisize_path"]), Path(sheets["vertical_path"])]
+            batch_size = max(1, int(max_pages_per_qa_batch))
+            page_batches = [
+                overview_paths[i : i + batch_size] for i in range(0, max(1, len(overview_paths)), batch_size)
             ]
-            qa_verdict = run_font_qa(
-                prov,
-                build_id=res.build_id,
-                master_id=master_id,
-                specimen_paths=specimen_paths,
-                coverage_report=coverage,
-                manifest_summary=manifest_data,
-            )
-            qa_status = "passed" if qa_verdict.get("verdict") == "pass" else str(qa_verdict.get("verdict", "failed"))
+            batch_verdicts: list[dict[str, Any]] = []
+            for b_idx, ov_batch in enumerate(page_batches):
+                specimen_paths = (base_sheets if b_idx == 0 else []) + ov_batch
+                v_batch = run_font_qa(
+                    prov,
+                    build_id=res.build_id,
+                    master_id=master_id,
+                    specimen_paths=specimen_paths,
+                    coverage_report=coverage,
+                    manifest_summary={**manifest_data, "qa_page_batch": b_idx + 1, "qa_page_batches": len(page_batches)},
+                )
+                batch_verdicts.append(v_batch)
+                repo.set_verdict(v_batch, evidence_dir=str(build_dir / "qa_sheets"))
+
+            all_passed = all(v.get("verdict") == "pass" for v in batch_verdicts)
+            qa_verdict = batch_verdicts[0] if all_passed else next(v for v in batch_verdicts if v.get("verdict") != "pass")
+            qa_status = "passed" if all_passed else str(qa_verdict.get("verdict", "failed"))
+
             manifest_data["qa_verdict_id"] = qa_verdict["verdict_id"]
+            manifest_data["qa_batch_verdict_ids"] = [v["verdict_id"] for v in batch_verdicts]
             manifest_data["qa_status"] = qa_status
             manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
-            manifest_data["raster_check"] = sheets.get("raster_check", {})
+            manifest_data["raster_check"] = raster_check
             res.manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
             repo.update_font_qa_status(res.build_id, qa_status)
-            repo.set_verdict(qa_verdict)
             sm.transition("published" if qa_status == "passed" else "failed", payload={"qa_status": qa_status})
 
         return {
