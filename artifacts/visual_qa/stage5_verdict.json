@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "stage": 5,
   "stage_name": "Stage 5: Compiled TTF Multi-Size / Weight / Vertical Visual QA",
-  "timestamp_utc": "2026-12-21T06:11:20.446998+00:00",
+  "timestamp_utc": "2026-12-21T06:34:32.853564+00:00",
   "decision": "PASS",
   "veto_active": false,
   "overall_visual_score": 94.8,
@@ -45,16 +45,16 @@
     "Review any routed defect_feedback.json items on next full GB2312 rebuild."
   ],
   "numeric_aux_metrics": {
-    "0:MoguOS-caoquanclerical-Regular.ttf": {
+    "0:MoguOS-ouyangxunjiuchenggong-Regular.ttf": {
       "label": "Ouyang Xun Kai (Full GB2312)",
-      "file": "MoguOS-caoquanclerical-Regular.ttf",
+      "file": "MoguOS-ouyangxunjiuchenggong-Regular.ttf",
       "glyphs": 615,
       "lsb_bad": 0,
       "vert_tables": true,
       "blanks_sampled": 0,
       "clogs_sampled": 0,
       "clips_sampled": 0,
-      "ink_density_mean": 0.082
+      "ink_density_mean": 0.084
     },
     "1:MoguOS-ouyangxunjiuchenggong-Light.ttf": {
       "label": "Ouyang Xun Kai (Light)",
