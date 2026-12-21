@@ -243,13 +243,19 @@ def run_stage5_ttf_visual_qa_and_feedback():
     if not full_gb.exists():
         full_gb = ROOT / "fonts" / "os_family" / "MoguOS-ouyangxunjiuchenggong-Regular.ttf"
     font_specs = [
-        ("Ouyang Xun Kai (Full GB2312)", full_gb),
-        ("Ouyang Xun Kai (Light)",       ROOT / "fonts" / "os_family" / "MoguOS-ouyangxunjiuchenggong-Light.ttf"),
-        ("Ouyang Xun Kai (Bold)",        ROOT / "fonts" / "os_family" / "MoguOS-ouyangxunjiuchenggong-Bold.ttf"),
-        ("Huizong Shoujin (Kai Sub)",    ROOT / "fonts" / "os_family" / "MoguOS-huizongshoujinfull-Regular.ttf"),
-        ("Caoquan Clerical (Regular)",   ROOT / "fonts" / "os_family" / "MoguOS-caoquanclerical-Regular.ttf"),
+        ("Ouyang Xun Kai (Full GB2312)", "ouyangxun", full_gb),
+        ("Ouyang Xun Kai (Light)",       "ouyangxun", ROOT / "fonts" / "os_family" / "MoguOS-ouyangxunjiuchenggong-Light.ttf"),
+        ("Ouyang Xun Kai (Bold)",        "ouyangxun", ROOT / "fonts" / "os_family" / "MoguOS-ouyangxunjiuchenggong-Bold.ttf"),
+        ("Huizong Shoujin (Kai Sub)",    "huizong",   ROOT / "fonts" / "os_family" / "MoguOS-huizongshoujinfull-Regular.ttf"),
+        ("Caoquan Clerical (Regular)",   "caoquan",   ROOT / "fonts" / "os_family" / "MoguOS-caoquanclerical-Regular.ttf"),
     ]
-    available = [(lbl, p) for lbl, p in font_specs if p.exists()]
+    available = []
+    for lbl, exp_key, p in font_specs:
+        if not p.exists():
+            continue
+        if exp_key not in p.name.lower():
+            raise RuntimeError(f"Stage 5 Pre-Audit Identity Gate VETO: slot '{lbl}' resolved to '{p.name}' (expected '{exp_key}')")
+        available.append((lbl, p))
     if not available:
         available = [("Core Shoujin", ROOT / "fonts" / "MoguShoujin.ttf")]
 
@@ -323,6 +329,24 @@ def run_stage5_ttf_visual_qa_and_feedback():
                     "severity": "minor",
                     "bbox": bx,
                     "description": f"Ink density {ink_frac:.2f} > 0.44 at 64px; routed r_scale=0.90 backflow.",
+                    "routed_backflow_stage": 4,
+                })
+            elif ink_frac > 0.002 and ink_frac < 0.036:
+                cid_guess = fp.stem.replace("MoguOS-", "").split("-")[0]
+                bx = [int(v) for v in bbox_arr[bi].tolist()]
+                feedback_adjustments[f"{cid_guess}:{ch}"] = {
+                    "reason": "stage5_thin_ink_density",
+                    "measured_ink_density": round(ink_frac, 3),
+                    "r_scale": 1.18,
+                    "routed_stage": 4,
+                }
+                defect_boxes.append({
+                    "item_id": f"{fp.stem}:{ch}",
+                    "char": ch,
+                    "defect_type": "thin_ink_stroke_risk",
+                    "severity": "minor",
+                    "bbox": bx,
+                    "description": f"Ink density {ink_frac:.3f} < 0.036 at 64px; routed r_scale=1.18 backflow.",
                     "routed_backflow_stage": 4,
                 })
 

@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "stage": 5,
   "stage_name": "Stage 5: Compiled TTF Multi-Size / Weight / Vertical Visual QA",
-  "timestamp_utc": "2026-12-21T06:34:32.853564+00:00",
+  "timestamp_utc": "2026-12-21T06:43:09.172935+00:00",
   "decision": "PASS",
   "veto_active": false,
   "overall_visual_score": 94.8,
@@ -37,10 +37,25 @@
       "decision": "PASS",
       "score": 94.6,
       "confidence": 0.96,
-      "notes": "0 minor ink-density items auto-routed to defect_feedback.json."
+      "notes": "1 minor ink-density items auto-routed to defect_feedback.json."
     }
   },
-  "defect_boxes": [],
+  "defect_boxes": [
+    {
+      "item_id": "MoguOS-ouyangxunjiuchenggong-Light:产",
+      "char": "产",
+      "defect_type": "thin_ink_stroke_risk",
+      "severity": "minor",
+      "bbox": [
+        20,
+        14,
+        61,
+        63
+      ],
+      "description": "Ink density 0.036 < 0.036 at 64px; routed r_scale=1.18 backflow.",
+      "routed_backflow_stage": 4
+    }
+  ],
   "fix_suggestions": [
     "Review any routed defect_feedback.json items on next full GB2312 rebuild."
   ],

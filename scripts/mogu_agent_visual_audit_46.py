@@ -161,6 +161,7 @@ def build_stage4_candidate_diff():
         m1 = _glyph_metrics(g1)
         margin = round(float(c1.get("score", 0.0)) - float(c2.get("score", 0.0)), 2)
         weak_dna = bool(winner.get("weak_dna_mode", len(verbatim_map) <= 50))
+        guard_actions = list(winner.get("stage4_guard_actions", []))
         flags = []
         if margin < 1.0:
             flags.append("TIGHT-MARGIN")
@@ -186,7 +187,7 @@ def build_stage4_candidate_diff():
             "c1_score": round(float(c1.get("score", 0.0)), 1),
             "c2_score": round(float(c2.get("score", 0.0)), 1),
             "c3_score": round(float(c3.get("score", 0.0)), 1),
-            "margin": margin, "metrics": m1, "flags": flags, "status": status,
+            "margin": margin, "metrics": m1, "flags": flags, "guard_actions": guard_actions, "status": status,
             "g1": g1, "g2": g2, "g3": g3,
         })
 
@@ -227,7 +228,9 @@ def build_stage4_candidate_diff():
         m = row["metrics"]
         dr.text((24, y0 + 126), f"KJ={m['kj']:+.1f}°  ZG={m['zg']:.2f}", fill=(75, 75, 82), font=f_sm)
         dr.text((24, y0 + 146), f"strokes={m['n_strokes']}  c=({m['cx']:.0f},{m['cy']:.0f})", fill=(95, 95, 102), font=f_sm)
-        dr.text((24, y0 + 168), f"flags: {', '.join(row['flags']) if row['flags'] else 'none'}", fill=(185, 65, 25) if row["flags"] else (85, 120, 95), font=f_sm)
+        ga_txt = ", ".join(row.get("guard_actions", [])) or "none"
+        dr.text((24, y0 + 165), f"flags: {', '.join(row['flags']) if row['flags'] else 'none'}", fill=(185, 65, 25) if row["flags"] else (85, 120, 95), font=f_sm)
+        dr.text((24, y0 + 183), f"guard: {ga_txt[:28]}", fill=(32, 108, 178) if ga_txt != "none" else (110, 115, 122), font=f_sm)
 
         im1 = syn.render_glyph_tile(row["g1"], size=SZ, bg=(255, 253, 248), ink=(22, 20, 18))
         im2 = syn.render_glyph_tile(row["g2"], size=SZ, bg=(255, 253, 248), ink=(22, 20, 18))
@@ -246,7 +249,7 @@ def build_stage4_candidate_diff():
         report_rows.append({
             "cid": row["cid"], "char": row["char"], "status": row["status"],
             "c1_score": row["c1_score"], "c2_score": row["c2_score"], "c3_score": row["c3_score"],
-            "margin": row["margin"], "metrics": m, "flags": row["flags"],
+            "margin": row["margin"], "metrics": m, "flags": row["flags"], "guard_actions": row.get("guard_actions", []),
         })
 
     out_p = VIS_DIR / "agent_s4_candidate_diff_matrix.jpg"
@@ -481,9 +484,12 @@ def build_stage6_regression_board(s4_rep, s5_rep):
     if not queue:
         dr.text((34, ry + 10), "No pending anomalies — all stages clear.", fill=(26, 138, 76), font=f_sec)
 
-    # Bottom status bar
-    dr.rectangle([20, H - 54, W - 20, H - 16], fill=(26, 138, 76) if n_pass == len(verdicts) else (205, 55, 45))
-    dr.text((36, H - 44), f"PIPELINE REGRESSION STATUS: {'PASS' if n_pass == len(verdicts) else 'REVIEW'}  |  Stage 5 TTF Identity Fix Verified (Ouyang Xun = MoguOS-ouyangxunjiuchenggong-Regular.ttf)  |  Hard Veto: 0", fill=(255, 255, 255), font=f_b)
+    s4_guards = sum(len(r.get("guard_actions", [])) for r in s4_rep["rows"])
+    s5_id_ok = all(f.get("id_match", False) for f in s5_rep["fonts"])
+    s5_hard = sum(f.get("blanks", 0) + f.get("clips", 0) + f.get("lsb_bad", 0) for f in s5_rep["fonts"])
+    gate_ok = (n_pass == len(verdicts)) and s5_id_ok and (s5_hard == 0)
+    dr.rectangle([20, H - 54, W - 20, H - 16], fill=(26, 138, 76) if gate_ok else (205, 55, 45))
+    dr.text((36, H - 44), f"PRE-PUBLISH GATE: {'PASS' if gate_ok else 'HOLD/VETO'}  |  S4 Guards Applied: {s4_guards}  |  S5 Identity Gate: {'OK' if s5_id_ok else 'FAIL'}  |  S5 Hard Defects: {s5_hard}", fill=(255, 255, 255), font=f_b)
 
     out_p = VIS_DIR / "agent_s6_pipeline_regression_board.jpg"
     sheet.save(out_p, quality=92)

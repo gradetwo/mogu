@@ -1623,6 +1623,99 @@ def _score_candidates_batch_native(glyph_list, fp_bank, script_category):
         return [score_candidate_against_master(g, fp_bank, script_category) for g in glyph_list]
 
 
+
+
+def _stage4_cand_geom(glyph):
+    strokes = glyph.get("strokes", [])
+    xs, ys, kjs = [], [], []
+    for st in strokes:
+        pr = st.get("profile", [])
+        if len(pr) < 2:
+            continue
+        pxs = [float(p["x"]) for p in pr]
+        pys = [float(p["y"]) for p in pr]
+        xs.extend(pxs)
+        ys.extend(pys)
+        dx, dy = pxs[-1] - pxs[0], pys[-1] - pys[0]
+        ch = math.hypot(dx, dy)
+        if ch >= 90.0:
+            ang = math.degrees(math.atan2(dy, dx))
+            if -24.0 <= ang <= 20.0:
+                kjs.append(ang)
+    if not xs:
+        return None
+    bw = max(xs) - min(xs)
+    bh = max(ys) - min(ys)
+    if bw < 20.0 or bh < 20.0:
+        return None
+    return {
+        "kj": float(np.median(kjs)) if kjs else 0.0,
+        "cx": float(np.mean(xs)),
+        "cy": float(np.mean(ys)),
+        "center_err": math.hypot(float(np.mean(xs)) - 500.0, float(np.mean(ys)) - 500.0),
+    }
+
+
+def _stage4_preselect_guard(candidates, fp_bank, script_cat, cid):
+    """Pre-emit Stage 4 intercept & auto-repair before handing winner to Stage 5 TTF compile."""
+    actions = []
+    valid = []
+    for c in candidates:
+        g = _stage4_cand_geom(c["glyph"])
+        if g is None:
+            actions.append(f"dropped_degenerate:{c.get('candidate_id', '?')}")
+            continue
+        c["_geom"] = g
+        valid.append(c)
+    if not valid:
+        return candidates, actions
+
+    valid.sort(key=lambda x: x["score"], reverse=True)
+    agg = (fp_bank or {}).get("aggregate_stats", {}) if fp_bank else {}
+    target_kj = float(agg.get("kangjian_mean", -3.0))
+    # Clamp unreasonable target tilt for orthodox scripts
+    if script_cat in ("kai", "clerical", "seal") and "shoujin" not in str(cid).lower():
+        target_kj = max(-8.5, min(4.0, target_kj))
+
+    if len(valid) >= 2 and (valid[0]["score"] - valid[1]["score"]) < 0.6:
+        top_score = valid[0]["score"]
+        tied = [c for c in valid if (top_score - c["score"]) < 0.6]
+        prev_win = tied[0].get("candidate_id")
+        tied.sort(key=lambda c: (abs(c["_geom"]["kj"] - target_kj) * 1.4 + c["_geom"]["center_err"] * 0.03))
+        if tied[0].get("candidate_id") != prev_win:
+            actions.append(f"tie_break_promoted:{tied[0].get('candidate_id')}")
+        else:
+            actions.append("tie_break_confirmed")
+        valid = tied + [c for c in valid if (top_score - c["score"]) >= 0.6]
+
+    winner = valid[0]["glyph"]
+    wg = valid[0]["_geom"]
+    # Orthodox straight-axis tilt clamp before Stage 5 compile (preserves shoujin/running/cursive slant)
+    if script_cat in ("kai", "clerical", "seal") and "shoujin" not in str(cid).lower():
+        kj = wg["kj"]
+        max_abs = 10.8 if script_cat == "kai" else 9.0
+        if abs(kj) > max_abs:
+            target = max(-max_abs, min(max_abs, kj * 0.72))
+            delta_rad = math.radians(target - kj)
+            tan_d = math.tan(delta_rad)
+            cy0 = wg["cy"]
+            for st in winner.get("strokes", []):
+                pr = st.get("profile", [])
+                if len(pr) < 2:
+                    continue
+                dx = float(pr[-1]["x"]) - float(pr[0]["x"])
+                dy = float(pr[-1]["y"]) - float(pr[0]["y"])
+                if abs(dx) >= 85.0 and abs(dy) <= abs(dx) * 0.45:
+                    mx = 0.5 * (float(pr[0]["x"]) + float(pr[-1]["x"]))
+                    for pt in pr:
+                        pt["y"] = round(max(10.0, min(990.0, float(pt["y"]) + (float(pt["x"]) - mx) * tan_d)), 2)
+            actions.append(f"tilt_clamped:{kj:+.1f}->{target:+.1f}")
+
+    for c in valid:
+        c.pop("_geom", None)
+    return valid, actions
+
+
 def solve_character_multicandidate(ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_map, rad_bank, overrides_map,
                                    exemplar_taming=0.45, synth_rhythm=0.35, use_overrides=True, use_category_master=True):
     """
@@ -1732,7 +1825,7 @@ def solve_character_multicandidate(ch, cid, chassis_map, mmh, dna, base, atom_ba
     for c, (sc_n, d_n) in zip(candidates, native_scores):
         c["score"] = sc_n
         c["dims"] = d_n
-    candidates.sort(key=lambda x: x["score"], reverse=True)
+    candidates, guard_actions = _stage4_preselect_guard(candidates, fp_bank, script_cat, cid)
     for idx, c in enumerate(candidates):
         c["selected"] = (idx == 0)
 
@@ -1741,6 +1834,7 @@ def solve_character_multicandidate(ch, cid, chassis_map, mmh, dna, base, atom_ba
     winner["candidate_count"] = len(candidates)
     winner["selected_candidate"] = candidates[0]["candidate_id"]
     winner["pairwise_score"] = candidates[0]["score"]
+    winner["stage4_guard_actions"] = guard_actions
 
     # Apply Stage 5->4 defect feedback adjustments if registered
     fb = load_defect_feedback()

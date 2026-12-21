@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "stage": 0,
   "stage_name": "Stage 0: Source Provenance, Quality & Imitation Screening",
-  "timestamp_utc": "2026-12-21T06:34:32.846311+00:00",
+  "timestamp_utc": "2026-12-21T06:43:09.154297+00:00",
   "decision": "PASS",
   "veto_active": false,
   "overall_visual_score": 95.4,
