@@ -118,11 +118,37 @@ def build_master_style_pack(
     mat_mad = {k: robust_summary(v, mat_wts[k])["mad"] for k, v in mat_vals.items()}
     n_eff_global = effective_sample_size([w for _, _, w, _ in kept])
 
-    # Stroke tokens by kind + identified_rate tracking
+    # Stroke tokens by kind + component-slot tokens
     by_kind_raw: dict[str, list[tuple[dict[str, Any], dict[str, float], float]]] = defaultdict(list)
+    by_comp_raw: dict[str, list[dict[str, float]]] = defaultdict(list)
+
     for _, ir, w, _ in kept:
+        comp_pts: dict[str, list[list[float]]] = defaultdict(list)
+        comp_stroke_counts: dict[str, int] = defaultdict(int)
         for st in ir["strokes"]:
             by_kind_raw[st["kind"]].append((st, stroke_geometry_tokens(st), w))
+            cid = st.get("component_id")
+            if cid:
+                cslot = str(st.get("component_slot", "single"))
+                ckey = f"{cid}@{cslot}"
+                comp_pts[ckey].extend(st.get("centerline_em") or [])
+                comp_stroke_counts[ckey] += 1
+        for ckey, pts in comp_pts.items():
+            if not pts:
+                continue
+            xs = [float(p[0]) for p in pts]
+            ys = [float(p[1]) for p in pts]
+            bw = max(1.0, max(xs) - min(xs))
+            bh = max(1.0, max(ys) - min(ys))
+            by_comp_raw[ckey].append(
+                {
+                    "width_ratio": bw / 1000.0,
+                    "height_ratio": bh / 1000.0,
+                    "aspect_ratio": bw / bh,
+                    "stroke_count": float(comp_stroke_counts[ckey]),
+                    "weight": w,
+                }
+            )
 
     by_stroke_kind: dict[str, Any] = {}
     shrinkage_report: dict[str, Any] = {}
@@ -131,18 +157,27 @@ def build_master_style_pack(
         n_eff_k = effective_sample_size(wts)
         entry_counts: dict[str, float] = defaultdict(float)
         exit_counts: dict[str, float] = defaultdict(float)
-        nib_angles, nib_ars, nib_a_id, nib_ar_id, tilt_id = [], [], [], [], []
+        nib_angles: list[float] = []
+        nib_angle_wts: list[float] = []
+        nib_ars: list[float] = []
+        nib_ar_wts: list[float] = []
+        nib_a_id: list[float] = []
+        nib_ar_id: list[float] = []
+        tilt_id: list[float] = []
+
         for st, _, w in items:
             if st.get("entry_style"):
                 entry_counts[st["entry_style"]] += w
             if st.get("exit_style"):
                 exit_counts[st["exit_style"]] += w
             ident = st.get("identified") or {}
-            if "nib_angle_deg" in st:
+            if "nib_angle_deg" in st and st["nib_angle_deg"] is not None:
                 nib_angles.append(float(st["nib_angle_deg"]))
+                nib_angle_wts.append(w)
                 nib_a_id.append(1.0 if ident.get("nib_angle_deg", True) else 0.0)
-            if "nib_ar" in st:
+            if "nib_ar" in st and st["nib_ar"] is not None:
                 nib_ars.append(float(st["nib_ar"]))
+                nib_ar_wts.append(w)
                 nib_ar_id.append(1.0 if ident.get("nib_ar", True) else 0.0)
             if "tilt_roll" in st:
                 tilt_id.append(1.0 if ident.get("tilt_roll", False) else 0.0)
@@ -154,15 +189,32 @@ def build_master_style_pack(
         tt_sum = robust_summary([t["thick_thin_ratio"] for _, t, _ in items], wts)
         en_w = robust_summary([t["entry_width_ratio"] for _, t, _ in items], wts)
         ex_w = robust_summary([t["exit_width_ratio"] for _, t, _ in items], wts)
+        width_sum = robust_summary([t["width_mean_em"] for _, t, _ in items], wts)
 
-        # Empirical-Bayes shrinkage to L1 when n_eff < 30
+        # Empirical-Bayes shrinkage to L1 across all major stroke tokens when n_eff < 30
         if n_eff_k < 30.0 and kind in cat_stroke_stats:
-            prior_ang = float(cat_stroke_stats[kind]["chord_angle_deg"]["median"])
-            shrunk_ang, sw = empirical_bayes_shrink(
-                chord_sum["median"], prior_ang, n_eff_k, cfg.gates.shrinkage_prior_strength
-            )
-            chord_sum["median"] = shrunk_ang
-            shrinkage_report[kind] = {"n_eff": round(n_eff_k, 3), "master_weight": sw, "prior_script": primary_script}
+            cat_k = cat_stroke_stats[kind]
+            shrunk_fields: list[str] = []
+            sw_val = 1.0
+            for field_name, target_sum in (
+                ("chord_angle_deg", chord_sum),
+                ("arc_chord_ratio", arc_sum),
+                ("thick_thin_ratio", tt_sum),
+                ("width_mean_em", width_sum),
+            ):
+                if field_name in cat_k and "median" in cat_k[field_name]:
+                    prior_val = float(cat_k[field_name]["median"])
+                    shrunk_v, sw_val = empirical_bayes_shrink(
+                        target_sum["median"], prior_val, n_eff_k, cfg.gates.shrinkage_prior_strength
+                    )
+                    target_sum["median"] = shrunk_v
+                    shrunk_fields.append(field_name)
+            shrinkage_report[kind] = {
+                "n_eff": round(n_eff_k, 3),
+                "master_weight": sw_val,
+                "prior_script": primary_script,
+                "shrunk_fields": shrunk_fields,
+            }
 
         nib_a_rate = round(float(np.mean(nib_a_id)), 3) if nib_a_id else 0.0
         nib_ar_rate = round(float(np.mean(nib_ar_id)), 3) if nib_ar_id else 0.0
@@ -178,18 +230,31 @@ def build_master_style_pack(
             "thick_thin_ratio": tt_sum,
             "entry_width_ratio": en_w,
             "exit_width_ratio": ex_w,
+            "width_mean_em": width_sum,
             "nib_angle_deg": {
-                **robust_summary(nib_angles, wts[: len(nib_angles)]),
+                **robust_summary(nib_angles, nib_angle_wts),
                 "identified_rate": nib_a_rate,
             },
             "nib_ar": {
-                **robust_summary(nib_ars, wts[: len(nib_ars)]),
+                **robust_summary(nib_ars, nib_ar_wts),
                 "identified_rate": nib_ar_rate,
             },
             "tilt_roll": {
                 "identified_rate": tilt_rate,
                 "weight_in_style_fit": round(min(1.0, tilt_rate * 0.5), 3),
             },
+        }
+
+    by_component_slot: dict[str, Any] = {}
+    for ckey, citems in sorted(by_comp_raw.items()):
+        cwts = [x["weight"] for x in citems]
+        by_component_slot[ckey] = {
+            "n": len(citems),
+            "n_eff": round(effective_sample_size(cwts), 3),
+            "width_ratio": robust_summary([x["width_ratio"] for x in citems], cwts),
+            "height_ratio": robust_summary([x["height_ratio"] for x in citems], cwts),
+            "aspect_ratio": robust_summary([x["aspect_ratio"] for x in citems], cwts),
+            "stroke_count": robust_summary([x["stroke_count"] for x in citems], cwts),
         }
 
     # Global layout tokens
@@ -243,7 +308,7 @@ def build_master_style_pack(
         },
         "style_tokens": {
             "by_stroke_kind": by_stroke_kind,
-            "by_component_slot": {},
+            "by_component_slot": by_component_slot,
             "global": global_tokens,
         },
         "shrinkage_to_category": shrinkage_report,

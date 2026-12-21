@@ -62,7 +62,8 @@
           "reversed_direction",
           "component_misplaced",
           "unreadable",
-          "severe_style_mismatch"
+          "severe_style_mismatch",
+          "human_rejected"
         ]
       }
     },

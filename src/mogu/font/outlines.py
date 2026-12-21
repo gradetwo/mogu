@@ -82,12 +82,10 @@ def _cap_points(
     end_vec = (p_right - center) if is_exit else (p_left - center)
     a0 = math.atan2(float(start_vec[1]), float(start_vec[0]))
     a1 = math.atan2(float(end_vec[1]), float(end_vec[0]))
-    # Ensure arc goes through the outward direction
     mid_dir = math.atan2(float(direction[1]), float(direction[0]))
-    # Normalize angular sweep through mid_dir
+
     def _angle_diff(a: float, b: float) -> float:
-        d = (b - a + math.pi) % (2 * math.pi) - math.pi
-        return d
+        return (b - a + math.pi) % (2 * math.pi) - math.pi
 
     d_to_mid = _angle_diff(a0, mid_dir)
     d_total = _angle_diff(a0, a1)
@@ -102,14 +100,20 @@ def _cap_points(
 
 
 def stroke_ir_to_polygon(stroke: dict[str, Any], *, max_chord_em: float = 8.0) -> list[tuple[float, float]]:
-    """Convert a single StrokeIR dictionary to a closed polygon in em-square coordinates."""
+    """Convert a single StrokeIR dictionary to a closed polygon in em-square coordinates.
+
+    Honors asymmetric brushwork fields `width_left_em` / `width_right_em` (falling back
+    to legacy `width_left` / `width_right`, then symmetric `widths_em / 2`).
+    """
     raw_pts = np.asarray(stroke.get("centerline_em") or stroke.get("centerline") or [], dtype=np.float64)
     if len(raw_pts) < 2:
         return []
 
     half_w = [float(w) * 0.5 for w in stroke["widths_em"]] if stroke.get("widths_em") else None
-    w_left_raw = _interpolate_widths(stroke.get("width_left") or half_w, len(raw_pts))
-    w_right_raw = _interpolate_widths(stroke.get("width_right") or half_w, len(raw_pts))
+    left_src = stroke.get("width_left_em") or stroke.get("width_left") or half_w
+    right_src = stroke.get("width_right_em") or stroke.get("width_right") or half_w
+    w_left_raw = _interpolate_widths(left_src, len(raw_pts))
+    w_right_raw = _interpolate_widths(right_src, len(raw_pts))
     pts, wl, wr = _densify_polyline(raw_pts, w_left_raw, w_right_raw, max_chord_em=max_chord_em)
 
     n = len(pts)

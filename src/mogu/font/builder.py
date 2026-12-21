@@ -14,7 +14,7 @@ from fontTools.pens.ttGlyphPen import TTGlyphPen
 
 from mogu import __version__ as MOGU_VERSION
 from mogu.config import MoguConfig
-from mogu.font.coverage import analyze_ttf_coverage
+from mogu.font.coverage import analyze_ttf_coverage, gb2312_hanzi_set
 from mogu.font.outlines import glyph_ir_to_stroke_polygons
 from mogu.font.union import OutlineValidationError, union_and_validate_polygons
 from mogu.ir.canonical import canonical_sha256
@@ -29,6 +29,7 @@ class FontBuildResult:
     compiled_count: int
     failed_glyphs: list[dict[str, str]]
     coverage: dict[str, Any]
+    cache_hits: int = 0
 
 
 def _sha256_file(path: Path) -> str:
@@ -37,6 +38,19 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _resolve_charset_filter(charset: str | None) -> frozenset[str] | None:
+    if not charset or charset.lower() in ("all", "any", "*"):
+        return None
+    if charset.lower() == "gb2312":
+        return gb2312_hanzi_set()
+    p = Path(charset)
+    if p.exists() and p.is_file():
+        text = p.read_text(encoding="utf-8")
+        return frozenset(ch for ch in text if not ch.isspace())
+    # Allow inline character set string (e.g. "永和大")
+    return frozenset(ch for ch in charset if not ch.isspace())
 
 
 def _contours_to_ttglyph(contours: list[list[tuple[float, float]]], ascender: int) -> Any:
@@ -82,12 +96,16 @@ def build_ttf_font(
     glyph_irs: list[dict[str, Any]],
     build_id: str | None = None,
     weight: str = "Regular",
+    charset: str | None = "all",
     min_area_ratio: float = 0.01,
     max_area_ratio: float = 0.95,
+    outline_cache_dir: Path | None = None,
 ) -> FontBuildResult:
     """Compile accepted GlyphIR records into a real TTF with vhea/vmtx and manifest.json.
 
     Strictly forbids fake _make_calt_variant or duplicated multi-weight synthesis.
+    Supports charset filtering (e.g. 'gb2312', 'all', or charset file path) and
+    caches unioned glyph contours by (glyph_id, ir_sha256) for fast incremental rebuilds.
     """
     upm = cfg.fonts.units_per_em
     ascender = cfg.fonts.ascender
@@ -99,6 +117,10 @@ def build_ttf_font(
     out_dir = cfg.paths.fonts_dir / bid
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    cache_dir = outline_cache_dir or (cfg.vision.cache_dir.parent / "outline_cache")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    allowed_chars = _resolve_charset_filter(charset)
+
     glyph_order = [".notdef", "space"]
     cmap: dict[int, str] = {0x20: "space"}
     glyf_table: dict[str, Any] = {
@@ -109,7 +131,9 @@ def build_ttf_font(
     vmtx: dict[str, tuple[int, int]] = {".notdef": (upm, ascender), "space": (upm, ascender)}
 
     failed_glyphs: list[dict[str, str]] = []
+    skipped_by_charset = 0
     source_ir_hashes: list[str] = []
+    cache_hits = 0
 
     seen_codepoints: set[int] = set()
     for ir in glyph_irs:
@@ -117,22 +141,42 @@ def build_ttf_font(
         if len(ch) != 1:
             failed_glyphs.append({"glyph_id": str(ir.get("glyph_id", "?")), "char": ch, "reason": "non_single_char"})
             continue
+        if allowed_chars is not None and ch not in allowed_chars:
+            skipped_by_charset += 1
+            continue
         cp = ord(ch)
         if cp in seen_codepoints:
             continue
         gname = f"uni{cp:04X}"
+        ir_hash = canonical_sha256(ir)
+        gid = str(ir.get("glyph_id", gname))
+        cache_key = hashlib.sha256(
+            f"{gid}:{ir_hash}:{min_area_ratio:.4f}:{max_area_ratio:.4f}".encode("utf-8")
+        ).hexdigest()[:24]
+        cache_file = cache_dir / f"{cache_key}.json"
+
         try:
-            polys = glyph_ir_to_stroke_polygons(ir)
-            contours, _stats = union_and_validate_polygons(
-                polys,
-                min_area_ratio=min_area_ratio,
-                max_area_ratio=max_area_ratio,
-            )
+            contours: list[list[tuple[float, float]]] | None = None
+            if cache_file.exists():
+                cached_data = json.loads(cache_file.read_text(encoding="utf-8"))
+                contours = [[(float(p[0]), float(p[1])) for p in ring] for ring in cached_data.get("contours", [])]
+                cache_hits += 1
+            if contours is None:
+                polys = glyph_ir_to_stroke_polygons(ir)
+                contours, _stats = union_and_validate_polygons(
+                    polys,
+                    min_area_ratio=min_area_ratio,
+                    max_area_ratio=max_area_ratio,
+                )
+                cache_file.write_text(
+                    json.dumps({"glyph_id": gid, "ir_sha256": ir_hash, "contours": contours}),
+                    encoding="utf-8",
+                )
             ttg = _contours_to_ttglyph(contours, ascender=ascender)
         except OutlineValidationError as exc:
             failed_glyphs.append(
                 {
-                    "glyph_id": str(ir.get("glyph_id", "?")),
+                    "glyph_id": gid,
                     "char": ch,
                     "status": "font_build_failed",
                     "reason": str(exc),
@@ -148,7 +192,7 @@ def build_ttf_font(
         tsb = int(ascender - int(getattr(ttg, "yMax", ascender) or ascender))
         hmtx[gname] = (upm, lsb)
         vmtx[gname] = (upm, tsb)
-        source_ir_hashes.append(canonical_sha256(ir))
+        source_ir_hashes.append(ir_hash)
 
     fb = FontBuilder(upm, isTTF=True)
     fb.setupGlyphOrder(glyph_order)
@@ -191,6 +235,8 @@ def build_ttf_font(
         "build_id": bid,
         "master_id": master_id,
         "weight": weight,
+        "charset": charset or "all",
+        "skipped_by_charset": skipped_by_charset,
         "license": "MITNC-1.0",
         "ttf_path": str(ttf_path),
         "ttf_sha256": ttf_sha,
@@ -198,8 +244,13 @@ def build_ttf_font(
         "ascender": ascender,
         "descender": descender,
         "compiled_glyph_count": len(seen_codepoints),
+        "outline_cache_hits": cache_hits,
         "failed_glyphs": failed_glyphs,
         "source_ir_list_sha256": canonical_sha256(sorted(source_ir_hashes)),
+        "capabilities": {
+            "vertical_metrics_vmtx": True,
+            "vertical_gsub_supported": False,
+        },
         "coverage": {
             "total_codepoints": coverage["total_codepoints"],
             "cjk_count": coverage["cjk_count"],
@@ -225,4 +276,5 @@ def build_ttf_font(
         compiled_count=len(seen_codepoints),
         failed_glyphs=failed_glyphs,
         coverage=coverage,
+        cache_hits=cache_hits,
     )

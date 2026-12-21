@@ -6,16 +6,21 @@ import base64
 import hashlib
 import json
 import os
+import threading
 import time
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-import requests
+import httpx
 
 from mogu.config import VisionConfig
 from mogu.ir.canonical import canonical_sha256
+
+_SHA256_CACHE: dict[tuple[str, int, int], str] = {}
+_SHA256_LOCK = threading.Lock()
 
 
 @dataclass
@@ -31,11 +36,21 @@ class VLMResponse:
 
 
 def _sha256_file(path: Path) -> str:
+    resolved = path.resolve()
+    st = resolved.stat()
+    stat_key = (str(resolved), st.st_mtime_ns, st.st_size)
+    with _SHA256_LOCK:
+        cached = _SHA256_CACHE.get(stat_key)
+    if cached is not None:
+        return cached
     h = hashlib.sha256()
-    with path.open("rb") as fh:
+    with resolved.open("rb") as fh:
         for chunk in iter(lambda: fh.read(65536), b""):
             h.update(chunk)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    with _SHA256_LOCK:
+        _SHA256_CACHE[stat_key] = digest
+    return digest
 
 
 def _encode_image_b64(path: Path) -> tuple[str, str]:
@@ -61,13 +76,49 @@ def _extract_json_object(text: str) -> dict[str, Any]:
     return json.loads(raw[start : end + 1])
 
 
+def compute_vlm_cache_key(
+    *,
+    role: str,
+    prompt: str,
+    prompt_version: str,
+    model: str,
+    provider: str,
+    img_hashes: list[str],
+    extra_context: dict[str, Any] | None = None,
+    temperature: float = 0.0,
+    seed: int | None = None,
+) -> str:
+    """Compute deterministic cache key covering prompt text, model, provider, sampling params, and images."""
+    prompt_sha256 = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    return canonical_sha256(
+        {
+            "role": role,
+            "prompt_version": prompt_version,
+            "prompt_sha256": prompt_sha256,
+            "model": model,
+            "provider": provider,
+            "temperature": round(float(temperature), 6),
+            "seed": seed,
+            "images": img_hashes,
+            "extra_context": extra_context or {},
+        }
+    )
+
+
 class VLMProvider(ABC):
     provider_name: str = "abstract"
 
-    def __init__(self, model: str, timeout_seconds: int = 120, max_retries: int = 2) -> None:
+    def __init__(
+        self,
+        model: str,
+        timeout_seconds: int = 120,
+        max_retries: int = 2,
+        raw_log_dir: Path | None = None,
+    ) -> None:
         self.model = model
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
+        self.raw_log_dir = raw_log_dir
 
     @abstractmethod
     def _invoke(
@@ -79,6 +130,28 @@ class VLMProvider(ABC):
         seed: int | None = None,
     ) -> str:
         """Perform a single raw VLM call and return text output."""
+
+    def _record_raw_response(self, role: str, cache_key: str, raw_text: str, elapsed_ms: int, cache_hit: bool) -> None:
+        if self.raw_log_dir is None:
+            return
+        self.raw_log_dir.mkdir(parents=True, exist_ok=True)
+        out_path = self.raw_log_dir / f"{role}_{cache_key[:16]}.raw.json"
+        out_path.write_text(
+            json.dumps(
+                {
+                    "role": role,
+                    "provider": self.provider_name,
+                    "model": self.model,
+                    "cache_key": cache_key,
+                    "cache_hit": cache_hit,
+                    "elapsed_ms": elapsed_ms,
+                    "raw_text": raw_text,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
 
     def complete_json(
         self,
@@ -92,14 +165,16 @@ class VLMProvider(ABC):
         seed: int | None = None,
     ) -> VLMResponse:
         img_hashes = [_sha256_file(p) for p in image_paths]
-        cache_key = canonical_sha256(
-            {
-                "role": role,
-                "prompt_version": prompt_version,
-                "model": self.model,
-                "images": img_hashes,
-                "extra_context": extra_context or {},
-            }
+        cache_key = compute_vlm_cache_key(
+            role=role,
+            prompt=prompt,
+            prompt_version=prompt_version,
+            model=self.model,
+            provider=self.provider_name,
+            img_hashes=img_hashes,
+            extra_context=extra_context,
+            temperature=temperature,
+            seed=seed,
         )
         t0 = time.monotonic()
         last_exc: Exception | None = None
@@ -117,6 +192,7 @@ class VLMProvider(ABC):
                         f"VLM call failed after {self.max_retries + 1} attempts ({self.provider_name}/{self.model}): {exc}"
                     ) from last_exc
         elapsed_ms = int((time.monotonic() - t0) * 1000)
+        self._record_raw_response(role, cache_key, raw_text, elapsed_ms, cache_hit=False)
         parsed = _extract_json_object(raw_text)
         return VLMResponse(
             parsed_json=parsed,
@@ -128,6 +204,25 @@ class VLMProvider(ABC):
             cache_key=cache_key,
             input_image_sha256=img_hashes,
         )
+
+    def complete_json_batch(
+        self,
+        requests_list: list[dict[str, Any]],
+        *,
+        max_concurrency: int = 4,
+    ) -> list[VLMResponse]:
+        """Execute multiple VLM JSON calls concurrently up to max_concurrency, preserving order."""
+        if not requests_list:
+            return []
+        workers = max(1, min(int(max_concurrency), len(requests_list)))
+        if workers == 1:
+            return [self.complete_json(**req) for req in requests_list]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(self.complete_json, **req) for req in requests_list]
+            return [f.result() for f in futures]
+
+    def close(self) -> None:
+        return None
 
 
 class OpenAICompatibleVLMProvider(VLMProvider):
@@ -143,10 +238,20 @@ class OpenAICompatibleVLMProvider(VLMProvider):
         api_key_env: str = "OPENAI_API_KEY",
         timeout_seconds: int = 120,
         max_retries: int = 2,
+        raw_log_dir: Path | None = None,
     ) -> None:
-        super().__init__(model=model, timeout_seconds=timeout_seconds, max_retries=max_retries)
+        super().__init__(
+            model=model,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            raw_log_dir=raw_log_dir,
+        )
         self.endpoint = endpoint or "https://api.openai.com/v1/chat/completions"
         self.api_key_env = api_key_env
+        self._client = httpx.Client(timeout=float(timeout_seconds))
+
+    def close(self) -> None:
+        self._client.close()
 
     def _invoke(
         self,
@@ -178,7 +283,7 @@ class OpenAICompatibleVLMProvider(VLMProvider):
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        resp = requests.post(self.endpoint, headers=headers, json=body, timeout=self.timeout_seconds)
+        resp = self._client.post(self.endpoint, headers=headers, json=body)
         resp.raise_for_status()
         data = resp.json()
         return str(data["choices"][0]["message"]["content"])
@@ -195,10 +300,20 @@ class AnthropicVLMProvider(VLMProvider):
         api_key_env: str = "ANTHROPIC_API_KEY",
         timeout_seconds: int = 120,
         max_retries: int = 2,
+        raw_log_dir: Path | None = None,
     ) -> None:
-        super().__init__(model=model, timeout_seconds=timeout_seconds, max_retries=max_retries)
+        super().__init__(
+            model=model,
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            raw_log_dir=raw_log_dir,
+        )
         self.endpoint = endpoint or "https://api.anthropic.com/v1/messages"
         self.api_key_env = api_key_env
+        self._client = httpx.Client(timeout=float(timeout_seconds))
+
+    def close(self) -> None:
+        self._client.close()
 
     def _invoke(
         self,
@@ -234,7 +349,7 @@ class AnthropicVLMProvider(VLMProvider):
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
         }
-        resp = requests.post(self.endpoint, headers=headers, json=body, timeout=self.timeout_seconds)
+        resp = self._client.post(self.endpoint, headers=headers, json=body)
         resp.raise_for_status()
         data = resp.json()
         blocks = data.get("content", [])
@@ -244,12 +359,20 @@ class AnthropicVLMProvider(VLMProvider):
 class CachedVLMProvider(VLMProvider):
     """Disk-backed SHA256 cache wrapper around any VLMProvider."""
 
-    def __init__(self, inner: VLMProvider, cache_dir: Path) -> None:
-        super().__init__(model=inner.model, timeout_seconds=inner.timeout_seconds, max_retries=inner.max_retries)
+    def __init__(self, inner: VLMProvider, cache_dir: Path, raw_log_dir: Path | None = None) -> None:
+        super().__init__(
+            model=inner.model,
+            timeout_seconds=inner.timeout_seconds,
+            max_retries=inner.max_retries,
+            raw_log_dir=raw_log_dir or inner.raw_log_dir,
+        )
         self.inner = inner
         self.provider_name = inner.provider_name
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def close(self) -> None:
+        self.inner.close()
 
     def _invoke(self, prompt: str, image_paths: list[Path], *, temperature: float = 0.0, seed: int | None = None) -> str:
         return self.inner._invoke(prompt, image_paths, temperature=temperature, seed=seed)
@@ -266,18 +389,21 @@ class CachedVLMProvider(VLMProvider):
         seed: int | None = None,
     ) -> VLMResponse:
         img_hashes = [_sha256_file(p) for p in image_paths]
-        cache_key = canonical_sha256(
-            {
-                "role": role,
-                "prompt_version": prompt_version,
-                "model": self.model,
-                "images": img_hashes,
-                "extra_context": extra_context or {},
-            }
+        cache_key = compute_vlm_cache_key(
+            role=role,
+            prompt=prompt,
+            prompt_version=prompt_version,
+            model=self.model,
+            provider=self.provider_name,
+            img_hashes=img_hashes,
+            extra_context=extra_context,
+            temperature=temperature,
+            seed=seed,
         )
         cache_file = self.cache_dir / f"{cache_key}.json"
         if cache_file.exists():
             cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            self._record_raw_response(role, cache_key, cached["raw_text"], 0, cache_hit=True)
             return VLMResponse(
                 parsed_json=cached["parsed_json"],
                 raw_text=cached["raw_text"],
@@ -321,10 +447,16 @@ class FixtureVLMProvider(VLMProvider):
 
     provider_name = "fixture_test_only"
 
-    def __init__(self, responses_by_role: dict[str, list[dict[str, Any]] | dict[str, Any]], model: str = "fixture-vlm") -> None:
-        super().__init__(model=model, timeout_seconds=5, max_retries=0)
+    def __init__(
+        self,
+        responses_by_role: dict[str, list[dict[str, Any]] | dict[str, Any]],
+        model: str = "fixture-vlm",
+        raw_log_dir: Path | None = None,
+    ) -> None:
+        super().__init__(model=model, timeout_seconds=5, max_retries=0, raw_log_dir=raw_log_dir)
         self._responses = responses_by_role
         self._cursors: dict[str, int] = {}
+        self._lock = threading.Lock()
 
     def _invoke(self, prompt: str, image_paths: list[Path], *, temperature: float = 0.0, seed: int | None = None) -> str:
         raise NotImplementedError("Use complete_json on FixtureVLMProvider")
@@ -341,25 +473,29 @@ class FixtureVLMProvider(VLMProvider):
         seed: int | None = None,
     ) -> VLMResponse:
         img_hashes = [_sha256_file(p) for p in image_paths]
-        cache_key = canonical_sha256(
-            {
-                "role": role,
-                "prompt_version": prompt_version,
-                "model": self.model,
-                "images": img_hashes,
-                "extra_context": extra_context or {},
-            }
+        cache_key = compute_vlm_cache_key(
+            role=role,
+            prompt=prompt,
+            prompt_version=prompt_version,
+            model=self.model,
+            provider=self.provider_name,
+            img_hashes=img_hashes,
+            extra_context=extra_context,
+            temperature=temperature,
+            seed=seed,
         )
         entry = self._responses.get(role)
         if entry is None:
             raise KeyError(f"No fixture response registered for role={role!r}")
         if isinstance(entry, list):
-            idx = self._cursors.get(role, 0)
-            payload = entry[min(idx, len(entry) - 1)]
-            self._cursors[role] = idx + 1
+            with self._lock:
+                idx = self._cursors.get(role, 0)
+                payload = entry[min(idx, len(entry) - 1)]
+                self._cursors[role] = idx + 1
         else:
             payload = entry
         raw = json.dumps(payload, ensure_ascii=False)
+        self._record_raw_response(role, cache_key, raw, 1, cache_hit=False)
         return VLMResponse(
             parsed_json=json.loads(raw),
             raw_text=raw,
@@ -372,22 +508,47 @@ class FixtureVLMProvider(VLMProvider):
         )
 
 
-def create_vlm_provider(vlm_cfg: VisionConfig, role: str = 'fit_critic', cache_dir: Path | None = None) -> VLMProvider:
-    """Instantiate a real production VLM provider from config (never a mock)."""
+def create_vlm_provider(
+    vlm_cfg: VisionConfig,
+    role: str = "fit_critic",
+    cache_dir: Path | None = None,
+    raw_log_dir: Path | None = None,
+) -> VLMProvider:
+    """Instantiate a real production VLM provider from config (fails fast if model_<role> is unset)."""
+    model_attr = f"model_{role}"
+    model = str(getattr(vlm_cfg, model_attr, "") or "").strip()
+    if not model:
+        raise ValueError(
+            f"Unconfigured VLM model for role={role!r}: set vision.{model_attr} in mogu.toml before running Vision Agents."
+        )
+
     prov = vlm_cfg.provider.lower()
+    endpoint = str(getattr(vlm_cfg, "endpoint", "") or "").strip()
+    api_key_env = str(getattr(vlm_cfg, "api_key_env", "") or "").strip()
+    timeout_seconds = int(getattr(vlm_cfg, "timeout_seconds", 120) or 120)
+    max_retries = int(getattr(vlm_cfg, "max_retries", 2) or 2)
+
     if prov in ("openai", "openai_compatible", "local_http", "gemini_openai"):
         inner: VLMProvider = OpenAICompatibleVLMProvider(
-            model=getattr(vlm_cfg, f'model_{role}', '') or vlm_cfg.model_fit_critic or 'gpt-4o',
-            timeout_seconds=120,
+            model=model,
+            endpoint=endpoint or "https://api.openai.com/v1/chat/completions",
+            api_key_env=api_key_env or "OPENAI_API_KEY",
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            raw_log_dir=raw_log_dir,
         )
     elif prov == "anthropic":
         inner = AnthropicVLMProvider(
-            model=getattr(vlm_cfg, f'model_{role}', '') or vlm_cfg.model_fit_critic or 'gpt-4o',
-            timeout_seconds=120,
+            model=model,
+            endpoint=endpoint or "https://api.anthropic.com/v1/messages",
+            api_key_env=api_key_env or "ANTHROPIC_API_KEY",
+            timeout_seconds=timeout_seconds,
+            max_retries=max_retries,
+            raw_log_dir=raw_log_dir,
         )
     else:
         raise ValueError(f"Unsupported production VLM provider: {vlm_cfg.provider!r}")
 
     if cache_dir is not None:
-        return CachedVLMProvider(inner, cache_dir=cache_dir)
+        return CachedVLMProvider(inner, cache_dir=cache_dir, raw_log_dir=raw_log_dir)
     return inner

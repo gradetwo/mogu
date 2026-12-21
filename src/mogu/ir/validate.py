@@ -100,3 +100,21 @@ def validate_constraints(constraints: dict[str, Any]) -> None:
 
 def validate_crop_manifest(manifest: dict[str, Any]) -> None:
     _check_schema(manifest, "crop_manifest_v1.schema.json")
+
+
+def validate_ir_or_plate(doc: dict[str, Any]) -> list[dict[str, Any]]:
+    """Validate either a single-glyph callig-ir/2.0 or a yanshi-fit PlateIR envelope.
+
+    Returns the list of validated canonical single-glyph IR dicts.
+    """
+    from mogu.ir.plate_adapter import is_plate_ir, split_plate_ir_to_glyph_irs
+
+    if is_plate_ir(doc):
+        glyphs = split_plate_ir_to_glyph_irs(doc)
+        if not glyphs:
+            raise ValidationError("PlateIR contains zero glyphs")
+        for g in glyphs:
+            validate_ir(g)
+        return glyphs
+    validate_ir(doc)
+    return [doc]

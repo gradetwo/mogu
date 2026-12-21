@@ -64,17 +64,23 @@ class YanshiConfig:
     version: str = "0.3.x"
     timeout_sec: int = 300
     jobs: int = 4
+    cli_protocol: str = "auto"  # "auto" | "yanshi_cli" | "v2_request"
+    work_size: int = 256
 
 
 @dataclass(frozen=True)
 class VisionConfig:
     provider: str = "openai_compatible"
+    endpoint: str = ""
+    api_key_env: str = ""
     model_curator: str = ""
     model_fit_critic: str = ""
     model_style_auditor: str = ""
     model_blind_rank: str = ""
     model_font_qa: str = ""
     temperature: float = 0.0
+    timeout_seconds: int = 120
+    max_retries: int = 2
     max_vlm_concurrency: int = 4
     max_refine_rounds: int = 4
     max_style_refine_rounds: int = 2
@@ -191,17 +197,23 @@ def load_config(config_path: str | Path | None = None, root_override: str | Path
         version=str(y_sec.get("version", "0.3.x")),
         timeout_sec=int(y_sec.get("timeout_sec", 300)),
         jobs=int(y_sec.get("jobs", 4)),
+        cli_protocol=str(y_sec.get("cli_protocol", "auto")),
+        work_size=int(y_sec.get("work_size", 256)),
     )
 
     v_sec = raw.get("vision", {})
     vision = VisionConfig(
         provider=str(v_sec.get("provider", "openai_compatible")),
+        endpoint=str(v_sec.get("endpoint", "")),
+        api_key_env=str(v_sec.get("api_key_env", "")),
         model_curator=str(v_sec.get("model_curator", "")),
         model_fit_critic=str(v_sec.get("model_fit_critic", "")),
         model_style_auditor=str(v_sec.get("model_style_auditor", "")),
         model_blind_rank=str(v_sec.get("model_blind_rank", "")),
         model_font_qa=str(v_sec.get("model_font_qa", "")),
         temperature=float(v_sec.get("temperature", 0.0)),
+        timeout_seconds=int(v_sec.get("timeout_seconds", 120)),
+        max_retries=int(v_sec.get("max_retries", 2)),
         max_vlm_concurrency=int(v_sec.get("max_vlm_concurrency", 4)),
         max_refine_rounds=int(v_sec.get("max_refine_rounds", 4)),
         max_style_refine_rounds=int(v_sec.get("max_style_refine_rounds", 2)),

@@ -25,6 +25,7 @@ def run_style_auditor(
     reference_paths: list[Path],
     factual_stats: dict[str, Any],
     out_dir: Path,
+    round_num: int = 1,
 ) -> dict[str, Any]:
     """Compare accepted samples against authentic references and emit style audit verdict."""
     rubric_text = RUBRIC_PATH.read_text(encoding="utf-8")
@@ -53,7 +54,12 @@ def run_style_auditor(
     verdict.setdefault("schema_version", "agent-verdict/1.0")
     verdict.setdefault("verdict_id", f"vs_{uuid.uuid4().hex[:12]}")
     verdict["role"] = "style_auditor"
-    verdict.setdefault("task", {"master_id": master_id, "script": script})
+    task = dict(verdict.get("task") or {})
+    task.setdefault("glyph_id", f"style_audit:{master_id}:{script}")
+    task.setdefault("master_id", master_id)
+    task.setdefault("script", script)
+    task.setdefault("round", int(round_num))
+    verdict["task"] = task
     verdict["inputs"] = {
         "panel_sha256": sheet_info["sheet_sha256"],
         "sheet_sha256": sheet_info["sheet_sha256"],

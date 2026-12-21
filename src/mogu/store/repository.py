@@ -237,3 +237,11 @@ class Repository:
                     utc_now(),
                 ),
             )
+
+
+    def update_font_qa_status(self, build_id: str, qa_status: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE fonts SET qa_status = ? WHERE build_id = ?",
+                (qa_status, build_id),
+            )

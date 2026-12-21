@@ -27,6 +27,7 @@ def run_blind_rank(
     reference_paths: list[Path],
     out_dir: Path,
     seed: int = 42,
+    round_num: int = 1,
 ) -> tuple[dict[str, Any], str | None, dict[str, str]]:
     """Anonymize candidates, build comparison sheet, and invoke BlindRank VLM.
 
@@ -62,7 +63,13 @@ def run_blind_rank(
     verdict.setdefault("schema_version", "agent-verdict/1.0")
     verdict.setdefault("verdict_id", f"vb_{uuid.uuid4().hex[:12]}")
     verdict["role"] = "blind_rank"
-    verdict.setdefault("task", {"char": char, "script": script, "master_id": master_id})
+    task = dict(verdict.get("task") or {})
+    task.setdefault("glyph_id", f"blind_rank:{master_id}:{script}:{char}")
+    task.setdefault("char", char)
+    task.setdefault("script", script)
+    task.setdefault("master_id", master_id)
+    task.setdefault("round", int(round_num))
+    verdict["task"] = task
     verdict["inputs"] = {
         "panel_sha256": sheet_info["sheet_sha256"],
         "sheet_sha256": sheet_info["sheet_sha256"],

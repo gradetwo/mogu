@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw
+from scipy.ndimage import binary_dilation, label
 
 STROKE_PALETTE = [
     (220, 38, 38),
@@ -144,6 +145,77 @@ def _extract_hotspot_zooms(
     return zooms
 
 
+def detect_auto_crop_boxes(
+    plate_image: Path,
+    *,
+    max_boxes: int = 128,
+    min_box_ratio: float = 0.015,
+    padding_px: int = 6,
+) -> list[dict[str, Any]]:
+    """Deterministic classical auto-cropper returning candidate glyph boxes in original plate pixels."""
+    img = Image.open(plate_image).convert("L")
+    orig_w, orig_h = img.size
+    if orig_w <= 0 or orig_h <= 0:
+        return []
+
+    # Work at <= 1024px long edge for speed, then map coordinates back to original plate pixels.
+    work_scale = min(1.0, 1024.0 / float(max(orig_w, orig_h)))
+    ww = max(1, int(round(orig_w * work_scale)))
+    wh = max(1, int(round(orig_h * work_scale)))
+    work = img.resize((ww, wh), Image.Resampling.BILINEAR) if work_scale < 1.0 else img
+    arr = np.asarray(work, dtype=np.float32)
+
+    # Detect ink polarity automatically (dark ink on light paper vs. white-on-black stele rubbing).
+    median_val = float(np.median(arr))
+    if median_val < 110.0:
+        ink = arr > min(220.0, median_val + 45.0)
+    else:
+        ink = arr < max(35.0, median_val - 45.0)
+
+    if not np.any(ink):
+        return []
+
+    # Mild morphological dilation groups nearby strokes of the same glyph.
+    dil_radius = max(2, int(round(min(ww, wh) * 0.008)))
+    struct = np.ones((2 * dil_radius + 1, 2 * dil_radius + 1), dtype=bool)
+    grouped = binary_dilation(ink, structure=struct)
+    labeled, num_features = label(grouped)
+    if num_features == 0:
+        return []
+
+    min_dim = max(8.0, min(ww, wh) * min_box_ratio)
+    raw_boxes: list[tuple[int, int, int, int]] = []
+    for comp_id in range(1, num_features + 1):
+        ys, xs = np.where(labeled == comp_id)
+        if ys.size < 16:
+            continue
+        x0, x1 = int(xs.min()), int(xs.max()) + 1
+        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        bw, bh = x1 - x0, y1 - y0
+        if bw < min_dim and bh < min_dim:
+            continue
+        # Map back to original plate coordinates with padding.
+        ox0 = max(0, int(round(x0 / work_scale)) - padding_px)
+        oy0 = max(0, int(round(y0 / work_scale)) - padding_px)
+        ox1 = min(orig_w, int(round(x1 / work_scale)) + padding_px)
+        oy1 = min(orig_h, int(round(y1 / work_scale)) + padding_px)
+        raw_boxes.append((ox0, oy0, ox1 - ox0, oy1 - oy0))
+
+    if not raw_boxes:
+        return []
+
+    # Sort in traditional vertical reading order (right-to-left columns, top-to-bottom within column)
+    # when height >= width or multiple columns exist.
+    median_w = float(np.median([b[2] for b in raw_boxes]))
+    col_bin = max(16.0, median_w * 0.75)
+    raw_boxes.sort(key=lambda b: (-int(round((b[0] + b[2] * 0.5) / col_bin)), b[1]))
+
+    return [
+        {"box_id": idx + 1, "x": bx, "y": by, "w": bw, "h": bh}
+        for idx, (bx, by, bw, bh) in enumerate(raw_boxes[:max_boxes])
+    ]
+
+
 def generate_fit_critic_panel(
     target_path: Path,
     render_path: Path,
@@ -178,10 +250,10 @@ def generate_fit_critic_panel(
         ("4. STROKES", overlay.resize((q, q), Image.Resampling.BILINEAR), (q, q)),
     ]
     draw = ImageDraw.Draw(board)
-    for label, tile, pos in tiles:
+    for label_text, tile, pos in tiles:
         board.paste(tile, pos)
         draw.rectangle([pos[0] + 4, pos[1] + 4, pos[0] + 130, pos[1] + 24], fill=(20, 20, 20))
-        draw.text((pos[0] + 10, pos[1] + 8), label, fill=(255, 255, 255))
+        draw.text((pos[0] + 10, pos[1] + 8), label_text, fill=(255, 255, 255))
 
     panel_out = out_dir / "panel_4up.png"
     board.save(panel_out)
@@ -246,13 +318,17 @@ def generate_curator_overlay(
     *,
     max_long_edge: int = 1600,
 ) -> dict[str, Any]:
-    """Generate a plate thumbnail with numbered auto-crop boxes overlaid."""
+    """Generate a plate thumbnail with numbered auto-crop boxes overlaid and return scale metadata."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img = Image.open(plate_image).convert("RGB")
-    w, h = img.size
-    scale = min(1.0, max_long_edge / float(max(w, h, 1)))
+    orig_w, orig_h = img.size
+    scale = min(1.0, max_long_edge / float(max(orig_w, orig_h, 1)))
     if scale < 1.0:
-        img = img.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.BILINEAR)
+        img = img.resize(
+            (max(1, int(round(orig_w * scale))), max(1, int(round(orig_h * scale)))),
+            Image.Resampling.BILINEAR,
+        )
+    overlay_w, overlay_h = img.size
     draw = ImageDraw.Draw(img)
     for idx, box in enumerate(boxes):
         color = STROKE_PALETTE[idx % len(STROKE_PALETTE)]
@@ -261,9 +337,17 @@ def generate_curator_overlay(
         bw = int(round(float(box.get("w", 0)) * scale))
         bh = int(round(float(box.get("h", 0)) * scale))
         draw.rectangle([x, y, x + bw, y + bh], outline=color, width=3)
-        draw.text((x + 4, y + 4), f"#{idx + 1}", fill=color)
+        draw.text((x + 4, y + 4), f"#{box.get('box_id', idx + 1)}", fill=color)
     img.save(out_path)
-    return {"overlay_path": str(out_path), "overlay_sha256": _sha256_file(out_path)}
+    return {
+        "overlay_path": str(out_path),
+        "overlay_sha256": _sha256_file(out_path),
+        "scale": scale,
+        "orig_width": orig_w,
+        "orig_height": orig_h,
+        "overlay_width": overlay_w,
+        "overlay_height": overlay_h,
+    }
 
 
 def generate_style_audit_sheet(

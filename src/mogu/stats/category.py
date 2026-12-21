@@ -13,7 +13,12 @@ import numpy as np
 from mogu.config import MoguConfig
 from mogu.ingest.provenance import is_allowed_in_category_skeleton, provenance_weight
 from mogu.ir.canonical import atomic_write_json, canonical_script, sha256_json
-from mogu.stats.alignment import compute_pca_modes, resample_centerline, stroke_geometry_tokens
+from mogu.stats.alignment import (
+    compute_pca_modes,
+    match_strokes_hungarian,
+    resample_centerline,
+    stroke_geometry_tokens,
+)
 from mogu.stats.robust import robust_summary
 from mogu.store.repository import Repository
 
@@ -73,6 +78,24 @@ def _load_l0_chassis(cfg: MoguConfig) -> list[dict[str, Any]]:
     return rows
 
 
+def _stroke_bbox(stroke: dict[str, Any]) -> list[float] | None:
+    pts = stroke.get("centerline_em") or []
+    if not pts:
+        return None
+    xs = [float(p[0]) for p in pts]
+    ys = [float(p[1]) for p in pts]
+    return [min(xs), min(ys), max(xs), max(ys)]
+
+
+def _median_bbox(items: list[dict[str, Any]]) -> list[float] | None:
+    boxes = [x["bbox_em"] for x in items if x.get("bbox_em")]
+    if not boxes:
+        return None
+    arr = np.asarray(boxes, dtype=np.float64)
+    med = np.median(arr, axis=0)
+    return [round(float(v), 2) for v in med]
+
+
 def build_category_skeleton(
     cfg: MoguConfig,
     repo: Repository,
@@ -104,6 +127,9 @@ def build_category_skeleton(
         ir = repo.load_ir(r)
         ir["_weight"] = w
         by_char[ir["char"]].append(ir)
+
+        # Group strokes per component to compute observed component bboxes
+        comp_pts: dict[tuple[str, str], list[list[float]]] = defaultdict(list)
         for st in ir["strokes"]:
             tok = stroke_geometry_tokens(st)
             tok["_weight"] = w
@@ -111,8 +137,16 @@ def build_category_skeleton(
             cid = st.get("component_id")
             cslot = str(st.get("component_slot", "single"))
             if cid:
-                comp_pool[(cid, cslot)].append({"stroke": st, "weight": w})
-                comp_any_slot[cid].append({"stroke": st, "weight": w})
+                comp_pts[(str(cid), cslot)].extend(st.get("centerline_em") or [])
+        for (cid, cslot), pts in comp_pts.items():
+            if not pts:
+                continue
+            xs = [float(p[0]) for p in pts]
+            ys = [float(p[1]) for p in pts]
+            bbox = [min(xs), min(ys), max(xs), max(ys)]
+            entry = {"bbox_em": bbox, "weight": w}
+            comp_pool[(cid, cslot)].append(entry)
+            comp_any_slot[cid].append(entry)
 
     # 2. Aggregate stroke_stats.json & component_stats.json
     stroke_stats: dict[str, Any] = {}
@@ -127,12 +161,22 @@ def build_category_skeleton(
         }
 
     component_stats: dict[str, Any] = {}
+    learned_comp_box: dict[tuple[str, str], list[float]] = {}
+    learned_comp_any_box: dict[str, list[float]] = {}
     for (cid, slot), items in sorted(comp_pool.items()):
+        med_box = _median_bbox(items)
+        if med_box:
+            learned_comp_box[(cid, slot)] = med_box
         component_stats[f"{cid}@{slot}"] = {
             "component_id": cid,
             "slot": slot,
             "n": len(items),
+            "median_bbox_em": med_box,
         }
+    for cid, items in comp_any_slot.items():
+        med_box = _median_bbox(items)
+        if med_box:
+            learned_comp_any_box[cid] = med_box
 
     # 3. Build per-char records over L0 chassis (or observed-only)
     chassis_rows = _load_l0_chassis(cfg) if full_charset else [
@@ -152,6 +196,8 @@ def build_category_skeleton(
     tmp_jsonl = skel_jsonl.with_suffix(".jsonl.tmp")
     npz_chars: list[str] = []
     npz_means: list[np.ndarray] = []
+    npz_widths: list[float] = []
+    npz_stds: list[float] = []
 
     counts = {"observed": 0, "mixed": 0, "assembled": 0}
     with tmp_jsonl.open("w", encoding="utf-8") as fout:
@@ -170,23 +216,46 @@ def build_category_skeleton(
             if n_obs >= 2:
                 source = "observed"
                 backoff_levels = [0] * len(comps)
-                # Align strokes across observed IRs using K=16 resampling
-                ref_strokes = obs_irs[0]["strokes"]
+                # Align strokes across observed IRs using Hungarian matching on (kind, relative_order, K=16 centerline)
+                ref_ir = obs_irs[0]
+                ref_strokes = ref_ir["strokes"]
+                ref_resampled = [
+                    resample_centerline(st["centerline_em"], st["widths_em"], k=16) for st in ref_strokes
+                ]
+                ref_curves = [c for c, _ in ref_resampled]
+                ref_kinds = [st["kind"] for st in ref_strokes]
+
+                aligned_curves: list[list[np.ndarray]] = [[c] for c, _ in ref_resampled]
+                aligned_widths: list[list[float]] = [[float(np.mean(w))] for _, w in ref_resampled]
+
+                for ir in obs_irs[1:]:
+                    cand_strokes = ir["strokes"]
+                    if not cand_strokes:
+                        continue
+                    cand_resampled = [
+                        resample_centerline(st["centerline_em"], st["widths_em"], k=16) for st in cand_strokes
+                    ]
+                    cand_curves = [c for c, _ in cand_resampled]
+                    cand_kinds = [st["kind"] for st in cand_strokes]
+                    matches = match_strokes_hungarian(
+                        ref_curves,
+                        cand_curves,
+                        ref_kinds=ref_kinds,
+                        cand_kinds=cand_kinds,
+                    )
+                    for r_idx, c_idx, _cost in matches:
+                        aligned_curves[r_idx].append(cand_curves[c_idx])
+                        aligned_widths[r_idx].append(float(np.mean(cand_resampled[c_idx][1])))
+
                 out_strokes = []
                 char_mean_stack = []
+                char_widths = []
+                char_stds = []
                 for s_idx, ref_st in enumerate(ref_strokes):
-                    curves = []
-                    widths = []
-                    for ir in obs_irs:
-                        if s_idx < len(ir["strokes"]):
-                            c_k, w_k = resample_centerline(
-                                ir["strokes"][s_idx]["centerline_em"],
-                                ir["strokes"][s_idx]["widths_em"],
-                                k=16,
-                            )
-                            curves.append(c_k)
-                            widths.append(float(np.mean(w_k)))
+                    curves = aligned_curves[s_idx]
+                    widths = aligned_widths[s_idx]
                     pca = compute_pca_modes(curves, max_modes=4)
+                    w_mean = round(float(np.mean(widths)), 2) if widths else 24.0
                     out_strokes.append({
                         "index": s_idx + 1,
                         "kind": ref_st["kind"],
@@ -194,16 +263,20 @@ def build_category_skeleton(
                         "n": len(curves),
                         "centerline_mean_em": pca["mean"],
                         "centerline_std_em": pca["std"],
-                        "width_mean_em": round(float(np.mean(widths)), 2) if widths else 24.0,
+                        "width_mean_em": w_mean,
                         "pca_modes": [{"mode": m["mode"], "var": m["var"]} for m in pca["pca_modes"]],
                     })
                     if pca["mean"]:
                         char_mean_stack.append(np.asarray(pca["mean"], dtype=np.float32))
+                        char_widths.append(w_mean)
+                        char_stds.append(float(pca["std"]))
                 mean_conf = float(np.mean([ir.get("quality", {}).get("confidence", 0.75) for ir in obs_irs]))
                 confidence = round(min(0.98, 0.65 + 0.25 * (1.0 - math.exp(-n_obs / 4.0)) + 0.08 * mean_conf), 4)
                 if char_mean_stack:
                     npz_chars.append(ch)
                     npz_means.append(np.mean(np.stack(char_mean_stack, axis=0), axis=0))
+                    npz_widths.append(float(np.mean(char_widths)))
+                    npz_stds.append(float(np.mean(char_stds)))
             elif n_obs == 1:
                 source = "mixed"
                 backoff_levels = [1] * len(comps)
@@ -227,17 +300,33 @@ def build_category_skeleton(
                 source = "assembled"
                 backoff_levels = []
                 comp_hits = 0
-                for c_obj in comps:
-                    rad = c_obj["radical"]
-                    sl = c_obj["slot"]
-                    if (rad, sl) in comp_pool:
+                assembled_boxes: list[list[float]] = []
+                for idx_c, c_obj in enumerate(comps):
+                    rad = str(c_obj["radical"])
+                    sl = str(c_obj["slot"])
+                    fallback_box = comp_boxes[idx_c]
+                    if (rad, sl) in learned_comp_box:
                         backoff_levels.append(1)
                         comp_hits += 1
-                    elif rad in comp_any_slot:
+                        assembled_boxes.append(learned_comp_box[(rad, sl)])
+                    elif rad in learned_comp_any_box:
                         backoff_levels.append(2)
                         comp_hits += 1
+                        # Blend learned bbox aspect with canonical slot placement
+                        lb = learned_comp_any_box[rad]
+                        assembled_boxes.append(
+                            [
+                                round(0.5 * lb[0] + 0.5 * fallback_box[0], 2),
+                                round(0.5 * lb[1] + 0.5 * fallback_box[1], 2),
+                                round(0.5 * lb[2] + 0.5 * fallback_box[2], 2),
+                                round(0.5 * lb[3] + 0.5 * fallback_box[3], 2),
+                            ]
+                        )
                     else:
                         backoff_levels.append(3)
+                        assembled_boxes.append(fallback_box)
+                comp_boxes = assembled_boxes
+
                 out_strokes = []
                 total_st = max(1, len(priors))
                 for s_idx, kind in enumerate(priors):
@@ -255,7 +344,6 @@ def build_category_skeleton(
                         "width_mean_em": round(w_mean, 2),
                         "pca_modes": [],
                     })
-                # Confidence varies cleanly by backoff depth, component hit ratio, and stroke complexity
                 mean_backoff = float(np.mean(backoff_levels)) if backoff_levels else 3.0
                 hit_ratio = comp_hits / max(1, len(comps))
                 complexity_pen = min(0.12, 0.005 * max(0, total_st - 4))
@@ -293,16 +381,24 @@ def build_category_skeleton(
 
     tmp_jsonl.replace(skel_jsonl)
 
-    # Save compact .npz for observed mean curves
+    # Save compact .npz for observed mean curves + width & PCA std summaries
     npz_path = out_dir / "skeleton.npz"
     if npz_chars:
         np.savez_compressed(
             npz_path,
             char_ids=np.asarray(npz_chars),
             centerline_means=np.stack(npz_means, axis=0),
+            width_means=np.asarray(npz_widths, dtype=np.float32),
+            centerline_stds=np.asarray(npz_stds, dtype=np.float32),
         )
     else:
-        np.savez_compressed(npz_path, char_ids=np.asarray([]), centerline_means=np.zeros((0, 16, 2), dtype=np.float32))
+        np.savez_compressed(
+            npz_path,
+            char_ids=np.asarray([]),
+            centerline_means=np.zeros((0, 16, 2), dtype=np.float32),
+            width_means=np.zeros((0,), dtype=np.float32),
+            centerline_stds=np.zeros((0,), dtype=np.float32),
+        )
 
     atomic_write_json(out_dir / "stroke_stats.json", stroke_stats)
     atomic_write_json(out_dir / "component_stats.json", component_stats)

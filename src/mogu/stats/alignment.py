@@ -62,16 +62,29 @@ def normalize_component_box(points: np.ndarray, em_size: float = 1000.0) -> dict
 def match_strokes_hungarian(
     ref_strokes: Sequence[np.ndarray],
     cand_strokes: Sequence[np.ndarray],
+    *,
+    ref_kinds: Sequence[str] | None = None,
+    cand_kinds: Sequence[str] | None = None,
+    kind_penalty: float = 250.0,
+    order_weight: float = 80.0,
 ) -> list[tuple[int, int, float]]:
-    """Optimal 1-to-1 stroke correspondence via Hungarian algorithm on resampled K=16 curves."""
+    """Optimal 1-to-1 stroke correspondence via Hungarian algorithm weighted by kind, order, and centerline distance."""
     n, m = len(ref_strokes), len(cand_strokes)
     if n == 0 or m == 0:
         return []
     cost = np.zeros((n, m), dtype=np.float64)
     for i in range(n):
+        rel_i = i / float(max(1, n - 1))
         for j in range(m):
             diff = ref_strokes[i] - cand_strokes[j]
-            cost[i, j] = float(np.mean(np.hypot(diff[:, 0], diff[:, 1])))
+            geom = float(np.mean(np.hypot(diff[:, 0], diff[:, 1])))
+            rel_j = j / float(max(1, m - 1))
+            ord_pen = order_weight * abs(rel_i - rel_j) if order_weight > 0.0 else 0.0
+            k_pen = 0.0
+            if ref_kinds is not None and cand_kinds is not None:
+                if str(ref_kinds[i]) != str(cand_kinds[j]):
+                    k_pen = kind_penalty
+            cost[i, j] = geom + ord_pen + k_pen
     r_ind, c_ind = linear_sum_assignment(cost)
     return [(int(r), int(c), float(cost[r, c])) for r, c in zip(r_ind, c_ind)]
 
