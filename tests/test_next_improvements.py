@@ -272,3 +272,235 @@ def test_raster_qa_flags_structural_defects(tmp_path: Path) -> None:
     assert check["blank_count"] == 0
     assert "topology_count_mismatch" in check["structural_issues"].get("永", [])
     assert check["passed"] is False
+
+
+def test_vertical_punctuation_orientation_and_corner_quotes(tmp_path: Path) -> None:
+    from fontTools.ttLib import TTFont
+    from mogu.config import load_config
+    from mogu.font.builder import _rotate_contours_for_vertical, build_ttf_font
+
+    # Horizontal bar from (100, 480) to (900, 520): wide, short.
+    horiz_bar = [[(100.0, 480.0), (900.0, 480.0), (900.0, 520.0), (100.0, 520.0)]]
+
+    # 1. Corner quote 「 (0x300C): rotated 90° CW -> becomes tall & narrow, centered in em box.
+    rot_quote = _rotate_contours_for_vertical(horiz_bar, upm=1000, src_cp=0x300C)[0]
+    xs = [p[0] for p in rot_quote]
+    ys = [p[1] for p in rot_quote]
+    assert (max(ys) - min(ys)) > (max(xs) - min(xs)) * 5
+    assert abs((min(xs) + max(xs)) / 2 - 500.0) < 1e-3
+    assert abs((min(ys) + max(ys)) / 2 - 500.0) < 1e-3
+    assert min(xs) >= 0.0 and max(xs) <= 1000.0 and min(ys) >= 0.0 and max(ys) <= 1000.0
+
+    # 2. Comma ， (0xFF0C): stays upright (wide > tall) and shifts to upper-right quadrant.
+    rot_comma = _rotate_contours_for_vertical(horiz_bar, upm=1000, src_cp=0xFF0C)[0]
+    cxs = [p[0] for p in rot_comma]
+    cys = [p[1] for p in rot_comma]
+    assert (max(cxs) - min(cxs)) > (max(cys) - min(cys)) * 5
+    assert (min(cxs) + max(cxs)) / 2 > 600.0
+    assert (min(cys) + max(cys)) / 2 < 350.0
+
+    # 3. Exclamation ！ (0xFF01): stays upright and centered.
+    rot_excl = _rotate_contours_for_vertical(horiz_bar, upm=1000, src_cp=0xFF01)[0]
+    exs = [p[0] for p in rot_excl]
+    eys = [p[1] for p in rot_excl]
+    assert (max(exs) - min(exs)) > (max(eys) - min(eys)) * 5
+    assert abs((min(exs) + max(exs)) / 2 - 500.0) < 1e-3
+    assert abs((min(eys) + max(eys)) / 2 - 500.0) < 1e-3
+
+    # 4. End-to-end TTF build includes 「 -> uniFE41 in GSUB vert/vrt2.
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    irs = [
+        make_sample_ir(char="「", glyph_id="v/w/q/0", master="v"),
+        make_sample_ir(char="，", glyph_id="v/w/c/0", master="v"),
+        make_sample_ir(char="！", glyph_id="v/w/e/0", master="v"),
+    ]
+    res = build_ttf_font(cfg, master_id="v", glyph_irs=irs, charset="「，！", build_id="b_vert_punct")
+    tt = TTFont(str(res.ttf_path))
+    assert "GSUB" in tt
+    gsub = tt["GSUB"].table
+    tags = {fr.FeatureTag for fr in gsub.FeatureList.FeatureRecord}
+    assert {"vert", "vrt2"}.issubset(tags)
+    mapping: dict[str, str] = {}
+    for lookup in gsub.LookupList.Lookup:
+        for st in lookup.SubTable:
+            mapping.update(getattr(st, "mapping", {}))
+    assert mapping.get("uni300C") == "uniFE41"
+    assert mapping.get("uniFF0C") == "uniFE10"
+    assert mapping.get("uniFF01") == "uniFE15"
+
+
+def test_human_review_queue_thread_safe_and_corrupt_line_resilient(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from mogu.vision.queue import HumanReviewQueue
+
+    q_path = tmp_path / "queue.jsonl"
+    q = HumanReviewQueue(q_path)
+
+    def _worker(idx: int) -> str:
+        item = q.enqueue(glyph_id=f"g_{idx}", reason=f"reason_{idx}", evidence_paths=[f"/tmp/e_{idx}.png"])
+        if idx % 2 == 0:
+            q.apply_human_verdict(item["item_id"], verdict="pass", note="ok")
+        else:
+            q.retry(item["item_id"], note="retry")
+        return item["item_id"]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        ids = list(pool.map(_worker, range(24)))
+
+    assert len(set(ids)) == 24
+    items = q.list_items(status=None)
+    assert len(items) == 24
+    resolved = [it for it in items if it["status"] == "resolved"]
+    retried = [it for it in items if it["status"] == "pending" and it.get("retry_count") == 1]
+    assert len(resolved) == 12
+    assert len(retried) == 12
+
+    # Inject a corrupted line and verify queue reads skip it gracefully.
+    with q_path.open("a", encoding="utf-8") as fh:
+        fh.write("{corrupted_json_line\n")
+    items_after = q.list_items(status=None)
+    assert len(items_after) == 24
+
+
+def test_verify_ttf_raster_ink_matches_first_seen_ir_on_duplicates(tmp_path: Path) -> None:
+    from mogu.config import load_config
+    from mogu.font.render import verify_ttf_raster_ink
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    good_ir = make_sample_ir(char="永", glyph_id="v/w/永/0", master="v")
+    bad_dup_ir = make_sample_ir(char="永", glyph_id="v/w/永/1", master="v")
+    bad_dup_ir["quality"] = {"metrics": {"expected_strokes": 5, "actual_strokes": 2, "topology_count_ok": False}}
+
+    res = build_ttf_font(cfg, master_id="v", glyph_irs=[good_ir, bad_dup_ir], charset="永", build_id="b_dup")
+    check = verify_ttf_raster_ink(res.ttf_path, chars=["永"], glyph_irs=[good_ir, bad_dup_ir])
+    assert check["structural_issues"] == {}
+    assert check["passed"] is True
+
+
+def test_unseen_pipeline_missing_blind_rank_provider_escalates_without_wasted_retries(tmp_path: Path) -> None:
+    import stat
+    from PIL import Image
+    from mogu.config import YanshiConfig, load_config
+    from mogu.orchestrator.pipelines import run_unseen_pipeline
+    from mogu.orchestrator.runner import YanshiFitRunner
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    from dataclasses import replace
+    cfg = replace(cfg, vision=replace(cfg.vision, model_blind_rank=""))
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+    from mogu.store.blobs import BlobStore
+    blobs = BlobStore(cfg.paths.blobs_dir)
+    ir = make_sample_ir(char="永", glyph_id="m/w/永/0", master="m")
+    count_file = tmp_path / "fit_calls.txt"
+
+    fake_bin = tmp_path / "fake_yanshi_count"
+    fake_bin.write_text(
+        f"""#!/usr/bin/env python3
+import argparse, json, pathlib
+from PIL import Image, ImageDraw
+p = argparse.ArgumentParser()
+p.add_argument("subcmd")
+p.add_argument("--request", required=True)
+p.add_argument("--out-dir", required=True)
+p.add_argument("--jobs", default="1")
+args = p.parse_args()
+with open({json.dumps(str(count_file))}, "a", encoding="utf-8") as fh:
+    fh.write("1" + chr(10))
+out = pathlib.Path(args.out_dir); out.mkdir(parents=True, exist_ok=True)
+ir = json.loads({json.dumps(json.dumps(ir, ensure_ascii=False))})
+(out / "cand_1_ir.json").write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+img = Image.new("RGB", (64, 64), (255, 255, 255))
+ImageDraw.Draw(img).rectangle([16, 16, 48, 48], fill=(15, 15, 15))
+img.save(out / "cand_1.png")
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="v2_request"))
+    ref = tmp_path / "ref.png"
+    Image.new("RGB", (64, 64), (255, 255, 255)).save(ref)
+
+    res = run_unseen_pipeline(
+        cfg, repo, blobs, master_id="m", chars=["永"], script="kai",
+        runner=runner, blind_rank_provider=None, style_auditor_provider=None,
+        reference_paths=[ref], max_style_retry_rounds=3,
+    )
+    assert res["escalated_chars"] == ["永"]
+    assert res["retry_rounds"]["永"] == 1
+    assert len(count_file.read_text(encoding="utf-8").splitlines()) == 1
+    repo.close()
+
+
+def test_unseen_pipeline_concurrent_blind_rank_multi_char(tmp_path: Path) -> None:
+    import stat
+    from PIL import Image
+    from mogu.config import YanshiConfig, load_config
+    from mogu.orchestrator.pipelines import run_unseen_pipeline
+    from mogu.orchestrator.runner import YanshiFitRunner
+    from mogu.vision.provider import FixtureVLMProvider
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    from dataclasses import replace
+    cfg = replace(cfg, yanshi=replace(cfg.yanshi, jobs=3), vision=replace(cfg.vision, max_vlm_concurrency=3))
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+    from mogu.store.blobs import BlobStore
+    blobs = BlobStore(cfg.paths.blobs_dir)
+    base_ir = make_sample_ir(char="永", glyph_id="m/w/永/0", master="m")
+
+    fake_bin = tmp_path / "fake_yanshi_multi"
+    fake_bin.write_text(
+        f"""#!/usr/bin/env python3
+import argparse, json, pathlib
+from PIL import Image, ImageDraw
+p = argparse.ArgumentParser()
+p.add_argument("subcmd")
+p.add_argument("--request", required=True)
+p.add_argument("--out-dir", required=True)
+p.add_argument("--jobs", default="1")
+args = p.parse_args()
+req = json.loads(pathlib.Path(args.request).read_text(encoding="utf-8"))
+ch = req.get("char", "永")
+out = pathlib.Path(args.out_dir); out.mkdir(parents=True, exist_ok=True)
+ir = json.loads({json.dumps(json.dumps(base_ir, ensure_ascii=False))})
+ir["char"] = ch
+for idx in (1, 2):
+    (out / f"cand_{{idx}}_ir.json").write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+    img = Image.new("RGB", (64, 64), (255, 255, 255))
+    ImageDraw.Draw(img).rectangle([12 + idx * 4, 12, 50, 50], fill=(15, 15, 15))
+    img.save(out / f"cand_{{idx}}.png")
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="v2_request"))
+    ref = tmp_path / "ref.png"
+    Image.new("RGB", (64, 64), (255, 255, 255)).save(ref)
+
+    br_prov = FixtureVLMProvider({"blind_rank": {
+        "verdict": "pass", "winner": "A",
+        "scores": {"overall": 90.0, "structure": 90.0, "style_likeness": 90.0},
+        "checklist": {"missing_stroke": False}, "defects": [], "needs_human": False,
+        "rationale": "A", "hard_veto": [], "confidence": 0.9,
+    }})
+    sa_prov = FixtureVLMProvider({"style_auditor": {
+        "verdict": "pass", "scores": {"overall": 92.0, "structure": 91.0, "style_likeness": 93.0},
+        "checklist": {"style_drift": False}, "defects": [], "needs_human": False,
+        "rationale": "consistent", "hard_veto": [], "confidence": 0.92,
+    }})
+
+    res = run_unseen_pipeline(
+        cfg, repo, blobs, master_id="m", chars=["永", "和", "之"], script="kai",
+        runner=runner, blind_rank_provider=br_prov, style_auditor_provider=sa_prov,
+        reference_paths=[ref], max_style_retry_rounds=1,
+    )
+    assert res["state"] == "accepted"
+    assert res["escalated_chars"] == []
+    assert len(res["accepted_glyph_ids"]) == 3
+    for ch in ("永", "和", "之"):
+        rows = repo.query_glyphs(master_id="m", char=ch)
+        assert len(rows) == 1 and rows[0]["accepted"] == 1
+    repo.close()

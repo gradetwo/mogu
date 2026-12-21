@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
 import shutil
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +44,9 @@ from mogu.vision.roles.curator import run_vision_curator
 from mogu.vision.roles.fit_critic import run_fit_critic
 from mogu.vision.roles.font_qa import run_font_qa
 from mogu.vision.roles.style_auditor import run_style_auditor
+
+
+logger = logging.getLogger(__name__)
 
 
 def _render_ir_preview(ir_doc: dict[str, Any], out_path: Path, size: int = 512) -> Path:
@@ -914,6 +919,7 @@ def run_unseen_pipeline(
         style_pack_doc = _load_style_pack(cfg, master_id)
         idem_cache = IdempotencyCache(cfg.paths.runs / "_idempotency_cache" / "style_fit")
         cache_data_root = cfg.paths.runs / "_idempotency_cache" / "style_fit_data"
+        cache_install_lock = threading.Lock()
 
         def _prepare_unseen_char(
             ch: str, attempt_idx: int
@@ -947,14 +953,25 @@ def run_unseen_pipeline(
                 sf_out = cached_out
             else:
                 fit_res = fit_runner.style_fit(req, char_dir)
+                cache_data_root.mkdir(parents=True, exist_ok=True)
                 tmp_out = cache_data_root / f"{cache_key}.tmp.{uuid.uuid4().hex[:8]}"
                 if tmp_out.exists():
                     shutil.rmtree(tmp_out)
                 shutil.copytree(fit_res.out_dir, tmp_out)
                 dest_out = cache_data_root / cache_key
-                if dest_out.exists():
-                    shutil.rmtree(dest_out)
-                tmp_out.replace(dest_out)
+                with cache_install_lock:
+                    if dest_out.is_dir():
+                        shutil.rmtree(tmp_out, ignore_errors=True)
+                    else:
+                        if dest_out.exists():
+                            dest_out.unlink()
+                        try:
+                            tmp_out.replace(dest_out)
+                        except OSError:
+                            if dest_out.is_dir():
+                                shutil.rmtree(tmp_out, ignore_errors=True)
+                            else:
+                                raise
                 idem_cache.put(cache_key, {
                     "out_dir": str(dest_out),
                     "request_sha256": req.get("request_sha256") if isinstance(req, dict) else None,
@@ -999,8 +1016,6 @@ def run_unseen_pipeline(
                 break
             if attempt_idx > 0:
                 sm.transition("style_fit_queued", payload={"attempt": attempt_idx, "chars": "".join(pending_chars)})
-            sm.transition("candidates_ready", payload={"attempt": attempt_idx, "chars": len(pending_chars)})
-            sm.transition("blind_ranking", payload={"attempt": attempt_idx, "master_id": master_id})
 
             for ch in pending_chars:
                 attempt_count_by_char[ch] = attempt_count_by_char.get(ch, 0) + 1
@@ -1014,7 +1029,11 @@ def run_unseen_pipeline(
             else:
                 per_char_cands = [_safe_prepare_unseen_char(ch, attempt_idx) for ch in pending_chars]
 
+            sm.transition("candidates_ready", payload={"attempt": attempt_idx, "chars": len(pending_chars)})
+            sm.transition("blind_ranking", payload={"attempt": attempt_idx, "master_id": master_id})
+
             retry_next: list[str] = []
+            non_retryable_chars: set[str] = set()
             retry_reasons: dict[str, tuple[str, Path, str | None, str, dict[str, Any] | None]] = {}
             attempt_accepted: list[dict[str, Any]] = []
             attempt_gids: list[str] = []
@@ -1023,110 +1042,140 @@ def run_unseen_pipeline(
             attempt_chars: list[str] = []
             batch_error_escalation: tuple[str, Path, str | None] | None = None
 
+            br_eligible: list[tuple[str, dict[str, Any], Path, list[CandidateRecord], int]] = []
             for ch, req, char_dir, cand_records, dup_count, prep_error in per_char_cands:
-                winner_id: str | None = None
-                verdict_id: str | None = None
-                persisted_gid: str | None = None
-
                 if req is None:
                     retry_next.append(ch)
                     retry_reasons[ch] = (
                         f"style_fit_failed:{prep_error or 'unknown'}", char_dir, None,
                         "style_fit_runtime_error", {"error": prep_error},
                     )
+                    last_verdict_by_char[ch] = None
                 elif not cand_records:
                     retry_next.append(ch)
                     retry_reasons[ch] = (
                         "no_valid_style_fit_candidates", char_dir, None, "blind_rank_no_candidates", None
                     )
+                    last_verdict_by_char[ch] = None
                 elif blind_rank_provider is None and not cfg.vision.model_blind_rank:
-                    retry_next.append(ch)
-                    retry_reasons[ch] = (
-                        "blind_rank_provider_not_configured", char_dir, None, "blind_rank_missing_provider", None
-                    )
+                    # Missing BlindRank provider is a permanent config error; escalate immediately without retrying.
+                    non_retryable_chars.add(ch)
+                    _enqueue_escalation(ch, "blind_rank_provider_not_configured", char_dir, None, "blind_rank_missing_provider")
+                    last_verdict_by_char[ch] = None
                 else:
-                    br_prov = blind_rank_provider or create_vlm_provider(
-                        cfg.vision, role="blind_rank", cache_dir=cfg.vision.cache_dir, raw_log_dir=run_dir / "vlm_raw"
-                    )
-                    v, winner_id, _ = run_blind_rank(
-                        br_prov,
-                        char=ch,
-                        script=script,
-                        master_id=master_id,
-                        candidates=cand_records,
-                        reference_paths=refs,
-                        out_dir=char_dir / "blind_rank",
-                    )
-                    verdict_id = v["verdict_id"]
-                    repo.set_verdict(v, evidence_dir=str(char_dir / "blind_rank"))
-                    win_rec = next((c for c in cand_records if c.candidate_id == winner_id), None) if winner_id else None
-                    if win_rec:
-                        try:
-                            win_ir = json.loads(win_rec.ir_path.read_text(encoding="utf-8"))
-                            win_ir["char"] = ch
-                            win_ir["script"] = canonical_script(win_ir.get("script") or script)
-                            if ch in char_to_gid:
-                                persisted_gid = char_to_gid[ch]
-                            else:
-                                existing_unseen = [
-                                    r
-                                    for r in repo.query_glyphs(master_id=master_id, char=ch)
-                                    if r.get("work_id") == "unseen_synth"
-                                ]
-                                persisted_gid = make_glyph_id(master_id, "unseen_synth", ch, len(existing_unseen))
-                                char_to_gid[ch] = persisted_gid
-                            win_ir["glyph_id"] = persisted_gid
-                            prov = win_ir.setdefault("provenance", {})
-                            prov["master_id"] = master_id
-                            prov["work_id"] = "unseen_synth"
-                            prov["provenance_grade"] = "synthetic"
-                            prov.setdefault("license", cfg.fonts.license)
-                            prov["style_audit_retry_round"] = attempt_idx
-                            qual = win_ir.setdefault("quality", {})
-                            qual["accepted"] = True
-                            qual["agent_review"] = v
-                            validate_ir(win_ir)
-                            safe_name = persisted_gid.replace("/", "__") + ".json"
-                            dest_path = cfg.paths.glyphs_dir / master_id / "unseen_synth" / safe_name
-                            repo.insert_glyph(win_ir, dest_path, fit_run_id=run_id)
-                            repo.mark_accepted(persisted_gid, True, agent_review=v)
-                            if persisted_gid not in persisted_glyph_ids:
-                                persisted_glyph_ids.append(persisted_gid)
-                            gid_to_char[persisted_gid] = ch
-                            attempt_accepted.append({
-                                "char": ch, "gid": persisted_gid, "render": win_rec.render_path,
-                                "verdict_id": verdict_id, "char_dir": char_dir, "candidates": len(cand_records), "dup": dup_count,
-                            })
-                            attempt_gids.append(persisted_gid)
-                            attempt_gid_to_char[persisted_gid] = ch
-                            attempt_renders.append(win_rec.render_path)
-                            attempt_chars.append(ch)
-                        except Exception as persist_exc:  # noqa: BLE001
-                            persisted_gid = None
-                            retry_next.append(ch)
-                            retry_reasons[ch] = (
-                                f"candidate_persist_failed:{persist_exc}", char_dir, verdict_id,
-                                "unseen_persist_failure", {"error": str(persist_exc)},
-                            )
-                    else:
+                    br_eligible.append((ch, req, char_dir, cand_records, dup_count))
+
+            if br_eligible:
+                br_prov = blind_rank_provider or create_vlm_provider(
+                    cfg.vision, role="blind_rank", cache_dir=cfg.vision.cache_dir, raw_log_dir=run_dir / "vlm_raw"
+                )
+
+                def _run_br_item(
+                    item: tuple[str, dict[str, Any], Path, list[CandidateRecord], int],
+                ) -> tuple[str, dict[str, Any], Path, list[CandidateRecord], int, dict[str, Any] | None, str | None, str | None]:
+                    ch_, req_, cdir_, cands_, dup_ = item
+                    try:
+                        v_, win_id_, _ = run_blind_rank(
+                            br_prov,
+                            char=ch_,
+                            script=script,
+                            master_id=master_id,
+                            candidates=cands_,
+                            reference_paths=refs,
+                            out_dir=cdir_ / "blind_rank",
+                        )
+                        return ch_, req_, cdir_, cands_, dup_, v_, win_id_, None
+                    except Exception as br_exc:  # noqa: BLE001
+                        logger.warning("BlindRank failed for unseen char %s (attempt %s): %s", ch_, attempt_idx, br_exc)
+                        return ch_, req_, cdir_, cands_, dup_, None, None, str(br_exc)
+
+                max_br_workers = min(max(1, int(cfg.vision.max_vlm_concurrency)), len(br_eligible))
+                if max_br_workers > 1 and len(br_eligible) > 1:
+                    with ThreadPoolExecutor(max_workers=max_br_workers) as br_pool:
+                        br_results = list(br_pool.map(_run_br_item, br_eligible))
+                else:
+                    br_results = [_run_br_item(item) for item in br_eligible]
+
+                for ch, req, char_dir, cand_records, dup_count, v, winner_id, br_error in br_results:
+                    verdict_id: str | None = None
+                    persisted_gid: str | None = None
+                    if v is None:
                         retry_next.append(ch)
                         retry_reasons[ch] = (
-                            "BlindRank did not select a passing candidate",
-                            char_dir / "blind_rank", verdict_id, "blind_rank_escalation", None,
+                            f"blind_rank_failed:{br_error or 'unknown'}",
+                            char_dir / "blind_rank", None, "blind_rank_runtime_error", {"error": br_error},
                         )
+                    else:
+                        verdict_id = v["verdict_id"]
+                        repo.set_verdict(v, evidence_dir=str(char_dir / "blind_rank"))
+                        win_rec = next((c for c in cand_records if c.candidate_id == winner_id), None) if winner_id else None
+                        if win_rec:
+                            try:
+                                win_ir = json.loads(win_rec.ir_path.read_text(encoding="utf-8"))
+                                win_ir["char"] = ch
+                                win_ir["script"] = canonical_script(win_ir.get("script") or script)
+                                if ch in char_to_gid:
+                                    persisted_gid = char_to_gid[ch]
+                                else:
+                                    existing_unseen = [
+                                        r
+                                        for r in repo.query_glyphs(master_id=master_id, char=ch)
+                                        if r.get("work_id") == "unseen_synth"
+                                    ]
+                                    persisted_gid = make_glyph_id(master_id, "unseen_synth", ch, len(existing_unseen))
+                                    char_to_gid[ch] = persisted_gid
+                                win_ir["glyph_id"] = persisted_gid
+                                prov = win_ir.setdefault("provenance", {})
+                                prov["master_id"] = master_id
+                                prov["work_id"] = "unseen_synth"
+                                prov["provenance_grade"] = "synthetic"
+                                prov.setdefault("license", cfg.fonts.license)
+                                prov["style_audit_retry_round"] = attempt_idx
+                                qual = win_ir.setdefault("quality", {})
+                                qual["accepted"] = True
+                                qual["agent_review"] = v
+                                validate_ir(win_ir)
+                                safe_name = persisted_gid.replace("/", "__") + ".json"
+                                dest_path = cfg.paths.glyphs_dir / master_id / "unseen_synth" / safe_name
+                                repo.insert_glyph(win_ir, dest_path, fit_run_id=run_id)
+                                repo.mark_accepted(persisted_gid, True, agent_review=v)
+                                if persisted_gid not in persisted_glyph_ids:
+                                    persisted_glyph_ids.append(persisted_gid)
+                                gid_to_char[persisted_gid] = ch
+                                attempt_accepted.append({
+                                    "char": ch, "gid": persisted_gid, "render": win_rec.render_path,
+                                    "verdict_id": verdict_id, "char_dir": char_dir, "candidates": len(cand_records), "dup": dup_count,
+                                })
+                                attempt_gids.append(persisted_gid)
+                                attempt_gid_to_char[persisted_gid] = ch
+                                attempt_renders.append(win_rec.render_path)
+                                attempt_chars.append(ch)
+                            except Exception as persist_exc:  # noqa: BLE001
+                                persisted_gid = None
+                                retry_next.append(ch)
+                                retry_reasons[ch] = (
+                                    f"candidate_persist_failed:{persist_exc}", char_dir, verdict_id,
+                                    "unseen_persist_failure", {"error": str(persist_exc)},
+                                )
+                        else:
+                            retry_next.append(ch)
+                            retry_reasons[ch] = (
+                                "BlindRank did not select a passing candidate",
+                                char_dir / "blind_rank", verdict_id, "blind_rank_escalation", None,
+                            )
 
-                last_verdict_by_char[ch] = verdict_id
-                if persisted_gid is not None:
-                    results_by_char[ch] = {
-                        "char": ch,
-                        "request_sha256": req.get("request_sha256") if isinstance(req, dict) else None,
-                        "candidate_count": len(cand_records),
-                        "deduplicated_count": dup_count,
-                        "winner_id": winner_id,
-                        "persisted_glyph_id": persisted_gid,
-                        "verdict_id": verdict_id,
-                        "retry_round": attempt_idx,
-                    }
+                    last_verdict_by_char[ch] = verdict_id
+                    if persisted_gid is not None:
+                        results_by_char[ch] = {
+                            "char": ch,
+                            "request_sha256": req.get("request_sha256") if isinstance(req, dict) else None,
+                            "candidate_count": len(cand_records),
+                            "deduplicated_count": dup_count,
+                            "winner_id": winner_id,
+                            "persisted_glyph_id": persisted_gid,
+                            "verdict_id": verdict_id,
+                            "retry_round": attempt_idx,
+                        }
 
             # --- StyleAuditor gate for accepted candidates in this attempt ---
             audit_pass_chars: list[str] = []
@@ -1218,7 +1267,7 @@ def run_unseen_pipeline(
             # Characters that failed before audit also join the next regeneration round.
             for ch in per_char_cands:
                 ch_name = ch[0]
-                if ch_name in retry_next or ch_name in audit_pass_chars:
+                if ch_name in retry_next or ch_name in audit_pass_chars or ch_name in non_retryable_chars:
                     continue
                 if ch_name in results_by_char and ch_name in attempt_chars and ch_name not in audit_pass_chars:
                     # Was accepted but audit rejected without explicit list (should be in retry_next already)

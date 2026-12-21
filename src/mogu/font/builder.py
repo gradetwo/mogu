@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -161,31 +162,66 @@ _VERTICAL_FORM_PAIRS: tuple[tuple[int, int], ...] = (
     (0x3009, 0xFE40),  # 〉
     (0x300A, 0xFE3D),  # 《
     (0x300B, 0xFE3E),  # 》
+    (0x300C, 0xFE41),  # 「
+    (0x300D, 0xFE42),  # 」
+    (0x300E, 0xFE43),  # 『
+    (0x300F, 0xFE44),  # 』
     (0x3010, 0xFE3B),  # 【
     (0x3011, 0xFE3C),  # 】
     (0x2014, 0xFE31),  # —
     (0x2015, 0xFE32),  # ―
 )
 
+# CJK punctuation that stays upright and shifts toward upper-right in vertical typesetting
+_VERTICAL_UPRIGHT_UPPER_RIGHT: frozenset[int] = frozenset({0xFF0C, 0x3001, 0x3002})
+# CJK punctuation that stays upright and centered in vertical typesetting (never rotated sideways)
+_VERTICAL_UPRIGHT_CENTERED: frozenset[int] = frozenset({0xFF1A, 0xFF1B, 0xFF01, 0xFF1F})
+
 
 def _rotate_contours_for_vertical(
-    contours: list[list[tuple[float, float]]], upm: int
+    contours: list[list[tuple[float, float]]], upm: int, src_cp: int | None = None
 ) -> list[list[tuple[float, float]]]:
-    """Derive a vertical presentation form from a horizontal punctuation outline.
+    """Derive a typographically accurate vertical presentation form in IR y-down coordinates.
 
-    Rotates 90 degrees clockwise around the em box centre and moves the mark to the
-    upper-right corner, matching the placement convention of CJK vertical punctuation.
+    - Commas / ideographic stops (，、。): stay upright, shifted to upper-right quadrant.
+    - Colons / semicolons / exclamation / question (：；！？): stay upright, centered.
+    - Brackets, quotes, dashes, ellipsis (（）「」『』《》【】—―…): rotate 90° clockwise
+      around the em-box center: (x, y) -> (c - (y - c), c + (x - c)) in y-down space.
     """
+    if not contours:
+        return []
+    all_pts = [pt for ring in contours for pt in ring]
+    if not all_pts:
+        return []
+    xs = [p[0] for p in all_pts]
+    ys = [p[1] for p in all_pts]
+    cx = 0.5 * (min(xs) + max(xs))
+    cy = 0.5 * (min(ys) + max(ys))
     c = upm * 0.5
-    dx = upm * 0.26
-    dy = -upm * 0.26
+
+    if src_cp in _VERTICAL_UPRIGHT_UPPER_RIGHT:
+        target_cx = upm * 0.74
+        target_cy = upm * 0.24
+        dx, dy = target_cx - cx, target_cy - cy
+        return [
+            [(max(0.0, min(float(upm), x + dx)), max(0.0, min(float(upm), y + dy))) for x, y in ring]
+            for ring in contours
+        ]
+    if src_cp in _VERTICAL_UPRIGHT_CENTERED:
+        dx, dy = c - cx, c - cy
+        return [
+            [(max(0.0, min(float(upm), x + dx)), max(0.0, min(float(upm), y + dy))) for x, y in ring]
+            for ring in contours
+        ]
+
+    # Rotate 90 degrees clockwise in IR y-down space around (cx, cy), then center in em box
     out: list[list[tuple[float, float]]] = []
     for ring in contours:
         nr = []
         for x, y in ring:
-            rx = c + (y - c)
-            ry = c - (x - c)
-            nr.append((max(0.0, min(float(upm), rx + dx)), max(0.0, min(float(upm), ry + dy))))
+            rx = c - (y - cy)
+            ry = c + (x - cx)
+            nr.append((max(0.0, min(float(upm), rx)), max(0.0, min(float(upm), ry))))
         out.append(nr)
     return out
 
@@ -297,10 +333,18 @@ def build_ttf_font(
                     min_area_ratio=min_area_ratio,
                     max_area_ratio=max_area_ratio,
                 )
-                cache_file.write_text(
-                    json.dumps({"glyph_id": gid, "ir_sha256": ir_hash, "contours": contours}),
-                    encoding="utf-8",
-                )
+                payload = json.dumps({"glyph_id": gid, "ir_sha256": ir_hash, "contours": contours})
+                fd, tmp_name = tempfile.mkstemp(dir=str(cache_dir), prefix=".tmp_", suffix=".json")
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(payload)
+                    os.replace(tmp_name, cache_file)
+                except Exception:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                    raise
             ttg = _contours_to_ttglyph(contours, ascender=ascender)
         except OutlineValidationError as exc:
             failed_glyphs.append(
@@ -337,7 +381,7 @@ def build_ttf_font(
             ch_src = chr(src_cp)
             dst_gname = f"uni{dst_cp:04X}"
             if dst_gname not in glyf_table:
-                alt_contours = _rotate_contours_for_vertical(compiled_contours.get(ch_src, []), upm)
+                alt_contours = _rotate_contours_for_vertical(compiled_contours.get(ch_src, []), upm, src_cp=src_cp)
                 alt_glyph = _contours_to_ttglyph(alt_contours, ascender=ascender)
                 glyph_order.append(dst_gname)
                 glyf_table[dst_gname] = alt_glyph

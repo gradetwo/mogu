@@ -72,7 +72,8 @@ def verify_ttf_raster_ink(
     ir_by_char: dict[str, dict[str, Any]] = {}
     for _ir in glyph_irs or []:
         if isinstance(_ir, dict) and _ir.get("char"):
-            ir_by_char[str(_ir["char"])] = _ir
+            # Match build_ttf_font's first-seen precedence when multiple IRs share a character
+            ir_by_char.setdefault(str(_ir["char"]), _ir)
     cell = max(size * 2, 96)
     grid_cols = 16
     grid_rows = 16
@@ -184,7 +185,10 @@ def render_font_qa_sheets(
     col_x = vert_w - 76
     row_y = 28
     for idx, ch in enumerate(vert_chars):
-        vdraw.text((col_x, row_y), ch, font=vfnt, fill=(18, 18, 18))
+        try:
+            vdraw.text((col_x, row_y), ch, font=vfnt, fill=(18, 18, 18), features=["vert"])
+        except (TypeError, KeyError, OSError):
+            vdraw.text((col_x, row_y), ch, font=vfnt, fill=(18, 18, 18))
         row_y += 56
         if (idx + 1) % rows_per_col == 0:
             row_y = 28
