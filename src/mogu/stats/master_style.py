@@ -289,6 +289,58 @@ def build_master_style_pack(
             if isinstance(sc, (int, float)):
                 agent_scores.append(float(sc))
 
+    # Harvest geometric radical prototypes from high-confidence accepted IRs.
+    # These carry actual centerline/width geometry (not only scalar stats) so yanshi style-fit
+    # can use master-specific radical shapes when composing unseen characters.
+    proto_buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row_k, ir_k, w_k, _gm_k in kept:
+        for st_k in ir_k.get("strokes") or []:
+            cid_k = str(st_k.get("component_id") or ir_k.get("char") or "")
+            slot_k = str(st_k.get("component_slot", "single"))
+            proto_buckets[(cid_k, slot_k)].append(st_k)
+    radical_prototypes: list[dict[str, Any]] = []
+    for (cid_k, slot_k), sts_k in sorted(proto_buckets.items()):
+        all_pts = [pt for st_k in sts_k for pt in (st_k.get("centerline_em") or []) if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+        if not all_pts:
+            continue
+        xs_k = [float(pt[0]) for pt in all_pts]
+        ys_k = [float(pt[1]) for pt in all_pts]
+        x0_k, y0_k, x1_k, y1_k = min(xs_k), min(ys_k), max(xs_k), max(ys_k)
+        bw_k, bh_k = max(1.0, x1_k - x0_k), max(1.0, y1_k - y0_k)
+        scale_k = max(bw_k, bh_k)
+        cls_k: list[list[list[float]]] = []
+        cws_k: list[float] = []
+        kinds_k: list[str] = []
+        for st_k in sts_k:
+            cl_k = st_k.get("centerline_em") or []
+            if len(cl_k) < 2:
+                continue
+            norm_cl = [
+                [round((float(pt[0]) - x0_k) / scale_k, 5), round((float(pt[1]) - y0_k) / scale_k, 5)]
+                for pt in cl_k
+            ]
+            cls_k.append(norm_cl)
+            ws_k = [float(w) for w in (st_k.get("widths_em") or []) if isinstance(w, (int, float))]
+            cws_k.append(round(float(np.mean(ws_k)), 2) if ws_k else 24.0)
+            kinds_k.append(str(st_k.get("kind") or "heng"))
+        if not cls_k:
+            continue
+        radical_prototypes.append({
+            "radical_key": cid_k,
+            "component_id": cid_k,
+            "component_slot": slot_k,
+            "sample_count": len(sts_k),
+            "n_eff": float(len(sts_k)),
+            "mean_iou": round(float(np.mean([float(x[0].get("confidence", 0.8)) for x in kept])) if kept else 0.8, 4),
+            "stroke_kinds": kinds_k,
+            "canonical_centerlines_em": cls_k,
+            "canonical_widths_em": cws_k,
+        })
+
+    # Keep payload bounded: prefer well-supported component prototypes.
+    radical_prototypes.sort(key=lambda p: (-int(p.get("sample_count", 0)), str(p.get("radical_key", ""))))
+    radical_prototypes = radical_prototypes[:128]
+
     style_pack = {
         "schema_version": "1.0",
         "master_id": master_id,
@@ -316,6 +368,7 @@ def build_master_style_pack(
             "global": global_tokens,
         },
         "shrinkage_to_category": shrinkage_report,
+        "radical_prototypes": radical_prototypes,
         "radical_bank_ref": "radical_bank.jsonl",
         "retrieval_weights": {
             "kind_sequence": 1.0,

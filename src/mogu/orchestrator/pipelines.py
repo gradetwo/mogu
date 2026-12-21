@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,8 +28,9 @@ from mogu.font.outlines import glyph_ir_to_stroke_polygons
 from mogu.font.render import render_font_qa_sheets
 from mogu.ingest.curator import consume_crop_manifest
 from mogu.ingest.fit_ingest import ingest_fit_run
-from mogu.ir.canonical import canonical_script, make_glyph_id, sha256_file
+from mogu.ir.canonical import canonical_script, canonical_sha256, make_glyph_id, sha256_file
 from mogu.ir.validate import validate_ir
+from mogu.orchestrator.cache import IdempotencyCache
 from mogu.orchestrator.jobs import JobStateMachine
 from mogu.orchestrator.runner import YanshiFitRunner
 from mogu.store.blobs import BlobStore
@@ -822,6 +824,27 @@ def run_plate_pipeline(
         raise
 
 
+def _localize_style_audit_offenders(
+    verdict: dict[str, Any],
+    accepted_glyph_ids: list[str],
+    gid_to_char: dict[str, str],
+) -> list[str]:
+    """Map batch StyleAuditor defect entries back to specific accepted glyph IDs."""
+    offenders: set[str] = set()
+    for defect in verdict.get("defects") or []:
+        if not isinstance(defect, dict):
+            continue
+        for gid_ref in defect.get("affected_glyph_ids") or []:
+            if gid_ref in accepted_glyph_ids:
+                offenders.add(str(gid_ref))
+        for ch_ref in defect.get("affected_chars") or []:
+            ch_text = str(ch_ref)
+            for gid, gch in gid_to_char.items():
+                if gid in accepted_glyph_ids and gch and (gch in ch_text or ch_text == gch):
+                    offenders.add(gid)
+    return [gid for gid in accepted_glyph_ids if gid in offenders]
+
+
 def run_unseen_pipeline(
     cfg: MoguConfig,
     repo: Repository,
@@ -868,6 +891,7 @@ def run_unseen_pipeline(
     persisted_glyph_ids: list[str] = []
     accepted_glyph_ids: list[str] = []
     escalated: list[str] = []
+    gid_to_char: dict[str, str] = {}
 
     try:
         sm.transition("composed", payload={"master_id": master_id, "char_count": len(chars)})
@@ -875,6 +899,8 @@ def run_unseen_pipeline(
 
         skeleton_index, skeleton_ver = load_skeleton_index(cfg, script)
         style_pack_doc = _load_style_pack(cfg, master_id)
+        idem_cache = IdempotencyCache(cfg.paths.runs / "_idempotency_cache" / "style_fit")
+        cache_data_root = cfg.paths.runs / "_idempotency_cache" / "style_fit_data"
 
         def _prepare_unseen_char(ch: str) -> tuple[str, dict[str, Any], Path, list[CandidateRecord], int]:
             req = build_style_fit_request(
@@ -889,8 +915,33 @@ def run_unseen_pipeline(
                 style_pack_doc=style_pack_doc,
             )
             char_dir = run_dir / f"u{ord(ch):04X}"
-            fit_res = fit_runner.style_fit(req, char_dir)
-            kept_cands, dup_cands = _discover_unseen_candidates(fit_res.out_dir, ch)
+            cache_key = canonical_sha256({
+                "stage": "unseen_style_fit",
+                "request": req,
+                "fit_bin": cfg.yanshi.fit_bin,
+                "jobs": cfg.yanshi.jobs,
+            })
+            cached = idem_cache.get(cache_key)
+            cached_out = Path(str(cached.get("out_dir", ""))) if isinstance(cached, dict) else None
+            if cached_out is not None and cached_out.is_dir():
+                sf_out = cached_out
+            else:
+                fit_res = fit_runner.style_fit(req, char_dir)
+                tmp_out = cache_data_root / f"{cache_key}.tmp.{uuid.uuid4().hex[:8]}"
+                if tmp_out.exists():
+                    shutil.rmtree(tmp_out)
+                shutil.copytree(fit_res.out_dir, tmp_out)
+                dest_out = cache_data_root / cache_key
+                if dest_out.exists():
+                    shutil.rmtree(dest_out)
+                tmp_out.replace(dest_out)
+                idem_cache.put(cache_key, {
+                    "out_dir": str(dest_out),
+                    "request_sha256": req.get("request_sha256") if isinstance(req, dict) else None,
+                    "char": ch,
+                })
+                sf_out = dest_out
+            kept_cands, dup_cands = _discover_unseen_candidates(sf_out, ch)
             return (ch, req, char_dir, kept_cands, len(dup_cands))
 
         def _safe_prepare_unseen_char(ch: str) -> tuple[str, dict[str, Any] | None, Path, list[CandidateRecord], int, str | None]:
@@ -989,6 +1040,7 @@ def run_unseen_pipeline(
                             repo.mark_accepted(persisted_gid, True, agent_review=v)
                             persisted_glyph_ids.append(persisted_gid)
                             accepted_glyph_ids.append(persisted_gid)
+                            gid_to_char[persisted_gid] = ch
                         except Exception as persist_exc:  # noqa: BLE001
                             persisted_gid = None
                             escalated.append(ch)
@@ -1066,17 +1118,38 @@ def run_unseen_pipeline(
                 repo.set_verdict(audit_verdict, evidence_dir=str(run_dir / "style_audit"))
                 if str(audit_verdict.get("verdict", "")).lower() != "pass":
                     audit_blocked = True
-                    # Roll back acceptance of synthetic batch when StyleAuditor rejects style consistency
-                    for gid in accepted_glyph_ids:
-                        repo.mark_accepted(gid, False, agent_review=audit_verdict)
-                    accepted_glyph_ids = []
-                    queue.enqueue(
-                        glyph_id=f"style_audit:{master_id}:{run_id}",
-                        reason=f"StyleAuditor blocked batch: verdict={audit_verdict.get('verdict')}",
-                        evidence_paths=[str(run_dir / "style_audit")],
-                        agent_verdict_id=audit_verdict.get("verdict_id"),
-                        metadata={"item_type": "style_audit_rejection", "run_id": run_id},
+                    # Localize audit rejection when the visual verdict names affected chars/glyph IDs.
+                    localized_rejected = _localize_style_audit_offenders(
+                        audit_verdict, accepted_glyph_ids, gid_to_char
                     )
+                    if localized_rejected and len(localized_rejected) < len(accepted_glyph_ids):
+                        kept_accepted = [gid for gid in accepted_glyph_ids if gid not in offenders]
+                        for gid in localized_rejected:
+                            repo.mark_accepted(gid, False, agent_review=audit_verdict)
+                            repo.record_event(run_id, gid, "style_audit_localized_reject", {"verdict_id": audit_verdict.get("verdict_id")})
+                            ch_bad = gid_to_char.get(gid, gid)
+                            if ch_bad not in escalated:
+                                escalated.append(ch_bad)
+                            queue.enqueue(
+                                glyph_id=gid,
+                                reason=f"StyleAuditor localized rejection: verdict={audit_verdict.get('verdict')}",
+                                evidence_paths=[str(run_dir / "style_audit")],
+                                agent_verdict_id=audit_verdict.get("verdict_id"),
+                                metadata={"item_type": "style_audit_localized_rejection", "run_id": run_id, "char": ch_bad},
+                            )
+                        accepted_glyph_ids = kept_accepted
+                    else:
+                        # Roll back acceptance of synthetic batch when StyleAuditor rejects style consistency
+                        for gid in accepted_glyph_ids:
+                            repo.mark_accepted(gid, False, agent_review=audit_verdict)
+                        accepted_glyph_ids = []
+                        queue.enqueue(
+                            glyph_id=f"style_audit:{master_id}:{run_id}",
+                            reason=f"StyleAuditor blocked batch: verdict={audit_verdict.get('verdict')}",
+                            evidence_paths=[str(run_dir / "style_audit")],
+                            agent_verdict_id=audit_verdict.get("verdict_id"),
+                            metadata={"item_type": "style_audit_rejection", "run_id": run_id},
+                        )
 
         final_state = "human_queue" if (escalated or audit_blocked) else "accepted"
         sm.transition(
@@ -1122,6 +1195,7 @@ def run_font_pipeline(
 ) -> dict[str, Any]:
     """Full font release pipeline: Collect -> Build TTF -> DB register -> Specimens -> Raster Veto -> Batched FontQA."""
     cfg.ensure_dirs()
+    queue = HumanReviewQueue(cfg.paths.review_queue_path)
     sm = JobStateMachine(repo, kind="font")
     try:
         glyph_rows = repo.query_glyphs(master_id=master_id, accepted=True)
@@ -1139,6 +1213,14 @@ def run_font_pipeline(
             weight=weight,
             charset=charset,
         )
+        for fg in res.failed_glyphs:
+            queue.enqueue(
+                glyph_id=str(fg.get("glyph_id") or f"font_build:{master_id}:{fg.get('char', '?')}"),
+                reason=f"font_build_failed:{fg.get('reason', 'unknown')}",
+                evidence_paths=[str(res.manifest_path)],
+                agent_verdict_id=None,
+                metadata={"item_type": "font_glyph_build_failure", "build_id": res.build_id, "char": fg.get("char")},
+            )
         repo.create_font_build(
             build_id=res.build_id,
             master_id=master_id,
@@ -1163,6 +1245,14 @@ def run_font_pipeline(
         # Hard-veto immediately if FreeType rasterization found any blank glyphs!
         if int(raster_check.get("blank_count", 0)) > 0:
             qa_status = "failed"
+            for blank_ch in (raster_check.get("blank_chars") or [])[:100]:
+                queue.enqueue(
+                    glyph_id=f"font_blank:{master_id}:{blank_ch}",
+                    reason="font_raster_blank_glyph",
+                    evidence_paths=[str(build_dir / "qa_sheets")],
+                    agent_verdict_id=None,
+                    metadata={"item_type": "font_raster_blank", "build_id": res.build_id, "char": blank_ch},
+                )
             manifest_data = json.loads(res.manifest_path.read_text(encoding="utf-8"))
             manifest_data["qa_status"] = qa_status
             manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
@@ -1234,6 +1324,8 @@ def run_font_pipeline(
             "state": sm.state,
             "build_id": res.build_id,
             "ttf_path": str(res.ttf_path),
+            "woff2_path": str(res.woff2_path) if res.woff2_path else None,
+            "woff_path": str(res.woff_path) if res.woff_path else None,
             "manifest_path": str(res.manifest_path),
             "compiled_count": res.compiled_count,
             "failed_count": len(res.failed_glyphs),

@@ -407,6 +407,10 @@ def _cmd_review(args: argparse.Namespace) -> int:
             return 0
         finally:
             repo.close()
+    if args.review_cmd == "retry":
+        updated = queue.retry(args.item, note=args.note or "")
+        _print_json(updated)
+        return 0
     return 1
 
 
@@ -657,6 +661,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_ra.add_argument("--verdict", choices=["pass", "reject", "revise"], required=True)
     p_ra.add_argument("--note", default="")
     p_ra.set_defaults(func=_cmd_review)
+
+    p_rr = rev_sub.add_parser("retry")
+    p_rr.add_argument("--item", required=True)
+    p_rr.add_argument("--note", default="")
+    p_rr.set_defaults(func=_cmd_review)
 
     p_bm = sub.add_parser("benchmark", help="Run benchmarks")
     bm_sub = p_bm.add_subparsers(dest="bm_cmd", required=True)

@@ -127,7 +127,10 @@ def test_style_pack_conversion_and_request_contract(tmp_path: Path) -> None:
     assert y_sp["material"]["fitted_nib_angle_deg"] == 44.0
     heng = y_sp["stroke_kind_distributions"]["heng"]
     assert heng["width_em"]["median"] == 34.0
-    assert heng["length_em"]["sample_count"] == 12
+    assert heng["chord_angle_deg"]["sample_count"] == 12
+    assert heng["chord_angle_deg"]["median"] == 0.5
+    assert heng["arc_chord_ratio"]["sample_count"] == 0
+    assert heng["thick_thin_ratio"]["sample_count"] == 0
     assert heng["dominant_entry_style"] == "exposed_tip"
     assert "0" in y_sp["slot_distributions"]
     assert y_sp["slot_distributions"]["0"]["width_ratio"]["median"] == 0.3

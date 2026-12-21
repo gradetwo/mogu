@@ -13,6 +13,7 @@ from typing import Any
 
 from fontTools.fontBuilder import FontBuilder
 from fontTools.pens.ttGlyphPen import TTGlyphPen
+from fontTools.ttLib import TTFont
 
 from mogu import __version__ as MOGU_VERSION
 from mogu.config import MoguConfig
@@ -32,6 +33,10 @@ class FontBuildResult:
     failed_glyphs: list[dict[str, str]]
     coverage: dict[str, Any]
     cache_hits: int = 0
+    woff2_path: Path | None = None
+    woff2_sha256: str | None = None
+    woff_path: Path | None = None
+    woff_sha256: str | None = None
 
 
 
@@ -278,6 +283,31 @@ def build_ttf_font(
     ttf_path = out_dir / f"{master_id}_{weight}.ttf"
     fb.save(str(ttf_path))
     ttf_sha = _sha256_file(ttf_path)
+
+    # Web delivery artifact: WOFF2 shares the exact same glyf outlines/name table.
+    woff2_path = out_dir / f"{master_id}_{weight}.woff2"
+    woff2_sha: str | None = None
+    woff_path = out_dir / f"{master_id}_{weight}.woff"
+    woff_sha: str | None = None
+    try:
+        web_font = TTFont(str(ttf_path))
+        web_font.flavor = "woff2"
+        web_font.save(str(woff2_path))
+        web_font.close()
+        woff2_sha = _sha256_file(woff2_path)
+    except Exception:  # noqa: BLE001 - brotli may be absent; fall back to zlib WOFF
+        woff2_path.unlink(missing_ok=True)
+        woff2_path = None
+        try:
+            web_font = TTFont(str(ttf_path))
+            web_font.flavor = "woff"
+            web_font.save(str(woff_path))
+            web_font.close()
+            woff_sha = _sha256_file(woff_path)
+        except Exception:  # noqa: BLE001 - optional web export must not break TTF builds
+            woff_path.unlink(missing_ok=True)
+            woff_path = None
+
     coverage = analyze_ttf_coverage(ttf_path)
 
     manifest = {
@@ -290,6 +320,10 @@ def build_ttf_font(
         "license": "MITNC-1.0",
         "ttf_path": str(ttf_path),
         "ttf_sha256": ttf_sha,
+        "woff2_path": str(woff2_path) if woff2_path else None,
+        "woff2_sha256": woff2_sha,
+        "woff_path": str(woff_path) if woff_path else None,
+        "woff_sha256": woff_sha,
         "units_per_em": upm,
         "ascender": ascender,
         "descender": descender,
@@ -300,6 +334,8 @@ def build_ttf_font(
         "capabilities": {
             "vertical_metrics_vmtx": True,
             "vertical_gsub_supported": False,
+            "web_woff2_export": woff2_path is not None,
+            "web_woff_export": woff_path is not None,
         },
         "coverage": {
             "total_codepoints": coverage["total_codepoints"],
@@ -328,4 +364,8 @@ def build_ttf_font(
         failed_glyphs=failed_glyphs,
         coverage=coverage,
         cache_hits=cache_hits,
+        woff2_path=woff2_path,
+        woff2_sha256=woff2_sha,
+        woff_path=woff_path,
+        woff_sha256=woff_sha,
     )

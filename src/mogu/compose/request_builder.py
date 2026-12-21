@@ -133,12 +133,20 @@ def _slot_id_from_key(key: Any, value: Any = None, fallback: int = 0) -> int:
                     pass
     text = str(key)
     if "@" in text:
+        suffix = text.rsplit("@", 1)[1]
         try:
-            return int(text.rsplit("@", 1)[1])
+            return int(suffix)
         except (TypeError, ValueError):
-            pass
+            text = suffix
     if text.isdigit():
         return int(text)
+    low = text.lower()
+    if low in ("left", "top", "outer", "single", "left_top", "左上"):
+        return 0
+    if low in ("right", "bottom", "inner", "right_bottom", "右下"):
+        return 1
+    if low in ("third", "middle", "center", "中"):
+        return 2
     return int(fallback)
 
 
@@ -202,19 +210,23 @@ def convert_mogu_style_pack_to_yanshi_ir(
         if not isinstance(raw, dict):
             continue
         width_em = _robust_stat(raw.get("width_mean_em"))
-        length_sum = _robust_stat(raw.get("chord_angle_deg"))
         nib_angle = _robust_stat(raw.get("nib_angle_deg"))
         nib_ar = _robust_stat(raw.get("nib_ar"))
         stroke_kind_distributions[str(kind)] = {
             "kind": str(kind),
             "width_em": width_em,
-            "length_em": length_sum,
+            "length_em": _robust_stat(raw.get("length_em")),
             "nib_angle_deg": nib_angle,
             "nib_ar": nib_ar,
             "dominant_entry_style": _dominant_label(raw.get("entry_style"), "round"),
             "dominant_exit_style": _dominant_label(raw.get("exit_style"), "round"),
             "dominant_corner_style": _dominant_label(raw.get("corner_style"), "round"),
             "dominant_edge_mode": _dominant_label(raw.get("edge_mode"), "smooth"),
+            "chord_angle_deg": _robust_stat(raw.get("chord_angle_deg")),
+            "arc_chord_ratio": _robust_stat(raw.get("arc_chord_ratio")),
+            "thick_thin_ratio": _robust_stat(raw.get("thick_thin_ratio")),
+            "entry_width_ratio": _robust_stat(raw.get("entry_width_ratio")),
+            "exit_width_ratio": _robust_stat(raw.get("exit_width_ratio")),
         }
 
     by_slot = tokens.get("by_component_slot") if isinstance(tokens.get("by_component_slot"), dict) else {}
@@ -245,7 +257,7 @@ def convert_mogu_style_pack_to_yanshi_ir(
         radical_prototypes.append(
             {
                 "radical_key": str(raw.get("radical_key") or raw.get("radical") or raw.get("component_id") or f"rad_{idx}"),
-                "component_slot": int(raw.get("component_slot", raw.get("slot", 0)) or 0),
+                "component_slot": _slot_id_from_key(raw.get("component_slot", raw.get("slot", 0)), raw, fallback=idx),
                 "sample_count": int(raw.get("sample_count", raw.get("n", 0)) or 0),
                 "n_eff": float(raw.get("n_eff", 0.0) or 0.0),
                 "mean_iou": float(raw.get("mean_iou", raw.get("mean_soft_iou", 0.0)) or 0.0),

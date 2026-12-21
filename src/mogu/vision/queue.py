@@ -64,6 +64,25 @@ class HumanReviewQueue:
             return items
         return [i for i in items if i.get("status") == status]
 
+    def retry(self, item_id: str, *, note: str = "") -> dict[str, Any]:
+        """Re-open a resolved queue item for another review/processing pass."""
+        items = self._read_all()
+        target: dict[str, Any] | None = None
+        for item in items:
+            if item.get("item_id") == item_id:
+                item["status"] = "pending"
+                item["human_verdict"] = None
+                item["resolved_at"] = None
+                item["retry_count"] = int(item.get("retry_count") or 0) + 1
+                if note:
+                    item["human_note"] = note
+                target = item
+                break
+        if target is None:
+            raise KeyError(f"Review queue item not found: {item_id}")
+        self._write_all(items)
+        return target
+
     def apply_human_verdict(
         self,
         item_id: str,
