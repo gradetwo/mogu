@@ -201,17 +201,18 @@ def classify_stroke_geom(pr):
     if chord < 18.0 or arc / max(chord, 1e-6) > 1.34:
         return None
     ang = math.degrees(math.atan2(dy, dx))
+    ac = arc / max(chord, 1e-6)
     if chord < 115.0 and 15.0 <= ang <= 75.0:
         return "dian"
-    if -20.0 <= ang <= 18.0 and chord >= 90.0:
+    if ac < 1.22 and ((-25.0 <= ang <= 18.0 and chord >= 220.0) or (-20.0 <= ang <= 18.0 and chord >= 90.0)):
         return "heng"
-    if 78.0 <= ang <= 102.0 and chord >= 90.0:
+    if ac < 1.22 and 78.0 <= ang <= 102.0 and chord >= 90.0:
         return "shu"
     if 102.0 < ang <= 165.0 and chord >= 85.0:
         return "pie"
     if 22.0 < ang < 68.0 and chord >= 115.0:
         return "na"
-    if -65.0 <= ang < -22.0 and chord >= 55.0:
+    if ac < 1.28 and ((-65.0 <= ang < -25.0 and chord >= 55.0) or (-25.0 <= ang < -20.0 and 55.0 <= chord < 220.0)):
         return "ti"
     return None
 
@@ -442,16 +443,49 @@ def pool_radicals(bank_files, by_work):
                 continue
             if rch not in rad_pool:
                 rad_pool[rch] = rdata
-    # Also harvest single-char clean exemplars from works (skipping invalid labels like 草01 or □)
+    # Also harvest single-char clean exemplars from works, picking the MOST COMPLETE exemplar per char!
+    ref_sc_map = s0.load_benchmark_stroke_counts()
+    best_scores = {}
+
+    def _exemplar_quality_score(ch, strokes):
+        if not strokes:
+            return -1e9
+        xs, ys = [], []
+        for st in strokes:
+            for pt in st.get("profile", []):
+                xs.append(float(pt["x"]))
+                ys.append(float(pt["y"]))
+        if not xs:
+            return -1e9
+        bw = max(1.0, max(xs) - min(xs))
+        bh = max(1.0, max(ys) - min(ys))
+        ar = bw / bh
+        area_score = min(1.0, (bw * bh) / 360000.0)
+        # Penalize half-cropped slivers (ar < 0.45 or ar > 2.2) on multi-stroke chars
+        ar_pen = 0.0
+        if len(strokes) >= 3 and (ar < 0.45 or ar > 2.20):
+            ar_pen = 1.5 * abs(math.log(max(ar, 0.05)))
+        ref_n = ref_sc_map.get(ch)
+        sc_score = 0.0
+        if ref_n and ref_n >= 3:
+            ratio = len(strokes) / float(ref_n)
+            sc_score = -abs(ratio - 0.85) * 1.2
+        return area_score + sc_score - ar_pen + min(len(strokes), 12) * 0.03
+
     for wid, glyphs in by_work.items():
         for g in glyphs:
             ch = g.get("char", "")
-            if s0.is_single_cjk(ch) and ch not in rad_pool:
+            if not s0.is_single_cjk(ch):
+                continue
+            sts = g.get("strokes", [])
+            sc = _exemplar_quality_score(ch, sts)
+            if ch not in rad_pool or (ch in best_scores and sc > best_scores[ch]):
                 rad_pool[ch] = {
                     "char": ch,
                     "source_work": wid,
-                    "strokes": g.get("strokes", []),
+                    "strokes": sts,
                 }
+                best_scores[ch] = sc
     return rad_pool
 
 

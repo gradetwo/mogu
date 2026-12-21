@@ -608,15 +608,16 @@ static int detect_turns_32(
 }
 
 static int is_reversed_32(
-    const double* xs, const double* ys, const double* rs, int n, int n_turns, bool strict_adaptive) {
+    const double* xs, const double* ys, const double* rs, int n, int n_turns, bool strict_adaptive, int cat_id = 0) {
     if (n_turns > 0 || n < 3) return 0;
     double dx = xs[n - 1] - xs[0], dy = ys[n - 1] - ys[0];
     double chord = std::hypot(dx, dy);
     if (chord < 75.0) return 0;
     double arc = 0.0;
     for (int i = 1; i < n; ++i) arc += std::hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
-    double max_ratio = strict_adaptive ? 1.12 : 1.20;
+    double max_ratio = strict_adaptive ? 1.12 : 1.24;
     if (arc / std::max(1.0, chord) > max_ratio) return 0;
+    double ang = rad2deg(std::atan2(dy, dx));
     if (dx < -70.0 && std::abs(dy) / std::abs(dx) < 0.24) {
         bool tapers_left = false;
         if (rs && n >= 6) {
@@ -628,6 +629,16 @@ static int is_reversed_32(
         return 1; // rev_h
     }
     if (dy < -80.0 && std::abs(dx) / std::abs(dy) < 0.25) return 2; // rev_v
+    // rev_pie: Seal script has no rising ti; bottom-left -> top-right arcs are reversed left-descending arcs.
+    if (cat_id == 2 && -68.0 <= ang && ang < -18.0 && chord >= 80.0) {
+        return 3; // rev_pie (seal)
+    }
+    // Orthodox Kai/Clerical: long steep upward-right stroke that thickens toward top-right exit is a reversed pie.
+    if ((cat_id == 0 || cat_id == 1) && -68.0 <= ang && ang < -30.0 && chord >= 150.0 && rs && n >= 6) {
+        double r0 = (rs[0] + rs[1] + rs[2]) / 3.0;
+        double r1 = (rs[n - 3] + rs[n - 2] + rs[n - 1]) / 3.0;
+        if (r1 > r0 * 1.15) return 3; // rev_pie (backwards taper)
+    }
     return 0;
 }
 
@@ -738,16 +749,25 @@ static int classify_stroke_id(const double* xs, const double* ys, int n, int n_t
     if (chord < 14.0) return 4;
     double arc = 0.0;
     for (int i = 1; i < n; ++i) arc += std::hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+    double ac = arc / std::max(1.0, chord);
     double ang = rad2deg(std::atan2(dy, dx));
     double bend = end_tangent_bend_deg(xs, ys, n);
-    if (n_turns >= 1 && arc / std::max(1.0, chord) > 1.22) {
+    if (n_turns >= 1 && ac > 1.22) {
         return (-35.0 <= ang && ang <= 135.0) ? 6 : 7;
     }
-    if (chord < 105.0 && 15.0 <= ang && ang <= 80.0) return 4;
-    if ((-68.0 <= ang && ang < -14.0 && chord < 145.0) || (-68.0 <= ang && ang < -18.0 && chord >= 45.0)) return 5;
-    if (-18.0 <= ang && ang <= 16.0 && chord >= 75.0) return 0;
+    if (chord < 105.0 && 15.0 <= ang && ang <= 80.0 && ac < 1.35) return 4;
+    // Long horizontal beams with strong Shoujin kangjian (-25..-18 deg, chord >= 220px) are heng, not ti!
+    if (ac < 1.22 && std::abs(bend) <= 30.0 &&
+        ((-25.0 <= ang && ang <= 16.0 && chord >= 220.0) || (-18.0 <= ang && ang <= 16.0 && chord >= 75.0))) {
+        return 0;
+    }
+    if (ac < 1.28 && ((-68.0 <= ang && ang < -14.0 && chord < 145.0) ||
+                      (-68.0 <= ang && ang < -18.0 && chord >= 45.0 && chord < 220.0) ||
+                      (-68.0 <= ang && ang < -25.0 && chord >= 220.0))) {
+        return 5;
+    }
     if (94.0 <= ang && ang <= 114.0 && bend > 20.0 && dx < -25.0 && chord >= 75.0) return 2;
-    if (78.0 <= ang && ang <= 102.0 && std::abs(bend) <= 24.0 && chord >= 75.0) return 1;
+    if (78.0 <= ang && ang <= 102.0 && ac < 1.22 && std::abs(bend) <= 24.0 && chord >= 75.0) return 1;
     if (102.0 < ang && ang <= 168.0 && chord >= 68.0) return 2;
     if (16.0 < ang && ang < 78.0 && chord >= 95.0) return 3;
     return 8;
@@ -849,7 +869,7 @@ void mogu_stage2_prior_batch(
             int n_turns = detect_turns_32(xs32, ys32, rs32, 32, cat_id, turn_idx, pause_idx);
 
             // Rule A: Reversed writing direction normalization
-            int rev_kind = is_reversed_32(xs32, ys32, rs32, 32, n_turns, !is_orthodox);
+            int rev_kind = is_reversed_32(xs32, ys32, rs32, 32, n_turns, !is_orthodox, cat_id);
             if (rev_kind != 0) {
                 for (int i = 0; i < len / 2; ++i) {
                     int j = len - 1 - i;
@@ -878,10 +898,12 @@ void mogu_stage2_prior_batch(
             // Rule B: Orthodox waviness damping (with tail-hook protection!)
             if (is_orthodox) {
                 double bend = std::abs(end_tangent_bend_deg(xs32, ys32, 32));
-                double max_ac = (cat_id == 2) ? 1.05 : 1.10;
-                double max_bend = (cat_id == 2) ? 16.0 : 22.0;
-                double eff_damp = (cat_id == 2) ? 0.45 : damp;
-                bool is_true_hv = (-18.0 <= ang && ang <= 16.0) || (79.0 <= ang && ang <= 101.0);
+                double max_ac = (cat_id == 2) ? 1.055 : 1.115;
+                double max_bend = (cat_id == 2) ? 18.5 : 22.0;
+                double eff_damp = (cat_id == 2) ? 0.50 : damp;
+                bool is_true_hv = (-18.0 <= ang && ang <= 16.0) ||
+                                  (cat_id == 0 && chord >= 220.0 && -25.0 <= ang && ang <= 16.0) ||
+                                  (79.0 <= ang && ang <= 101.0);
 
                 // Check for unprotected tail hook (e.g. 竖钩 in Kai)
                 int hook_split = (cat_id != 2 && n_turns == 0) ? find_tail_hook_split(xs.data(), ys.data(), len) : -1;
@@ -889,8 +911,10 @@ void mogu_stage2_prior_batch(
                     // Stabilize only the straight body [0..hook_split], preserving the bottom hook!
                     double wb = compute_wobble_rms_xy(xs.data(), ys.data(), hook_split + 1);
                     if (wb >= 1.5) {
+                        double use_damp = eff_damp * 0.90;
+                        if (wb > 6.5) use_damp = std::max(use_damp, std::min(0.90, 1.0 - 2.2 / wb));
                         wob_b_sum += wb;
-                        stabilize_straight_xy(xs.data(), ys.data(), hook_split + 1, eff_damp * 0.90);
+                        stabilize_straight_xy(xs.data(), ys.data(), hook_split + 1, use_damp);
                         double wa = compute_wobble_rms_xy(xs.data(), ys.data(), hook_split + 1);
                         wob_a_sum += wa;
                         wob_cnt++;
@@ -900,8 +924,12 @@ void mogu_stage2_prior_batch(
                 } else if (n_turns == 0 && chord >= 75.0 && arc / std::max(1.0, chord) < max_ac && is_true_hv && bend <= max_bend) {
                     double wb = compute_wobble_rms_xy(xs.data(), ys.data(), len);
                     if (wb >= 1.5) {
+                        double use_damp = eff_damp;
+                        if (wb > 6.5 && arc / std::max(1.0, chord) < 1.06 && bend <= 18.5) {
+                            use_damp = std::max(use_damp, std::min(0.90, 1.0 - 2.2 / wb));
+                        }
                         wob_b_sum += wb;
-                        stabilize_straight_xy(xs.data(), ys.data(), len, eff_damp);
+                        stabilize_straight_xy(xs.data(), ys.data(), len, use_damp);
                         double wa = compute_wobble_rms_xy(xs.data(), ys.data(), len);
                         wob_a_sum += wa;
                         wob_cnt++;
@@ -1030,7 +1058,7 @@ void mogu_stage1_features_batch(
             double pause_idx = 1.0;
             int n_turns = detect_turns_32(xs32, ys32, rs32, 32, cat_id, turn_idx, pause_idx);
             int cls = classify_stroke_id(xs32, ys32, 32, n_turns);
-            int rev = is_reversed_32(xs32, ys32, rs32, 32, n_turns, !is_orthodox) != 0 ? 1 : 0;
+            int rev = is_reversed_32(xs32, ys32, rs32, 32, n_turns, !is_orthodox, cat_id) != 0 ? 1 : 0;
 
             double dx = xs32[31] - xs32[0], dy = ys32[31] - ys32[0];
             double chord = std::hypot(dx, dy);
@@ -1041,7 +1069,7 @@ void mogu_stage1_features_batch(
 
             if (rev) rev_cnt++;
             if (is_wavy) wavy_cnt++;
-            if (cls == 0 && n_turns == 0 && chord >= 75.0 && ang >= -18.0 && ang <= 16.0) heng_angs.push_back(ang);
+            if (cls == 0 && n_turns == 0 && chord >= 75.0 && ang >= -25.0 && ang <= 16.0) heng_angs.push_back(ang);
 
             if (has_prev && std::hypot(xs32[0] - prev_ex, ys32[0] - prev_ey) < 88.0) lig_cnt++;
             prev_ex = xs32[31]; prev_ey = ys32[31]; has_prev = true;
@@ -1188,12 +1216,13 @@ void mogu_stage3_atoms_batch(
         if (chord < 18.0 || arc / std::max(chord, 1e-6) > 1.34) continue;
         double ang = rad2deg(std::atan2(dy, dx));
         int tid = -1;
+        double ac = arc / std::max(chord, 1e-6);
         if (chord < 115.0 && 15.0 <= ang && ang <= 75.0) tid = 4;       // dian
-        else if (-20.0 <= ang && ang <= 18.0 && chord >= 90.0) tid = 0; // heng
-        else if (78.0 <= ang && ang <= 102.0 && chord >= 90.0) tid = 1; // shu
+        else if (ac < 1.22 && ((-25.0 <= ang && ang <= 18.0 && chord >= 220.0) || (-20.0 <= ang && ang <= 18.0 && chord >= 90.0))) tid = 0; // heng
+        else if (ac < 1.22 && 78.0 <= ang && ang <= 102.0 && chord >= 90.0) tid = 1; // shu
         else if (102.0 < ang && ang <= 165.0 && chord >= 85.0) tid = 2; // pie
         else if (22.0 < ang && ang < 68.0 && chord >= 115.0) tid = 3;   // na
-        else if (-65.0 <= ang && ang < -22.0 && chord >= 55.0) tid = 5; // ti
+        else if (ac < 1.28 && ((-65.0 <= ang && ang < -25.0 && chord >= 55.0) || (-25.0 <= ang && ang < -20.0 && chord >= 55.0 && chord < 220.0))) tid = 5; // ti
         if (tid < 0) continue;
 
         double xs[24], ys[24], rs[24], rl[24], rr[24], a24 = 0.0;

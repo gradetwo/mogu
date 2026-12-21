@@ -142,11 +142,10 @@ def detect_turn_points(xs, ys, rs, script_category="kai"):
     return turns, selected_idx, round(pause_idx, 3)
 
 
-def is_reversed_stroke(xs, ys, turns, rs=None, strict_adaptive=False):
+def is_reversed_stroke(xs, ys, turns, rs=None, strict_adaptive=False, script_category="kai"):
     """
-    Detect truly reversed writing direction without false-positiving lawful pie / flat-pie (平撇).
-    A lawful 平撇 goes right->left AND downward (dy > 0) with short/medium chord (<300) or tapering tip.
-    Returns 'rev_h' | 'rev_v' | None.
+    Detect truly reversed writing direction without false-positiving lawful pie / flat-pie (平撇) or ti (提).
+    Returns 'rev_h' | 'rev_v' | 'rev_pie' | None.
     """
     if len(turns) > 0:
         return None
@@ -156,19 +155,22 @@ def is_reversed_stroke(xs, ys, turns, rs=None, strict_adaptive=False):
     if chord < 75.0:
         return None
     arc = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
-    max_ratio = 1.12 if strict_adaptive else 1.20
+    max_ratio = 1.12 if strict_adaptive else 1.24
     if arc / max(1.0, chord) > max_ratio:
         return None
-    # Reversed horizontal: right->left nearly flat, excluding lawful descending flat-pie (平撇)
+    ang = math.degrees(math.atan2(dy, dx))
     if dx < -70.0 and abs(dy) / abs(dx) < 0.24:
-        # Protect 平撇: descending (dy > 8) and either medium/short (<310px) or tapering from right to left
         tapers_left = (rs is not None and len(rs) >= 6 and float(np.mean(rs[:3])) > float(np.mean(rs[-3:])) * 1.10)
         if dy > 8.0 and (chord < 310.0 or tapers_left):
             return None
         return "rev_h"
-    # Reversed vertical: going bottom->top nearly vertical (NOT a rising ti!)
     if dy < -80.0 and abs(dx) / abs(dy) < 0.25:
         return "rev_v"
+    if script_category == "seal" and -68.0 <= ang < -18.0 and chord >= 80.0:
+        return "rev_pie"
+    if script_category in ("kai", "clerical") and -68.0 <= ang < -30.0 and chord >= 150.0 and rs is not None and len(rs) >= 6:
+        if float(np.mean(rs[-3:])) > float(np.mean(rs[:3])) * 1.15:
+            return "rev_pie"
     return None
 
 
@@ -209,23 +211,22 @@ def classify_stroke_rich(xs, ys, turns):
     arc = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
     if chord < 14.0:
         return "dian"
+    ac = arc / max(1.0, chord)
     ang = math.degrees(math.atan2(dy, dx))
     bend = _end_tangent_bend_deg(xs, ys)
-    if len(turns) >= 1 and arc / max(1.0, chord) > 1.22:
+    if len(turns) >= 1 and ac > 1.22:
         if -35.0 <= ang <= 135.0:
             return "zhe"
         return "gou"
-    if chord < 105.0 and 15.0 <= ang <= 80.0:
+    if chord < 105.0 and 15.0 <= ang <= 80.0 and ac < 1.35:
         return "dian"
-    # Rising ti (-68..-14 for short/medium; -68..-18 for longer) — separated cleanly from heng!
-    if (-68.0 <= ang < -14.0 and chord < 145.0) or (-68.0 <= ang < -18.0 and chord >= 45.0):
-        return "ti"
-    if -18.0 <= ang <= 16.0 and chord >= 75.0:
+    if ac < 1.22 and abs(bend) <= 30.0 and ((-25.0 <= ang <= 16.0 and chord >= 220.0) or (-18.0 <= ang <= 16.0 and chord >= 75.0)):
         return "heng"
-    # Distinguish vertical-pie (竖撇: starts vertical, sweeps left at bottom) from true vertical shu (竖)
+    if ac < 1.28 and ((-68.0 <= ang < -14.0 and chord < 145.0) or (-68.0 <= ang < -18.0 and 45.0 <= chord < 220.0) or (-68.0 <= ang < -25.0 and chord >= 220.0)):
+        return "ti"
     if 94.0 <= ang <= 114.0 and bend > 20.0 and dx < -25.0 and chord >= 75.0:
         return "pie"
-    if 78.0 <= ang <= 102.0 and abs(bend) <= 24.0 and chord >= 75.0:
+    if 78.0 <= ang <= 102.0 and ac < 1.22 and abs(bend) <= 24.0 and chord >= 75.0:
         return "shu"
     if 102.0 < ang <= 168.0 and chord >= 68.0:
         return "pie"
@@ -337,7 +338,7 @@ def apply_stage2_script_prior(glyph, script_category):
         turns, turn_idx32, _ = detect_turn_points(xs32, ys32, rs32, script_category=script_category)
 
         # Rule A: Fix unambiguous reversed writing direction
-        rev_kind = is_reversed_stroke(xs32, ys32, turns, rs=rs32, strict_adaptive=(not is_orthodox))
+        rev_kind = is_reversed_stroke(xs32, ys32, turns, rs=rs32, strict_adaptive=(not is_orthodox), script_category=script_category)
         if rev_kind is not None:
             new_pr.reverse()
             for p in new_pr:
@@ -364,15 +365,18 @@ def apply_stage2_script_prior(glyph, script_category):
         # Rule B: Orthodox waviness damping (true straight H/V strokes; protects 竖撇 and Seal 圆转 curves!)
         if is_orthodox:
             bend = abs(_end_tangent_bend_deg(xs32, ys32))
-            max_ac = 1.05 if script_category == "seal" else 1.10
-            max_bend = 16.0 if script_category == "seal" else 22.0
-            eff_damp = 0.45 if script_category == "seal" else damp
-            is_true_hv = (-18.0 <= ang <= 16.0) or (79.0 <= ang <= 101.0)
+            max_ac = 1.055 if script_category == "seal" else 1.115
+            max_bend = 18.5 if script_category == "seal" else 22.0
+            eff_damp = 0.50 if script_category == "seal" else damp
+            is_true_hv = (-18.0 <= ang <= 16.0) or (script_category == "kai" and chord >= 220.0 and -25.0 <= ang <= 16.0) or (79.0 <= ang <= 101.0)
             if len(turns) == 0 and chord >= 75.0 and arc / max(1.0, chord) < max_ac and is_true_hv and bend <= max_bend:
                 wb = compute_straight_wobble_rms(xs, ys)
                 if wb >= 1.5:
+                    use_damp = eff_damp
+                    if wb > 6.5 and arc / max(1.0, chord) < 1.06 and bend <= 18.5:
+                        use_damp = max(use_damp, min(0.90, 1.0 - 2.2 / wb))
                     wobble_before_list.append(wb)
-                    sx, sy = _stabilize_straight_segment(xs, ys, damp=eff_damp)
+                    sx, sy = _stabilize_straight_segment(xs, ys, damp=use_damp)
                     wa = compute_straight_wobble_rms(sx, sy)
                     wobble_after_list.append(wa)
                     for i in range(1, len(new_pr) - 1):
@@ -460,7 +464,7 @@ def extract_glyph_feature_points(g, cid, script_category, substyle="", provenanc
         xs32, ys32, rs32, rls32, rrs32, arc = res32
         turns, _, pause_idx = detect_turn_points(xs32, ys32, rs32, script_category=script_category)
         s_cls = classify_stroke_rich(xs32, ys32, turns)
-        if is_reversed_stroke(xs32, ys32, turns, rs=rs32, strict_adaptive=(script_category in ("running", "cursive"))) is not None:
+        if is_reversed_stroke(xs32, ys32, turns, rs=rs32, strict_adaptive=(script_category in ("running", "cursive")), script_category=script_category) is not None:
             reversed_cnt += 1
 
         dx, dy = float(xs32[-1] - xs32[0]), float(ys32[-1] - ys32[0])
