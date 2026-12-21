@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -116,7 +117,10 @@ def _contours_to_ttglyph(contours: list[list[tuple[float, float]]], ascender: in
         for pt in flipped[1:]:
             pen.lineTo(pt)
         pen.closePath()
-    return pen.glyph()
+    glyph = pen.glyph()
+    if getattr(glyph, "numberOfContours", 0) > 0:
+        glyph.recalcBounds(None)
+    return glyph
 
 
 def _make_notdef_glyph(upm: int, ascender: int, descender: int) -> Any:
@@ -137,7 +141,10 @@ def _make_notdef_glyph(upm: int, ascender: int, descender: int) -> Any:
     pen.lineTo((x1 - thick, y1 - thick))
     pen.lineTo((x0 + thick, y1 - thick))
     pen.closePath()
-    return pen.glyph()
+    glyph = pen.glyph()
+    if getattr(glyph, "numberOfContours", 0) > 0:
+        glyph.recalcBounds(None)
+    return glyph
 
 
 
@@ -294,8 +301,54 @@ def build_ttf_font(
     source_ir_hashes: list[str] = []
     cache_hits = 0
 
-    seen_codepoints: set[int] = set()
-    compiled_contours: dict[str, list[list[tuple[float, float]]]] = {}
+    def _compile_outline(
+        ir_doc: dict[str, Any], gid_val: str, ir_hash_val: str, cfile: Path
+    ) -> tuple[list[list[tuple[float, float]]] | None, str | None]:
+        try:
+            polys = glyph_ir_to_stroke_polygons(ir_doc)
+            ctrs, _stats = union_and_validate_polygons(
+                polys,
+                min_area_ratio=min_area_ratio,
+                max_area_ratio=max_area_ratio,
+            )
+            payload = json.dumps({"glyph_id": gid_val, "ir_sha256": ir_hash_val, "contours": ctrs})
+            fd, tmp_name = tempfile.mkstemp(dir=str(cache_dir), prefix=".tmp_", suffix=".json")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp_name, cfile)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+            return ctrs, None
+        except OutlineValidationError as exc:
+            return None, str(exc)
+
+    def _make_entry(ir_doc: dict[str, Any], ch_val: str, cp_val: int) -> dict[str, Any]:
+        gname_val = f"uni{cp_val:04X}"
+        ir_hash_val = canonical_sha256(ir_doc)
+        gid_val = str(ir_doc.get("glyph_id", gname_val))
+        cache_key_val = hashlib.sha256(
+            f"{gid_val}:{ir_hash_val}:{min_area_ratio:.4f}:{max_area_ratio:.4f}".encode("utf-8")
+        ).hexdigest()[:24]
+        return {
+            "ir": ir_doc,
+            "char": ch_val,
+            "cp": cp_val,
+            "gname": gname_val,
+            "gid": gid_val,
+            "ir_hash": ir_hash_val,
+            "cache_file": cache_dir / f"{cache_key_val}.json",
+            "contours": None,
+            "error": None,
+        }
+
+    primary_entries: list[dict[str, Any]] = []
+    primary_cps: set[int] = set()
+    fallback_by_cp: dict[int, list[dict[str, Any]]] = {}
     for ir in glyph_irs:
         ch = str(ir.get("char", ""))
         if len(ch) != 1:
@@ -305,68 +358,106 @@ def build_ttf_font(
             skipped_by_charset += 1
             continue
         cp = ord(ch)
-        if cp in seen_codepoints:
-            continue
-        gname = f"uni{cp:04X}"
-        ir_hash = canonical_sha256(ir)
-        gid = str(ir.get("glyph_id", gname))
-        cache_key = hashlib.sha256(
-            f"{gid}:{ir_hash}:{min_area_ratio:.4f}:{max_area_ratio:.4f}".encode("utf-8")
-        ).hexdigest()[:24]
-        cache_file = cache_dir / f"{cache_key}.json"
+        entry = _make_entry(ir, ch, cp)
+        if cp not in primary_cps:
+            primary_cps.add(cp)
+            primary_entries.append(entry)
+        else:
+            fallback_by_cp.setdefault(cp, []).append(entry)
 
-        try:
-            contours: list[list[tuple[float, float]]] | None = None
-            if cache_file.exists():
-                try:
-                    cached_data = json.loads(cache_file.read_text(encoding="utf-8"))
-                    contours = [[(float(p[0]), float(p[1])) for p in ring] for ring in cached_data.get("contours", [])]
-                    os.utime(cache_file, None)  # Refresh mtime for true LRU eviction
-                    cache_hits += 1
-                except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
-                    cache_file.unlink(missing_ok=True)
-                    contours = None
-            if contours is None:
-                polys = glyph_ir_to_stroke_polygons(ir)
-                contours, _stats = union_and_validate_polygons(
-                    polys,
-                    min_area_ratio=min_area_ratio,
-                    max_area_ratio=max_area_ratio,
+    cold_entries: list[dict[str, Any]] = []
+    for entry in primary_entries:
+        cfile: Path = entry["cache_file"]
+        if cfile.exists():
+            try:
+                cached_data = json.loads(cfile.read_text(encoding="utf-8"))
+                entry["contours"] = [
+                    [(float(p[0]), float(p[1])) for p in ring] for ring in cached_data.get("contours", [])
+                ]
+                os.utime(cfile, None)  # Refresh mtime for true LRU eviction
+                cache_hits += 1
+                continue
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
+                cfile.unlink(missing_ok=True)
+        cold_entries.append(entry)
+
+    if len(cold_entries) >= 4:
+        workers = min(8, os.cpu_count() or 4, len(cold_entries))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(
+                pool.map(
+                    lambda e: _compile_outline(e["ir"], e["gid"], e["ir_hash"], e["cache_file"]),
+                    cold_entries,
                 )
-                payload = json.dumps({"glyph_id": gid, "ir_sha256": ir_hash, "contours": contours})
-                fd, tmp_name = tempfile.mkstemp(dir=str(cache_dir), prefix=".tmp_", suffix=".json")
-                try:
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        fh.write(payload)
-                    os.replace(tmp_name, cache_file)
-                except Exception:
-                    try:
-                        os.unlink(tmp_name)
-                    except OSError:
-                        pass
-                    raise
-            ttg = _contours_to_ttglyph(contours, ascender=ascender)
-        except OutlineValidationError as exc:
-            failed_glyphs.append(
-                {
-                    "glyph_id": gid,
-                    "char": ch,
-                    "status": "font_build_failed",
-                    "reason": str(exc),
-                }
             )
-            continue
+        for entry, (ctrs, err) in zip(cold_entries, results):
+            entry["contours"] = ctrs
+            entry["error"] = err
+    else:
+        for entry in cold_entries:
+            ctrs, err = _compile_outline(entry["ir"], entry["gid"], entry["ir_hash"], entry["cache_file"])
+            entry["contours"] = ctrs
+            entry["error"] = err
 
-        seen_codepoints.add(cp)
-        compiled_contours[ch] = contours
-        glyph_order.append(gname)
-        cmap[cp] = gname
-        glyf_table[gname] = ttg
-        lsb = int(getattr(ttg, "xMin", 0) or 0)
-        tsb = int(ascender - int(getattr(ttg, "yMax", ascender) or ascender))
-        hmtx[gname] = (upm, lsb)
-        vmtx[gname] = (upm, tsb)
-        source_ir_hashes.append(ir_hash)
+    seen_codepoints: set[int] = set()
+    compiled_contours: dict[str, list[list[tuple[float, float]]]] = {}
+    for entry in primary_entries:
+        candidates = [entry] + fallback_by_cp.get(entry["cp"], [])
+        for cand_idx, cand in enumerate(candidates):
+            contours = cand["contours"]
+            err = cand["error"]
+            if cand_idx > 0:
+                cfile = cand["cache_file"]
+                if cfile.exists():
+                    try:
+                        cached_data = json.loads(cfile.read_text(encoding="utf-8"))
+                        contours = [
+                            [(float(p[0]), float(p[1])) for p in ring] for ring in cached_data.get("contours", [])
+                        ]
+                        os.utime(cfile, None)
+                        cache_hits += 1
+                    except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
+                        cfile.unlink(missing_ok=True)
+                        contours = None
+                if contours is None:
+                    contours, err = _compile_outline(cand["ir"], cand["gid"], cand["ir_hash"], cfile)
+            if err is not None or contours is None:
+                failed_glyphs.append(
+                    {
+                        "glyph_id": cand["gid"],
+                        "char": cand["char"],
+                        "status": "font_build_failed",
+                        "reason": err or "outline_compile_failed",
+                    }
+                )
+                continue
+            try:
+                ttg = _contours_to_ttglyph(contours, ascender=ascender)
+            except OutlineValidationError as exc:
+                failed_glyphs.append(
+                    {
+                        "glyph_id": cand["gid"],
+                        "char": cand["char"],
+                        "status": "font_build_failed",
+                        "reason": str(exc),
+                    }
+                )
+                continue
+
+            cp = cand["cp"]
+            ch = cand["char"]
+            gname = cand["gname"]
+            seen_codepoints.add(cp)
+            compiled_contours[ch] = contours
+            glyph_order.append(gname)
+            cmap[cp] = gname
+            glyf_table[gname] = ttg
+            lsb = int(getattr(ttg, "xMin", 0) or 0)
+            tsb = int(ascender - int(getattr(ttg, "yMax", ascender) or ascender))
+            hmtx[gname] = (upm, lsb)
+            vmtx[gname] = (upm, tsb)
+            source_ir_hashes.append(cand["ir_hash"])
+            break
 
     # Vertical writing support: synthesize or reuse vertical presentation forms and
     # wire them through OpenType GSUB `vert` / `vrt2` substitutions.
@@ -390,6 +481,7 @@ def build_ttf_font(
                 hmtx[dst_gname] = (upm, lsb)
                 vmtx[dst_gname] = (upm, tsb)
                 cp_to_gname[dst_cp] = dst_gname
+                cmap[dst_cp] = dst_gname
         vert_map[src_gname] = dst_gname
     # Also keep the feature table present for pure-ideograph fonts (identity fallback).
     if not vert_map and len(glyph_order) > 2:

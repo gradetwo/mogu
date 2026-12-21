@@ -574,3 +574,90 @@ def test_fit_ingest_enqueues_topology_failure_to_human_review_queue(
         and it["metadata"].get("expected_strokes") == 12
         for it in items
     )
+
+
+def test_vertical_specimen_renders_true_vertical_punctuation_without_libraqm(tmp_path: Path) -> None:
+    import numpy as np
+    from PIL import Image
+    from fontTools.ttLib import TTFont
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+    from mogu.font.render import render_font_qa_sheets
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    # Make a tall, narrow bar for 「 (x in [200, 320], y in [200, 800]) so rotating 90 deg CW
+    # makes it clearly wider than tall, and a lower-left dot for ， so vertical shift moves it upper-right.
+    quote_ir = make_sample_ir(char="「", glyph_id="v/w/q/0", master="v")
+    quote_ir["strokes"] = [
+        {
+            "stroke_id": 0,
+            "type": "shu",
+            "centerline": [[260.0, 200.0], [260.0, 500.0], [260.0, 800.0]],
+            "widths": [60.0, 60.0, 60.0],
+        }
+    ]
+    comma_ir = make_sample_ir(char="，", glyph_id="v/w/c/0", master="v")
+    comma_ir["strokes"] = [
+        {
+            "stroke_id": 0,
+            "type": "dian",
+            "centerline": [[200.0, 660.0], [260.0, 810.0]],
+            "widths": [110.0, 110.0],
+        }
+    ]
+    res = build_ttf_font(cfg, master_id="v", glyph_irs=[quote_ir, comma_ir], charset="「，", build_id="b_vert_vis")
+
+    # Synthesized vertical presentation forms must be mapped in cmap as well as GSUB vert/vrt2.
+    tt = TTFont(str(res.ttf_path))
+    cmap = tt.getBestCmap() or {}
+    assert cmap.get(0xFE41) == "uniFE41"
+    assert cmap.get(0xFE10) == "uniFE10"
+    tt.close()
+
+    qa_dir = tmp_path / "qa"
+    sheets = render_font_qa_sheets(res.ttf_path, qa_dir)
+    vert_img = np.asarray(Image.open(sheets["vertical_path"]).convert("L"))
+    # Column 0 is at x = vert_w - 76; row 0 is 「 (U+300C -> U+FE41), row 1 is ， (U+FF0C -> U+FE10).
+    col_x = vert_img.shape[1] - 76
+    # Row 0 (「 -> ﹁): bounding box should be wider than tall after 90 deg CW rotation.
+    cell0 = vert_img[20:84, col_x - 8 : col_x + 56]
+    ys0, xs0 = np.nonzero(cell0 < 200)
+    assert ys0.size > 0
+    w0 = int(xs0.max() - xs0.min() + 1)
+    h0 = int(ys0.max() - ys0.min() + 1)
+    assert w0 > h0 * 1.4, f"expected rotated vertical quote wider than tall, got w={w0}, h={h0}"
+
+    # Row 1 (， -> ︐): centroid should be in the upper-right half of the 44px em cell.
+    cell1 = vert_img[84:140, col_x : col_x + 48]
+    ys1, xs1 = np.nonzero(cell1 < 200)
+    assert ys1.size > 0
+    assert float(xs1.mean()) > 22.0, f"expected vertical comma shifted right, got mean_x={xs1.mean():.1f}"
+    assert float(ys1.mean()) < 26.0, f"expected vertical comma shifted up, got mean_y={ys1.mean():.1f}"
+
+
+def test_parallel_cold_font_build_is_deterministic(tmp_path: Path) -> None:
+    from fontTools.ttLib import TTFont
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    chars = list("永山水口田國龍靜松鶴泉清福壽安寧")
+    irs = [make_sample_ir(char=ch, glyph_id=f"p/w/{ch}/0", master="p") for ch in chars]
+
+    cache_a = tmp_path / "cache_a"
+    cache_b = tmp_path / "cache_b"
+    res_a = build_ttf_font(cfg, master_id="p", glyph_irs=irs, build_id="b_par_a", outline_cache_dir=cache_a)
+    res_b = build_ttf_font(cfg, master_id="p", glyph_irs=irs, build_id="b_par_b", outline_cache_dir=cache_b)
+
+    assert res_a.compiled_count == len(chars)
+    assert res_b.compiled_count == len(chars)
+    assert res_a.cache_hits == 0 and res_b.cache_hits == 0
+
+    tt_a = TTFont(str(res_a.ttf_path))
+    tt_b = TTFont(str(res_b.ttf_path))
+    assert tt_a.getGlyphOrder() == tt_b.getGlyphOrder()
+    assert tt_a.getBestCmap() == tt_b.getBestCmap()
+    tt_a.close()
+    tt_b.close()

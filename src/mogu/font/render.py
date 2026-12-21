@@ -150,6 +150,50 @@ def verify_ttf_raster_ink(
     }
 
 
+
+def _extract_vert_char_map(tt: TTFont) -> tuple[dict[str, str], set[int]]:
+    """Extract horizontal->vertical character mapping from GSUB `vert`/`vrt2` and cmap.
+
+    Allows vertical QA specimen sheets to render true rotated/repositioned vertical
+    punctuation forms deterministically even when Pillow is built without libraqm.
+    """
+    cmap = tt.getBestCmap() or {}
+    gname_to_cp: dict[str, int] = {}
+    for cp, gname in cmap.items():
+        gname_to_cp.setdefault(gname, cp)
+
+    vert_char_map: dict[str, str] = {}
+    vert_alt_cps: set[int] = set()
+    if "GSUB" not in tt:
+        return vert_char_map, vert_alt_cps
+
+    gsub = tt["GSUB"].table
+    if not getattr(gsub, "FeatureList", None) or not getattr(gsub, "LookupList", None):
+        return vert_char_map, vert_alt_cps
+
+    vert_lookup_indices: set[int] = set()
+    for fr in gsub.FeatureList.FeatureRecord:
+        if fr.FeatureTag in ("vert", "vrt2"):
+            vert_lookup_indices.update(fr.Feature.LookupListIndex)
+
+    lookups = gsub.LookupList.Lookup
+    for li in sorted(vert_lookup_indices):
+        if 0 <= li < len(lookups):
+            for st in lookups[li].SubTable:
+                mapping = getattr(st, "mapping", None)
+                if not isinstance(mapping, dict):
+                    continue
+                for src_gname, dst_gname in mapping.items():
+                    if src_gname == dst_gname:
+                        continue
+                    src_cp = gname_to_cp.get(src_gname)
+                    dst_cp = gname_to_cp.get(dst_gname)
+                    if src_cp is not None and dst_cp is not None:
+                        vert_char_map[chr(src_cp)] = chr(dst_cp)
+                        vert_alt_cps.add(dst_cp)
+    return vert_char_map, vert_alt_cps
+
+
 def render_font_qa_sheets(
     ttf_path: Path,
     out_dir: Path,
@@ -164,10 +208,12 @@ def render_font_qa_sheets(
     out_dir.mkdir(parents=True, exist_ok=True)
     tt = TTFont(str(ttf_path))
     cmap = tt.getBestCmap() or {}
+    vert_char_map, vert_alt_cps = _extract_vert_char_map(tt)
     chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20]
+    base_chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20 and cp not in vert_alt_cps]
     tt.close()
 
-    specimen_chars = chars[:max_specimen_chars] if chars else ["永"]
+    specimen_chars = base_chars[:max_specimen_chars] if base_chars else (chars[:max_specimen_chars] if chars else ["永"])
 
     # 1. Multi-size horizontal sheet (wrapped lines so up to 200 chars are visible)
     line_width = 24
@@ -201,10 +247,14 @@ def render_font_qa_sheets(
     col_x = vert_w - 76
     row_y = 28
     for idx, ch in enumerate(vert_chars):
-        try:
-            vdraw.text((col_x, row_y), ch, font=vfnt, fill=(18, 18, 18), features=["vert"])
-        except (TypeError, KeyError, OSError):
-            vdraw.text((col_x, row_y), ch, font=vfnt, fill=(18, 18, 18))
+        draw_ch = vert_char_map.get(ch, ch)
+        if draw_ch != ch:
+            vdraw.text((col_x, row_y), draw_ch, font=vfnt, fill=(18, 18, 18))
+        else:
+            try:
+                vdraw.text((col_x, row_y), ch, font=vfnt, fill=(18, 18, 18), features=["vert"])
+            except (TypeError, KeyError, OSError):
+                vdraw.text((col_x, row_y), ch, font=vfnt, fill=(18, 18, 18))
         row_y += 56
         if (idx + 1) % rows_per_col == 0:
             row_y = 28
