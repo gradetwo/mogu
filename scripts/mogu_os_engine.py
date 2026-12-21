@@ -651,10 +651,14 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
             if mig and (is_running or (mig in _H_SLOTS and slot in _V_SLOTS) or (mig in _V_SLOTS and slot in _H_SLOTS)):
                 g_cand = None
             # Reject harvested radicals whose stroke count diverges from canonical reference
-            elif mmh and r_ch in mmh and len(g_cand.get("strokes", [])) != len(mmh[r_ch].get("strokes", [])):
+            # (allow authentic 1-2 stroke merging / 连笔 in running script, never extra strokes)
+            elif mmh and r_ch in mmh and (
+                (not is_running and len(g_cand.get("strokes", [])) != len(mmh[r_ch].get("strokes", [])))
+                or (is_running and not (max(2, len(mmh[r_ch].get("strokes", [])) - 2) <= len(g_cand.get("strokes", [])) <= len(mmh[r_ch].get("strokes", []))))
+            ):
                 g_cand = None
-            # Reject distorted stroke geometry vs canonical reference (stricter for running script & @single fallbacks)
-            elif (used_single_fb and geom_err > 0.26) or (is_running and geom_err > 0.22) or (geom_err > 0.34):
+            # Reject distorted stroke geometry vs canonical reference (style-aware tolerance)
+            elif (used_single_fb and geom_err > 0.32) or (is_running and geom_err > 0.34) or (geom_err > 0.35):
                 g_cand = None
         else:
             g_cand = None
@@ -794,13 +798,15 @@ def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=
         ncx = cx + exemplar_taming * (500.0 - cx)
         ncy = cy + exemplar_taming * (500.0 - cy)
 
-        # Optical gray-value (stroke-weight) taming so bold-stamp Tier-A outliers blend seamlessly with Tier B/C
+        # Optical gray-value (stroke-weight) & counter-opening taming so bold/dense Tier-A exemplars blend seamlessly with Tier B/C
         r_sc = 1.0
         if target_r is not None and target_r > 4.0:
             rs = [float(p.get("r", 0.0)) for st in sts for p in st.get("profile", []) if float(p.get("r", 0.0)) > 0.5]
             if rs:
                 mean_r = float(np.mean(rs))
-                # Match Tier-B/C stroke-count density attenuation so dense Tier-A exemplars never clog
+                med_r = float(np.median(rs))
+                eff_cur_r = max(mean_r, med_r) if len(sts) >= 7 else mean_r
+                # Match Tier-B/C stroke-count density attenuation + synthesized waist-taper median
                 n_st = len(sts)
                 if synth_profile:
                     d_base = float(synth_profile.get("density_base", 1.0))
@@ -810,14 +816,31 @@ def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=
                     dens_f = d_base if n_st <= d_knee else max(d_min, d_base - d_slope * (n_st - d_knee))
                 else:
                     dens_f = 1.02 if n_st <= 4 else max(0.72, 1.02 - 0.036 * (n_st - 4))
-                eff_target_r = target_r * dens_f
-                ratio = mean_r / max(eff_target_r, 1.0)
-                hi_thr = 1.06 if n_st >= 8 else 1.10
-                if ratio > hi_thr or (ratio < 0.86 and n_st < 8):
-                    raw_adj = eff_target_r / max(mean_r, 1.0)
-                    if n_st >= 8:
+                waist_match = 0.84 if n_st >= 8 else (0.90 if n_st >= 7 else 1.0)
+                eff_target_r = target_r * dens_f * waist_match
+                ratio = eff_cur_r / max(eff_target_r, 1.0)
+                hi_thr = 1.04 if n_st >= 7 else 1.10
+                if ratio > hi_thr or (ratio < 0.86 and n_st < 7):
+                    raw_adj = eff_target_r / max(eff_cur_r, 1.0)
+                    if n_st >= 7:
                         raw_adj = min(1.0, raw_adj)
-                    r_sc = 1.0 + min(0.92, exemplar_taming * 1.90) * (max(0.66, min(1.32, raw_adj)) - 1.0)
+                    r_sc = 1.0 + min(0.96, exemplar_taming * 2.05) * (max(0.60, min(1.32, raw_adj)) - 1.0)
+                # Local bbox ink-fill guard for dense Tier-A exemplars (opens clogged counters like 日/三横)
+                if n_st >= 7:
+                    _im = Image.new("L", (96, 96), 0)
+                    _dr = ImageDraw.Draw(_im)
+                    _sc96 = 96.0 / 1000.0
+                    for _st in sts:
+                        _pr = _st.get("profile", [])
+                        for _i in range(len(_pr) - 1):
+                            _p0, _p1 = _pr[_i], _pr[_i + 1]
+                            _rr = max(1.0, float(_p0.get("r", 12.0)) * r_sc * _sc96)
+                            _dr.line([(_p0["x"] * _sc96, _p0["y"] * _sc96), (_p1["x"] * _sc96, _p1["y"] * _sc96)], fill=255, width=max(1, int(round(_rr * 2.0))))
+                    _bw96 = max(12.0, w * sc_x * _sc96)
+                    _bh96 = max(12.0, h * sc_y * _sc96)
+                    _bbox_fill = float((np.array(_im) > 127).sum()) / (_bw96 * _bh96)
+                    if _bbox_fill > 0.25:
+                        r_sc *= max(0.78, min(1.0, math.sqrt(0.24 / _bbox_fill)))
 
         for st in sts:
             for p in st["profile"]:
@@ -1011,15 +1034,6 @@ def apply_category_stroke_spine(g, cat_master, dna, blend=0.68):
         x0, y0 = pr[0]["x"], pr[0]["y"]
         r_mean = sum(float(pt.get("r", 15.0)) for pt in pr) / len(pr)
 
-        tilt_shift_rad = 0.0
-        if st_key == "heng":
-            target_ang = float(atom.get("median_angle_deg", ang))
-            delta_deg = max(-6.0, min(6.0, (target_ang - ang) * 0.52))
-            tilt_shift_rad = math.radians(delta_deg)
-        ca, sa = math.cos(tilt_shift_rad), math.sin(tilt_shift_rad)
-        mx = 0.5 * (pr[0]["x"] + pr[-1]["x"])
-        my = 0.5 * (pr[0]["y"] + pr[-1]["y"])
-
         n = len(pr)
         for i, pt in enumerate(pr):
             t = i / max(1, n - 1)
@@ -1034,10 +1048,6 @@ def apply_category_stroke_spine(g, cat_master, dna, blend=0.68):
             ty = y0 + t * chord * uy + d_ref * ny
             nx_pt = pt["x"] * (1.0 - fam_blend) + tx * fam_blend
             ny_pt = pt["y"] * (1.0 - fam_blend) + ty * fam_blend
-            if abs(tilt_shift_rad) > 1e-4:
-                rx, ry = nx_pt - mx, ny_pt - my
-                nx_pt = mx + rx * ca - ry * sa
-                ny_pt = my + rx * sa + ry * ca
             pt["x"] = round(nx_pt, 2)
             pt["y"] = round(ny_pt, 2)
             new_r = max(4.0, min(46.0, float(pt.get("r", r_mean)) * (1.0 - 0.55 * fam_blend) + r_ref * (0.55 * fam_blend)))

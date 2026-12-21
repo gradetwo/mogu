@@ -725,14 +725,28 @@ def synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map=None, chassis_r
     ox = (1000.0 - box_w) * 0.5
     oy = (1000.0 - box_h) * 0.5
 
-    # Data-driven global kangjian horizontal shear
+    # Data-driven global kangjian horizontal shear (residual relative to base strokes' intrinsic slope
+    # so already-tilted strokes like 春/丙 never double-shear to -12..-14 deg)
     shear_scale = float(synth_profile.get("shear_scale", 0.75))
-    sh_lo, sh_hi = synth_profile.get("shear_clamp", [-7.0, 2.0])
+    sh_lo, sh_hi = synth_profile.get("shear_clamp", [-6.0, 2.0])
+    base_heng_angs = []
+    for _st in mmh[ch]["strokes"]:
+        if len(_st) >= 2:
+            _dx = (_st[-1][0] - _st[0][0]) * box_w
+            _dy = (_st[-1][1] - _st[0][1]) * box_h
+            _ch = math.hypot(_dx, _dy)
+            if _ch >= 75.0:
+                _ang = math.degrees(math.atan2(_dy, _dx))
+                if -18.0 <= _ang <= 18.0:
+                    base_heng_angs.append(_ang)
+    base_heng_deg = max(-6.0, min(2.0, float(np.median(base_heng_angs)))) if base_heng_angs else -3.0
     if shear_scale == 0.0:
-        shear_deg = 0.0
+        # Clerical/Seal: actively flatten any intrinsic Kaiti upward tilt back toward horizontal
+        shear_deg = max(-2.0, min(4.5, -base_heng_deg * 0.78))
     else:
         raw_kj = float(eff_struct.get("kangjian_deg_mean", -4.5))
-        shear_deg = max(float(sh_lo), min(float(sh_hi), raw_kj * shear_scale))
+        target_kj = max(max(float(sh_lo), -6.2), min(float(sh_hi), raw_kj * shear_scale))
+        shear_deg = max(-4.0, min(4.0, target_kj - base_heng_deg))
     shear_tan = math.tan(math.radians(shear_deg))
 
     # Data-driven zhonggong radial warp

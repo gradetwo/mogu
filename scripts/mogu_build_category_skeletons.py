@@ -267,13 +267,42 @@ def _passes_category_radical_gate(r_ch, obj, mmh, family):
     if len(sts) < 2:
         return False
     if mmh and r_ch in mmh:
-        if len(sts) != len(mmh[r_ch].get("strokes", [])):
-            return False
-        err = eng._radical_stroke_geom_max_err(obj, r_ch, mmh)
-        max_err = 0.20 if family == "running" else (0.30 if family == "seal" else 0.22)
-        if err > max_err:
-            return False
+        exp_n = len(mmh[r_ch].get("strokes", []))
+        if family == "running":
+            # Authentic running script allows 1-2 merged strokes (连笔), never extra strokes
+            if not (max(2, exp_n - 2) <= len(sts) <= exp_n):
+                return False
+        elif family == "seal":
+            if not (max(2, exp_n - 1) <= len(sts) <= exp_n):
+                return False
+        else:
+            if len(sts) != exp_n:
+                return False
+        if len(sts) == exp_n:
+            err = eng._radical_stroke_geom_max_err(obj, r_ch, mmh)
+            max_err = {
+                "shoujin": 0.24,
+                "kai": 0.30,
+                "clerical": 0.34,
+                "running": 0.34,
+                "seal": 0.36,
+            }.get(family, 0.28)
+            if err > max_err:
+                return False
     return True
+
+
+def _geom_to_pseudo_glyph(rad_ch, geom):
+    """Convert normalized radical geometry back into a pseudo-glyph for 2nd-level recursive slicing."""
+    ar = max(0.35, min(2.4, float(geom.get("aspect", 1.0))))
+    gw, gh = (700.0, 700.0 / ar) if ar >= 1.0 else (700.0 * ar, 700.0)
+    ox, oy = 500.0 - 0.5 * gw, 500.0 - 0.5 * gh
+    out_sts = []
+    for st in geom.get("strokes", []):
+        prof = [{"x": ox + pt[0] * gw, "y": oy + pt[1] * gh, "r": max(6.0, pt[2] * max(gw, gh))} for pt in st.get("pts", [])]
+        if len(prof) >= 2:
+            out_sts.append({"stroke_type": st.get("type", "heng"), "profile": prof})
+    return {"char": rad_ch, "strokes": out_sts}
 
 
 def pool_category_radicals(family, glyphs, mmh, chassis_map=None, heng_ang=-4.5):
@@ -300,7 +329,7 @@ def pool_category_radicals(family, glyphs, mmh, chassis_map=None, heng_ang=-4.5)
             _consider(key, r_ch, obj)
 
     # 2. Directly harvest sub-character (@left/@right/@top/@bottom) & @single radicals
-    #    from ALL authentic corpora in this script family (e.g. Yiying, Chibi, Kuaixue, Lezhilun, Shiguwen)
+    #    from ALL authentic corpora in this script family, plus 2nd-level recursive sub-slicing
     if chassis_map is not None:
         for g in glyphs:
             ch = g.get("char", "")
@@ -308,10 +337,24 @@ def pool_category_radicals(family, glyphs, mmh, chassis_map=None, heng_ang=-4.5)
                 continue
             crec = chassis_map.get(ch)
             if crec:
+                # Always also consider whole exemplar as @single if clean
+                norm_full = harv.normalize_strokes(g.get("strokes", []))
+                if norm_full:
+                    norm_full["source_char"] = ch
+                    norm_full["provenance"] = f"category_master:{family}"
+                    _consider(f"{ch}@single", ch, norm_full)
                 for rad, slot, geom in harv.slice_component_strokes(g, crec, chassis_map):
                     geom["source_char"] = ch
                     geom["provenance"] = f"category_master:{family}"
                     _consider(f"{rad}@{slot}", rad, geom)
+                    # 2nd-level recursive harvest on composite sub-components (>= 4 strokes)
+                    sub_rec = chassis_map.get(rad)
+                    if sub_rec and len(geom.get("strokes", [])) >= 4 and len(sub_rec.get("components", [])) >= 2:
+                        pg = _geom_to_pseudo_glyph(rad, geom)
+                        for s_rad, s_slot, s_geom in harv.slice_component_strokes(pg, sub_rec, chassis_map):
+                            s_geom["source_char"] = ch
+                            s_geom["provenance"] = f"category_master_rec:{family}"
+                            _consider(f"{s_rad}@{s_slot}", s_rad, s_geom)
             else:
                 norm_full = harv.normalize_strokes(g.get("strokes", []))
                 if norm_full:
@@ -319,21 +362,45 @@ def pool_category_radicals(family, glyphs, mmh, chassis_map=None, heng_ang=-4.5)
                     norm_full["provenance"] = f"category_master:{family}"
                     _consider(f"{ch}@single", ch, norm_full)
 
-    # 3. Cross-slot homologous migration for classic left-side radicals (木/氵/亻/口/日/月/火/土/王/女/言/金/糸/禾/米/石/竹/山/心...)
-    if family not in ("running", "cursive"):
-        left_candidates = set("木氵扌亻口日月火土王女言金糸禾米石竹足车贝马鸟山示衣心")
+    # 3. Same-axis homologous slot migration (single <-> left/right for vertical-compatible,
+    #    single <-> top/bottom for horizontal-compatible) across all labeled script families
+    if family != "cursive":
+        left_cands = set("木氵扌亻口日月火土王女言金糸禾米石竹足车贝马鸟山示衣心讠钅纟目田虫耳舟鱼门尸广厂")
+        right_cands = set("木口日月火土王女言金糸禾米石竹足贝马鸟山心目田力寸斤欠攵页见戈立文方子戈")
+        top_cands = set("艹竹雨宀广厂穴立日木禾山石人八大士工干夭白田四西")
+        bot_cands = set("心口日月木土火水皿贝女儿子寸力工大土石米禾言金糸车马鸟虫")
         rad_slots = defaultdict(list)
         for k in list(merged.keys()):
             r_ch, sl = k.split("@", 1)
             rad_slots[r_ch].append(sl)
         pseudo_dna = {"macro_metrics": {"kangjian_deg": heng_ang}}
-        for r_ch, slots in rad_slots.items():
-            if r_ch in left_candidates and "left" not in slots:
-                src_sl = "single" if "single" in slots else slots[0]
-                m_geom = harv.migrate_radical_slot(r_ch, src_sl, "left", merged[f"{r_ch}@{src_sl}"], pseudo_dna)
-                m_geom["source_char"] = merged[f"{r_ch}@{src_sl}"].get("source_char", r_ch)
-                m_geom["provenance"] = f"category_master_migrated:{family}"
-                _consider(f"{r_ch}@left", r_ch, m_geom)
+        for r_ch, slots in list(rad_slots.items()):
+            # Vertical-axis slots (left / right) from single or opposite vertical slot
+            v_src = "single" if "single" in slots else ("left" if "left" in slots else ("right" if "right" in slots else None))
+            if v_src is not None:
+                if r_ch in left_cands and "left" not in slots:
+                    m_geom = harv.migrate_radical_slot(r_ch, v_src, "left", merged[f"{r_ch}@{v_src}"], pseudo_dna)
+                    m_geom["source_char"] = merged[f"{r_ch}@{v_src}"].get("source_char", r_ch)
+                    m_geom["provenance"] = f"category_master_migrated:{family}"
+                    _consider(f"{r_ch}@left", r_ch, m_geom)
+                if r_ch in right_cands and "right" not in slots:
+                    m_geom = harv.migrate_radical_slot(r_ch, v_src, "right", merged[f"{r_ch}@{v_src}"], pseudo_dna)
+                    m_geom["source_char"] = merged[f"{r_ch}@{v_src}"].get("source_char", r_ch)
+                    m_geom["provenance"] = f"category_master_migrated:{family}"
+                    _consider(f"{r_ch}@right", r_ch, m_geom)
+            # Horizontal-axis slots (top / bottom) from single or opposite horizontal slot
+            h_src = "single" if "single" in slots else ("top" if "top" in slots else ("bottom" if "bottom" in slots else None))
+            if h_src is not None:
+                if r_ch in top_cands and "top" not in slots:
+                    m_geom = harv.migrate_radical_slot(r_ch, h_src, "top", merged[f"{r_ch}@{h_src}"], pseudo_dna)
+                    m_geom["source_char"] = merged[f"{r_ch}@{h_src}"].get("source_char", r_ch)
+                    m_geom["provenance"] = f"category_master_migrated:{family}"
+                    _consider(f"{r_ch}@top", r_ch, m_geom)
+                if r_ch in bot_cands and "bottom" not in slots:
+                    m_geom = harv.migrate_radical_slot(r_ch, h_src, "bottom", merged[f"{r_ch}@{h_src}"], pseudo_dna)
+                    m_geom["source_char"] = merged[f"{r_ch}@{h_src}"].get("source_char", r_ch)
+                    m_geom["provenance"] = f"category_master_migrated:{family}"
+                    _consider(f"{r_ch}@bottom", r_ch, m_geom)
 
     return merged
 
@@ -507,7 +574,17 @@ def main():
             "master_radicals": radicals,
         }
         if fam == "cursive" and not radicals:
-            bank["radical_bank_note"] = "40 unlabeled Shupu crops (草01-草40); authentic cursive stroke atoms active, no CJK-keyed radicals"
+            motifs = {"simple": [], "medium": [], "complex": []}
+            for g_c in glyphs:
+                n_s = len(g_c.get("strokes", []))
+                norm_c = harv.normalize_strokes(g_c.get("strokes", []))
+                if not norm_c:
+                    continue
+                norm_c["source_label"] = g_c.get("char", "")
+                bkey = "simple" if n_s <= 6 else ("medium" if n_s <= 12 else "complex")
+                motifs[bkey].append(norm_c)
+            bank["master_motifs"] = motifs
+            bank["radical_bank_note"] = f"40 unlabeled Shupu crops (草01-草40); authentic cursive stroke atoms + {sum(len(v) for v in motifs.values())} structural motifs active, no fabricated CJK labels"
         cat_banks[fam] = bank
         out_json = OUT_CAT_DIR / f"{fam}.master_skeleton.json"
         out_json.write_text(json.dumps(bank, ensure_ascii=False), encoding="utf-8")
