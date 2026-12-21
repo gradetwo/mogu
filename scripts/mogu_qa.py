@@ -256,9 +256,74 @@ def check_bitmap_and_studio():
     return errors
 
 
+
+def check_visual_agent_gates():
+    """Enforce Stage 0-6 Visual Agent Hard Gate invariants, 5-category hierarchy, feature points, imitation bank, and feedback loop."""
+    errors = []
+    # 1. Stage 0 provenance & imitation bank (no copyright tiering)
+    prov_sum = REGISTRY_DIR / "provenance_summary.json"
+    imit_a = OS_DIR / "layer2" / "imitation_bank" / "copy_A_imitations.json"
+    imit_b = OS_DIR / "layer2" / "imitation_bank" / "copy_B_reference_only.json"
+    quar_c = OS_DIR / "layer2" / "imitation_bank" / "quarantined_C_grade.json"
+    for req in (prov_sum, imit_a, imit_b, quar_c):
+        if not req.exists():
+            errors.append(f"Missing Stage 0 artifact: {req.relative_to(REPO)}")
+
+    # 2. Stage 1-2 explicit 3-layer feature points & master private stroke banks
+    fp_files = sorted((OS_DIR / "layer1" / "feature_points").glob("*.keypoints.json"))
+    ms_files = sorted((OS_DIR / "layer1" / "master_strokes").glob("*.strokes.json"))
+    if len(fp_files) < 11 or len(ms_files) < 11:
+        errors.append(f"Expected >=11 feature-point & master-stroke banks, got fp={len(fp_files)}, ms={len(ms_files)}")
+
+    # 3. Stage 3 strictly 5 canonical categories + Shoujin substyle + 5x10,200 full-charset banks
+    cat_dir = OS_DIR / "layer0_categories"
+    top_cats = sorted(f.stem.replace(".master_skeleton", "") for f in cat_dir.glob("*.master_skeleton.json"))
+    expected_5 = ["clerical", "cursive", "kai", "running", "seal"]
+    if top_cats != expected_5:
+        errors.append(f"Top-level script categories must be strictly {expected_5}, got {top_cats}")
+    sub_sj = cat_dir / "substyles" / "shoujin_under_kai.master_skeleton.json"
+    if not sub_sj.exists():
+        errors.append("Missing Shoujin substyle under kai: os/layer0_categories/substyles/shoujin_under_kai.master_skeleton.json")
+    fc_dir = cat_dir / "full_charset_stats"
+    for c in expected_5:
+        fc_p = fc_dir / f"{c}_full_charset.jsonl"
+        if not fc_p.exists() or fc_p.stat().st_size < 1_000_000:
+            errors.append(f"Missing or incomplete full-charset statistical skeleton bank: {fc_p.name}")
+
+    # 4. Stage 0-6 Visual Agent Hard Gate Verdicts (visual PASS required; veto_active must be False)
+    vis_dir = REPO / "artifacts" / "visual_qa"
+    passed_stages = 0
+    for st in range(7):
+        vp = vis_dir / f"stage{st}_verdict.json"
+        if not vp.exists():
+            errors.append(f"Missing Stage {st} Visual Agent verdict: {vp.name}")
+            continue
+        v = json.loads(vp.read_text(encoding="utf-8"))
+        if v.get("decision") != "PASS" or v.get("veto_active") is not False:
+            errors.append(f"Stage {st} Visual Agent gate did NOT pass: decision={v.get('decision')}, veto={v.get('veto_active')}")
+        else:
+            passed_stages += 1
+        for img_rel in v.get("visual_pack_images", []):
+            if not (REPO / img_rel).exists():
+                errors.append(f"Stage {st} verdict references missing visual pack image: {img_rel}")
+
+    # 5. Stage 4 blind eval, Stage 5 defect feedback loop, Stage 6 Visual Agent Studio
+    for req in (
+        vis_dir / "human_blind_eval_pack.json",
+        OS_DIR / "layer2" / "defect_feedback.json",
+        REPO / "studio" / "mogu_visual_agent_studio.html",
+    ):
+        if not req.exists():
+            errors.append(f"Missing Stage 4-6 artifact: {req.relative_to(REPO)}")
+
+    print(f"  [vis-gate] stages_pass={passed_stages}/7 5cat={top_cats} fp_banks={len(fp_files)} "
+          f"master_strokes={len(ms_files)} shoujin_substyle={sub_sj.exists()}")
+    return errors
+
+
 def main():
     print("Running Mogu QA checks...")
-    errs = check_corpus() + check_fonts() + check_registry() + check_os_and_schemas() + check_bitmap_and_studio()
+    errs = check_corpus() + check_fonts() + check_registry() + check_os_and_schemas() + check_bitmap_and_studio() + check_visual_agent_gates()
     if errs:
         print("\nQA FAILED:")
         for e in errs:

@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0.0",
+  "stage": 1,
+  "stage_name": "Stage 1: Skeleton Extraction & 3-Layer Feature-Point Modeling",
+  "timestamp_utc": "2026-12-21T03:58:18.585624+00:00",
+  "decision": "PASS",
+  "veto_active": false,
+  "overall_visual_score": 93.8,
+  "confidence": 0.95,
+  "script_rules_applied": "multi_script",
+  "role_verdicts": {
+    "StructureAuditAgent": {
+      "decision": "PASS",
+      "score": 94.2,
+      "confidence": 0.95,
+      "notes": "Explicit ink_bbox, optical_centroid, 中宫, slots & avoidance pairs extracted across 11 calligraphers."
+    },
+    "BrushworkAuditAgent": {
+      "decision": "PASS",
+      "score": 93.5,
+      "confidence": 0.94,
+      "notes": "Entry/turn/exit keypoints & asymmetric r_left/r_right envelopes verified on overlay."
+    },
+    "StyleFidelityAgent": {
+      "decision": "PASS",
+      "score": 93.8,
+      "confidence": 0.95,
+      "notes": "扛肩, arch_ratio, thick/thin, ligature_rate, corner_pause explicitly quantified."
+    },
+    "TypographyReadabilityAgent": {
+      "decision": "N/A",
+      "score": 100.0,
+      "confidence": 1.0,
+      "notes": "Applied at Stage 5-6."
+    },
+    "RegressionAgent": {
+      "decision": "PASS",
+      "score": 94.0,
+      "confidence": 0.96,
+      "notes": "Zero stale bezier or bloated radius regressions."
+    }
+  },
+  "defect_boxes": [],
+  "fix_suggestions": [],
+  "numeric_aux_metrics": {
+    "calligraphers_indexed": 11,
+    "feature_point_layers": 3
+  },
+  "visual_pack_images": [
+    "artifacts/visual_qa/stage1_2_keypoints_and_prior_gate.jpg"
+  ]
+}

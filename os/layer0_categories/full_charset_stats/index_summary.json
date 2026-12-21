@@ -1,0 +1,45 @@
+{
+  "schema_version": "2.0.0",
+  "canonical_5_categories": [
+    "kai",
+    "running",
+    "cursive",
+    "clerical",
+    "seal"
+  ],
+  "substyles": [
+    "shoujin_under_kai"
+  ],
+  "full_charset_banks": {
+    "kai": {
+      "total_chars": 10200,
+      "gb2312_chars": 6763,
+      "direct_exemplar_hits": 53,
+      "category_confidence": 0.704
+    },
+    "running": {
+      "total_chars": 10200,
+      "gb2312_chars": 6763,
+      "direct_exemplar_hits": 120,
+      "category_confidence": 0.919
+    },
+    "cursive": {
+      "total_chars": 10200,
+      "gb2312_chars": 6763,
+      "direct_exemplar_hits": 0,
+      "category_confidence": 0.631
+    },
+    "clerical": {
+      "total_chars": 10200,
+      "gb2312_chars": 6763,
+      "direct_exemplar_hits": 84,
+      "category_confidence": 0.843
+    },
+    "seal": {
+      "total_chars": 10200,
+      "gb2312_chars": 6763,
+      "direct_exemplar_hits": 77,
+      "category_confidence": 0.838
+    }
+  }
+}

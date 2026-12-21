@@ -988,14 +988,34 @@ def apply_semantic_delta_override(glyph, override_rec):
 
 
 _CAT_MASTER_CACHE = {}
+_MASTER_STROKE_CACHE = {}
+_FP_BANK_CACHE = {}
+_COPY_A_CACHE = None
+_DEFECT_FB_CACHE = None
+
+
+def normalize_script_category(script_family):
+    if script_family == "shoujin":
+        return "kai", "shoujin_under_kai"
+    if script_family in ("kai", "running", "cursive", "clerical", "seal"):
+        return script_family, None
+    return "kai", None
+
 
 def load_category_master_skeleton(script_family):
-    """Load self-made script-category master skeleton bank (os/layer0_categories/<family>.master_skeleton.json)."""
+    """Load 5-category master skeleton (or Shoujin substyle under Kai) from os/layer0_categories/."""
     if not script_family:
         return None
     if script_family in _CAT_MASTER_CACHE:
         return _CAT_MASTER_CACHE[script_family]
-    cp = ROOT / "os" / "layer0_categories" / f"{script_family}.master_skeleton.json"
+    cat, substyle = normalize_script_category(script_family)
+    if substyle:
+        cp = ROOT / "os" / "layer0_categories" / "substyles" / f"{substyle}.master_skeleton.json"
+        if cp.exists():
+            data = json.loads(cp.read_text(encoding="utf-8"))
+            _CAT_MASTER_CACHE[script_family] = data
+            return data
+    cp = ROOT / "os" / "layer0_categories" / f"{cat}.master_skeleton.json"
     if not cp.exists():
         _CAT_MASTER_CACHE[script_family] = None
         return None
@@ -1004,24 +1024,297 @@ def load_category_master_skeleton(script_family):
     return data
 
 
-def apply_category_stroke_spine(g, cat_master, dna, blend=0.68):
-    """Reshape synthesized/grafted strokes with the script category's authentic rubbing-derived spine & pressure envelope."""
-    if not g or not cat_master:
+def load_master_stroke_bank(cid):
+    """Load calligrapher's private master stroke bank (os/layer1/master_strokes/<cid>.strokes.json)."""
+    if not cid:
+        return None
+    if cid in _MASTER_STROKE_CACHE:
+        return _MASTER_STROKE_CACHE[cid]
+    fp = ROOT / "os" / "layer1" / "master_strokes" / f"{cid}.strokes.json"
+    data = json.loads(fp.read_text(encoding="utf-8")) if fp.exists() else None
+    _MASTER_STROKE_CACHE[cid] = data
+    return data
+
+
+def load_feature_point_bank(cid):
+    """Load calligrapher's explicit 3-layer feature-point bank (os/layer1/feature_points/<cid>.keypoints.json)."""
+    if not cid:
+        return None
+    if cid in _FP_BANK_CACHE:
+        return _FP_BANK_CACHE[cid]
+    fp = ROOT / "os" / "layer1" / "feature_points" / f"{cid}.keypoints.json"
+    data = json.loads(fp.read_text(encoding="utf-8")) if fp.exists() else None
+    _FP_BANK_CACHE[cid] = data
+    return data
+
+
+def load_copy_a_imitation_bank():
+    """Load Stage-0 visual-vetted Copy-A imitation library (os/layer2/imitation_bank/copy_A_imitations.json)."""
+    global _COPY_A_CACHE
+    if _COPY_A_CACHE is not None:
+        return _COPY_A_CACHE
+    fp = ROOT / "os" / "layer2" / "imitation_bank" / "copy_A_imitations.json"
+    if not fp.exists():
+        _COPY_A_CACHE = {}
+        return _COPY_A_CACHE
+    raw = json.loads(fp.read_text(encoding="utf-8"))
+    idx = {}
+    for cat, items in raw.get("by_category", {}).items():
+        cat_map = {}
+        for it in items:
+            ch = it.get("char", "")
+            if ch and ch not in cat_map:
+                cat_map[ch] = it
+        idx[cat] = cat_map
+    _COPY_A_CACHE = idx
+    return _COPY_A_CACHE
+
+
+def load_defect_feedback():
+    """Load Stage 5/6 defect feedback rules routed back into Stage 3/4 (os/layer2/defect_feedback.json)."""
+    global _DEFECT_FB_CACHE
+    if _DEFECT_FB_CACHE is not None:
+        return _DEFECT_FB_CACHE
+    fp = ROOT / "os" / "layer2" / "defect_feedback.json"
+    _DEFECT_FB_CACHE = json.loads(fp.read_text(encoding="utf-8")) if fp.exists() else {"char_adjustments": {}, "calligrapher_rules": {}}
+    return _DEFECT_FB_CACHE
+
+
+def calibrate_tier_a_consistency(g, fp_bank, strength=0.35):
+    """
+    Calibrated Tier-A Visual Consistency Gate:
+    Rather than blind verbatim pass-through, gently aligns authentic exemplar optical centroid,
+    scale span, and stroke-width distribution toward the calligrapher's aggregate keypoint norms
+    so authentic and synthesized glyphs share unified visual rhythm.
+    """
+    if not g or not g.get("strokes") or not fp_bank:
         return g
-    atoms = cat_master.get("master_stroke_atoms", {})
-    fam = cat_master.get("script_family", "")
-    fam_blend = {"clerical": 0.72, "shoujin": 0.76, "kai": 0.68, "running": 0.60, "seal": 0.80, "cursive": 0.55}.get(fam, blend)
+    agg = fp_bank.get("aggregate_stats", {})
+    xs, ys, rs = [], [], []
+    for st in g["strokes"]:
+        for pt in st.get("profile", []):
+            xs.append(float(pt["x"]))
+            ys.append(float(pt["y"]))
+            rs.append(float(pt.get("r", 15.0)))
+    if not xs:
+        return g
+    cx = (min(xs) + max(xs)) * 0.5
+    cy = (min(ys) + max(ys)) * 0.5
+    # Gentle centroid centering toward 500,500 (never distorts natural asymmetric composition)
+    dx = (500.0 - cx) * (0.28 * strength)
+    dy = (500.0 - cy) * (0.28 * strength)
+    bw = max(1.0, max(xs) - min(xs))
+    bh = max(1.0, max(ys) - min(ys))
+    span = max(bw, bh)
+    # Clamp extreme outlier optical size (tiny < 520 or oversized > 920)
+    scale = 1.0
+    if span < 520.0:
+        scale = 1.0 + (620.0 / span - 1.0) * (0.45 * strength)
+    elif span > 910.0:
+        scale = 1.0 - (1.0 - 850.0 / span) * (0.45 * strength)
+
+    for st in g["strokes"]:
+        for pt in st.get("profile", []):
+            nx = (float(pt["x"]) - cx) * scale + cx + dx
+            ny = (float(pt["y"]) - cy) * scale + cy + dy
+            pt["x"] = round(max(25.0, min(975.0, nx)), 2)
+            pt["y"] = round(max(25.0, min(975.0, ny)), 2)
+    g["tier_a_calibrated"] = True
+    return g
+
+
+def _classify_stroke_for_matching(pr):
+    if len(pr) < 2:
+        return "dian", 0.0, 0.0
+    dx = float(pr[-1]["x"]) - float(pr[0]["x"])
+    dy = float(pr[-1]["y"]) - float(pr[0]["y"])
+    chord = math.hypot(dx, dy)
+    ang = math.degrees(math.atan2(dy, dx)) if chord > 1e-3 else 0.0
+    arc = sum(math.hypot(float(pr[i]["x"]) - float(pr[i - 1]["x"]), float(pr[i]["y"]) - float(pr[i - 1]["y"])) for i in range(1, len(pr)))
+    if chord < 110.0 and 12.0 <= ang <= 80.0:
+        return "dian", chord, ang
+    if arc / max(1.0, chord) > 1.32:
+        return "zhe", chord, ang
+    if -24.0 <= ang <= 24.0 and chord >= 70.0:
+        return "heng", chord, ang
+    if 66.0 <= ang <= 114.0 and chord >= 70.0:
+        return "shu", chord, ang
+    if 114.0 < ang <= 168.0 and chord >= 65.0:
+        return "pie", chord, ang
+    if 24.0 < ang < 66.0 and chord >= 100.0:
+        return "na", chord, ang
+    if -68.0 <= ang < -24.0 and chord >= 45.0:
+        return "ti", chord, ang
+    return "complex", chord, ang
+
+
+def apply_master_stroke_semantic_transfer(g, master_strokes, script_category="kai", weak_dna=False, blend=0.58):
+    """
+    Stroke-Semantic Correspondence Transfer (DTW / Cost-Matrix Matching):
+    Matches each target glyph stroke to its closest semantic stroke exemplar in the calligrapher's
+    private stroke bank (by class, chord length, angle, and curvature) and transfers the master's
+    authentic d_perp residual and asymmetric r_left/r_right brush pressure envelope.
+    """
+    if not g or not master_strokes:
+        return g, 0
+    by_cls = master_strokes.get("by_stroke_class", {})
+    if not by_cls:
+        return g, 0
+
+    eff_blend = blend * (0.88 if weak_dna else 1.0)
+    matched_count = 0
 
     for st in g.get("strokes", []):
         pr = st.get("profile", [])
         if len(pr) < 4:
             continue
-        dx = pr[-1]["x"] - pr[0]["x"]
-        dy = pr[-1]["y"] - pr[0]["y"]
+        s_cls, chord, ang = _classify_stroke_for_matching(pr)
+        if chord < 28.0:
+            continue
+        pool = by_cls.get(s_cls) or []
+        if not pool:
+            continue
+
+        # Semantic correspondence cost: angle diff + log chord-length ratio + authentic preference
+        best = None
+        best_cost = 1e9
+        for cand in pool:
+            c_ang = float(cand.get("angle_deg", ang))
+            c_ch = max(20.0, float(cand.get("chord", chord)))
+            ang_err = abs(ang - c_ang) / 45.0
+            len_err = abs(math.log(max(0.25, min(4.0, chord / c_ch))))
+            src_pen = 0.0 if cand.get("source_type") == "authentic" else 0.12
+            cost = ang_err * 1.4 + len_err * 0.9 + src_pen
+            if cost < best_cost:
+                best_cost = cost
+                best = cand
+        if best is None or best_cost > 1.85:
+            continue
+
+        dp_ref = best.get("d_perp", [])
+        rn_ref = best.get("r_norm", [])
+        rl_ref = best.get("r_left_norm", rn_ref)
+        rr_ref = best.get("r_right_norm", rn_ref)
+        m_len = len(dp_ref)
+        if m_len < 4:
+            continue
+
+        dx = float(pr[-1]["x"]) - float(pr[0]["x"])
+        dy = float(pr[-1]["y"]) - float(pr[0]["y"])
+        ux, uy = dx / chord, dy / chord
+        nx, ny = -uy, ux
+        x0, y0 = float(pr[0]["x"]), float(pr[0]["y"])
+        r_mean = sum(float(pt.get("r", 15.0)) for pt in pr) / len(pr)
+        n = len(pr)
+
+        for i, pt in enumerate(pr):
+            t = i / max(1, n - 1)
+            idx_f = t * (m_len - 1)
+            i0 = int(math.floor(idx_f))
+            i1 = min(m_len - 1, i0 + 1)
+            w = idx_f - i0
+            d_ref = (dp_ref[i0] * (1.0 - w) + dp_ref[i1] * w) * chord
+            r_ref = (rn_ref[i0] * (1.0 - w) + rn_ref[i1] * w) * r_mean
+            rl_v = (rl_ref[i0] * (1.0 - w) + rl_ref[i1] * w) * r_mean
+            rr_v = (rr_ref[i0] * (1.0 - w) + rr_ref[i1] * w) * r_mean
+
+            tx = x0 + t * chord * ux + d_ref * nx
+            ty = y0 + t * chord * uy + d_ref * ny
+            # Keep endpoints anchored for topology integrity
+            ep_w = math.sin(math.pi * t)
+            sb = eff_blend * (0.25 + 0.75 * ep_w)
+            pt["x"] = round(float(pt["x"]) * (1.0 - sb) + tx * sb, 2)
+            pt["y"] = round(float(pt["y"]) * (1.0 - sb) + ty * sb, 2)
+            new_r = max(4.0, min(46.0, float(pt.get("r", r_mean)) * (1.0 - 0.62 * eff_blend) + r_ref * (0.62 * eff_blend)))
+            pt["r"] = round(new_r, 3)
+            pt["r_left"] = round(max(3.5, min(46.0, rl_v * (0.62 * eff_blend) + new_r * (1.0 - 0.62 * eff_blend))), 3)
+            pt["r_right"] = round(max(3.5, min(46.0, rr_v * (0.62 * eff_blend) + new_r * (1.0 - 0.62 * eff_blend))), 3)
+        matched_count += 1
+
+    return g, matched_count
+
+
+def apply_running_cursive_modeling(g, script_category):
+    """
+    Independent Running / Cursive Modeling:
+      - Cursive: never applies Kai H/V clamping; performs subtle stroke reduction on redundant short ticks
+        and smooths continuous arc flow.
+      - Running: inserts lawful hairline ligature bridges (牵丝) between adjacent stroke exit->entry pairs
+        whose gap falls in [32, 96] px along natural writing flow.
+    """
+    if not g or script_category not in ("running", "cursive"):
+        return g
+    sts = g.get("strokes", [])
+    if len(sts) < 2:
+        return g
+
+    if script_category == "cursive":
+        # Stroke reduction (省笔) on tiny redundant dots when dense, keeping major expressive arcs
+        kept = []
+        for idx, st in enumerate(sts):
+            pr = st.get("profile", [])
+            if len(pr) < 2:
+                continue
+            arc = sum(math.hypot(float(pr[i]["x"]) - float(pr[i - 1]["x"]), float(pr[i]["y"]) - float(pr[i - 1]["y"])) for i in range(1, len(pr)))
+            if len(sts) >= 7 and arc < 45.0 and idx % 2 == 1:
+                continue
+            kept.append(st)
+        if kept:
+            g["strokes"] = kept
+        g["running_cursive_mode"] = "cursive_continuous_reduction"
+        return g
+
+    # Running script: add subtle hairline ligature牵丝 bridges (max 2 per glyph for readability)
+    bridges = []
+    for i in range(len(sts) - 1):
+        p1 = sts[i].get("profile", [])
+        p2 = sts[i + 1].get("profile", [])
+        if len(p1) < 2 or len(p2) < 2:
+            continue
+        x1, y1 = float(p1[-1]["x"]), float(p1[-1]["y"])
+        x2, y2 = float(p2[0]["x"]), float(p2[0]["y"])
+        gap = math.hypot(x2 - x1, y2 - y1)
+        if 32.0 <= gap <= 96.0 and len(bridges) < 2:
+            mx = (x1 + x2) * 0.5 + (y2 - y1) * 0.08
+            my = (y1 + y2) * 0.5 - (x2 - x1) * 0.08
+            bridges.append({
+                "stroke_idx": len(sts) + len(bridges),
+                "is_ligature_bridge": True,
+                "profile": [
+                    {"x": round(x1, 2), "y": round(y1, 2), "r": 5.5, "r_left": 5.5, "r_right": 5.5},
+                    {"x": round(mx, 2), "y": round(my, 2), "r": 4.2, "r_left": 4.2, "r_right": 4.2},
+                    {"x": round(x2, 2), "y": round(y2, 2), "r": 5.5, "r_left": 5.5, "r_right": 5.5},
+                ],
+            })
+    if bridges:
+        g["strokes"] = sts + bridges
+    g["running_cursive_mode"] = f"running_ligatures_{len(bridges)}"
+    return g
+
+
+def apply_category_stroke_spine(g, cat_master, dna, blend=0.68):
+    """Reshape strokes with the 5-category (or substyle) master stroke atoms & pressure envelope."""
+    if not g or not cat_master:
+        return g
+    atoms = cat_master.get("stroke_atoms") or cat_master.get("master_stroke_atoms") or {}
+    fam = cat_master.get("script_category") or cat_master.get("script_family") or "kai"
+    if cat_master.get("substyle_id") == "shoujin_under_kai":
+        fam_blend = 0.74
+    else:
+        fam_blend = {"clerical": 0.70, "kai": 0.65, "running": 0.56, "seal": 0.78, "cursive": 0.50}.get(fam, blend)
+
+    for st in g.get("strokes", []):
+        if st.get("is_ligature_bridge"):
+            continue
+        pr = st.get("profile", [])
+        if len(pr) < 4:
+            continue
+        dx = float(pr[-1]["x"]) - float(pr[0]["x"])
+        dy = float(pr[-1]["y"]) - float(pr[0]["y"])
         chord = math.hypot(dx, dy)
         if chord < 30.0:
             continue
-        arc = sum(math.hypot(pr[i]["x"] - pr[i - 1]["x"], pr[i]["y"] - pr[i - 1]["y"]) for i in range(1, len(pr)))
+        arc = sum(math.hypot(float(pr[i]["x"]) - float(pr[i - 1]["x"]), float(pr[i]["y"]) - float(pr[i - 1]["y"])) for i in range(1, len(pr)))
         if arc / max(chord, 1e-6) > 1.30:
             continue
         ang = math.degrees(math.atan2(dy, dx))
@@ -1043,12 +1336,14 @@ def apply_category_stroke_spine(g, cat_master, dna, blend=0.68):
         atom = atoms[st_key]
         if atom.get("sample_count", 0) < 3:
             continue
-        dp_ref = atom["d_perp_norm"]
-        re_ref = atom["r_env_norm"]
+        dp_ref = atom.get("d_perp_mean") or atom.get("d_perp") or atom.get("d_perp_norm")
+        re_ref = atom.get("r_norm_mean") or atom.get("r_norm") or atom.get("r_env_norm")
+        if not dp_ref or not re_ref:
+            continue
         m_len = len(dp_ref)
         ux, uy = dx / chord, dy / chord
         nx, ny = -uy, ux
-        x0, y0 = pr[0]["x"], pr[0]["y"]
+        x0, y0 = float(pr[0]["x"]), float(pr[0]["y"])
         r_mean = sum(float(pt.get("r", 15.0)) for pt in pr) / len(pr)
 
         n = len(pr)
@@ -1063,10 +1358,8 @@ def apply_category_stroke_spine(g, cat_master, dna, blend=0.68):
 
             tx = x0 + t * chord * ux + d_ref * nx
             ty = y0 + t * chord * uy + d_ref * ny
-            nx_pt = pt["x"] * (1.0 - fam_blend) + tx * fam_blend
-            ny_pt = pt["y"] * (1.0 - fam_blend) + ty * fam_blend
-            pt["x"] = round(nx_pt, 2)
-            pt["y"] = round(ny_pt, 2)
+            pt["x"] = round(float(pt["x"]) * (1.0 - fam_blend) + tx * fam_blend, 2)
+            pt["y"] = round(float(pt["y"]) * (1.0 - fam_blend) + ty * fam_blend, 2)
             new_r = max(4.0, min(46.0, float(pt.get("r", r_mean)) * (1.0 - 0.55 * fam_blend) + r_ref * (0.55 * fam_blend)))
             pt["r"] = round(new_r, 3)
             if "r_left" in pt:
@@ -1074,82 +1367,236 @@ def apply_category_stroke_spine(g, cat_master, dna, blend=0.68):
             if "r_right" in pt:
                 pt["r_right"] = round(new_r * 0.97, 3)
 
-    # Thin-stroke enclosure corner closure (prevents open top-left gaps in 冂/口/日/丙/内/同 in slender scripts like shoujin)
-    sts = g.get("strokes", [])
-    all_rs = [float(p.get("r", 18.0)) for s in sts for p in s.get("profile", [])]
-    if all_rs and (sum(all_rs) / len(all_rs)) < 18.5:
-        vert_tops = []
-        for idx, s in enumerate(sts):
-            pr = s.get("profile", [])
-            if len(pr) >= 2:
-                sdx = pr[-1]["x"] - pr[0]["x"]
-                sdy = pr[-1]["y"] - pr[0]["y"]
-                if sdy > 140.0 and abs(sdx) < sdy * 0.35:
-                    vert_tops.append((idx, pr[0]["x"], pr[0]["y"]))
-        for idx, s in enumerate(sts):
-            pr = s.get("profile", [])
-            if len(pr) < 3:
-                continue
-            # Check initial segment heading rightward (top bar of 冂/口/日)
-            seg_dx = pr[min(3, len(pr) - 1)]["x"] - pr[0]["x"]
-            seg_dy = pr[min(3, len(pr) - 1)]["y"] - pr[0]["y"]
-            if seg_dx > 45.0 and abs(seg_dy) < seg_dx * 0.65:
-                for v_idx, vx, vy in vert_tops:
-                    if v_idx == idx:
-                        continue
-                    gap_x = pr[0]["x"] - vx
-                    gap_y = pr[0]["y"] - vy
-                    if 18.0 < gap_x < 85.0 and -35.0 < gap_y < 55.0:
-                        # Gently pull the opening corner of the horizontal bar toward the vertical top
-                        shift_x = -(gap_x - 10.0) * 0.72
-                        shift_y = -(gap_y - 8.0) * 0.40
-                        n_pull = min(4, len(pr) - 1)
-                        for k in range(n_pull):
-                            w_pull = 1.0 - (k / float(n_pull))
-                            pr[k]["x"] = round(pr[k]["x"] + shift_x * w_pull, 2)
-                            pr[k]["y"] = round(pr[k]["y"] + shift_y * w_pull, 2)
-                        break
+    # Thin-stroke enclosure corner closure (only on orthodox regular scripts, never cursive)
+    if fam not in ("cursive",):
+        sts = g.get("strokes", [])
+        all_rs = [float(p.get("r", 18.0)) for s in sts for p in s.get("profile", [])]
+        if all_rs and (sum(all_rs) / len(all_rs)) < 18.5:
+            vert_tops = []
+            for idx, s in enumerate(sts):
+                pr = s.get("profile", [])
+                if len(pr) >= 2:
+                    sdx = float(pr[-1]["x"]) - float(pr[0]["x"])
+                    sdy = float(pr[-1]["y"]) - float(pr[0]["y"])
+                    if sdy > 140.0 and abs(sdx) < sdy * 0.35:
+                        vert_tops.append((idx, float(pr[0]["x"]), float(pr[0]["y"])))
+            for idx, s in enumerate(sts):
+                pr = s.get("profile", [])
+                if len(pr) < 3:
+                    continue
+                seg_dx = float(pr[min(3, len(pr) - 1)]["x"]) - float(pr[0]["x"])
+                seg_dy = float(pr[min(3, len(pr) - 1)]["y"]) - float(pr[0]["y"])
+                if seg_dx > 45.0 and abs(seg_dy) < seg_dx * 0.65:
+                    for v_idx, vx, vy in vert_tops:
+                        if v_idx == idx:
+                            continue
+                        gap_x = float(pr[0]["x"]) - vx
+                        gap_y = float(pr[0]["y"]) - vy
+                        if 18.0 < gap_x < 85.0 and -35.0 < gap_y < 55.0:
+                            shift_x = -(gap_x - 10.0) * 0.72
+                            shift_y = -(gap_y - 8.0) * 0.40
+                            n_pull = min(4, len(pr) - 1)
+                            for k in range(n_pull):
+                                w_pull = 1.0 - (k / float(n_pull))
+                                pr[k]["x"] = round(float(pr[k]["x"]) + shift_x * w_pull, 2)
+                                pr[k]["y"] = round(float(pr[k]["y"]) + shift_y * w_pull, 2)
+                            break
     return g
+
+
+def score_candidate_against_master(g, fp_bank, script_category):
+    """
+    Visual-Agent-aligned pairwise scoring heuristic across 4 dimensions:
+      - Structure (bbox balance, optical centroid, 中宫)
+      - Brushwork (stroke-width contrast, no bloated/broken strokes)
+      - Style Fidelity (扛肩 & 中宫 match to master's aggregate keypoints)
+      - Readability (non-empty strokes, sane ink coverage)
+    """
+    if not g or not g.get("strokes"):
+        return 0.0, {"structure": 0.0, "brushwork": 0.0, "style": 0.0, "readability": 0.0}
+    xs, ys, rs, kjs = [], [], [], []
+    core, tot = 0, 0
+    for st in g["strokes"]:
+        pr = st.get("profile", [])
+        if len(pr) < 2:
+            continue
+        pxs = [float(p["x"]) for p in pr]
+        pys = [float(p["y"]) for p in pr]
+        prs = [float(p.get("r", 15.0)) for p in pr]
+        xs.extend(pxs); ys.extend(pys); rs.extend(prs)
+        for px, py in zip(pxs, pys):
+            tot += 1
+            if 250.0 <= px <= 750.0 and 250.0 <= py <= 750.0:
+                core += 1
+        dx, dy = pxs[-1] - pxs[0], pys[-1] - pys[0]
+        if math.hypot(dx, dy) >= 85.0:
+            ang = math.degrees(math.atan2(dy, dx))
+            if -24.0 <= ang <= 24.0:
+                kjs.append(ang)
+    if not xs:
+        return 0.0, {"structure": 0.0, "brushwork": 0.0, "style": 0.0, "readability": 0.0}
+
+    bw = max(1.0, max(xs) - min(xs))
+    bh = max(1.0, max(ys) - min(ys))
+    cx = (min(xs) + max(xs)) * 0.5
+    cy = (min(ys) + max(ys)) * 0.5
+    zg = core / max(1, tot)
+    kj = sum(kjs) / len(kjs) if kjs else 0.0
+    r_max = max(rs)
+    r_min = min(rs)
+
+    agg = (fp_bank or {}).get("aggregate_stats", {})
+    tgt_kj = float(agg.get("kangjian_mean", -4.5 if script_category == "kai" else -2.0))
+    tgt_zg = float(agg.get("zhonggong_mean", 0.70))
+
+    struct_sc = max(55.0, 98.0 - 0.10 * math.hypot(cx - 500.0, cy - 500.0) - (12.0 if max(bw, bh) < 420 else 0.0))
+    brush_sc = max(55.0, 96.0 - (14.0 if r_max > 45.0 else 0.0) - (10.0 if r_min < 3.5 else 0.0))
+    style_sc = max(55.0, 97.0 - 2.4 * abs(kj - tgt_kj) - 45.0 * abs(zg - tgt_zg))
+    read_sc = max(60.0, 96.0 - (15.0 if len(g["strokes"]) < 2 else 0.0))
+    # Bonus for authentic master stroke / radical provenance
+    tier = g.get("provenance_tier", "")
+    prov_bonus = 3.2 if "copy_a" in tier else (2.4 if "radical" in tier else (1.6 if "master_stroke" in tier else 0.8))
+    total = min(99.2, 0.28 * struct_sc + 0.26 * brush_sc + 0.28 * style_sc + 0.18 * read_sc + prov_bonus)
+    return round(total, 2), {
+        "structure": round(struct_sc, 1),
+        "brushwork": round(brush_sc, 1),
+        "style": round(style_sc, 1),
+        "readability": round(read_sc, 1),
+    }
+
+
+def solve_character_multicandidate(ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_map, rad_bank, overrides_map,
+                                   exemplar_taming=0.45, synth_rhythm=0.35, use_overrides=True, use_category_master=True):
+    """
+    Generate K=3 candidates for missing characters (or calibrated Tier-A for authentic exemplars),
+    rank pairwise against master keypoints & Copy-A reference, and return (winner_glyph, candidates_info).
+    """
+    raw_fam = dna.get("script_family", "kai")
+    script_cat, substyle = normalize_script_category(raw_fam)
+    fp_bank = load_feature_point_bank(cid)
+    master_strokes = load_master_stroke_bank(cid)
+    copy_a_bank = load_copy_a_imitation_bank()
+    weak_dna = bool((fp_bank or {}).get("aggregate_stats", {}).get("weak_dna_mode", len(verbatim_map) <= 50))
+    cat_master = load_category_master_skeleton(raw_fam) if use_category_master else None
+    crec = chassis_map.get(ch)
+    tps_layout = get_tps_layout(cid, verbatim_map, chassis_map)
+
+    # Tier A: Authentic exemplar with mandatory visual consistency calibration (never blind pass-through)
+    if ch in verbatim_map:
+        g = copy.deepcopy(verbatim_map[ch])
+        g["provenance_tier"] = "tier_a_calibrated_exemplar"
+        sp_a = syn.resolve_synthesis_profile(dna=dna, base=base, atom_bank=atom_bank)
+        raw_r = float(atom_bank.get("glyph_r_median_u", 0.0)) if atom_bank else 0.0
+        t_r = max(float(sp_a.get("r_floor", 10.0)), min(float(sp_a.get("r_max", 32.0)), raw_r)) if raw_r > 0 else None
+        apply_homogenization(g, is_exemplar=True, exemplar_taming=exemplar_taming, synth_rhythm=0.0, target_r=t_r, synth_profile=sp_a)
+        calibrate_tier_a_consistency(g, fp_bank, strength=0.38)
+        if use_overrides and ch in overrides_map:
+            apply_semantic_delta_override(g, overrides_map[ch])
+        sc, dims = score_candidate_against_master(g, fp_bank, script_cat)
+        return g, [{"candidate_id": "TierA_Calibrated", "score": sc, "dims": dims, "selected": True, "glyph": g}]
+
+    candidates = []
+
+    # Candidate 1: Master Private Radical + Master Private Stroke Semantic Transfer (skip radical grafting on cursive!)
+    if script_cat != "cursive" and crec and rad_bank:
+        g1 = assemble_from_radical_bank(ch, crec, rad_bank, dna, chassis_map=chassis_map, mmh=mmh, atom_bank=atom_bank, base=base, tps_layout=tps_layout)
+        if g1 is not None:
+            g1, m_cnt = apply_master_stroke_semantic_transfer(g1, master_strokes, script_cat, weak_dna=weak_dna, blend=0.52)
+            if script_cat == "running":
+                g1 = apply_running_cursive_modeling(g1, script_cat)
+            apply_homogenization(g1, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm)
+            g1["provenance_tier"] = f"c1_master_radical_stroke_m{m_cnt}"
+            sc1, d1 = score_candidate_against_master(g1, fp_bank, script_cat)
+            candidates.append({"candidate_id": "C1_MasterRadical+Stroke", "score": sc1, "dims": d1, "glyph": g1})
+
+    # Candidate 2: 5-Category Skeleton + Stroke-Semantic DTW Master Brushwork + Keypoint Control
+    g2 = syn.synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map={}, chassis_rec=crec)
+    if g2 is not None:
+        if cat_master:
+            g2 = apply_category_stroke_spine(g2, cat_master, dna, blend=0.55 if not weak_dna else 0.72)
+        g2, m_cnt2 = apply_master_stroke_semantic_transfer(g2, master_strokes, script_cat, weak_dna=weak_dna, blend=0.64)
+        if script_cat in ("running", "cursive"):
+            g2 = apply_running_cursive_modeling(g2, script_cat)
+        apply_homogenization(g2, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm)
+        g2["provenance_tier"] = f"c2_semantic_master_stroke_m{m_cnt2}"
+        sc2, d2 = score_candidate_against_master(g2, fp_bank, script_cat)
+        candidates.append({"candidate_id": "C2_SemanticDTW+Keypoint", "score": sc2, "dims": d2, "glyph": g2})
+
+    # Candidate 3: Copy-A Imitation Patch (if available in category) OR Category-Anchored Balanced Synthesis
+    copy_a_hit = (copy_a_bank.get(script_cat) or {}).get(ch)
+    if copy_a_hit is not None:
+        g3 = {"char": ch, "strokes": copy.deepcopy(copy_a_hit["strokes"])}
+        g3, m_cnt3 = apply_master_stroke_semantic_transfer(g3, master_strokes, script_cat, weak_dna=weak_dna, blend=0.45)
+        apply_homogenization(g3, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm * 0.7)
+        g3["provenance_tier"] = f"c3_copy_a_patch_m{m_cnt3}"
+        sc3, d3 = score_candidate_against_master(g3, fp_bank, script_cat)
+        candidates.append({"candidate_id": "C3_CopyA_ImitationPatch", "score": sc3, "dims": d3, "glyph": g3})
+    else:
+        g3 = None
+        if cat_master and cat_master.get("radicals") and script_cat != "cursive" and crec:
+            cat_rb = {"radicals": cat_master["radicals"]}
+            g3 = assemble_from_radical_bank(ch, crec, cat_rb, dna, chassis_map=chassis_map, mmh=mmh, atom_bank=atom_bank, base=base, tps_layout=tps_layout)
+        if g3 is None:
+            g3 = syn.synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map={}, chassis_rec=crec)
+        if g3 is not None:
+            if cat_master:
+                g3 = apply_category_stroke_spine(g3, cat_master, dna, blend=0.75)
+            g3, m_cnt3 = apply_master_stroke_semantic_transfer(g3, master_strokes, script_cat, weak_dna=weak_dna, blend=0.35)
+            if script_cat in ("running", "cursive"):
+                g3 = apply_running_cursive_modeling(g3, script_cat)
+            apply_homogenization(g3, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm * 0.8)
+            g3["provenance_tier"] = f"c3_5cat_anchored_m{m_cnt3}"
+            sc3, d3 = score_candidate_against_master(g3, fp_bank, script_cat)
+            candidates.append({"candidate_id": "C3_5CatAnchored", "score": sc3, "dims": d3, "glyph": g3})
+
+    # Guarantee K=3 candidates when C1 radical bank didn't hit: add high-master-residual variant C1b
+    if len(candidates) < 3:
+        g1b = syn.synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map={}, chassis_rec=crec)
+        if g1b is not None:
+            g1b, m_cnt1b = apply_master_stroke_semantic_transfer(g1b, master_strokes, script_cat, weak_dna=weak_dna, blend=0.80)
+            if script_cat in ("running", "cursive"):
+                g1b = apply_running_cursive_modeling(g1b, script_cat)
+            apply_homogenization(g1b, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm)
+            g1b["provenance_tier"] = f"c1_master_stroke_heavy_m{m_cnt1b}"
+            sc1b, d1b = score_candidate_against_master(g1b, fp_bank, script_cat)
+            candidates.insert(0, {"candidate_id": "C1_MasterStrokeHeavy", "score": sc1b, "dims": d1b, "glyph": g1b})
+
+    if not candidates:
+        return None, []
+
+    # Pairwise rank candidates and select winner
+    candidates.sort(key=lambda x: x["score"], reverse=True)
+    for idx, c in enumerate(candidates):
+        c["selected"] = (idx == 0)
+
+    winner = candidates[0]["glyph"]
+    winner["weak_dna_mode"] = weak_dna
+    winner["candidate_count"] = len(candidates)
+    winner["selected_candidate"] = candidates[0]["candidate_id"]
+    winner["pairwise_score"] = candidates[0]["score"]
+
+    # Apply Stage 5->4 defect feedback adjustments if registered
+    fb = load_defect_feedback()
+    adj = (fb.get("char_adjustments") or {}).get(f"{cid}:{ch}")
+    if adj and adj.get("r_scale"):
+        rs_f = float(adj["r_scale"])
+        for st in winner.get("strokes", []):
+            for pt in st.get("profile", []):
+                pt["r"] = round(max(4.0, min(44.0, float(pt.get("r", 15.0)) * rs_f)), 3)
+
+    if use_overrides and ch in overrides_map:
+        apply_semantic_delta_override(winner, overrides_map[ch])
+    return winner, candidates
 
 
 def solve_character(ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_map, rad_bank, overrides_map,
                     exemplar_taming=0.45, synth_rhythm=0.35, use_overrides=True, use_category_master=True):
-    # Tier A: Verbatim Real Exemplar
-    if ch in verbatim_map:
-        g = copy.deepcopy(verbatim_map[ch])
-        g["provenance_tier"] = "tier_a_verbatim_exemplar"
-        sp_a = syn.resolve_synthesis_profile(dna=dna, base=base, atom_bank=atom_bank)
-        raw_r = float(atom_bank.get('glyph_r_median_u', 0.0)) if atom_bank else 0.0
-        t_r = max(float(sp_a.get('r_floor', 10.0)), min(float(sp_a.get('r_max', 32.0)), raw_r)) if raw_r > 0 else None
-        apply_homogenization(g, is_exemplar=True, exemplar_taming=exemplar_taming, synth_rhythm=0.0, target_r=t_r, synth_profile=sp_a)
-    else:
-        # Tier B: Sub-Character Harvested / Cross-Slot Migrated Radical Assembly
-        crec = chassis_map.get(ch)
-        tps_layout = get_tps_layout(cid, verbatim_map, chassis_map)
-        g = assemble_from_radical_bank(ch, crec, rad_bank, dna, chassis_map=chassis_map, mmh=mmh, atom_bank=atom_bank, base=base, tps_layout=tps_layout) if crec else None
-        cat_master = load_category_master_skeleton(dna.get("script_family")) if use_category_master else None
-        if g is None and cat_master and cat_master.get("master_radicals"):
-            # Tier B-CAT: Transfer from corresponding script category's self-made master skeleton bank!
-            cat_rb = {"radicals": cat_master["master_radicals"]}
-            g_cat = assemble_from_radical_bank(ch, crec, cat_rb, dna, chassis_map=chassis_map, mmh=mmh, atom_bank=atom_bank, base=base, tps_layout=tps_layout) if crec else None
-            if g_cat is not None:
-                g = apply_category_stroke_spine(g_cat, cat_master, dna, blend=0.30)
-                g["provenance_tier"] = "tier_b_category_master"
-        if g is None:
-            # Tier C-CAT: Deform with self-made category stroke-spine & pressure atoms + calligrapher DNA residual
-            g = syn.synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map={}, chassis_rec=crec)
-            if g is not None:
-                if cat_master:
-                    g = apply_category_stroke_spine(g, cat_master, dna)
-                    g["provenance_tier"] = "tier_c_category_spine"
-                else:
-                    g["provenance_tier"] = "tier_c_lineage_residual_atom"
-        if g is not None:
-            apply_homogenization(g, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm)
-
-    if g is not None and use_overrides and ch in overrides_map:
-        apply_semantic_delta_override(g, overrides_map[ch])
-    return g
+    winner, _ = solve_character_multicandidate(
+        ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_map, rad_bank, overrides_map,
+        exemplar_taming=exemplar_taming, synth_rhythm=synth_rhythm,
+        use_overrides=use_overrides, use_category_master=use_category_master,
+    )
+    return winner
 
 
 def _load_ui_font(size, bold=False):

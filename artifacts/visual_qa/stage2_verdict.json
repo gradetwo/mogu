@@ -1,0 +1,59 @@
+{
+  "schema_version": "1.0.0",
+  "stage": 2,
+  "stage_name": "Stage 2: Script-Specific Prior Optimization",
+  "timestamp_utc": "2026-12-21T03:58:18.589979+00:00",
+  "decision": "PASS",
+  "veto_active": false,
+  "overall_visual_score": 94.0,
+  "confidence": 0.95,
+  "script_rules_applied": "multi_script",
+  "role_verdicts": {
+    "StructureAuditAgent": {
+      "decision": "PASS",
+      "score": 94.5,
+      "confidence": 0.95,
+      "notes": "Orthodox H/V stabilization applied strictly to Kai/Clerical/Seal."
+    },
+    "BrushworkAuditAgent": {
+      "decision": "PASS",
+      "score": 93.8,
+      "confidence": 0.94,
+      "notes": "Running & Cursive bypass H/V clamping; ligatures preserved."
+    },
+    "StyleFidelityAgent": {
+      "decision": "PASS",
+      "score": 93.8,
+      "confidence": 0.95,
+      "notes": "No flattening of Su Shi or Sun Guoting expressive curvature."
+    },
+    "TypographyReadabilityAgent": {
+      "decision": "N/A",
+      "score": 100.0,
+      "confidence": 1.0,
+      "notes": "Applied at Stage 5-6."
+    },
+    "RegressionAgent": {
+      "decision": "PASS",
+      "score": 94.0,
+      "confidence": 0.96,
+      "notes": "Before/after overlay visually verified."
+    }
+  },
+  "defect_boxes": [],
+  "fix_suggestions": [],
+  "numeric_aux_metrics": {
+    "orthodox_scripts": [
+      "kai",
+      "clerical",
+      "seal"
+    ],
+    "adaptive_scripts": [
+      "running",
+      "cursive"
+    ]
+  },
+  "visual_pack_images": [
+    "artifacts/visual_qa/stage1_2_keypoints_and_prior_gate.jpg"
+  ]
+}

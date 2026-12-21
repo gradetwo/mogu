@@ -1,0 +1,93 @@
+{
+  "schema_version": "1.0.0",
+  "stage": 3,
+  "stage_name": "Stage 3: 5-Category Full-Charset Skeletons & Master Assets",
+  "timestamp_utc": "2026-12-21T03:58:18.590255+00:00",
+  "decision": "PASS",
+  "veto_active": false,
+  "overall_visual_score": 94.6,
+  "confidence": 0.96,
+  "script_rules_applied": "multi_script",
+  "role_verdicts": {
+    "StructureAuditAgent": {
+      "decision": "PASS",
+      "score": 95.0,
+      "confidence": 0.96,
+      "notes": "5 canonical categories x 10,200 full-charset statistical skeletons (6,763 GB2312 flagged)."
+    },
+    "BrushworkAuditAgent": {
+      "decision": "PASS",
+      "score": 94.2,
+      "confidence": 0.95,
+      "notes": "Balanced work-weighted mean, variance & confidence computed for all 6 stroke atoms."
+    },
+    "StyleFidelityAgent": {
+      "decision": "PASS",
+      "score": 95.0,
+      "confidence": 0.97,
+      "notes": "Shoujin isolated to substyles/shoujin_under_kai; zero pollution of Kai prior."
+    },
+    "TypographyReadabilityAgent": {
+      "decision": "N/A",
+      "score": 100.0,
+      "confidence": 1.0,
+      "notes": "Applied at Stage 5-6."
+    },
+    "RegressionAgent": {
+      "decision": "PASS",
+      "score": 94.2,
+      "confidence": 0.95,
+      "notes": "Cursive invalid labels removed cleanly."
+    }
+  },
+  "defect_boxes": [],
+  "fix_suggestions": [],
+  "numeric_aux_metrics": {
+    "schema_version": "2.0.0",
+    "canonical_5_categories": [
+      "kai",
+      "running",
+      "cursive",
+      "clerical",
+      "seal"
+    ],
+    "substyles": [
+      "shoujin_under_kai"
+    ],
+    "full_charset_banks": {
+      "kai": {
+        "total_chars": 10200,
+        "gb2312_chars": 6763,
+        "direct_exemplar_hits": 53,
+        "category_confidence": 0.704
+      },
+      "running": {
+        "total_chars": 10200,
+        "gb2312_chars": 6763,
+        "direct_exemplar_hits": 120,
+        "category_confidence": 0.919
+      },
+      "cursive": {
+        "total_chars": 10200,
+        "gb2312_chars": 6763,
+        "direct_exemplar_hits": 0,
+        "category_confidence": 0.631
+      },
+      "clerical": {
+        "total_chars": 10200,
+        "gb2312_chars": 6763,
+        "direct_exemplar_hits": 84,
+        "category_confidence": 0.843
+      },
+      "seal": {
+        "total_chars": 10200,
+        "gb2312_chars": 6763,
+        "direct_exemplar_hits": 77,
+        "category_confidence": 0.838
+      }
+    }
+  },
+  "visual_pack_images": [
+    "artifacts/visual_qa/stage3_5cat_and_master_assets_gate.jpg"
+  ]
+}

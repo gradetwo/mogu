@@ -1,0 +1,127 @@
+{
+  "schema_version": "1.0.0",
+  "generated_utc": "2026-12-21T03:58:18.025126+00:00",
+  "blind_sheet_image": "artifacts/visual_qa/human_blind_eval_sheet.jpg",
+  "total_pairs": 7,
+  "pairs": [
+    {
+      "pair_id": "BP-01",
+      "calligrapher_id": "ouyangxun_jiuchenggong",
+      "label": "欧阳询·唐楷 (Full-DNA)",
+      "left_char": "天",
+      "right_char": "抗",
+      "answer_key": {
+        "left": "synthetic",
+        "right": "authentic"
+      },
+      "rubric": [
+        "Structure (1-5)",
+        "Brushwork (1-5)",
+        "Style Consistency (1-5)",
+        "Which looks more authentic? (L/R/Tie)"
+      ]
+    },
+    {
+      "pair_id": "BP-02",
+      "calligrapher_id": "ouyangxun_jiuchenggong",
+      "label": "欧阳询·唐楷 (Full-DNA)",
+      "left_char": "壑",
+      "right_char": "道",
+      "answer_key": {
+        "left": "authentic",
+        "right": "synthetic"
+      },
+      "rubric": [
+        "Structure (1-5)",
+        "Brushwork (1-5)",
+        "Style Consistency (1-5)",
+        "Which looks more authentic? (L/R/Tie)"
+      ]
+    },
+    {
+      "pair_id": "BP-03",
+      "calligrapher_id": "huizong_shoujin_full",
+      "label": "宋徽宗·瘦金 (Kai Substyle)",
+      "left_char": "泉",
+      "right_char": "地",
+      "answer_key": {
+        "left": "synthetic",
+        "right": "authentic"
+      },
+      "rubric": [
+        "Structure (1-5)",
+        "Brushwork (1-5)",
+        "Style Consistency (1-5)",
+        "Which looks more authentic? (L/R/Tie)"
+      ]
+    },
+    {
+      "pair_id": "BP-04",
+      "calligrapher_id": "sushi_hanshi",
+      "label": "苏轼·寒食帖 (Running Weak-DNA + Copy-A)",
+      "left_char": "赤",
+      "right_char": "我",
+      "answer_key": {
+        "left": "synthetic",
+        "right": "authentic"
+      },
+      "rubric": [
+        "Structure (1-5)",
+        "Brushwork (1-5)",
+        "Style Consistency (1-5)",
+        "Which looks more authentic? (L/R/Tie)"
+      ]
+    },
+    {
+      "pair_id": "BP-05",
+      "calligrapher_id": "sushi_hanshi",
+      "label": "苏轼·寒食帖 (Running Weak-DNA + Copy-A)",
+      "left_char": "州",
+      "right_char": "明",
+      "answer_key": {
+        "left": "authentic",
+        "right": "synthetic"
+      },
+      "rubric": [
+        "Structure (1-5)",
+        "Brushwork (1-5)",
+        "Style Consistency (1-5)",
+        "Which looks more authentic? (L/R/Tie)"
+      ]
+    },
+    {
+      "pair_id": "BP-06",
+      "calligrapher_id": "zhaozhiqian_clerical_pilot8",
+      "label": "赵之谦·隶书 (8字 Weak-DNA 模式)",
+      "left_char": "姿",
+      "right_char": "漢",
+      "answer_key": {
+        "left": "authentic",
+        "right": "synthetic"
+      },
+      "rubric": [
+        "Structure (1-5)",
+        "Brushwork (1-5)",
+        "Style Consistency (1-5)",
+        "Which looks more authentic? (L/R/Tie)"
+      ]
+    },
+    {
+      "pair_id": "BP-07",
+      "calligrapher_id": "zhaozhiqian_clerical_pilot8",
+      "label": "赵之谦·隶书 (8字 Weak-DNA 模式)",
+      "left_char": "遠",
+      "right_char": "明",
+      "answer_key": {
+        "left": "authentic",
+        "right": "synthetic"
+      },
+      "rubric": [
+        "Structure (1-5)",
+        "Brushwork (1-5)",
+        "Style Consistency (1-5)",
+        "Which looks more authentic? (L/R/Tie)"
+      ]
+    }
+  ]
+}

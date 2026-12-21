@@ -60,29 +60,72 @@ def load_font(size, bold=False):
 
 def load_mmh_medians():
     mmh = {}
-    with open(MMH_PATH, encoding="utf-8") as f:
-        for line in f:
-            if not line.strip():
-                continue
-            obj = json.loads(line)
-            ch = obj.get("character")
-            meds = obj.get("medians", [])
-            if not ch or not meds:
-                continue
-            sts, xs, ys = [], [], []
-            for m in meds:
-                pts = [(float(p[0]), 900.0 - float(p[1])) for p in m]
-                if len(pts) >= 2:
-                    sts.append(pts)
-                    for x, y in pts:
-                        xs.append(x)
-                        ys.append(y)
-            if not xs:
-                continue
-            minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
-            w, h = max(maxx - minx, 1.0), max(maxy - miny, 1.0)
-            norm = [[((x - minx) / w, (y - miny) / h) for x, y in st] for st in sts]
-            mmh[ch] = {"strokes": norm, "w": w, "h": h}
+    if Path(MMH_PATH).exists():
+        with open(MMH_PATH, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                ch = obj.get("character")
+                meds = obj.get("medians", [])
+                if not ch or not meds:
+                    continue
+                sts, xs, ys = [], [], []
+                for m in meds:
+                    pts = [(float(p[0]), 900.0 - float(p[1])) for p in m]
+                    if len(pts) >= 2:
+                        sts.append(pts)
+                        for x, y in pts:
+                            xs.append(x)
+                            ys.append(y)
+                if not xs:
+                    continue
+                minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+                w, h = max(maxx - minx, 1.0), max(maxy - miny, 1.0)
+                norm = [[((x - minx) / w, (y - miny) / h) for x, y in st] for st in sts]
+                mmh[ch] = {"strokes": norm, "w": w, "h": h}
+        return mmh
+
+    # Self-contained Mogu fallback: build normalized medians directly from authentic corpora & radical banks
+    def _ingest_strokes(ch, strokes):
+        if len(ch) != 1 or ch in mmh:
+            return
+        sts, xs, ys = [], [], []
+        for st in strokes:
+            pr = st.get("profile", [])
+            if len(pr) >= 2:
+                pts = [(float(pt["x"]), float(pt["y"])) for pt in pr]
+                sts.append(pts)
+                for x, y in pts:
+                    xs.append(x); ys.append(y)
+        if not xs:
+            return
+        minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+        w, h = max(maxx - minx, 1.0), max(maxy - miny, 1.0)
+        norm = [[((x - minx) / w, (y - miny) / h) for x, y in st] for st in sts]
+        mmh[ch] = {"strokes": norm, "w": w, "h": h}
+
+    def _corpus_priority(fp):
+        n = fp.name
+        if "kai" in n: return (0, n)
+        if "shoujin_qianziwen" in n: return (1, n)
+        if "shoujin_nongfang" in n: return (2, n)
+        if "clerical" in n: return (3, n)
+        if "running" in n: return (4, n)
+        if "seal" in n: return (5, n)
+        return (6, n)
+    for fp in sorted((ROOT / "corpus").glob("*.jsonl"), key=_corpus_priority):
+        if "cursive" in fp.name:
+            continue
+        with fp.open(encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    g = json.loads(line)
+                    _ingest_strokes(g.get("char", ""), g.get("strokes", []))
+    for fp in sorted((ROOT / "os" / "layer2" / "radical_banks").glob("*.radicals.json")):
+        obj = json.loads(fp.read_text(encoding="utf-8"))
+        for rch, rdata in obj.get("radicals", {}).items():
+            _ingest_strokes(rch, rdata.get("strokes", []))
     return mmh
 
 

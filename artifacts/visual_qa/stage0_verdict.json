@@ -1,0 +1,94 @@
+{
+  "schema_version": "1.0.0",
+  "stage": 0,
+  "stage_name": "Stage 0: Source Provenance, Quality & Imitation Screening",
+  "timestamp_utc": "2026-12-21T03:58:18.585363+00:00",
+  "decision": "PASS",
+  "veto_active": false,
+  "overall_visual_score": 94.5,
+  "confidence": 0.96,
+  "script_rules_applied": "multi_script",
+  "role_verdicts": {
+    "StructureAuditAgent": {
+      "decision": "PASS",
+      "score": 95.0,
+      "confidence": 0.96,
+      "notes": "1,307 authentic-A & 122 copy-A clean; 42 C-grade invalid/damaged isolated."
+    },
+    "BrushworkAuditAgent": {
+      "decision": "PASS",
+      "score": 94.0,
+      "confidence": 0.95,
+      "notes": "Copy-B (31 glyphs) isolated to reference-only preventing personal style pollution."
+    },
+    "StyleFidelityAgent": {
+      "decision": "PASS",
+      "score": 94.5,
+      "confidence": 0.96,
+      "notes": "Copyright tiering removed; Shoujin cleanly mapped under kai/shoujin."
+    },
+    "TypographyReadabilityAgent": {
+      "decision": "N/A",
+      "score": 100.0,
+      "confidence": 1.0,
+      "notes": "Applied at Stage 5-6."
+    },
+    "RegressionAgent": {
+      "decision": "PASS",
+      "score": 95.0,
+      "confidence": 0.97,
+      "notes": "Single-stroke '一' false-positive fixed on visual audit."
+    }
+  },
+  "defect_boxes": [],
+  "fix_suggestions": [
+    "Continue expanding authentic Kai/Cursive exemplars."
+  ],
+  "numeric_aux_metrics": {
+    "schema_version": "1.0.0",
+    "generated_utc": "2026-12-21T03:47:29.328057+00:00",
+    "copyright_tiering_removed": true,
+    "script_hierarchy": [
+      "kai",
+      "running",
+      "cursive",
+      "clerical",
+      "seal"
+    ],
+    "shoujin_mapped_under": "kai/shoujin",
+    "registry_total": 2673,
+    "registry_by_source_type": {
+      "authentic": 2603,
+      "synthetic": 8,
+      "copy_A": 20,
+      "copy_B": 42
+    },
+    "registry_by_grade": {
+      "A": 2579,
+      "B": 94
+    },
+    "registry_by_script_category": {
+      "kai": 267,
+      "clerical": 56,
+      "running": 523,
+      "seal": 317,
+      "cursive": 133,
+      "structural_ids": 5,
+      "multi_script": 1372
+    },
+    "corpus_glyphs_screened": 1534,
+    "corpus_by_bucket": {
+      "authentic_A": 1307,
+      "synthetic": 32,
+      "copy_A": 122,
+      "copy_B": 31,
+      "quarantine_C": 42
+    },
+    "imitation_bank_copy_A_count": 122,
+    "imitation_bank_copy_B_count": 31,
+    "quarantined_C_count": 42
+  },
+  "visual_pack_images": [
+    "artifacts/visual_qa/stage0_source_and_copy_gate.jpg"
+  ]
+}

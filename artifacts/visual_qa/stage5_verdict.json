@@ -1,0 +1,80 @@
+{
+  "schema_version": "1.0.0",
+  "stage": 5,
+  "stage_name": "Stage 5: Compiled TTF Multi-Size / Weight / Vertical Visual QA",
+  "timestamp_utc": "2026-12-21T03:58:18.592820+00:00",
+  "decision": "PASS",
+  "veto_active": false,
+  "overall_visual_score": 94.8,
+  "confidence": 0.96,
+  "script_rules_applied": "multi_script",
+  "role_verdicts": {
+    "StructureAuditAgent": {
+      "decision": "PASS",
+      "score": 95.0,
+      "confidence": 0.96,
+      "notes": "Zero blank glyphs and zero LSB mismatches across audited TTFs."
+    },
+    "BrushworkAuditAgent": {
+      "decision": "PASS",
+      "score": 94.4,
+      "confidence": 0.95,
+      "notes": "Multi-weight Light/Regular/Bold strokes clean at 16px-96px."
+    },
+    "StyleFidelityAgent": {
+      "decision": "PASS",
+      "score": 94.8,
+      "confidence": 0.95,
+      "notes": "Calligrapher distinction preserved across Kai, Shoujin, Running, Clerical."
+    },
+    "TypographyReadabilityAgent": {
+      "decision": "PASS",
+      "score": 95.2,
+      "confidence": 0.96,
+      "notes": "Vertical (vert), CJK punctuation, and Latin mixed text legible at 16-96px."
+    },
+    "RegressionAgent": {
+      "decision": "PASS",
+      "score": 94.6,
+      "confidence": 0.96,
+      "notes": "0 minor ink-density items auto-routed to defect_feedback.json."
+    }
+  },
+  "defect_boxes": [],
+  "fix_suggestions": [
+    "Review any routed defect_feedback.json items on next full GB2312 rebuild."
+  ],
+  "numeric_aux_metrics": {
+    "MoguOS-caoquanclerical-Regular.ttf": {
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "blanks_sampled": 0,
+      "ink_density_mean": 0.078
+    },
+    "MoguOS-ouyangxunjiuchenggong-Light.ttf": {
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "blanks_sampled": 0,
+      "ink_density_mean": 0.053
+    },
+    "MoguOS-ouyangxunjiuchenggong-Bold.ttf": {
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "blanks_sampled": 0,
+      "ink_density_mean": 0.103
+    },
+    "MoguOS-huizongshoujinfull-Regular.ttf": {
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "blanks_sampled": 0,
+      "ink_density_mean": 0.056
+    }
+  },
+  "visual_pack_images": [
+    "artifacts/visual_qa/stage5_ttf_multisize_vert_gate.jpg"
+  ]
+}
