@@ -70,9 +70,15 @@ def run_fit_critic(
         "elapsed_ms": resp.elapsed_ms,
     }
 
+    rs = residual_summary or {}
+    yanshi_hotspot = float(rs.get("max_hotspot_residual", 0.0))
+    if yanshi_hotspot <= 0.0 and isinstance(rs.get("hotspots"), list):
+        scores = [float(h.get("score", 0.0)) for h in rs["hotspots"] if isinstance(h, dict) and h.get("score") is not None]
+        if scores:
+            yanshi_hotspot = max(scores)
     max_hotspot = max(
         float(panel_info.get("max_hotspot_residual", 0.0)),
-        float((residual_summary or {}).get("max_hotspot_residual", 0.0)),
+        yanshi_hotspot,
     )
     decision = evaluate_fit_verdict(
         verdict,

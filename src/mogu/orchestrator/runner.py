@@ -11,7 +11,7 @@ from typing import Any
 
 from PIL import Image
 
-from mogu.compose.constraints import to_yanshi_agent_constraints
+from mogu.compose.constraints import translate_constraints_for_yanshi
 from mogu.config import YanshiConfig
 from mogu.ir.validate import validate_ir_or_plate
 
@@ -26,6 +26,9 @@ class YanshiRunResult:
     elapsed_ms: int
     attempts: int
     protocol: str = "v2_request"
+    roi_origin: tuple[int, int] | None = None
+    original_crop_box: dict[str, Any] | None = None
+    dropped_constraints: list[dict[str, Any]] | None = None
 
 
 class YanshiFitRunner:
@@ -40,6 +43,7 @@ class YanshiFitRunner:
         self.cfg = cfg
         self.max_retries = max_retries
         self._detected_protocol: str | None = None
+        self._capabilities: dict[str, bool] | None = None
 
     def detect_protocol(self) -> str:
         proto = (self.cfg.cli_protocol or "auto").lower()
@@ -63,6 +67,32 @@ class YanshiFitRunner:
         except Exception:  # noqa: BLE001
             self._detected_protocol = "v2_request"
         return self._detected_protocol
+
+    def probe_capabilities(self) -> dict[str, bool]:
+        """Probe supported yanshi-fit subcommands (fit-plate, fit-single, style-fit, refine)."""
+        if self._capabilities is not None:
+            return dict(self._capabilities)
+        proto = self.detect_protocol()
+        if proto == "v2_request":
+            self._capabilities = {"fit_plate": True, "fit_single": True, "style_fit": True, "refine": True}
+            return dict(self._capabilities)
+        caps = {"fit_plate": True, "fit_single": False, "style_fit": False, "refine": False}
+        try:
+            proc = subprocess.run(
+                [self.cfg.fit_bin, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            help_text = (proc.stdout or "") + (proc.stderr or "")
+            caps["fit_single"] = "fit-single" in help_text
+            caps["style_fit"] = "style-fit" in help_text
+            caps["refine"] = "refine" in help_text
+        except Exception:  # noqa: BLE001
+            pass
+        self._capabilities = caps
+        return dict(caps)
 
     def _execute(
         self,
@@ -222,12 +252,17 @@ class YanshiFitRunner:
                 if g.get("action", "keep") != "skip" and (g.get("text") or g.get("char"))
             )
             constraints_path: Path | None = None
+            dropped: list[dict[str, Any]] = []
             if constraints_doc is not None:
                 run_dir.mkdir(parents=True, exist_ok=True)
                 constraints_path = run_dir / "agent_constraints.json"
-                yanshi_doc = to_yanshi_agent_constraints(constraints_doc)
+                yanshi_doc, dropped = translate_constraints_for_yanshi(constraints_doc)
                 constraints_path.write_text(json.dumps(yanshi_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-            return self.fit_plate_cli(
+                if dropped:
+                    (run_dir / "dropped_constraints.json").write_text(
+                        json.dumps(dropped, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+            res = self.fit_plate_cli(
                 plate_image=plate_image,
                 text=text or "永",
                 script=script,
@@ -235,6 +270,8 @@ class YanshiFitRunner:
                 constraints_path=constraints_path,
                 master=master,
             )
+            res.dropped_constraints = dropped
+            return res
         return self._run_v2_request("fit-plate", "crop_manifest.json", crop_manifest, run_dir)
 
     def refine(
@@ -247,14 +284,21 @@ class YanshiFitRunner:
         script: str = "kai",
         master: str | None = None,
         crop_box: dict[str, Any] | None = None,
+        ir_doc: dict[str, Any] | None = None,
     ) -> YanshiRunResult:
         proto = self.detect_protocol()
         if proto == "yanshi_cli" and plate_image is not None:
             run_dir.mkdir(parents=True, exist_ok=True)
             c_path = run_dir / "agent_constraints.json"
-            yanshi_doc = to_yanshi_agent_constraints(constraints_doc)
+            yanshi_doc, dropped = translate_constraints_for_yanshi(constraints_doc, ir_doc=ir_doc)
             c_path.write_text(json.dumps(yanshi_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            if dropped:
+                (run_dir / "dropped_constraints.json").write_text(
+                    json.dumps(dropped, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
             target_img = plate_image
+            roi_origin: tuple[int, int] | None = None
+            orig_cb: dict[str, Any] | None = None
             if isinstance(crop_box, dict) and all(k in crop_box for k in ("x", "y", "w", "h")):
                 img = Image.open(plate_image).convert("RGB")
                 iw, ih = img.size
@@ -265,7 +309,13 @@ class YanshiFitRunner:
                 roi_path = run_dir / "refine_roi.png"
                 img.crop((x0, y0, x1, y1)).save(roi_path)
                 target_img = roi_path
-            return self.fit_plate_cli(
+                roi_origin = (x0, y0)
+                orig_cb = {"x": x0, "y": y0, "w": x1 - x0, "h": y1 - y0}
+                (run_dir / "refine_roi_meta.json").write_text(
+                    json.dumps({"plate_image": str(plate_image), "roi_origin": [x0, y0], "crop_box": orig_cb}, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            res = self.fit_plate_cli(
                 plate_image=target_img,
                 text=char or "永",
                 script=script,
@@ -273,7 +323,17 @@ class YanshiFitRunner:
                 constraints_path=c_path,
                 master=master,
             )
+            res.roi_origin = roi_origin
+            res.original_crop_box = orig_cb
+            res.dropped_constraints = dropped
+            return res
         return self._run_v2_request("refine", "agent_constraints.json", constraints_doc, run_dir)
 
     def style_fit(self, style_request: dict[str, Any], run_dir: Path) -> YanshiRunResult:
+        caps = self.probe_capabilities()
+        if self.detect_protocol() == "yanshi_cli" and not caps.get("style_fit", False):
+            raise RuntimeError(
+                f"yanshi-fit binary '{self.cfg.fit_bin}' uses yanshi_cli protocol without 'style-fit' subcommand "
+                f"(capabilities={caps}). Upgrade yanshi-fit to a version supporting 'style-fit' before running unseen synthesis."
+            )
         return self._run_v2_request("style-fit", "style_fit_request.json", style_request, run_dir)

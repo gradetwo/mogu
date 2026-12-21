@@ -107,7 +107,7 @@ def build_master_style_pack(
         mat = ir.get("material", {})
         if mat.get("brush_name"):
             brush_weights[str(mat["brush_name"])] += w
-        for k in ("water_load", "dry_edge_crispness", "tip_ink", "size_scale"):
+        for k in ("water_load", "dry_edge_crispness", "tip_ink", "size_scale", "fitted_nib_angle_deg", "fitted_nib_ar"):
             if k in mat and mat[k] is not None:
                 mat_vals[k].append(float(mat[k]))
                 mat_wts[k].append(w)
@@ -179,8 +179,8 @@ def build_master_style_pack(
                 nib_ars.append(float(st["nib_ar"]))
                 nib_ar_wts.append(w)
                 nib_ar_id.append(1.0 if ident.get("nib_ar", True) else 0.0)
-            if "tilt_roll" in st:
-                tilt_id.append(1.0 if ident.get("tilt_roll", False) else 0.0)
+            if "tilt_roll" in st or "tilt_angle_deg" in st or "roll_deg" in st:
+                tilt_id.append(1.0 if ident.get("tilt_roll", True) else 0.0)
 
         tot_en = sum(entry_counts.values()) or 1.0
         tot_ex = sum(exit_counts.values()) or 1.0

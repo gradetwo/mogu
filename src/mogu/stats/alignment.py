@@ -89,22 +89,36 @@ def match_strokes_hungarian(
     return [(int(r), int(c), float(cost[r, c])) for r, c in zip(r_ind, c_ind)]
 
 
-def compute_pca_modes(curves: Sequence[np.ndarray], max_modes: int = 4, var_target: float = 0.90) -> dict[str, Any]:
-    """Compute mean centerline + top PCA modes explaining >= var_target variance."""
+def compute_pca_modes(
+    curves: Sequence[np.ndarray],
+    max_modes: int = 4,
+    var_target: float = 0.90,
+    weights: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Compute (optionally provenance-weighted) mean centerline + top PCA modes explaining >= var_target variance."""
     if not curves:
         return {"mean": [], "std": 0.0, "pca_modes": []}
     mat = np.asarray([c.reshape(-1) for c in curves], dtype=np.float64)
-    mean_vec = np.mean(mat, axis=0)
+    if weights is not None and len(weights) == mat.shape[0]:
+        w = np.asarray(weights, dtype=np.float64)
+        w = np.clip(w, 1e-6, None)
+        w_norm = w / float(np.sum(w))
+    else:
+        w_norm = np.full(mat.shape[0], 1.0 / mat.shape[0], dtype=np.float64)
+
+    mean_vec = np.sum(mat * w_norm[:, None], axis=0)
     centered = mat - mean_vec[None, :]
-    std_em = float(np.sqrt(np.mean(np.sum(centered * centered, axis=1) / max(1, mat.shape[1] // 2))))
+    per_sample_mse = np.sum(centered * centered, axis=1) / max(1, mat.shape[1] // 2)
+    std_em = float(np.sqrt(np.sum(w_norm * per_sample_mse)))
     if mat.shape[0] < 2:
         return {
             "mean": mean_vec.reshape(-1, 2).round(2).tolist(),
             "std": round(std_em, 3),
             "pca_modes": [],
         }
-    _, s_vals, vt = np.linalg.svd(centered, full_matrices=False)
-    eig = (s_vals * s_vals) / max(1, mat.shape[0] - 1)
+    weighted_centered = centered * np.sqrt(w_norm)[:, None]
+    _, s_vals, vt = np.linalg.svd(weighted_centered, full_matrices=False)
+    eig = s_vals * s_vals
     tot_var = float(np.sum(eig))
     modes = []
     cum = 0.0

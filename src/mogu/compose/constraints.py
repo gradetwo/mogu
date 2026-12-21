@@ -193,49 +193,149 @@ _MOGU_TO_YANSHI_ACTION: dict[str, str] = {
 }
 
 
-def to_yanshi_agent_constraints(constraints_doc: dict[str, Any]) -> dict[str, Any]:
-    """Convert canonical mogu agent_constraints.json into yanshi-fit AgentConstraints serde layout.
+def translate_constraints_for_yanshi(
+    constraints_doc: dict[str, Any],
+    *,
+    ir_doc: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Convert canonical mogu agent_constraints.json into strict yanshi-fit AgentConstraints serde layout.
 
-    yanshi `callig_fit_ir.rs::AgentConstraints` expects:
-      - `stroke_hints`: list of stroke hint objects
-      - `weight_map`: Option<String>
-      - `global_hints`: Vec<GlobalHint> (array, NOT object!)
+    Returns `(yanshi_payload, dropped_constraints)` where `yanshi_payload` strictly matches
+    `yanshi` `callig_fit_ir.rs` structs (`AgentConstraints`, `StrokeHint`, `GlobalHint`, `TopologyAction`):
+      - `widen` / `thin`: uses `ratio` (default 1.2 / 0.8), NOT `scale`
+      - `set_nib`: uses `nib_angle_deg` / `nib_ar` (resolved from `ir_doc` + `angle_delta_deg` when available)
+      - `set_corner_style`: ensures `value` is populated (default `"sharp"`)
+      - `shorten`: normalizes `delta_em` sign convention so yanshi's `-1 * delta_em` always shortens
+      - `global_hints`: emits `GlobalHint { action, delta_em }` objects; unsupported keys go to `dropped_constraints`
+      - `topology_actions`: flattens `other_stroke_id` / `at_s` (including `split_ratio -> at_s`)
     """
+    dropped: list[dict[str, Any]] = []
+    stroke_by_id: dict[int, dict[str, Any]] = {}
+    if isinstance(ir_doc, dict):
+        for i, st in enumerate(ir_doc.get("strokes") or []):
+            sid = int(st.get("stroke_index", st.get("stroke_id", i)))
+            stroke_by_id[sid] = st
+
     stroke_hints: list[dict[str, Any]] = []
     for item in constraints_doc.get("stroke_constraints") or []:
         raw_act = str(item.get("action", ""))
         y_act = _MOGU_TO_YANSHI_ACTION.get(raw_act, raw_act)
+        sid = int(item.get("stroke_id", 0))
         hint: dict[str, Any] = {
-            "stroke_id": int(item.get("stroke_id", 0)),
+            "stroke_id": sid,
             "action": y_act,
         }
-        if "delta_em" in item and isinstance(item["delta_em"], list) and len(item["delta_em"]) == 2:
-            hint["delta_em"] = [float(item["delta_em"][0]), float(item["delta_em"][1])]
-        if "scale" in item and item["scale"] is not None:
-            hint["scale"] = float(item["scale"])
-        if "angle_delta_deg" in item and item["angle_delta_deg"] is not None:
-            hint["angle_delta_deg"] = float(item["angle_delta_deg"])
-        if "value" in item and item["value"] is not None:
-            hint["value"] = item["value"]
+
+        if y_act in ("widen", "thin"):
+            scale_v = item.get("scale", item.get("ratio"))
+            if scale_v is not None:
+                hint["ratio"] = round(float(scale_v), 4)
+            else:
+                hint["ratio"] = 1.2 if y_act == "widen" else 0.8
+        elif y_act == "set_nib":
+            base_ang = stroke_by_id.get(sid, {}).get("nib_angle_deg")
+            if item.get("nib_angle_deg") is not None:
+                hint["nib_angle_deg"] = round(float(item["nib_angle_deg"]), 3)
+            elif item.get("angle_delta_deg") is not None:
+                delta_ang = float(item["angle_delta_deg"])
+                if base_ang is not None:
+                    hint["nib_angle_deg"] = round(float(base_ang) + delta_ang, 3)
+                else:
+                    hint["nib_angle_deg"] = round(delta_ang, 3)
+            if item.get("nib_ar") is not None:
+                hint["nib_ar"] = round(float(item["nib_ar"]), 4)
+            elif item.get("scale") is not None:
+                hint["nib_ar"] = round(float(item["scale"]), 4)
+            if "nib_angle_deg" not in hint and "nib_ar" not in hint:
+                dropped.append({"kind": "stroke_hint", "stroke_id": sid, "action": raw_act, "reason": "missing_nib_params"})
+                continue
+        elif y_act == "set_corner_style":
+            val = item.get("value")
+            hint["value"] = str(val) if val is not None and str(val).strip() else "sharp"
+        elif y_act == "shorten":
+            if "delta_em" in item and isinstance(item["delta_em"], list) and len(item["delta_em"]) == 2:
+                # yanshi `shorten` multiplies delta_em by -1; pass non-negative magnitude so shorten never extends
+                hint["delta_em"] = [round(abs(float(item["delta_em"][0])), 3), round(abs(float(item["delta_em"][1])), 3)]
+            elif "value" in item and item["value"] is not None:
+                hint["value"] = item["value"]
+        else:
+            if "delta_em" in item and isinstance(item["delta_em"], list) and len(item["delta_em"]) == 2:
+                hint["delta_em"] = [round(float(item["delta_em"][0]), 3), round(float(item["delta_em"][1]), 3)]
+            if "scale" in item and item["scale"] is not None:
+                hint["ratio"] = round(float(item["scale"]), 4)
+            if "value" in item and item["value"] is not None:
+                hint["value"] = item["value"]
+
         stroke_hints.append(hint)
+
+    topology_actions: list[dict[str, Any]] = []
+    for raw_topo in constraints_doc.get("topology_actions") or []:
+        if not isinstance(raw_topo, dict):
+            continue
+        act_name = str(raw_topo.get("action", "")).strip()
+        if not act_name:
+            dropped.append({"kind": "topology_action", "raw": raw_topo, "reason": "missing_action"})
+            continue
+        params = raw_topo.get("params") if isinstance(raw_topo.get("params"), dict) else {}
+        t_out: dict[str, Any] = {"action": act_name}
+        if "stroke_id" in raw_topo and raw_topo["stroke_id"] is not None:
+            t_out["stroke_id"] = int(raw_topo["stroke_id"])
+        other_sid = raw_topo.get("other_stroke_id", params.get("other_stroke_id", params.get("target_stroke_id")))
+        if other_sid is not None:
+            t_out["other_stroke_id"] = int(other_sid)
+        at_s = raw_topo.get("at_s", params.get("at_s", params.get("split_ratio")))
+        if at_s is not None:
+            t_out["at_s"] = round(float(at_s), 4)
+        extra_unsupported = {
+            k: v
+            for k, v in {**raw_topo, **params}.items()
+            if k not in ("action", "stroke_id", "other_stroke_id", "target_stroke_id", "at_s", "split_ratio", "params")
+        }
+        if extra_unsupported:
+            dropped.append({"kind": "topology_action_fields", "action": act_name, "fields": extra_unsupported, "reason": "unsupported_by_yanshi"})
+        topology_actions.append(t_out)
 
     raw_global = constraints_doc.get("global_hints")
     global_hints_arr: list[dict[str, Any]] = []
     if isinstance(raw_global, dict):
         for k, v in raw_global.items():
-            global_hints_arr.append({"kind": str(k), "value": v})
+            if k in ("shift", "delta_em", "global_shift") and isinstance(v, (list, tuple)) and len(v) == 2:
+                global_hints_arr.append({"action": "shift", "delta_em": [round(float(v[0]), 3), round(float(v[1]), 3)]})
+            elif isinstance(v, dict) and "action" in v:
+                gh: dict[str, Any] = {"action": str(v["action"])}
+                if "delta_em" in v and isinstance(v["delta_em"], (list, tuple)) and len(v["delta_em"]) == 2:
+                    gh["delta_em"] = [round(float(v["delta_em"][0]), 3), round(float(v["delta_em"][1]), 3)]
+                global_hints_arr.append(gh)
+            else:
+                dropped.append({"kind": "global_hint", "key": str(k), "value": v, "reason": "unsupported_global_hint_schema"})
     elif isinstance(raw_global, list):
         for g_item in raw_global:
-            if isinstance(g_item, dict):
-                global_hints_arr.append(dict(g_item))
+            if isinstance(g_item, dict) and g_item.get("action"):
+                gh = {"action": str(g_item["action"])}
+                if "delta_em" in g_item and isinstance(g_item["delta_em"], (list, tuple)) and len(g_item["delta_em"]) == 2:
+                    gh["delta_em"] = [round(float(g_item["delta_em"][0]), 3), round(float(g_item["delta_em"][1]), 3)]
+                global_hints_arr.append(gh)
+            else:
+                dropped.append({"kind": "global_hint", "raw": g_item, "reason": "missing_required_action"})
 
-    return {
+    payload = {
         "schema_version": str(constraints_doc.get("schema_version", "agent-constraints/1.0")),
         "glyph_id": str(constraints_doc.get("glyph_id", "")),
         "round": int(constraints_doc.get("round", 1)),
         "weight_map": constraints_doc.get("weight_map_path") or constraints_doc.get("weight_map"),
         "hard_veto": list(constraints_doc.get("hard_veto") or []),
         "stroke_hints": stroke_hints,
-        "topology_actions": list(constraints_doc.get("topology_actions") or []),
+        "topology_actions": topology_actions,
         "global_hints": global_hints_arr,
     }
+    return payload, dropped
+
+
+def to_yanshi_agent_constraints(
+    constraints_doc: dict[str, Any],
+    *,
+    ir_doc: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Convert canonical mogu agent_constraints.json into yanshi-fit AgentConstraints serde layout."""
+    payload, _dropped = translate_constraints_for_yanshi(constraints_doc, ir_doc=ir_doc)
+    return payload

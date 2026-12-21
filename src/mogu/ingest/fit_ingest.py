@@ -61,6 +61,11 @@ def ingest_fit_run(
     expected_image_sha256: str | None = None,
     run_id: str | None = None,
     allow_update: bool = False,
+    target_glyph_id: str | None = None,
+    roi_origin: tuple[int, int] | None = None,
+    original_crop_box: dict[str, Any] | None = None,
+    plate_id_override: str | None = None,
+    fit_round: int | None = None,
 ) -> dict[str, Any]:
     """Validate and ingest single-glyph or PlateIR JSON files from a yanshi-fit run directory."""
     rdir = Path(run_dir)
@@ -111,10 +116,37 @@ def ingest_fit_run(
             ch = ir["char"]
             idx = instance_counter.get(ch, 0)
             instance_counter[ch] = idx + 1
-            if not ir.get("glyph_id") or "/" not in str(ir["glyph_id"]):
+            if target_glyph_id and len(glyph_docs) == 1:
+                ir["glyph_id"] = target_glyph_id
+            elif not ir.get("glyph_id") or "/" not in str(ir["glyph_id"]):
                 ir["glyph_id"] = make_glyph_id(master_id, work_id, ch, idx)
 
             src = ir.setdefault("source", {})
+            if plate_id_override:
+                src["plate_id"] = plate_id_override
+            if roi_origin is not None:
+                ox, oy = int(roi_origin[0]), int(roi_origin[1])
+                sc = src.get("source_crop")
+                if isinstance(sc, dict):
+                    if all(k in sc for k in ("x", "y", "w", "h")):
+                        sc["x"] = int(round(float(sc["x"]))) + ox
+                        sc["y"] = int(round(float(sc["y"]))) + oy
+                    elif isinstance(sc.get("crop_box"), dict) and all(k in sc["crop_box"] for k in ("x", "y", "w", "h")):
+                        sc["crop_box"]["x"] = int(round(float(sc["crop_box"]["x"]))) + ox
+                        sc["crop_box"]["y"] = int(round(float(sc["crop_box"]["y"]))) + oy
+                    elif isinstance(sc.get("bbox_px"), list) and len(sc["bbox_px"]) == 4:
+                        sc["bbox_px"] = [
+                            int(round(float(sc["bbox_px"][0]))) + ox,
+                            int(round(float(sc["bbox_px"][1]))) + oy,
+                            int(round(float(sc["bbox_px"][2]))),
+                            int(round(float(sc["bbox_px"][3]))),
+                        ]
+                    elif original_crop_box is not None:
+                        src["source_crop"] = dict(original_crop_box)
+                elif original_crop_box is not None:
+                    src["source_crop"] = dict(original_crop_box)
+            elif original_crop_box is not None and not src.get("source_crop"):
+                src["source_crop"] = dict(original_crop_box)
             if expected_image_sha256 and src.get("image_sha256") and src["image_sha256"] != expected_image_sha256:
                 raise ValidationError(
                     f"Source image sha256 mismatch for {ir['glyph_id']}: {src['image_sha256']} != {expected_image_sha256}"
@@ -134,7 +166,7 @@ def ingest_fit_run(
                 src["crop_sha256"] = crop_sha
 
             existing = repo.find_duplicate_glyph(master_id, work_id, ch, crop_sha)
-            if existing is not None and not allow_update:
+            if existing is not None and not allow_update and not target_glyph_id:
                 skipped_duplicates.append(existing["glyph_id"])
                 continue
 
@@ -145,6 +177,8 @@ def ingest_fit_run(
             qual["confidence"] = conf
             qual["accepted"] = None  # Pending Vision Fit Critic review (NEVER auto-accepted!)
             qual.setdefault("agent_review", None)
+            if fit_round is not None:
+                qual["fit_round"] = int(fit_round)
 
             ev_blobs: dict[str, str] = {}
             safe_gid_prefix = ir["glyph_id"].replace("/", "__")

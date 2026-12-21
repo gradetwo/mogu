@@ -261,7 +261,7 @@ def build_category_skeleton(
                     widths = aligned_widths[s_idx]
                     swts = np.asarray(aligned_weights[s_idx], dtype=np.float64)
                     swts_norm = swts / max(1e-9, float(np.sum(swts)))
-                    pca = compute_pca_modes(curves, max_modes=4)
+                    pca = compute_pca_modes(curves, max_modes=4, weights=swts)
                     # Provenance-weighted centerline mean & stroke width
                     w_mean = round(float(np.dot(np.asarray(widths, dtype=np.float64), swts_norm)), 2) if widths else 24.0
                     weighted_cl = np.tensordot(swts_norm, np.stack(curves, axis=0), axes=(0, 0)) if curves else None

@@ -93,6 +93,8 @@ def _ensure_glyph_evidence_images(
     ir_doc: dict[str, Any],
     plate_image: Path | None,
     evidence_cache_dir: Path,
+    *,
+    plate_img_obj: Image.Image | None = None,
 ) -> tuple[Path | None, Path | None]:
     """Find yanshi-emitted target/render PNGs, or synthesize them deterministically from plate crop + IR."""
     ch = str(ir_doc.get("char") or "")
@@ -101,10 +103,10 @@ def _ensure_glyph_evidence_images(
         return t_path, r_path
 
     evidence_cache_dir.mkdir(parents=True, exist_ok=True)
-    if t_path is None and plate_image is not None and plate_image.exists():
+    if t_path is None and (plate_img_obj is not None or (plate_image is not None and plate_image.exists())):
         cb = _extract_crop_box(ir_doc)
         if cb is not None:
-            img = Image.open(plate_image).convert("RGB")
+            img = plate_img_obj if plate_img_obj is not None else Image.open(plate_image).convert("RGB")  # type: ignore[arg-type]
             iw, ih = img.size
             x0 = max(0, int(round(float(cb["x"]))))
             y0 = max(0, int(round(float(cb["y"]))))
@@ -121,19 +123,60 @@ def _ensure_glyph_evidence_images(
     return None, None
 
 
-def _load_residual_summary(out_dir: Path, idx: int) -> dict[str, Any] | None:
-    """Read yanshi-fit residual JSON if present in out_dir or out_dir/residuals."""
-    for cand in (
-        out_dir / "residuals" / f"glyph_{idx}_residual.json",
-        out_dir / f"glyph_{idx}_residual.json",
-        out_dir / "residual.json",
-    ):
-        if cand.exists():
+def _normalize_residual_report(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize yanshi ResidualReport so `max_hotspot_residual` is always populated from `hotspots[].score`."""
+    doc = dict(raw)
+    existing = float(doc.get("max_hotspot_residual", 0.0) or 0.0)
+    if existing <= 0.0 and isinstance(doc.get("hotspots"), list):
+        scores = [
+            float(h.get("score", 0.0))
+            for h in doc["hotspots"]
+            if isinstance(h, dict) and h.get("score") is not None
+        ]
+        if scores:
+            doc["max_hotspot_residual"] = round(max(scores), 4)
+    return doc
+
+
+def _index_residual_reports(out_dir: Path) -> tuple[dict[str, dict[str, Any]], dict[int, dict[str, Any]], dict[str, Any] | None]:
+    """Index all yanshi-fit residual JSON files once per output directory by glyph_id and index."""
+    by_gid: dict[str, dict[str, Any]] = {}
+    by_idx: dict[int, dict[str, Any]] = {}
+    fallback_single: dict[str, Any] | None = None
+    search_dirs = [d for d in (out_dir / "residuals", out_dir) if d.exists()]
+    for sdir in search_dirs:
+        for p in sorted(sdir.glob("*residual*.json")):
             try:
-                return json.loads(cand.read_text(encoding="utf-8"))
+                raw = json.loads(p.read_text(encoding="utf-8"))
             except Exception:  # noqa: BLE001
-                return None
-    return None
+                continue
+            if not isinstance(raw, dict):
+                continue
+            norm = _normalize_residual_report(raw)
+            gid = str(norm.get("glyph_id") or "")
+            if gid:
+                by_gid[gid] = norm
+            name = p.name
+            if name.startswith("glyph_") and name.endswith("_residual.json"):
+                middle = name[len("glyph_") : -len("_residual.json")]
+                if middle.isdigit():
+                    by_idx[int(middle)] = norm
+            if fallback_single is None:
+                fallback_single = norm
+    return by_gid, by_idx, fallback_single
+
+
+def _lookup_residual_summary(
+    index_tuple: tuple[dict[str, dict[str, Any]], dict[int, dict[str, Any]], dict[str, Any] | None],
+    glyph_id: str,
+    idx: int,
+) -> dict[str, Any] | None:
+    by_gid, by_idx, fallback_single = index_tuple
+    if glyph_id in by_gid:
+        return by_gid[glyph_id]
+    if idx in by_idx:
+        return by_idx[idx]
+    return fallback_single
 
 
 def _discover_unseen_candidates(out_dir: Path, char: str) -> tuple[list[CandidateRecord], list[CandidateRecord]]:
@@ -289,12 +332,20 @@ def run_plate_pipeline(
                     metadata={"item_type": "fit_critic_missing_provider", "run_id": run_id},
                 )
         else:
+            plate_img_cached = Image.open(plate_image).convert("RGB") if plate_image.exists() else None
+            initial_res_index = _index_residual_reports(fit_res.out_dir)
             for g_idx, row in enumerate(glyph_rows):
                 gid = row["glyph_id"]
                 safe_gid = gid.replace("/", "_")
                 ir_doc = repo.load_ir(row)
+                orig_crop_box = _extract_crop_box(ir_doc)
                 t_path, r_path = _ensure_glyph_evidence_images(
-                    fit_res.out_dir, gid, ir_doc, plate_image, run_dir / "evidence_cache" / safe_gid / "r1"
+                    fit_res.out_dir,
+                    gid,
+                    ir_doc,
+                    plate_image,
+                    run_dir / "evidence_cache" / safe_gid / "r1",
+                    plate_img_obj=plate_img_cached,
                 )
                 if t_path is None or r_path is None:
                     escalated_glyphs.append(gid)
@@ -308,10 +359,11 @@ def run_plate_pipeline(
                     continue
 
                 current_out = fit_res.out_dir
+                current_res_index = initial_res_index
                 passed = False
                 prev_overall = None
                 for r_num in range(1, rounds_limit + 1):
-                    res_summary = _load_residual_summary(current_out, g_idx)
+                    res_summary = _lookup_residual_summary(current_res_index, gid, g_idx)
                     v, decision, _panel_info = run_fit_critic(
                         critic,
                         glyph_id=gid,
@@ -339,6 +391,7 @@ def run_plate_pipeline(
                             ir_doc,
                             run_dir / f"refine_{safe_gid}_r{r_num + 1}" / "weight_map.png",
                         )
+                        ref_cb = _extract_crop_box(ir_doc) or orig_crop_box
                         ref_res = fit_runner.refine(
                             constraints,
                             run_dir / f"refine_{safe_gid}_r{r_num + 1}",
@@ -346,9 +399,11 @@ def run_plate_pipeline(
                             char=row["char"],
                             script=row["script"],
                             master=master_id,
-                            crop_box=_extract_crop_box(ir_doc),
+                            crop_box=ref_cb,
+                            ir_doc=ir_doc,
                         )
                         current_out = ref_res.out_dir
+                        current_res_index = _index_residual_reports(current_out)
                         ingest_fit_run(
                             cfg,
                             repo,
@@ -358,13 +413,23 @@ def run_plate_pipeline(
                             work_id=work_id,
                             provenance_grade=provenance_grade,
                             allow_update=True,
+                            target_glyph_id=gid,
+                            roi_origin=ref_res.roi_origin,
+                            original_crop_box=ref_res.original_crop_box or ref_cb,
+                            plate_id_override=plate_id,
+                            fit_round=r_num + 1,
                         )
-                        # Reload exact glyph_id row so next round never reviews stale IR
+                        # Reload exact glyph_id row so next round reviews the newly refined IR
                         exact_rows = [r for r in repo.query_glyphs(master_id=master_id, char=row["char"]) if r["glyph_id"] == gid]
                         if exact_rows:
                             ir_doc = repo.load_ir(exact_rows[0])
                         new_t, new_r = _ensure_glyph_evidence_images(
-                            current_out, gid, ir_doc, plate_image, run_dir / "evidence_cache" / safe_gid / f"r{r_num + 1}"
+                            current_out,
+                            gid,
+                            ir_doc,
+                            plate_image,
+                            run_dir / "evidence_cache" / safe_gid / f"r{r_num + 1}",
+                            plate_img_obj=plate_img_cached,
                         )
                         if new_t and new_r:
                             t_path, r_path = new_t, new_r
@@ -413,6 +478,7 @@ def run_unseen_pipeline(
     blind_rank_provider: VLMProvider | None = None,
     style_auditor_provider: VLMProvider | None = None,
     reference_paths: list[Path] | None = None,
+    allow_unverified_style_audit: bool = False,
 ) -> dict[str, Any]:
     """Full unseen character pipeline: StyleFitRequest -> style-fit -> Dedup -> BlindRank -> Persist -> StyleAuditor."""
     cfg.ensure_dirs()
@@ -428,15 +494,20 @@ def run_unseen_pipeline(
     if not refs:
         auth_rows = repo.query_glyphs(master_id=master_id, accepted=True)
         auth_ref_dir = run_dir / "authentic_refs"
-        for a_idx, a_row in enumerate(auth_rows[:4]):
-            if a_row.get("provenance_grade") == "synthetic":
+        ref_count = 0
+        for a_row in auth_rows:
+            if a_row.get("provenance_grade") not in ("authentic", "tracing_copy"):
                 continue
             a_ir = repo.load_ir(a_row)
             if a_ir.get("strokes"):
-                refs.append(_render_ir_preview(a_ir, auth_ref_dir / f"ref_{a_idx + 1}.png"))
+                ref_count += 1
+                refs.append(_render_ir_preview(a_ir, auth_ref_dir / f"ref_{ref_count}.png"))
+                if ref_count >= 4:
+                    break
 
     results: list[dict[str, Any]] = []
     accepted_renders: list[Path] = []
+    persisted_glyph_ids: list[str] = []
     accepted_glyph_ids: list[str] = []
     escalated: list[str] = []
 
@@ -508,7 +579,12 @@ def run_unseen_pipeline(
                         win_ir = json.loads(win_rec.ir_path.read_text(encoding="utf-8"))
                         win_ir["char"] = ch
                         win_ir["script"] = canonical_script(win_ir.get("script") or script)
-                        persisted_gid = make_glyph_id(master_id, "unseen_synth", ch, 0)
+                        existing_unseen = [
+                            r
+                            for r in repo.query_glyphs(master_id=master_id, char=ch)
+                            if r.get("work_id") == "unseen_synth"
+                        ]
+                        persisted_gid = make_glyph_id(master_id, "unseen_synth", ch, len(existing_unseen))
                         win_ir["glyph_id"] = persisted_gid
                         prov = win_ir.setdefault("provenance", {})
                         prov["master_id"] = master_id
@@ -523,6 +599,7 @@ def run_unseen_pipeline(
                         dest_path = cfg.paths.glyphs_dir / master_id / "unseen_synth" / safe_name
                         repo.insert_glyph(win_ir, dest_path, fit_run_id=run_id)
                         repo.mark_accepted(persisted_gid, True, agent_review=v)
+                        persisted_glyph_ids.append(persisted_gid)
                         accepted_glyph_ids.append(persisted_gid)
                 else:
                     escalated.append(ch)
@@ -547,9 +624,25 @@ def run_unseen_pipeline(
 
         audit_verdict: dict[str, Any] | None = None
         audit_blocked = False
-        if accepted_renders and (style_auditor_provider is not None or cfg.vision.model_style_auditor):
-            if not refs:
+        if accepted_renders:
+            if style_auditor_provider is None and not cfg.vision.model_style_auditor:
+                if not allow_unverified_style_audit:
+                    audit_blocked = True
+                    for gid in accepted_glyph_ids:
+                        repo.mark_accepted(gid, False, agent_review={"verdict": "human_queue", "reason": "style_auditor_not_configured"})
+                    accepted_glyph_ids = []
+                    queue.enqueue(
+                        glyph_id=f"style_audit:{master_id}:{run_id}",
+                        reason="style_auditor_not_configured",
+                        evidence_paths=[str(run_dir)],
+                        agent_verdict_id=None,
+                        metadata={"item_type": "style_audit_missing_provider", "run_id": run_id},
+                    )
+            elif not refs:
                 audit_blocked = True
+                for gid in accepted_glyph_ids:
+                    repo.mark_accepted(gid, False, agent_review={"verdict": "human_queue", "reason": "no_authentic_references_for_style_audit"})
+                accepted_glyph_ids = []
                 queue.enqueue(
                     glyph_id=f"style_audit:{master_id}:{run_id}",
                     reason="no_authentic_references_for_style_audit",
@@ -576,6 +669,7 @@ def run_unseen_pipeline(
                     # Roll back acceptance of synthetic batch when StyleAuditor rejects style consistency
                     for gid in accepted_glyph_ids:
                         repo.mark_accepted(gid, False, agent_review=audit_verdict)
+                    accepted_glyph_ids = []
                     queue.enqueue(
                         glyph_id=f"style_audit:{master_id}:{run_id}",
                         reason=f"StyleAuditor blocked batch: verdict={audit_verdict.get('verdict')}",
@@ -587,7 +681,12 @@ def run_unseen_pipeline(
         final_state = "human_queue" if (escalated or audit_blocked) else "accepted"
         sm.transition(
             final_state,
-            payload={"chars": len(chars), "accepted": len(accepted_glyph_ids), "audit_blocked": audit_blocked},
+            payload={
+                "chars": len(chars),
+                "persisted": len(persisted_glyph_ids),
+                "accepted": len(accepted_glyph_ids),
+                "audit_blocked": audit_blocked,
+            },
         )
         return {
             "run_id": run_id,
@@ -595,6 +694,7 @@ def run_unseen_pipeline(
             "master_id": master_id,
             "script": script,
             "results": results,
+            "persisted_glyph_ids": persisted_glyph_ids,
             "accepted_glyph_ids": accepted_glyph_ids,
             "escalated_chars": escalated,
             "style_audit": audit_verdict,
@@ -617,12 +717,15 @@ def run_font_pipeline(
     qa_provider: VLMProvider | None = None,
     render_only: bool = False,
     max_pages_per_qa_batch: int = 4,
+    authentic_only: bool = False,
 ) -> dict[str, Any]:
     """Full font release pipeline: Collect -> Build TTF -> DB register -> Specimens -> Raster Veto -> Batched FontQA."""
     cfg.ensure_dirs()
     sm = JobStateMachine(repo, kind="font")
     try:
         glyph_rows = repo.query_glyphs(master_id=master_id, accepted=True)
+        if authentic_only:
+            glyph_rows = [r for r in glyph_rows if r.get("provenance_grade") in ("authentic", "tracing_copy")]
         glyph_irs = [repo.load_ir(r) for r in glyph_rows]
         if not glyph_irs:
             raise ValueError(f"No accepted glyphs found for master '{master_id}'")
@@ -681,7 +784,7 @@ def run_font_pipeline(
             ]
             batch_verdicts: list[dict[str, Any]] = []
             for b_idx, ov_batch in enumerate(page_batches):
-                specimen_paths = (base_sheets if b_idx == 0 else []) + ov_batch
+                specimen_paths = base_sheets + ov_batch
                 v_batch = run_font_qa(
                     prov,
                     build_id=res.build_id,
@@ -689,6 +792,8 @@ def run_font_pipeline(
                     specimen_paths=specimen_paths,
                     coverage_report=coverage,
                     manifest_summary={**manifest_data, "qa_page_batch": b_idx + 1, "qa_page_batches": len(page_batches)},
+                    round_num=b_idx + 1,
+                    batch_index=b_idx + 1,
                 )
                 batch_verdicts.append(v_batch)
                 repo.set_verdict(v_batch, evidence_dir=str(build_dir / "qa_sheets"))

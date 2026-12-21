@@ -30,18 +30,30 @@ def verify_ttf_raster_ink(
     fnt = ImageFont.truetype(str(ttf_path), size=size)
     blank_chars: list[str] = []
     ink_ratios: list[float] = []
-    canvas_size = max(size * 2, 96)
+    cell = max(size * 2, 96)
+    grid_cols = 16
+    grid_rows = 16
+    batch_cap = grid_cols * grid_rows
+    cell_area = float(cell * cell)
+    offset = size // 4
 
-    for ch in checked:
-        img = Image.new("L", (canvas_size, canvas_size), 255)
-        draw = ImageDraw.Draw(img)
-        draw.text((size // 4, size // 4), ch, font=fnt, fill=0)
-        arr = np.asarray(img, dtype=np.uint8)
-        ink_px = int(np.sum(arr < 200))
-        ratio = ink_px / float(canvas_size * canvas_size)
-        ink_ratios.append(ratio)
-        if ink_px == 0:
-            blank_chars.append(ch)
+    for start in range(0, len(checked), batch_cap):
+        chunk = checked[start : start + batch_cap]
+        rows_used = (len(chunk) + grid_cols - 1) // grid_cols
+        cols_used = min(len(chunk), grid_cols)
+        sheet = Image.new("L", (cols_used * cell, rows_used * cell), 255)
+        draw = ImageDraw.Draw(sheet)
+        for i, ch in enumerate(chunk):
+            r, c = divmod(i, grid_cols)
+            draw.text((c * cell + offset, r * cell + offset), ch, font=fnt, fill=0)
+        arr = np.asarray(sheet, dtype=np.uint8)
+        for i, ch in enumerate(chunk):
+            r, c = divmod(i, grid_cols)
+            sub = arr[r * cell : (r + 1) * cell, c * cell : (c + 1) * cell]
+            ink_px = int(np.sum(sub < 200))
+            ink_ratios.append(ink_px / cell_area)
+            if ink_px == 0:
+                blank_chars.append(ch)
 
     return {
         "checked_count": len(checked),

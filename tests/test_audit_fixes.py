@@ -857,10 +857,11 @@ def test_real_yanshi_d8e8e932_plate_ir_adapter() -> None:
 
 
 def test_yanshi_agent_constraints_serde_contract(tmp_path: Path) -> None:
-    """Verify to_yanshi_agent_constraints produces yanshi serde-compatible stroke_hints/weight_map/global_hints[]."""
-    from mogu.compose.constraints import to_yanshi_agent_constraints
+    """Verify translate_constraints_for_yanshi matches yanshi-fit Rust serde structs strictly."""
+    from mogu.compose.constraints import translate_constraints_for_yanshi
 
     ir_doc = _make_sample_glyph_ir(glyph_id="g_001", char="永")
+    ir_doc["strokes"][0]["nib_angle_deg"] = 40.0
     verdict = {
         "schema_version": "agent-verdict/1.0",
         "verdict_id": "vc_yanshi_01",
@@ -871,16 +872,28 @@ def test_yanshi_agent_constraints_serde_contract(tmp_path: Path) -> None:
         "defects": [
             {"stroke_id": 0, "severity": "major", "param_hint": {"action": "narrow", "scale": 0.85}},
             {"stroke_id": 1, "severity": "major", "param_hint": {"action": "shorten_exit", "delta_em": [-12.0, 0.0]}},
+            {"stroke_id": 0, "severity": "minor", "param_hint": {"action": "rotate_nib", "angle_delta_deg": 8.0}},
+            {"stroke_id": 0, "severity": "minor", "param_hint": {"action": "sharpen_corner"}},
+            {"stroke_id": 1, "severity": "major", "param_hint": {"action": "split_stroke", "split_ratio": 0.45}},
         ],
     }
     doc, _ = build_agent_constraints(
-        verdict, ir_doc, tmp_path / "wm.png", global_hints={"rebalance_zhonggong": 0.35}
+        verdict,
+        ir_doc,
+        tmp_path / "wm.png",
+        global_hints={"shift": [5.0, -3.0], "rebalance_zhonggong": 0.35},
     )
-    y_doc = to_yanshi_agent_constraints(doc)
+    y_doc, dropped = translate_constraints_for_yanshi(doc, ir_doc=ir_doc)
     assert isinstance(y_doc["global_hints"], list)
-    assert y_doc["global_hints"] == [{"kind": "rebalance_zhonggong", "value": 0.35}]
+    assert y_doc["global_hints"] == [{"action": "shift", "delta_em": [5.0, -3.0]}]
+    assert any(d.get("key") == "rebalance_zhonggong" for d in dropped)
     assert y_doc["weight_map"] == str(tmp_path / "wm.png")
-    assert [h["action"] for h in y_doc["stroke_hints"]] == ["thin", "shorten"]
+    assert len(y_doc["stroke_hints"]) == 4
+    assert y_doc["stroke_hints"][0] == {"stroke_id": 0, "action": "thin", "ratio": 0.85}
+    assert y_doc["stroke_hints"][1] == {"stroke_id": 1, "action": "shorten", "delta_em": [12.0, 0.0]}
+    assert y_doc["stroke_hints"][2] == {"stroke_id": 0, "action": "set_nib", "nib_angle_deg": 48.0}
+    assert y_doc["stroke_hints"][3] == {"stroke_id": 0, "action": "set_corner_style", "value": "sharp"}
+    assert y_doc["topology_actions"][0] == {"action": "split_stroke", "stroke_id": 1, "at_s": 0.45}
 
 
 def test_plate_pipeline_blocks_missing_critic_and_unseen_persists_and_blocks_audit(tmp_path: Path) -> None:
@@ -998,10 +1011,190 @@ elif args.subcmd == "style-fit":
     )
     assert unseen_res["state"] == "human_queue"
     assert unseen_res["audit_blocked"] is True
-    assert len(unseen_res["accepted_glyph_ids"]) == 1
+    assert len(unseen_res["persisted_glyph_ids"]) == 1
+    assert unseen_res["accepted_glyph_ids"] == []
     # Verify winner was persisted in DB and rolled back to accepted=False by StyleAuditor rejection
     synth_rows = repo.query_glyphs(master_id="ouyang_xun", char="明")
     assert len(synth_rows) == 1
     assert synth_rows[0]["provenance_grade"] == "synthetic"
     assert synth_rows[0]["accepted"] == 0
+
+    # 4. Unseen pipeline with NO StyleAuditor configured MUST also block (never silently accept!)
+    unseen_no_sa = run_unseen_pipeline(
+        cfg, repo, blobs, master_id="ouyang_xun", chars=["明"], script="kai",
+        runner=runner, blind_rank_provider=br_prov, style_auditor_provider=None,
+        reference_paths=[plate_img],
+    )
+    assert unseen_no_sa["state"] == "human_queue"
+    assert unseen_no_sa["audit_blocked"] is True
+    assert unseen_no_sa["accepted_glyph_ids"] == []
+    assert len(unseen_no_sa["persisted_glyph_ids"]) == 1
+    assert unseen_no_sa["persisted_glyph_ids"][0].endswith("/1")
     repo.close()
+
+# ---------------------------------------------------------------------------
+# P0-1 / P0-2 / P0-4 regressions (944be23 audit): refine upsert, capability probe, residual matching
+# ---------------------------------------------------------------------------
+def test_refine_in_place_upsert_and_roi_coordinate_restoration(tmp_path: Path) -> None:
+    """Verify yanshi_cli refine updates the EXACT original glyph_id in place, changes ir_sha256, and restores plate coords."""
+    from mogu.vision.provider import VLMProvider
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+    blobs = BlobStore(cfg.paths.blobs_dir)
+    plate_img = _make_ink_png(tmp_path / "stele_plate.png")
+
+    fake_bin = tmp_path / "fake-yanshi-cli-refine"
+    fake_bin.write_text(
+        f"""#!{sys.executable}
+import argparse, json, pathlib
+p = argparse.ArgumentParser()
+sub = p.add_subparsers(dest="subcmd")
+fp = sub.add_parser("fit-plate")
+fp.add_argument("--image", required=True)
+fp.add_argument("--text", required=True)
+fp.add_argument("--script", required=True)
+fp.add_argument("--work-size", type=int, default=256)
+fp.add_argument("--out-ir", required=True)
+fp.add_argument("--out-compare", default="")
+fp.add_argument("--validate-ir", action="store_true")
+fp.add_argument("--out-residual-dir", default="")
+fp.add_argument("--constraints", default="")
+fp.add_argument("--master", default="ouyang_xun")
+args = p.parse_args()
+stem = pathlib.Path(args.image).stem
+shift = 35.0 if args.constraints else 0.0
+crop = [4, 6, 150, 150] if args.constraints else [20, 30, 160, 160]
+plate_ir = {{
+    "ir_version": "callig-ir/2.0",
+    "kind": "plate",
+    "producer": {{"tool": "yanshi-fit", "version": "0.1.0", "run_id": "r1"}},
+    "source": {{"plate_id": stem, "master_id": args.master, "work_id": stem, "script": "kaishu"}},
+    "material": {{"fitted_material": {{"brush_name": "langhao_m", "water_load": 0.4}}, "fitted_nib_angle_deg": 44.0}},
+    "plate_stats": {{"glyph_count": 1}},
+    "glyphs": [{{
+        "glyph_id": f"{{args.master}}/{{stem}}/永/0",
+        "char": "永",
+        "geometry": {{"em_size": 1000, "source_to_em": {{"scale_x": 4.0, "scale_y": 4.0, "tx": 0.0, "ty": 0.0}}}},
+        "source_crop": {{"bbox_px": crop}},
+        "strokes": [{{
+            "stroke_index": 0,
+            "kind": "heng",
+            "confidence": {{"geometry": 0.92, "width": 0.90}},
+            "centerline": {{"knots": [
+                {{"x_em": 200.0 + shift, "y_em": 300.0, "nib_angle_deg": 43.0, "nib_ar": 2.2, "tilt_angle_deg": 18.0, "roll_deg": 5.0}},
+                {{"x_em": 500.0 + shift, "y_em": 290.0, "nib_angle_deg": 44.0, "nib_ar": 2.2, "tilt_angle_deg": 19.0, "roll_deg": 6.0}},
+                {{"x_em": 800.0, "y_em": 285.0, "nib_angle_deg": 43.0, "nib_ar": 2.2, "tilt_angle_deg": 18.0, "roll_deg": 5.0}},
+            ]}},
+            "width_profile": {{"samples_s": [0.0, 0.5, 1.0], "width_left_em": [24.0, 20.0, 24.0], "width_right_em": [24.0, 20.0, 24.0]}},
+            "tips": {{"entry": {{"style": "hidden_tip"}}, "exit": {{"style": "return_tip"}}}},
+        }}],
+        "quality": {{"metrics": {{"soft_iou": 0.91, "edge_chamfer_em": 2.0, "skeleton_dist_em": 1.5, "width_rel_err": 0.05, "kinematics_stability": 0.95}}}},
+    }}],
+}}
+out = pathlib.Path(args.out_ir)
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text(json.dumps(plate_ir, ensure_ascii=False), encoding="utf-8")
+if args.out_residual_dir:
+    rdir = pathlib.Path(args.out_residual_dir)
+    rdir.mkdir(parents=True, exist_ok=True)
+    score = 0.08 if args.constraints else 0.45
+    (rdir / "glyph_0_residual.json").write_text(
+        json.dumps({{"glyph_id": f"{{args.master}}/{{stem}}/永/0", "soft_iou": 0.91, "hotspots": [{{"score": score}}]}}),
+        encoding="utf-8",
+    )
+if args.constraints:
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (128, 128), (255, 255, 255))
+    ImageDraw.Draw(img).rectangle([20, 48, 108, 72], fill=(20, 20, 20))
+    img.save(out.parent / "target.png")
+    img.save(out.parent / "render.png")
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="auto", work_size=256))
+    assert runner.detect_protocol() == "yanshi_cli"
+    caps = runner.probe_capabilities()
+    assert caps["style_fit"] is False
+    with pytest.raises(RuntimeError, match="style-fit"):
+        runner.style_fit({"char": "永"}, tmp_path / "fail_sf")
+
+    cur_prov = FixtureVLMProvider({
+        "curator": {
+            "schema_version": "crop-manifest/1.0",
+            "plate_id": "p01",
+            "plate_usable": True,
+            "reading_order": ["永"],
+            "chars": [{"order": 1, "text": "永", "script": "kai", "quality": "A", "confidence": 0.96, "crop_box": {"x": 20, "y": 30, "w": 160, "h": 160}}],
+        }
+    })
+
+    class TwoRoundCritic(VLMProvider):
+        def __init__(self) -> None:
+            self.calls = 0
+        def _invoke(self, *args, **kwargs):
+            return '{}'
+        def complete_json(self, *, role, prompt, prompt_version, image_paths, extra_context=None):
+            from mogu.vision.provider import VLMResponse
+            self.calls += 1
+            if self.calls == 1:
+                payload = {
+                    "verdict": "revise",
+                    "scores": {"overall": 74.0, "structure": 76.0, "style_likeness": 72.0},
+                    "checklist": {}, "hard_veto": [],
+                    "defects": [{"stroke_id": 0, "type": "width_error", "description": "Horizontal stroke too thin", "severity": "major", "param_hint": {"action": "widen", "scale": 1.15}}],
+                    "needs_human": False, "rationale": "Slightly thin horizontal stroke", "confidence": 0.88,
+                }
+            else:
+                payload = {
+                    "verdict": "pass",
+                    "scores": {"overall": 91.0, "structure": 92.0, "brushwork": 90.0, "style": 90.0},
+                    "checklist": {}, "hard_veto": [], "defects": [],
+                    "needs_human": False, "rationale": "Refined stroke looks accurate", "confidence": 0.94,
+                }
+            return VLMResponse(raw_text=json.dumps(payload), parsed_json=payload, model="mock", provider="mock", cache_key="k", cache_hit=False, elapsed_ms=1, input_image_sha256=["a"])
+
+    critic = TwoRoundCritic()
+    res = run_plate_pipeline(
+        cfg, repo, blobs, plate_id="p01", plate_image=plate_img,
+        master_id="ouyang_xun", work_id="jiuchenggong", runner=runner,
+        curator_provider=cur_prov, critic_provider=critic, max_refine_rounds=2,
+    )
+    assert res["state"] == "accepted"
+    assert critic.calls == 2
+    all_rows = repo.query_glyphs(master_id="ouyang_xun")
+    assert len(all_rows) == 1
+    row = all_rows[0]
+    assert row["accepted"] == 1
+    updated_ir = repo.load_ir(row)
+    assert updated_ir["strokes"][0]["centerline_em"][0][0] == 235.0
+    assert updated_ir["source"]["source_crop"]["bbox_px"] == [24, 36, 150, 150]
+    assert updated_ir["quality"]["fit_round"] == 2
+
+    sp = build_master_style_pack(cfg, repo, master_id="ouyang_xun")
+    assert sp["style_tokens"]["by_stroke_kind"]["heng"]["tilt_roll"]["identified_rate"] == 1.0
+    assert sp["material"]["median"]["fitted_nib_angle_deg"] == 44.0
+    repo.close()
+
+
+def test_residual_report_indexing_by_glyph_id_and_hotspot_score(tmp_path: Path) -> None:
+    """Verify P0-4: ResidualReport matched by glyph_id (not DB order) and hotspots[].score populates max_hotspot_residual."""
+    from mogu.orchestrator.pipelines import _index_residual_reports, _lookup_residual_summary
+
+    rdir = tmp_path / "residuals"
+    rdir.mkdir()
+    (rdir / "glyph_0_residual.json").write_text(
+        json.dumps({"glyph_id": "m/w/和/0", "soft_iou": 0.90, "hotspots": [{"score": 0.12}]}),
+        encoding="utf-8",
+    )
+    (rdir / "glyph_1_residual.json").write_text(
+        json.dumps({"glyph_id": "m/w/永/0", "soft_iou": 0.72, "hotspots": [{"score": 0.15}, {"score": 0.52}]}),
+        encoding="utf-8",
+    )
+    idx_map = _index_residual_reports(tmp_path)
+    summary = _lookup_residual_summary(idx_map, "m/w/永/0", 0)
+    assert summary is not None
+    assert summary["max_hotspot_residual"] == 0.52

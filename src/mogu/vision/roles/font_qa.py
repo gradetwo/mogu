@@ -24,6 +24,7 @@ def run_font_qa(
     coverage_report: dict[str, Any],
     manifest_summary: dict[str, Any],
     round_num: int = 1,
+    batch_index: int | None = None,
 ) -> dict[str, Any]:
     """Run Font QA VLM over rendered font specimens and factual coverage report."""
     rubric_text = RUBRIC_PATH.read_text(encoding="utf-8")
@@ -51,7 +52,9 @@ def run_font_qa(
     task.setdefault("glyph_id", f"font_qa:{build_id}")
     task.setdefault("build_id", build_id)
     task.setdefault("master_id", master_id)
-    task.setdefault("round", int(round_num))
+    task["round"] = int(round_num)
+    if batch_index is not None:
+        task["batch_index"] = int(batch_index)
     verdict["task"] = task
     content_hash = hashlib.sha256(",".join(resp.input_image_sha256).encode("utf-8")).hexdigest()
     verdict["inputs"] = {

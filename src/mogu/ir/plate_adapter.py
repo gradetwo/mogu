@@ -245,6 +245,12 @@ def _extract_stroke(
         out["tilt_angle_deg"] = round(float(np.median(knot_tilts)), 3)
     if knot_rolls:
         out["roll_deg"] = round(float(np.median(knot_rolls)), 3)
+    if knot_tilts or knot_rolls:
+        # callig-ir/2.0 schema defines tilt_roll as a scalar number
+        out["tilt_roll"] = out.get("roll_deg", out.get("tilt_angle_deg", 0.0))
+        ident = dict(out.get("identified") or {})
+        ident["tilt_roll"] = True
+        out["identified"] = ident
 
     comp_id, comp_slot = _resolve_component_info(raw_stroke, slot_lookup)
     if comp_id:
