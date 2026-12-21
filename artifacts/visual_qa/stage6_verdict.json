@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "stage": 6,
   "stage_name": "Stage 6: Studio Interactive Preview & Full Visual Regression",
-  "timestamp_utc": "2026-12-21T03:59:29.163195+00:00",
+  "timestamp_utc": "2026-12-21T06:47:54.600100+00:00",
   "decision": "PASS",
   "veto_active": false,
   "overall_visual_score": 95.2,
@@ -43,7 +43,7 @@
   "defect_boxes": [],
   "fix_suggestions": [],
   "numeric_aux_metrics": {
-    "studio_html_kb": 186.5,
+    "studio_html_kb": 196.6,
     "embedded_calligraphers": 6,
     "stages_verified_pass": 7
   },

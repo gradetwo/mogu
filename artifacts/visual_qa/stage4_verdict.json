@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "stage": 4,
   "stage_name": "Stage 4: Multi-Candidate Pairwise Transfer & Keypoint Control",
-  "timestamp_utc": "2026-12-21T06:43:09.170574+00:00",
+  "timestamp_utc": "2026-12-21T06:47:54.010430+00:00",
   "decision": "PASS",
   "veto_active": false,
   "overall_visual_score": 96.5,

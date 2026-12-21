@@ -1,10 +1,10 @@
 {
   "schema_version": "1.0.0",
-  "updated_utc": "2026-12-21T06:43:09.151268+00:00",
+  "updated_utc": "2026-12-21T06:47:54.009015+00:00",
   "policy": "Visual Agent holds hard veto; numeric localization auto-routes adjustments to Stage 3/4.",
   "total_routed_adjustments": 1,
   "char_adjustments": {
-    "ouyangxunjiuchenggong:产": {
+    "ouyangxun_jiuchenggong:产": {
       "reason": "stage5_thin_ink_density",
       "measured_ink_density": 0.036,
       "r_scale": 1.18,

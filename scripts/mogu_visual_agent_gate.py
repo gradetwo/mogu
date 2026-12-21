@@ -234,6 +234,23 @@ def run_stage4_pairwise_and_blind_eval(chassis_map, mmh):
     return s4_path, be_img_path, rows_data
 
 
+
+def _canonical_cid_from_font(fp):
+    stem = fp.stem.lower()
+    mapping = {
+        "ouyangxunjiuchenggong": "ouyangxun_jiuchenggong",
+        "huizongshoujinfull": "huizong_shoujin_full",
+        "caoquanclerical": "caoquan_clerical",
+        "sushihanshi": "sushi_hanshi",
+        "huizongnongfangscarce40": "huizong_nongfang_scarce40",
+        "zhaozhiqianclericalpilot8": "zhaozhiqian_clerical_pilot8",
+    }
+    for key, val in mapping.items():
+        if key in stem:
+            return val
+    return fp.stem.replace("MoguOS-", "").split("-")[0]
+
+
 def run_stage5_ttf_visual_qa_and_feedback():
     """
     Stage 5 Real TTF Multi-Size / Multi-Weight / Vertical / Punctuation / Latin-Mixed Visual QA
@@ -314,7 +331,7 @@ def run_stage5_ttf_visual_qa_and_feedback():
         for bi, ch in enumerate(probe_chars):
             ink_frac = float(ink_arr[bi])
             if (flag_arr[bi] & na.STAGE5_FLAG_CLOG) != 0:
-                cid_guess = fp.stem.replace("mogu_", "").rsplit("_", 1)[0]
+                cid_guess = _canonical_cid_from_font(fp)
                 bx = [int(v) for v in bbox_arr[bi].tolist()]
                 feedback_adjustments[f"{cid_guess}:{ch}"] = {
                     "reason": "stage5_high_ink_density",
@@ -332,7 +349,7 @@ def run_stage5_ttf_visual_qa_and_feedback():
                     "routed_backflow_stage": 4,
                 })
             elif ink_frac > 0.002 and ink_frac < 0.036:
-                cid_guess = fp.stem.replace("MoguOS-", "").split("-")[0]
+                cid_guess = _canonical_cid_from_font(fp)
                 bx = [int(v) for v in bbox_arr[bi].tolist()]
                 feedback_adjustments[f"{cid_guess}:{ch}"] = {
                     "reason": "stage5_thin_ink_density",

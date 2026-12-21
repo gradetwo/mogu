@@ -230,7 +230,11 @@ def build_stage4_candidate_diff():
         dr.text((24, y0 + 146), f"strokes={m['n_strokes']}  c=({m['cx']:.0f},{m['cy']:.0f})", fill=(95, 95, 102), font=f_sm)
         ga_txt = ", ".join(row.get("guard_actions", [])) or "none"
         dr.text((24, y0 + 165), f"flags: {', '.join(row['flags']) if row['flags'] else 'none'}", fill=(185, 65, 25) if row["flags"] else (85, 120, 95), font=f_sm)
-        dr.text((24, y0 + 183), f"guard: {ga_txt[:28]}", fill=(32, 108, 178) if ga_txt != "none" else (110, 115, 122), font=f_sm)
+        if len(ga_txt) <= 30:
+            dr.text((24, y0 + 182), f"guard: {ga_txt}", fill=(32, 108, 178) if ga_txt != "none" else (110, 115, 122), font=f_sm)
+        else:
+            dr.text((24, y0 + 180), f"guard: {row['guard_actions'][0][:30]}", fill=(32, 108, 178), font=f_sm)
+            dr.text((24, y0 + 194), f"       {', '.join(row['guard_actions'][1:])[:30]}", fill=(32, 108, 178), font=f_sm)
 
         im1 = syn.render_glyph_tile(row["g1"], size=SZ, bg=(255, 253, 248), ink=(22, 20, 18))
         im2 = syn.render_glyph_tile(row["g2"], size=SZ, bg=(255, 253, 248), ink=(22, 20, 18))
