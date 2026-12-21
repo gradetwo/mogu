@@ -226,6 +226,22 @@ def ingest_fit_run(
                         )
 
                     total_seen += 1
+                    _early_metrics = (ir.get("quality") or {}).get("metrics") or ir.get("metrics") or {}
+                    if _early_metrics.get("topology_count_ok") is False or _early_metrics.get("topology_ok") is False:
+                        exp_n = _early_metrics.get("expected_strokes")
+                        act_n = _early_metrics.get("actual_strokes", len(ir.get("strokes") or []))
+                        _topo_err = (
+                            f"topology_validation_failed: expected_strokes={exp_n} actual_strokes={act_n} "
+                            f"topology_count_ok={_early_metrics.get('topology_count_ok')} topology_ok={_early_metrics.get('topology_ok')}"
+                        )
+                        failed_glyphs.append({"glyph_id": ir.get("glyph_id"), "char": ch, "error": _topo_err})
+                        try:
+                            repo.record_event(rid, str(ir.get("glyph_id") or ch), "topology_validation_failed", {
+                                "expected_strokes": exp_n, "actual_strokes": act_n, "run_dir": str(rdir)
+                            })
+                        except Exception:  # noqa: BLE001
+                            pass
+                        continue
                     try:
                         with repo.transaction():
                             validate_ir(ir)

@@ -12,14 +12,52 @@ from PIL import Image, ImageDraw, ImageFont
 DEFAULT_SIZES = (16, 24, 48, 96)
 
 
+def _cell_topology(sub: np.ndarray, ink_thresh: int = 200) -> tuple[int, int]:
+    """Return (ink_connected_components, enclosed_background_holes) for one glyph cell.
+
+    Uses OpenCV when available with a lightweight scipy fallback; never raises.
+    """
+    ink = (sub < ink_thresh).astype(np.uint8)
+    if not ink.any():
+        return 0, 0
+    try:
+        import cv2  # type: ignore
+
+        n_ink, _ = cv2.connectedComponents(ink, connectivity=8)
+        ink_comps = max(0, int(n_ink) - 1)
+        bg = (1 - ink).astype(np.uint8)
+        n_bg, labels = cv2.connectedComponents(bg, connectivity=4)
+        border = set(int(v) for v in np.concatenate([labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]]))
+        holes = sum(1 for lab in range(1, int(n_bg)) if lab not in border)
+        return ink_comps, int(holes)
+    except Exception:  # noqa: BLE001
+        try:
+            from scipy import ndimage  # type: ignore
+
+            _, n_ink = ndimage.label(ink, structure=np.ones((3, 3), dtype=int))
+            ink_comps = max(0, int(n_ink))
+            bg = 1 - ink
+            bg_lab, n_bg = ndimage.label(bg)
+            border = set(int(v) for v in np.concatenate([bg_lab[0, :], bg_lab[-1, :], bg_lab[:, 0], bg_lab[:, -1]]))
+            holes = sum(1 for lab in range(1, int(n_bg) + 1) if lab not in border)
+            return ink_comps, int(holes)
+        except Exception:  # noqa: BLE001
+            return 1, 0
+
+
 def verify_ttf_raster_ink(
     ttf_path: Path,
     *,
     chars: list[str] | None = None,
     size: int = 64,
     max_check: int | None = None,
+    glyph_irs: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Rasterize compiled TTF glyphs via FreeType and verify non-zero ink pixel coverage."""
+    """Rasterize compiled TTF glyphs via FreeType and verify ink/structure QA.
+
+    Checks blank glyphs, extreme ink coverage, fragmented ink, suspected internal-counter
+    collapse on complex characters, and source-IR topology count mismatches.
+    """
     if chars is None:
         tt = TTFont(str(ttf_path))
         cmap = tt.getBestCmap() or {}
@@ -30,6 +68,11 @@ def verify_ttf_raster_ink(
     fnt = ImageFont.truetype(str(ttf_path), size=size)
     blank_chars: list[str] = []
     ink_ratios: list[float] = []
+    structural_issues: dict[str, list[str]] = {}
+    ir_by_char: dict[str, dict[str, Any]] = {}
+    for _ir in glyph_irs or []:
+        if isinstance(_ir, dict) and _ir.get("char"):
+            ir_by_char[str(_ir["char"])] = _ir
     cell = max(size * 2, 96)
     grid_cols = 16
     grid_rows = 16
@@ -51,16 +94,42 @@ def verify_ttf_raster_ink(
             r, c = divmod(i, grid_cols)
             sub = arr[r * cell : (r + 1) * cell, c * cell : (c + 1) * cell]
             ink_px = int(np.sum(sub < 200))
-            ink_ratios.append(ink_px / cell_area)
+            ink_ratio = ink_px / cell_area
+            ink_ratios.append(ink_ratio)
+            issues: list[str] = []
             if ink_px == 0:
                 blank_chars.append(ch)
+                issues.append("blank")
+            else:
+                ink_comps, holes = _cell_topology(sub)
+                ir_doc = ir_by_char.get(ch) or {}
+                n_strokes = len(ir_doc.get("strokes") or [])
+                m = (ir_doc.get("quality") or {}).get("metrics") or ir_doc.get("metrics") or {}
+                exp_n = m.get("expected_strokes")
+                act_n = m.get("actual_strokes", n_strokes)
+                if m.get("topology_count_ok") is False or (
+                    isinstance(exp_n, (int, float)) and int(exp_n) > 0 and int(exp_n) != int(act_n)
+                ):
+                    issues.append("topology_count_mismatch")
+                if ink_ratio > 0.82:
+                    issues.append("ink_density_extreme")
+                if ink_comps > 18:
+                    issues.append("fragmented_ink")
+                if n_strokes >= 8 and ink_ratio > 0.52 and holes == 0:
+                    issues.append("counter_collapse_suspected")
+                if issues:
+                    structural_issues[str(ch)] = issues
 
+    structural_failed_chars = sorted(structural_issues)
     return {
         "checked_count": len(checked),
         "blank_chars": blank_chars,
         "blank_count": len(blank_chars),
         "mean_ink_ratio": round(float(np.mean(ink_ratios)), 5) if ink_ratios else 0.0,
-        "passed": len(blank_chars) == 0 and len(checked) > 0,
+        "structural_issues": structural_issues,
+        "structural_failed_chars": structural_failed_chars,
+        "structural_failed_count": len(structural_failed_chars),
+        "passed": len(blank_chars) == 0 and len(structural_failed_chars) == 0 and len(checked) > 0,
     }
 
 
@@ -68,6 +137,7 @@ def render_font_qa_sheets(
     ttf_path: Path,
     out_dir: Path,
     *,
+    glyph_irs: list[dict[str, Any]] | None = None,
     sizes: tuple[int, ...] = DEFAULT_SIZES,
     page_size: int = 100,
     max_specimen_chars: int = 200,
@@ -149,7 +219,7 @@ def render_font_qa_sheets(
         ov_img.save(ov_path)
         overview_paths.append(str(ov_path))
 
-    raster_check = verify_ttf_raster_ink(ttf_path, chars=chars)
+    raster_check = verify_ttf_raster_ink(ttf_path, chars=chars, glyph_irs=glyph_irs)
 
     return {
         "multisize_path": str(multi_path),

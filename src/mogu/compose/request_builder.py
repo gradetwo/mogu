@@ -308,7 +308,7 @@ def build_style_fit_request(
     skeleton_version_override: str | None = None,
     style_pack_doc: dict[str, Any] | None = None,
     seed: int | None = None,
-    style_strength: float | None = None,
+    style_strength: float | None = 0.5,
 ) -> dict[str, Any]:
     """Construct a deterministic style_fit_request.json payload."""
     if skeleton_index is not None:

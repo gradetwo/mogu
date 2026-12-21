@@ -877,7 +877,7 @@ def run_unseen_pipeline(
     queue = HumanReviewQueue(cfg.paths.review_queue_path)
     fit_runner = runner or YanshiFitRunner(cfg.yanshi)
     retry_budget = max(0, min(int(max_style_retry_rounds), 5))
-    strength_cycle = [1.0, 1.35, 0.80, 1.50, 0.65, 1.20]
+    strength_cycle = [0.5, 0.85, 0.25, 1.20, 0.65, 1.0]
 
     # Resolve authentic reference images (never self-compare against newly generated candidates!)
     refs = list(reference_paths or [])
@@ -1358,15 +1358,21 @@ def run_font_pipeline(
         sm.transition("compiled", payload={"build_id": res.build_id, "compiled_count": res.compiled_count})
 
         build_dir = res.manifest_path.parent
-        sheets = render_font_qa_sheets(res.ttf_path, build_dir / "qa_sheets", max_overview_pages=max_overview_pages)
+        sheets = render_font_qa_sheets(
+            res.ttf_path,
+            build_dir / "qa_sheets",
+            max_overview_pages=max_overview_pages,
+            glyph_irs=glyph_irs,
+        )
         coverage = analyze_ttf_coverage(res.ttf_path)
         raster_check = sheets.get("raster_check") or {}
 
         qa_verdict: dict[str, Any] | None = None
         qa_status = "pending_qa"
 
-        # Hard-veto immediately if FreeType rasterization found any blank glyphs!
-        if int(raster_check.get("blank_count", 0)) > 0:
+        # Hard-veto immediately if FreeType rasterization found blank or structurally broken glyphs!
+        structural_issues = raster_check.get("structural_issues") or {}
+        if int(raster_check.get("blank_count", 0)) > 0 or int(raster_check.get("structural_failed_count", 0)) > 0:
             qa_status = "failed"
             for blank_ch in (raster_check.get("blank_chars") or [])[:100]:
                 queue.enqueue(
@@ -1376,11 +1382,24 @@ def run_font_pipeline(
                     agent_verdict_id=None,
                     metadata={"item_type": "font_raster_blank", "build_id": res.build_id, "char": blank_ch},
                 )
+            for bad_ch, reasons in list(structural_issues.items())[:200]:
+                if reasons == ["blank"]:
+                    continue
+                queue.enqueue(
+                    glyph_id=f"font_struct:{master_id}:{bad_ch}",
+                    reason="font_raster_structural_issue:" + ",".join(str(x) for x in reasons),
+                    evidence_paths=[str(build_dir / "qa_sheets")],
+                    agent_verdict_id=None,
+                    metadata={"item_type": "font_raster_structural", "build_id": res.build_id, "char": bad_ch, "issues": reasons},
+                )
             manifest_data = json.loads(res.manifest_path.read_text(encoding="utf-8"))
             manifest_data["qa_status"] = qa_status
             manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
             manifest_data["raster_check"] = raster_check
-            manifest_data["qa_failure_reason"] = f"blank_glyphs_detected:{raster_check.get('blank_chars', [])[:10]}"
+            manifest_data["qa_failure_reason"] = (
+                f"blank_or_structural_glyph_defects:blank={raster_check.get('blank_chars', [])[:10]} "
+                f"structural={list(structural_issues.items())[:10]}"
+            )
             res.manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
             repo.update_font_qa_status(res.build_id, qa_status)
             sm.transition("failed", payload={"qa_status": qa_status, "blank_count": raster_check.get("blank_count")})

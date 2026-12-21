@@ -216,3 +216,59 @@ if args.subcmd == "style-fit":
     rows = repo.query_glyphs(master_id="m", char="永")
     assert len(rows) == 1 and rows[0]["accepted"] == 1
     repo.close()
+
+
+def test_plate_adapter_accepts_real_yanshi_ir_version_2_0(tmp_cfg: MoguConfig) -> None:
+    from mogu.ir.plate_adapter import is_plate_ir, split_plate_ir_to_glyph_irs
+
+    glyph = make_sample_ir(char="永", glyph_id="y/plate_g0", master="m", work="w")
+    plate = {
+        "ir_version": "2.0",
+        "producer": {"name": "yanshi-fit", "version": "0.3.2", "run_id": "r1"},
+        "source": {"plate_id": "p1", "image_sha256": "abc", "script": "kaisu"},
+        "plate_stats": {"mean_final_iou": 0.9},
+        "glyphs": [glyph],
+    }
+    assert is_plate_ir(plate) is True
+    docs = split_plate_ir_to_glyph_irs(plate, default_master_id="m", default_work_id="w")
+    assert len(docs) == 1
+    assert docs[0]["schema_version"] == "callig-ir/2.0"
+    assert docs[0]["char"] == "永"
+
+
+def test_fit_ingest_blocks_topology_mismatch(tmp_cfg: MoguConfig, tmp_repo: Repository, tmp_blobs: BlobStore) -> None:
+    from mogu.ingest.fit_ingest import ingest_fit_run
+
+    glyph = make_sample_ir(char="山", glyph_id="m/w/山/0", master="m", work="w")
+    glyph["quality"] = {"metrics": {
+        "soft_iou": 0.9, "topology_ok": False, "topology_count_ok": False,
+        "expected_strokes": 3, "actual_strokes": 4,
+    }}
+    run_dir = tmp_cfg.paths.runs / "bad_topo"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "ir.json").write_text(json.dumps(glyph, ensure_ascii=False), encoding="utf-8")
+    summary = ingest_fit_run(tmp_cfg, tmp_repo, tmp_blobs, run_dir=run_dir, master_id="m", work_id="w")
+    assert summary["ingested"] == []
+    assert summary["failed_glyphs"]
+    assert "topology_validation_failed" in str(summary["failed_glyphs"][0])
+
+
+def test_raster_qa_flags_structural_defects(tmp_path: Path) -> None:
+    from mogu.font.render import verify_ttf_raster_ink
+
+    cfg = MoguConfig(
+        paths=type("P", (), {"root": tmp_path})(),
+    ) if False else None
+    from mogu.config import load_config
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    irs = [make_sample_ir(char="永", glyph_id="v/w/永/0", master="v")]
+    res = build_ttf_font(cfg, master_id="v", glyph_irs=irs, charset="永", build_id="b_struct")
+    # Pretend IR declares a topology mismatch -> raster QA must surface it even when ink is non-blank.
+    bad_irs = [dict(irs[0])]
+    bad_irs[0]["quality"] = {"metrics": {"expected_strokes": 4, "actual_strokes": 3, "topology_count_ok": False}}
+    check = verify_ttf_raster_ink(res.ttf_path, chars=["永"], glyph_irs=bad_irs)
+    assert check["blank_count"] == 0
+    assert "topology_count_mismatch" in check["structural_issues"].get("永", [])
+    assert check["passed"] is False

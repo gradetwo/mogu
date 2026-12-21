@@ -11,12 +11,18 @@ from mogu.ir.canonical import canonical_script, make_glyph_id, sha256_json
 
 
 def is_plate_ir(doc: dict[str, Any]) -> bool:
-    """Return True if doc is a yanshi-fit plate-level callig-ir/2.0 envelope."""
-    return (
-        isinstance(doc, dict)
-        and str(doc.get("ir_version", "")) == "callig-ir/2.0"
-        and isinstance(doc.get("glyphs"), list)
-    )
+    """Return True if doc is a yanshi-fit plate-level callig-ir/2.0 envelope.
+
+    Real yanshi-fit emits ``ir_version: "2.0"`` while some older mogu fixtures and
+    downstream envelopes use the prefixed ``"callig-ir/2.0"`` form. Both are accepted
+    so cross-repo real artifacts ingest without test-only normalization.
+    """
+    if not isinstance(doc, dict) or not isinstance(doc.get("glyphs"), list):
+        return False
+    ver = str(doc.get("ir_version", "")).strip()
+    if ver == "callig-ir/2.0":
+        return True
+    return ver == "2.0" and str(doc.get("schema_version", "")).strip() in ("", "callig-ir/2.0")
 
 
 def _affine_to_2x3(raw: Any) -> list[list[float]]:
