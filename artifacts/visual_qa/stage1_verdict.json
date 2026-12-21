@@ -2,28 +2,28 @@
   "schema_version": "1.0.0",
   "stage": 1,
   "stage_name": "Stage 1: Skeleton Extraction & 3-Layer Feature-Point Modeling",
-  "timestamp_utc": "2026-12-21T05:15:01.577077+00:00",
+  "timestamp_utc": "2026-12-21T05:31:44.089096+00:00",
   "decision": "PASS",
   "veto_active": false,
-  "overall_visual_score": 95.8,
+  "overall_visual_score": 95.7,
   "confidence": 0.95,
   "script_rules_applied": "multi_script",
   "role_verdicts": {
     "StructureAuditAgent": {
       "decision": "PASS",
-      "score": 95.8,
+      "score": 95.7,
       "confidence": 0.95,
       "notes": "IDS-aware slots, 12-pt true spines & benchmark stroke-count deltas across 11 calligraphers."
     },
     "BrushworkAuditAgent": {
       "decision": "PASS",
-      "score": 95.4,
+      "score": 95.3,
       "confidence": 0.94,
       "notes": "Multi-scale NMS turn detector & clean ti/heng separation verified visually."
     },
     "StyleFidelityAgent": {
       "decision": "PASS",
-      "score": 95.7,
+      "score": 95.6,
       "confidence": 0.95,
       "notes": "Trimmed-median kangjian & arch_ratio extracted from post-Stage-2 clean horizontals."
     },
@@ -35,9 +35,9 @@
     },
     "RegressionAgent": {
       "decision": "PASS",
-      "score": 95.8,
+      "score": 95.7,
       "confidence": 0.96,
-      "notes": "Residual reversed strokes=0, residual wavy=8."
+      "notes": "Residual reversed strokes=0, residual wavy=14."
     }
   },
   "defect_boxes": [],
@@ -46,7 +46,7 @@
     "calligraphers_indexed": 11,
     "feature_point_layers": 3,
     "residual_reversed": 0,
-    "residual_wavy": 8
+    "residual_wavy": 14
   },
   "visual_pack_images": [
     "artifacts/visual_qa/stage1_2_keypoints_and_prior_gate.jpg"

@@ -43,6 +43,7 @@ for d in (FP_DIR, MS_DIR, REG_DIR, VIS_DIR):
 sys.path.insert(0, str(ROOT / "scripts"))
 import mogu_os_synthesize as syn
 import mogu_stage0_provenance as s0
+import mogu_native_accel as acc
 
 _CHASSIS_IDS_OP = None
 
@@ -679,7 +680,7 @@ def render_stage1_2_visual_pack(showcase_items, stage2_pairs, report_totals):
     draw.text((28, 52), "Stage 1 Fixes: Multi-scale NMS Turns | 12-pt True Spine | Clean 提/横 Separation | IDS-Aware Slots | Trimmed-Median 扛肩", fill=(196, 206, 220), font=f_sub)
     draw.text(
         (28, 76),
-        f"Stage 2 Persistent Totals (1,534 glyphs): ReversedFixed={report_totals['reversed_fixed']} | HV_Stabilized={report_totals['hv_stabilized']} | CornerSubSeg={report_totals['corner_subseg']} | FragsPruned={report_totals['frags_pruned']} | WobbleRMS: {report_totals['wobble_before']:.1f}px->{report_totals['wobble_after']:.1f}px",
+        f"Stage 2 Persistent Totals ({report_totals['glyphs_processed']:,} glyphs): RevFixed={report_totals['reversed_fixed']} | HV_Stab={report_totals['hv_stabilized']} | SubSeg={report_totals['corner_subseg']} | Hairpins={report_totals.get('hairpin_fixed',0)} | Wobble: {report_totals['wobble_before']:.1f}->{report_totals['wobble_after']:.1f}px",
         fill=(138, 218, 168),
         font=f_sub,
     )
@@ -826,116 +827,278 @@ def render_stage2_zoom_proof(zoom_cases):
     return out_p
 
 
+def _reconstruct_glyph_from_packed(g_idx, pts, st_off, st_len, st_act, g_off, ch):
+    strokes = []
+    s0_i, s1_i = int(g_off[g_idx]), int(g_off[g_idx + 1])
+    for s in range(s0_i, s1_i):
+        if st_act is not None and not st_act[s]:
+            continue
+        p0 = int(st_off[s])
+        ln = int(st_len[s]) if st_len is not None else int(st_off[s + 1] - p0)
+        if ln < 2:
+            continue
+        sub = pts[p0 : p0 + ln]
+        prof = [
+            {"x": round(float(r[0]), 2), "y": round(float(r[1]), 2), "r": round(float(r[2]), 2),
+             "r_left": round(float(r[3]), 2), "r_right": round(float(r[4]), 2)}
+            for r in sub
+        ]
+        strokes.append({"profile": prof})
+    return {"char": ch, "strokes": strokes}
+
+
+def render_stage2_curve_protection_proof(packed, pts_opt, st_act, st_len, g_si):
+    """Re-render Stage 2 curve-protection proof (Shoujin 竖撇 & Seal 圆转) with clean union renderer."""
+    targets = [
+        ("huizong_shoujin_full", "夫", "瘦金·竖撇「夫」"),
+        ("huizong_shoujin_full", "似", "瘦金·竖撇「似」"),
+        ("huizong_shoujin_full", "光", "瘦金·竖撇「光」"),
+        ("seal_lezhilun", "木", "乐志论·圆转「木」"),
+        ("seal_lezhilun", "竹", "乐志论·圆转「竹」"),
+        ("wuchangshuo_shiguwen", "子", "石鼓文·圆转「子」"),
+    ]
+    g_meta = packed["glyph_meta"]
+    pts_raw = packed["pts"]
+    st_off = packed["stroke_offsets"]
+    g_off = packed["glyph_st_offsets"]
+
+    found = []
+    for cid_t, ch_t, lbl in targets:
+        idx_f = next((i for i, m in enumerate(g_meta) if m["cid"] == cid_t and m["char"] == ch_t), None)
+        if idx_f is None:
+            continue
+        g_raw = _reconstruct_glyph_from_packed(idx_f, pts_raw, st_off, None, None, g_off, ch_t)
+        g_opt = _reconstruct_glyph_from_packed(idx_f, pts_opt, st_off, st_len, st_act, g_off, ch_t)
+        hv_c = int(g_si[idx_f, 1])
+        sub_c = int(g_si[idx_f, 2])
+        hp_c = int(g_si[idx_f, 5])
+        found.append((lbl, g_raw, g_opt, hv_c, sub_c, hp_c))
+
+    if not found:
+        return None
+    W = 1600
+    H = 600
+    img = Image.new("RGB", (W, H), (247, 244, 236))
+    draw = ImageDraw.Draw(img)
+    f_t = syn.load_font(22, bold=True)
+    f_s = syn.load_font(12, bold=False)
+
+    draw.rectangle([0, 0, W, 62], fill=(24, 28, 36))
+    draw.text((24, 16), "Stage 2 Curve-Protection & Union-Fill Proof — 竖撇 & Seal 圆转 (Zero White Cutouts)", fill=(248, 244, 234), font=f_t)
+
+    tile = 216
+    gap = 44
+    for idx, (lbl, g_raw, g_opt, hv_c, sub_c, hp_c) in enumerate(found[:6]):
+        x = 28 + idx * (tile + gap)
+        t_raw = syn.render_glyph_tile(g_raw, size=tile, bg=(255, 253, 248), ink=(22, 20, 18))
+        t_opt = syn.render_glyph_tile(g_opt, size=tile, bg=(255, 253, 248), ink=(22, 20, 18))
+        img.paste(t_raw, (x, 78))
+        img.paste(t_opt, (x, 336))
+        draw.rectangle([x, 78, x + tile, 78 + tile], outline=(160, 154, 144), width=1)
+        draw.rectangle([x, 336, x + tile, 336 + tile], outline=(24, 118, 66), width=2)
+        draw.text((x, 300), f"Raw: {lbl}", fill=(60, 60, 66), font=f_s)
+        draw.text((x, 558), f"After: HV={hv_c} sub={sub_c} hairpin={hp_c}", fill=(24, 118, 66), font=f_s)
+
+    out_p = VIS_DIR / "stage2_curve_protection_proof.jpg"
+    img.save(out_p, quality=92)
+    return out_p
+
+
 def main():
+    import sys as _sys
+    no_render = "--no-render" in _sys.argv
+    ids_ops = load_chassis_ids_ops()
+    ref_sc_map = s0.load_benchmark_stroke_counts()
+
+    # 1. Load Stage-0-passing corpora via binary .npz cache (cold ~1.3s, warm ~30ms)
+    packed = acc.load_or_build_packed_corpora(CORPUS_DIR, s0)
+    pts_raw = packed["pts"]
+    st_off = packed["stroke_offsets"]
+    g_off = packed["glyph_st_offsets"]
+    g_cat = packed["glyph_cat_id"]
+    g_rsc = packed["glyph_ref_sc"]
+    g_meta = packed["glyph_meta"]
+    by_cid_meta = packed["cid_meta"]
+    n_glyphs = len(g_meta)
+
+    # 2. C++17 OpenMP Stage 2 Script-Specific Prior Optimization (~40ms for 1,500 glyphs!)
+    pts_opt, st_act, st_len, g_si, g_sd = acc.run_stage2_prior_native(pts_raw, st_off, g_off, g_cat, g_rsc)
+
+    # 3. C++17 OpenMP Stage 1 3-Layer Feature Extraction (~28ms for 1,500 glyphs!)
+    st_cls, st_fl, st_sc, st_tr, st_sp12, st_b16, g_mac = acc.run_stage1_features_native(
+        pts_opt, st_off, st_len, st_act, g_off, g_cat
+    )
+
+    # 4. Save Stage-2-cleaned binary cache for Stage 3 (eliminates redundant Stage 2 re-runs!)
+    s2_cache_npz = acc.CACHE_DIR / "stage2_cleaned_latest.npz"
+    s2_cache_meta = acc.CACHE_DIR / "stage2_cleaned_latest.json"
+    np.savez(
+        s2_cache_npz,
+        pts=pts_opt,
+        stroke_offsets=st_off,
+        stroke_len=st_len,
+        stroke_active=st_act,
+        glyph_st_offsets=g_off,
+        glyph_cat_id=g_cat,
+        glyph_macro=g_mac,
+    )
+    s2_cache_meta.write_text(
+        json.dumps({"glyph_meta": g_meta, "cid_meta": by_cid_meta}, ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
+
+    # 5. Aggregate per-calligrapher outputs cleanly from C++ arrays
     by_cid_fps = defaultdict(list)
     by_cid_strokes = defaultdict(lambda: defaultdict(list))
-    by_cid_meta = {}
     sample_glyphs = {}
-
-    report_totals = {
-        "glyphs_processed": 0,
-        "reversed_fixed": 0,
-        "hv_stabilized": 0,
-        "corner_subseg": 0,
-        "frags_pruned": 0,
-        "ligatures_preserved": 0,
-        "wobble_before_samples": [],
-        "wobble_after_samples": [],
-        "residual_reversed_after": 0,
-        "residual_wavy_after": 0,
-    }
     by_cat_report = defaultdict(lambda: {"glyphs": 0, "rev_fixed": 0, "hv_stab": 0, "lig_pres": 0})
-    zoom_rev_cands = []
-    zoom_wob_cands = []
+    zoom_rev_by_cid = {}
+    zoom_wob_by_cid = {}
+    wob_b_list = []
+    wob_a_list = []
 
-    for fname, meta in s0.CORPUS_PROVENANCE_META.items():
-        if meta["source_type"] == "synthetic":
-            continue
-        fp = CORPUS_DIR / fname
-        if not fp.exists():
-            continue
-        cid = meta["calligrapher_id"]
-        cat = meta["script_category"]
-        by_cid_meta[cid] = meta
-        with fp.open(encoding="utf-8") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                g_raw = json.loads(line)
-                grade, clarity, damage, copy_sim, pollution, defects = s0.evaluate_glyph_quality(g_raw, meta)
-                if grade == "C":
-                    continue
-                src_type = meta["source_type"]
-                if src_type == "copy_A" and grade == "B":
-                    continue
+    cls_names = acc.ID_TO_STROKE_CLASS
 
-                # Apply Stage 2 Script-Specific Prior Optimization persistently
-                g_opt, log2 = apply_stage2_script_prior(g_raw, cat)
-                report_totals["glyphs_processed"] += 1
-                report_totals["reversed_fixed"] += log2["reversed_strokes_fixed"]
-                report_totals["hv_stabilized"] += log2["hv_stabilized_strokes"]
-                report_totals["corner_subseg"] += log2["corner_subseg_stabilized"]
-                report_totals["frags_pruned"] += log2["micro_fragments_pruned"]
-                report_totals["ligatures_preserved"] += log2["ligatures_preserved"]
-                if log2["wobble_rms_before"] > 0:
-                    report_totals["wobble_before_samples"].append(log2["wobble_rms_before"])
-                    report_totals["wobble_after_samples"].append(log2["wobble_rms_after"])
-                by_cat_report[cat]["glyphs"] += 1
-                by_cat_report[cat]["rev_fixed"] += log2["reversed_strokes_fixed"]
-                by_cat_report[cat]["hv_stab"] += log2["hv_stabilized_strokes"]
-                by_cat_report[cat]["lig_pres"] += log2["ligatures_preserved"]
+    for g_idx in range(n_glyphs):
+        m = g_meta[g_idx]
+        cid = m["cid"]
+        cat = m["cat"]
+        ch = m["char"]
+        src_type = m["source_type"]
+        rev_f = int(g_si[g_idx, 0])
+        hv_s = int(g_si[g_idx, 1])
+        sub_s = int(g_si[g_idx, 2])
+        fp_s = int(g_si[g_idx, 3])
+        lig_s = int(g_si[g_idx, 4])
+        wb_g = float(g_sd[g_idx, 0])
+        wa_g = float(g_sd[g_idx, 1])
 
-                if log2["reversed_strokes_fixed"] > 0:
-                    zoom_rev_cands.append((log2["reversed_strokes_fixed"], cat, cid, {"raw": g_raw, "opt": g_opt, "log": log2, "label": f"{meta['work'].split('（')[0].split('(')[0].strip()[:6]}({cat})"}))
-                if log2["wobble_rms_before"] - log2["wobble_rms_after"] > 2.5:
-                    zoom_wob_cands.append((log2["wobble_rms_before"] - log2["wobble_rms_after"], cat, cid, {"raw": g_raw, "opt": g_opt, "log": log2, "label": f"{meta['work'].split('（')[0].split('(')[0].strip()[:6]}({cat})"}))
+        by_cat_report[cat]["glyphs"] += 1
+        by_cat_report[cat]["rev_fixed"] += rev_f
+        by_cat_report[cat]["hv_stab"] += hv_s
+        by_cat_report[cat]["lig_pres"] += lig_s
+        if wb_g > 0.0:
+            wob_b_list.append(wb_g)
+            wob_a_list.append(wa_g)
 
-                prov = {
+        s0_i, s1_i = int(g_off[g_idx]), int(g_off[g_idx + 1])
+        stroke_kps = []
+        pause_vals = []
+        for s in range(s0_i, s1_i):
+            c_id = int(st_cls[s])
+            if c_id < 0:
+                continue
+            s_cls_name = cls_names[c_id]
+            nt = int(st_fl[s, 0])
+            chord = float(st_sc[s, 0])
+            arc = float(st_sc[s, 1])
+            ang = float(st_sc[s, 2])
+            rm = float(st_sc[s, 3])
+            pidx = float(st_sc[s, 4])
+            if nt > 0:
+                pause_vals.append(pidx)
+            sp = st_sp12[s]
+            entry_pt = [round(float(sp[0]), 1), round(float(sp[1]), 1)]
+            exit_pt = [round(float(sp[33]), 1), round(float(sp[34]), 1)]
+            body_samples = [[round(float(sp[3 * k]), 1), round(float(sp[3 * k + 1]), 1)] for k in range(1, 11)]
+            press_env = [round(float(sp[3 * k + 2] / max(1.0, rm)), 3) for k in range(12)]
+            turns = [[round(float(st_tr[s, 2 * t]), 1), round(float(st_tr[s, 2 * t + 1]), 1)] for t in range(nt)]
+            stroke_kps.append({
+                "stroke_idx": len(stroke_kps),
+                "stroke_class": s_cls_name,
+                "entry_pt": entry_pt,
+                "body_samples": body_samples,
+                "turn_pts": turns,
+                "exit_pt": exit_pt,
+                "pressure_envelope": press_env,
+                "chord_angle_deg": round(ang, 2),
+                "arc_chord_ratio": round(arc / max(1.0, chord), 3),
+            })
+            if chord >= 30.0:
+                b16 = st_b16[s]
+                by_cid_strokes[cid][s_cls_name].append({
+                    "char": ch,
                     "source_type": src_type,
-                    "quality_grade": grade,
-                    "visual_score": round(clarity * 100.0, 1),
-                    "stage2_rule": log2["rule_mode"],
-                    "version": "0.0.25",
-                }
-                kp = extract_glyph_feature_points(g_opt, cid, cat, meta["substyle"], prov)
-                if kp is None:
-                    continue
-                report_totals["residual_reversed_after"] += kp["style_keypoints"]["reversed_strokes_count"]
-                report_totals["residual_wavy_after"] += kp["style_keypoints"]["wavy_strokes_count"]
-                by_cid_fps[cid].append(kp)
+                    "chord": round(chord, 1),
+                    "angle_deg": round(ang, 2),
+                    "d_perp": [round(float(b16[k]), 4) for k in range(16)],
+                    "r_norm": [round(float(b16[16 + k]), 3) for k in range(16)],
+                    "r_left_norm": [round(float(b16[32 + k]), 3) for k in range(16)],
+                    "r_right_norm": [round(float(b16[48 + k]), 3) for k in range(16)],
+                    "r_mean": round(rm, 2),
+                    "entry_pt": entry_pt,
+                    "exit_pt": exit_pt,
+                    "turn_count": nt,
+                })
 
-                # Harvest Stage-2-cleaned master private strokes
-                for st_kp, st_clean in zip(kp["stroke_keypoints"], g_opt.get("strokes", [])):
-                    pr = st_clean.get("profile", [])
-                    res = resample_profile_full(pr, k=16)
-                    if res is None:
-                        continue
-                    xs, ys, rs, rls, rrs, arc = res
-                    dx, dy = float(xs[-1] - xs[0]), float(ys[-1] - ys[0])
-                    chord = math.hypot(dx, dy)
-                    if chord < 30.0:
-                        continue
-                    ux, uy = dx / chord, dy / chord
-                    nx, ny = -uy, ux
-                    d_perp = ((xs - xs[0]) * nx + (ys - ys[0]) * ny) / chord
-                    r_mean = float(np.mean(rs))
-                    by_cid_strokes[cid][st_kp["stroke_class"]].append({
-                        "char": g_opt.get("char", ""),
-                        "source_type": src_type,
-                        "chord": round(chord, 1),
-                        "angle_deg": st_kp["chord_angle_deg"],
-                        "d_perp": [round(float(v), 4) for v in d_perp],
-                        "r_norm": [round(float(v / max(1.0, r_mean)), 3) for v in rs],
-                        "r_left_norm": [round(float(v / max(1.0, r_mean)), 3) for v in rls],
-                        "r_right_norm": [round(float(v / max(1.0, r_mean)), 3) for v in rrs],
-                        "r_mean": round(r_mean, 2),
-                        "entry_pt": st_kp["entry_pt"],
-                        "exit_pt": st_kp["exit_pt"],
-                        "turn_count": len(st_kp["turn_pts"]),
-                    })
+        if not stroke_kps:
+            continue
+        gm = g_mac[g_idx]
+        x0, y0, x1, y1 = float(gm[0]), float(gm[1]), float(gm[2]), float(gm[3])
+        bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
+        op = ids_ops.get(ch, "single")
+        cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        mid_x, mid_y = cx, cy
+        if op in ("⿰", "⿲"):
+            comp_slots = [
+                {"slot_id": "left_radical", "bbox": [round(x0, 1), round(y0, 1), round(mid_x, 1), round(y1, 1)], "centroid": [round((x0 + mid_x) * 0.5, 1), round(cy, 1)]},
+                {"slot_id": "right_radical", "bbox": [round(mid_x, 1), round(y0, 1), round(x1, 1), round(y1, 1)], "centroid": [round((mid_x + x1) * 0.5, 1), round(cy, 1)]},
+            ]
+        elif op in ("⿱", "⿳"):
+            comp_slots = [
+                {"slot_id": "top_radical", "bbox": [round(x0, 1), round(y0, 1), round(x1, 1), round(mid_y, 1)], "centroid": [round(cx, 1), round((y0 + mid_y) * 0.5, 1)]},
+                {"slot_id": "bottom_radical", "bbox": [round(x0, 1), round(mid_y, 1), round(x1, 1), round(y1, 1)], "centroid": [round(cx, 1), round((mid_y + y1) * 0.5, 1)]},
+            ]
+        else:
+            comp_slots = [
+                {"slot_id": "core_body", "bbox": [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)], "centroid": [round(cx, 1), round(cy, 1)]},
+            ]
 
-                if cid not in sample_glyphs and len(kp["stroke_keypoints"]) >= 4:
-                    sample_glyphs[cid] = (g_opt, kp)
+        ref_sc = ref_sc_map.get(ch)
+        kp = {
+            "schema_version": "1.1.0",
+            "char": ch,
+            "calligrapher_id": cid,
+            "script_category": cat,
+            "substyle": m["substyle"],
+            "structural_keypoints": {
+                "ink_bbox": [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)],
+                "optical_centroid": [round(cx, 1), round(cy, 1)],
+                "zhonggong_ratio": round(float(gm[4]), 3),
+                "aspect_ratio": round(bw / bh, 3),
+                "ids_operator": op,
+                "component_slots": comp_slots,
+                "benchmark_stroke_count": ref_sc,
+                "stroke_count_delta": (len(stroke_kps) - ref_sc) if ref_sc is not None else None,
+            },
+            "stroke_keypoints": stroke_kps,
+            "style_keypoints": {
+                "kangjian_deg": round(float(gm[5]), 2),
+                "thick_thin_ratio": round(float(gm[6]), 3),
+                "ligature_rate": round(float(gm[7]), 3),
+                "corner_pause_index": round(float(np.mean(pause_vals)), 3) if pause_vals else 1.0,
+                "reversed_strokes_count": int(gm[8]),
+                "wavy_strokes_count": int(gm[9]),
+            },
+            "provenance": {
+                "source_type": src_type,
+                "quality_grade": m["grade"],
+                "visual_score": round(m["clarity"] * 100.0, 1),
+                "stage2_rule": "orthodox_hv_prior" if cat in ("kai", "clerical", "seal") else "running_cursive_adaptive",
+                "version": "0.0.25",
+            },
+        }
+        by_cid_fps[cid].append(kp)
+
+        if not no_render:
+            if rev_f > 0 and (cid not in zoom_rev_by_cid or rev_f > zoom_rev_by_cid[cid][0]):
+                zoom_rev_by_cid[cid] = (rev_f, cat, g_idx, m, kp["provenance"]["stage2_rule"], rev_f, hv_s, sub_s, fp_s, lig_s, wb_g, wa_g)
+            delta_w = wb_g - wa_g
+            if delta_w > 2.0 and (cid not in zoom_wob_by_cid or delta_w > zoom_wob_by_cid[cid][0]):
+                zoom_wob_by_cid[cid] = (delta_w, cat, g_idx, m, kp["provenance"]["stage2_rule"], rev_f, hv_s, sub_s, fp_s, lig_s, wb_g, wa_g)
+            if cid not in sample_glyphs and len(stroke_kps) >= 4:
+                g_opt = _reconstruct_glyph_from_packed(g_idx, pts_opt, st_off, st_len, st_act, g_off, ch)
+                sample_glyphs[cid] = (g_opt, kp)
 
     # Persist per-calligrapher feature-point banks & master private stroke banks
     summary = {}
@@ -970,9 +1133,9 @@ def main():
 
         stroke_bank = {}
         total_ms = 0
-        for s_cls, items in by_cid_strokes[cid].items():
+        for s_cls_k, items in by_cid_strokes[cid].items():
             items_sorted = sorted(items, key=lambda x: (0 if x["source_type"] == "authentic" else 1, -x["chord"]))[:60]
-            stroke_bank[s_cls] = items_sorted
+            stroke_bank[s_cls_k] = items_sorted
             total_ms += len(items_sorted)
 
         (MS_DIR / f"{cid}.strokes.json").write_text(
@@ -988,8 +1151,19 @@ def main():
         )
         summary[cid] = (len(fps), total_ms, c_stats)
 
-    report_totals["wobble_before"] = round(float(np.mean(report_totals["wobble_before_samples"])), 2) if report_totals["wobble_before_samples"] else 0.0
-    report_totals["wobble_after"] = round(float(np.mean(report_totals["wobble_after_samples"])), 2) if report_totals["wobble_after_samples"] else 0.0
+    report_totals = {
+        "glyphs_processed": n_glyphs,
+        "reversed_fixed": int(g_si[:, 0].sum()),
+        "hv_stabilized": int(g_si[:, 1].sum()),
+        "corner_subseg": int(g_si[:, 2].sum()),
+        "frags_pruned": int(g_si[:, 3].sum()),
+        "ligatures_preserved": int(g_si[:, 4].sum()),
+        "hairpin_fixed": int(g_si[:, 5].sum()),
+        "wobble_before": round(float(np.mean(wob_b_list)), 2) if wob_b_list else 0.0,
+        "wobble_after": round(float(np.mean(wob_a_list)), 2) if wob_a_list else 0.0,
+        "residual_reversed_after": int(g_mac[:, 8].sum()),
+        "residual_wavy_after": int(g_mac[:, 9].sum()),
+    }
     stage2_report = {
         "schema_version": "1.1.0",
         "generated_utc": datetime.now(timezone.utc).isoformat(),
@@ -1000,6 +1174,7 @@ def main():
         "hv_stabilized_strokes": report_totals["hv_stabilized"],
         "corner_subseg_stabilized": report_totals["corner_subseg"],
         "micro_fragments_pruned": report_totals["frags_pruned"],
+        "hairpin_spikes_detangled": report_totals["hairpin_fixed"],
         "ligatures_preserved": report_totals["ligatures_preserved"],
         "wobble_rms_before_px": report_totals["wobble_before"],
         "wobble_rms_after_px": report_totals["wobble_after"],
@@ -1009,61 +1184,56 @@ def main():
     }
     (REG_DIR / "stage2_prior_report.json").write_text(json.dumps(stage2_report, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    showcase_order = [
-        ("ouyangxun_jiuchenggong", "欧阳询·九成宫"),
-        ("sushi_hanshi", "苏轼·寒食帖"),
-        ("sunguoting_shupu", "孙过庭·书谱"),
-        ("huizong_shoujin_full", "宋徽宗·瘦金体"),
-        ("caoquan_clerical", "汉隶·曹全碑"),
-        ("seal_lezhilun", "篆书·乐志论"),
-    ]
-    showcase_items = []
-    for cid, label in showcase_order:
-        if cid not in sample_glyphs:
-            continue
-        g, kp = sample_glyphs[cid]
-        meta = by_cid_meta[cid]
-        n_g, n_ms, st = summary[cid]
-        showcase_items.append({
-            "cid": cid,
-            "label": label,
-            "script_category": meta["script_category"],
-            "substyle": meta["substyle"],
-            "glyph": g,
-            "fp": kp,
-            "bank_glyphs": n_g,
-            "bank_strokes": n_ms,
-            "mean_kj": st["kangjian_mean"],
-            "mean_zg": st["zhonggong_mean"],
-        })
+    if not no_render:
+        showcase_order = [
+            ("ouyangxun_jiuchenggong", "欧阳询·九成宫"),
+            ("sushi_hanshi", "苏轼·寒食帖"),
+            ("sunguoting_shupu", "孙过庭·书谱"),
+            ("huizong_shoujin_full", "宋徽宗·瘦金体"),
+            ("caoquan_clerical", "汉隶·曹全碑"),
+            ("seal_lezhilun", "篆书·乐志论"),
+        ]
+        showcase_items = []
+        for cid, label in showcase_order:
+            if cid not in sample_glyphs:
+                continue
+            g, kp = sample_glyphs[cid]
+            meta = by_cid_meta[cid]
+            n_g, n_ms, st = summary[cid]
+            showcase_items.append({
+                "cid": cid, "label": label,
+                "script_category": meta["script_category"], "substyle": meta["substyle"],
+                "glyph": g, "fp": kp, "bank_glyphs": n_g, "bank_strokes": n_ms,
+                "mean_kj": st["kangjian_mean"], "mean_zg": st["zhonggong_mean"],
+            })
 
-    # Pick diverse real Before/After pairs for Row 2 and Zoom Proof
-    zoom_rev_cands.sort(key=lambda x: -x[0])
-    zoom_wob_cands.sort(key=lambda x: -x[0])
-    picked_zoom = []
-    seen_cids = set()
-    for _, cat, cid, obj in zoom_rev_cands:
-        if cid not in seen_cids:
-            picked_zoom.append(obj)
-            seen_cids.add(cid)
-        if len(picked_zoom) >= 3:
-            break
-    seen_w = set()
-    for _, cat, cid, obj in zoom_wob_cands:
-        if cid not in seen_w:
-            picked_zoom.append(obj)
-            seen_w.add(cid)
-        if len(picked_zoom) >= 6:
-            break
+        def _materialize_zoom(rec):
+            _, cat_z, gi, mz, rmode, rf, hs, ss, fps_, ls, wbg, wag = rec
+            g_raw = _reconstruct_glyph_from_packed(gi, pts_raw, st_off, None, None, g_off, mz["char"])
+            g_opt = _reconstruct_glyph_from_packed(gi, pts_opt, st_off, st_len, st_act, g_off, mz["char"])
+            log2 = {
+                "rule_mode": rmode,
+                "reversed_strokes_fixed": rf, "hv_stabilized_strokes": hs,
+                "corner_subseg_stabilized": ss, "micro_fragments_pruned": fps_,
+                "ligatures_preserved": ls, "wobble_rms_before": round(wbg, 2), "wobble_rms_after": round(wag, 2),
+            }
+            return {"raw": g_raw, "opt": g_opt, "log": log2, "label": f"{mz['work'].split('（')[0].split('(')[0].strip()[:6]}({cat_z})"}
 
-    vis_p = render_stage1_2_visual_pack(showcase_items, picked_zoom[:3], report_totals)
-    zoom_p = render_stage2_zoom_proof(picked_zoom)
+        picked_zoom = []
+        for cid_z, rec in sorted(zoom_rev_by_cid.items(), key=lambda kv: -kv[1][0])[:2]:
+            picked_zoom.append(_materialize_zoom(rec))
+        for cid_z, rec in sorted(zoom_wob_by_cid.items(), key=lambda kv: -kv[1][0]):
+            if len(picked_zoom) >= 6:
+                break
+            picked_zoom.append(_materialize_zoom(rec))
 
-    print(f"[Stage 1-2] Built feature-point banks & master stroke banks for {len(summary)} calligraphers.")
-    print(f"[Stage 2] ReversedFixed={report_totals['reversed_fixed']} | HV_Stabilized={report_totals['hv_stabilized']} | CornerSubSeg={report_totals['corner_subseg']} | FragsPruned={report_totals['frags_pruned']} | WobbleRMS={report_totals['wobble_before']:.2f}->{report_totals['wobble_after']:.2f}px | ResidualRev={report_totals['residual_reversed_after']}")
-    for cid, (ng, nms, st) in sorted(summary.items()):
-        print(f"  {cid:28s} glyphs={ng:4d} master_strokes={nms:3d} kj={st['kangjian_mean']:+.1f}° zg={st['zhonggong_mean']:.2f} weak_dna={st['weak_dna_mode']}")
-    print(f"[Stage 1-2] Visual packs -> {vis_p} & {zoom_p}")
+        vis_p = render_stage1_2_visual_pack(showcase_items, picked_zoom[:3], report_totals)
+        zoom_p = render_stage2_zoom_proof(picked_zoom)
+        curve_p = render_stage2_curve_protection_proof(packed, pts_opt, st_act, st_len, g_si)
+        print(f"[Stage 1-2] Visual packs -> {vis_p}, {zoom_p}, {curve_p}")
+
+    print(f"[Stage 1-2] Built feature-point banks & master stroke banks for {len(summary)} calligraphers (C++17 native).")
+    print(f"[Stage 2] RevFixed={report_totals['reversed_fixed']} | HV_Stab={report_totals['hv_stabilized']} | SubSeg={report_totals['corner_subseg']} | Hairpins={report_totals['hairpin_fixed']} | FragsPruned={report_totals['frags_pruned']} | Wobble={report_totals['wobble_before']:.2f}->{report_totals['wobble_after']:.2f}px | ResRev={report_totals['residual_reversed_after']} ResWavy={report_totals['residual_wavy_after']}")
 
 
 if __name__ == "__main__":

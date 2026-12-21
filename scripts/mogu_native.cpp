@@ -4,7 +4,12 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <cstdio>
+#include <cstring>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace {
 
@@ -501,6 +506,859 @@ void mogu_ccl_stats(const uint8_t* mask, int H, int W, int* out_stats) {
     out_stats[0] = total;
     out_stats[1] = islands;
     out_stats[2] = specks;
+}
+
+
+// === STAGE 1-3 HIGH-PERFORMANCE BATCH KERNELS ===
+namespace {
+
+inline double rad2deg(double r) { return r * (180.0 / kPi); }
+
+// Resample a single stroke (len points, stride 5: x,y,r,rl,rr) into k points
+static bool resample_stroke_5(
+    const double* p5, int n, int k,
+    double* ox, double* oy, double* orr, double* orl, double* orrr, double& out_arc) {
+    if (n < 2 || k < 2) return false;
+    double cum_buf[256];
+    std::vector<double> cum_vec;
+    double* cum = (n <= 256) ? cum_buf : (cum_vec.resize(n), cum_vec.data());
+    cum[0] = 0.0;
+    for (int i = 1; i < n; ++i) {
+        double dx = p5[5 * i] - p5[5 * (i - 1)];
+        double dy = p5[5 * i + 1] - p5[5 * (i - 1) + 1];
+        cum[i] = cum[i - 1] + std::hypot(dx, dy);
+    }
+    double tot = cum[n - 1];
+    out_arc = tot;
+    if (tot < 1e-6) return false;
+    int j = 0;
+    for (int i = 0; i < k; ++i) {
+        double t = (i == k - 1) ? tot : (tot * i) / (k - 1);
+        while (j + 1 < n - 1 && cum[j + 1] < t) ++j;
+        double seg = cum[j + 1] - cum[j];
+        double f = (seg > 1e-12) ? (t - cum[j]) / seg : 0.0;
+        if (f < 0.0) f = 0.0;
+        if (f > 1.0) f = 1.0;
+        const double* a = p5 + 5 * j;
+        const double* b = p5 + 5 * (j + 1);
+        ox[i] = a[0] + f * (b[0] - a[0]);
+        oy[i] = a[1] + f * (b[1] - a[1]);
+        orr[i] = a[2] + f * (b[2] - a[2]);
+        orl[i] = a[3] + f * (b[3] - a[3]);
+        orrr[i] = a[4] + f * (b[4] - a[4]);
+    }
+    return true;
+}
+
+static int detect_turns_32(
+    const double* xs, const double* ys, const double* rs, int n, int cat_id,
+    int* out_idx, double& out_pause_idx) {
+    out_pause_idx = 1.0;
+    if (n < 9) return 0;
+    const int win = std::max(2, n / 10);
+    const double angle_thresh = (cat_id == 3 || cat_id == 4) ? 50.0 : (cat_id == 2 ? 48.0 : 42.0);
+    double angles[64];
+    for (int i = 0; i < n; ++i) angles[i] = 0.0;
+    for (int i = win; i < n - win; ++i) {
+        double v1x = xs[i] - xs[i - win], v1y = ys[i] - ys[i - win];
+        double v2x = xs[i + win] - xs[i], v2y = ys[i + win] - ys[i];
+        double l1 = std::hypot(v1x, v1y);
+        double l2 = std::hypot(v2x, v2y);
+        if (l1 < 22.0 || l2 < 22.0) continue;
+        double c = (v1x * v2x + v1y * v2y) / (l1 * l2);
+        if (c < -1.0) c = -1.0;
+        if (c > 1.0) c = 1.0;
+        angles[i] = rad2deg(std::acos(c));
+    }
+    struct Cand { double ang; int idx; };
+    Cand cands[64];
+    int nc = 0;
+    for (int i = win; i < n - win; ++i) {
+        if (angles[i] < angle_thresh) continue;
+        int lo = std::max(win, i - win);
+        int hi = std::min(n - win, i + win + 1);
+        double mx = angles[i];
+        for (int j = lo; j < hi; ++j) if (angles[j] > mx) mx = angles[j];
+        if (angles[i] >= mx - 1e-6) {
+            cands[nc++] = {angles[i], i};
+        }
+    }
+    std::sort(cands, cands + nc, [](const Cand& a, const Cand& b) {
+        if (a.ang != b.ang) return a.ang > b.ang;
+        return a.idx < b.idx;
+    });
+    int n_sel = 0;
+    for (int i = 0; i < nc && n_sel < 4; ++i) {
+        bool ok = true;
+        for (int j = 0; j < n_sel; ++j) {
+            if (std::abs(cands[i].idx - out_idx[j]) < win * 2) { ok = false; break; }
+        }
+        if (ok) out_idx[n_sel++] = cands[i].idx;
+    }
+    std::sort(out_idx, out_idx + n_sel);
+    if (n_sel > 0) {
+        double mr = 0.0;
+        for (int i = 0; i < n; ++i) mr += rs[i];
+        mr = std::max(1.0, mr / n);
+        double bs = 0.0;
+        for (int i = 0; i < n_sel; ++i) bs += rs[out_idx[i]] / mr;
+        out_pause_idx = bs / n_sel;
+    }
+    return n_sel;
+}
+
+static int is_reversed_32(
+    const double* xs, const double* ys, const double* rs, int n, int n_turns, bool strict_adaptive) {
+    if (n_turns > 0 || n < 3) return 0;
+    double dx = xs[n - 1] - xs[0], dy = ys[n - 1] - ys[0];
+    double chord = std::hypot(dx, dy);
+    if (chord < 75.0) return 0;
+    double arc = 0.0;
+    for (int i = 1; i < n; ++i) arc += std::hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+    double max_ratio = strict_adaptive ? 1.12 : 1.20;
+    if (arc / std::max(1.0, chord) > max_ratio) return 0;
+    if (dx < -70.0 && std::abs(dy) / std::abs(dx) < 0.24) {
+        bool tapers_left = false;
+        if (rs && n >= 6) {
+            double r0 = (rs[0] + rs[1] + rs[2]) / 3.0;
+            double r1 = (rs[n - 3] + rs[n - 2] + rs[n - 1]) / 3.0;
+            tapers_left = (r0 > r1 * 1.10);
+        }
+        if (dy > 8.0 && (chord < 310.0 || tapers_left)) return 0;
+        return 1; // rev_h
+    }
+    if (dy < -80.0 && std::abs(dx) / std::abs(dy) < 0.25) return 2; // rev_v
+    return 0;
+}
+
+static double end_tangent_bend_deg(const double* xs, const double* ys, int n) {
+    if (n < 6) return 0.0;
+    int k = std::max(2, n / 3);
+    double a1 = rad2deg(std::atan2(ys[k] - ys[0], xs[k] - xs[0]));
+    double a2 = rad2deg(std::atan2(ys[n - 1] - ys[n - 1 - k], xs[n - 1] - xs[n - 1 - k]));
+    double diff = std::fmod(a2 - a1 + 180.0, 360.0);
+    if (diff < 0.0) diff += 360.0;
+    return diff - 180.0;
+}
+
+static double compute_wobble_rms_xy(const double* xs, const double* ys, int n) {
+    if (n < 6) return 0.0;
+    double dx = xs[n - 1] - xs[0], dy = ys[n - 1] - ys[0];
+    double chord = std::hypot(dx, dy);
+    if (chord < 60.0) return 0.0;
+    double ux = dx / chord, uy = dy / chord;
+    double nx = -uy, ny = ux;
+    double num = 0.0, denom = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double t = static_cast<double>(i) / (n - 1);
+        double b = t * (1.0 - t);
+        double p = (xs[i] - xs[0]) * nx + (ys[i] - ys[0]) * ny;
+        num += p * b;
+        denom += b * b;
+    }
+    double a = (denom > 1e-9) ? (num / denom) : 0.0;
+    double cap = 0.22 * chord;
+    if (a < -cap) a = -cap;
+    if (a > cap) a = cap;
+    double sq = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double t = static_cast<double>(i) / (n - 1);
+        double b = t * (1.0 - t);
+        double p = (xs[i] - xs[0]) * nx + (ys[i] - ys[0]) * ny;
+        double r = p - a * b;
+        sq += r * r;
+    }
+    return std::sqrt(sq / n);
+}
+
+static void stabilize_straight_xy(double* xs, double* ys, int n, double damp) {
+    if (n < 5) return;
+    double dx = xs[n - 1] - xs[0], dy = ys[n - 1] - ys[0];
+    double chord = std::hypot(dx, dy);
+    if (chord < 65.0) return;
+    double ux = dx / chord, uy = dy / chord;
+    double nx = -uy, ny = ux;
+    std::vector<double> along(n), perp(n), sm_along(n);
+    double num = 0.0, denom = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double rx = xs[i] - xs[0], ry = ys[i] - ys[0];
+        along[i] = rx * ux + ry * uy;
+        perp[i] = rx * nx + ry * ny;
+        double t = static_cast<double>(i) / (n - 1);
+        double b = t * (1.0 - t);
+        num += perp[i] * b;
+        denom += b * b;
+    }
+    double a = (denom > 1e-9) ? (num / denom) : 0.0;
+    double cap = 0.14 * chord;
+    if (a < -cap) a = -cap;
+    if (a > cap) a = cap;
+    sm_along[0] = along[0];
+    sm_along[n - 1] = along[n - 1];
+    for (int i = 1; i < n - 1; ++i) {
+        sm_along[i] = 0.25 * along[i - 1] + 0.50 * along[i] + 0.25 * along[i + 1];
+    }
+    double x0 = xs[0], y0 = ys[0];
+    for (int i = 1; i < n - 1; ++i) {
+        double t = static_cast<double>(i) / (n - 1);
+        double arch = a * t * (1.0 - t);
+        double new_p = arch + (perp[i] - arch) * (1.0 - damp);
+        xs[i] = std::round((x0 + sm_along[i] * ux + new_p * nx) * 100.0) / 100.0;
+        ys[i] = std::round((y0 + sm_along[i] * uy + new_p * ny) * 100.0) / 100.0;
+    }
+}
+
+// Detect tail hook (last 18% of stroke bending > 30 deg from body tangent)
+static int find_tail_hook_split(const double* xs, const double* ys, int n) {
+    if (n < 10) return -1;
+    int body_end = static_cast<int>(n * 0.78);
+    if (body_end < 5 || body_end >= n - 2) return -1;
+    double bdx = xs[body_end] - xs[0], bdy = ys[body_end] - ys[0];
+    double bl = std::hypot(bdx, bdy);
+    if (bl < 65.0) return -1;
+    double barc = 0.0;
+    for (int i = 1; i <= body_end; ++i) barc += std::hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+    if (barc / bl > 1.07) return -1;
+    double bang = rad2deg(std::atan2(bdy, bdx));
+    double tdx = xs[n - 1] - xs[body_end], tdy = ys[n - 1] - ys[body_end];
+    double tl = std::hypot(tdx, tdy);
+    if (tl < 14.0) return -1;
+    double tang = rad2deg(std::atan2(tdy, tdx));
+    double diff = std::fmod(tang - bang + 180.0, 360.0);
+    if (diff < 0.0) diff += 360.0;
+    diff = std::abs(diff - 180.0);
+    if (diff > 30.0) return body_end;
+    return -1;
+}
+
+static int classify_stroke_id(const double* xs, const double* ys, int n, int n_turns) {
+    // 0=heng, 1=shu, 2=pie, 3=na, 4=dian, 5=ti, 6=zhe, 7=gou, 8=complex
+    double dx = xs[n - 1] - xs[0], dy = ys[n - 1] - ys[0];
+    double chord = std::hypot(dx, dy);
+    if (chord < 14.0) return 4;
+    double arc = 0.0;
+    for (int i = 1; i < n; ++i) arc += std::hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+    double ang = rad2deg(std::atan2(dy, dx));
+    double bend = end_tangent_bend_deg(xs, ys, n);
+    if (n_turns >= 1 && arc / std::max(1.0, chord) > 1.22) {
+        return (-35.0 <= ang && ang <= 135.0) ? 6 : 7;
+    }
+    if (chord < 105.0 && 15.0 <= ang && ang <= 80.0) return 4;
+    if ((-68.0 <= ang && ang < -14.0 && chord < 145.0) || (-68.0 <= ang && ang < -18.0 && chord >= 45.0)) return 5;
+    if (-18.0 <= ang && ang <= 16.0 && chord >= 75.0) return 0;
+    if (94.0 <= ang && ang <= 114.0 && bend > 20.0 && dx < -25.0 && chord >= 75.0) return 2;
+    if (78.0 <= ang && ang <= 102.0 && std::abs(bend) <= 24.0 && chord >= 75.0) return 1;
+    if (102.0 < ang && ang <= 168.0 && chord >= 68.0) return 2;
+    if (16.0 < ang && ang < 78.0 && chord >= 95.0) return 3;
+    return 8;
+}
+
+} // namespace
+
+// 8. Batch Stage 2 Script-Specific Prior Optimization (OpenMP parallel across glyphs)
+void mogu_stage2_prior_batch(
+    double* pts,
+    const int* stroke_offsets,
+    const int* glyph_st_offsets,
+    const int* glyph_cat_id,
+    const int* glyph_ref_sc,
+    int n_glyphs,
+    int* stroke_active,
+    int* stroke_new_len,
+    int* glyph_stats_int,
+    double* glyph_stats_dbl) {
+
+    #pragma omp parallel for schedule(dynamic, 16)
+    for (int g = 0; g < n_glyphs; ++g) {
+        const int s0 = glyph_st_offsets[g];
+        const int s1 = glyph_st_offsets[g + 1];
+        const int n_st = s1 - s0;
+        const int cat_id = glyph_cat_id[g];
+        const bool is_orthodox = (cat_id == 0 || cat_id == 1 || cat_id == 2);
+        const double damp = (cat_id == 0) ? 0.76 : (cat_id == 1 ? 0.68 : (cat_id == 2 ? 0.62 : 0.0));
+        const int ref_sc = glyph_ref_sc[g];
+
+        int rev_fixed = 0, hv_stab = 0, subseg_stab = 0, frags_pruned = 0, lig_pres = 0, hairpin_fixed = 0;
+        double wob_b_sum = 0.0, wob_a_sum = 0.0;
+        int wob_cnt = 0;
+
+        // Rule D: micro-fragment pruning on orthodox excess-stroke glyphs
+        for (int s = s0; s < s1; ++s) {
+            int p0 = stroke_offsets[s];
+            int len = stroke_offsets[s + 1] - p0;
+            stroke_active[s] = 1;
+            stroke_new_len[s] = len;
+            if (is_orthodox && ref_sc > 0 && (n_st - frags_pruned) > ref_sc) {
+                double arc = 0.0;
+                const double* p5 = pts + 5 * p0;
+                for (int i = 1; i < len; ++i) {
+                    arc += std::hypot(p5[5 * i] - p5[5 * (i - 1)], p5[5 * i + 1] - p5[5 * (i - 1) + 1]);
+                }
+                if (arc < 20.0) {
+                    stroke_active[s] = 0;
+                    frags_pruned++;
+                }
+            }
+        }
+
+        bool has_prev = false;
+        double prev_ex = 0.0, prev_ey = 0.0;
+        std::vector<double> xs, ys, cum_l;
+
+        for (int s = s0; s < s1; ++s) {
+            if (!stroke_active[s]) continue;
+            int p0 = stroke_offsets[s];
+            int len = stroke_new_len[s];
+            if (len < 3) continue;
+            double* p5 = pts + 5 * p0;
+
+            // Rule E: Hairpin backtrack spike removal (eliminates 180-deg skeleton fold-backs in seal/rubbings)
+            if (len >= 5) {
+                int out_n = 1;
+                for (int i = 1; i < len - 1; ++i) {
+                    double x0 = p5[5 * (out_n - 1)], y0 = p5[5 * (out_n - 1) + 1];
+                    double x1 = p5[5 * i], y1 = p5[5 * i + 1];
+                    double x2 = p5[5 * (i + 1)], y2 = p5[5 * (i + 1) + 1];
+                    double v1x = x1 - x0, v1y = y1 - y0;
+                    double v2x = x2 - x1, v2y = y2 - y1;
+                    double l1 = std::hypot(v1x, v1y), l2 = std::hypot(v2x, v2y);
+                    bool is_spike = false;
+                    if (l1 > 1e-3 && l2 > 1e-3) {
+                        double dot = (v1x * v2x + v1y * v2y) / (l1 * l2);
+                        // Sharp 180-deg fold-back spike (dot < -0.82) that returns near previous point
+                        if (dot < -0.82 && std::hypot(x2 - x0, y2 - y0) < std::max(l1, l2) * 0.65) {
+                            is_spike = true;
+                            hairpin_fixed++;
+                        }
+                    }
+                    if (!is_spike) {
+                        if (out_n != i) std::memcpy(p5 + 5 * out_n, p5 + 5 * i, 5 * sizeof(double));
+                        out_n++;
+                    }
+                }
+                if (out_n != len - 1) std::memcpy(p5 + 5 * out_n, p5 + 5 * (len - 1), 5 * sizeof(double));
+                out_n++;
+                len = out_n;
+                stroke_new_len[s] = len;
+            }
+
+            double xs32[32], ys32[32], rs32[32], rl32[32], rr32[32], arc32 = 0.0;
+            if (!resample_stroke_5(p5, len, 32, xs32, ys32, rs32, rl32, rr32, arc32)) continue;
+            int turn_idx[4];
+            double pause_idx = 1.0;
+            int n_turns = detect_turns_32(xs32, ys32, rs32, 32, cat_id, turn_idx, pause_idx);
+
+            // Rule A: Reversed writing direction normalization
+            int rev_kind = is_reversed_32(xs32, ys32, rs32, 32, n_turns, !is_orthodox);
+            if (rev_kind != 0) {
+                for (int i = 0; i < len / 2; ++i) {
+                    int j = len - 1 - i;
+                    for (int c = 0; c < 5; ++c) std::swap(p5[5 * i + c], p5[5 * j + c]);
+                }
+                for (int i = 0; i < len; ++i) std::swap(p5[5 * i + 3], p5[5 * i + 4]);
+                rev_fixed++;
+                resample_stroke_5(p5, len, 32, xs32, ys32, rs32, rl32, rr32, arc32);
+                n_turns = detect_turns_32(xs32, ys32, rs32, 32, cat_id, turn_idx, pause_idx);
+            }
+
+            xs.resize(len);
+            ys.resize(len);
+            for (int i = 0; i < len; ++i) { xs[i] = p5[5 * i]; ys[i] = p5[5 * i + 1]; }
+            double dx = xs[len - 1] - xs[0], dy = ys[len - 1] - ys[0];
+            double chord = std::hypot(dx, dy);
+            double ang = (chord > 1e-3) ? rad2deg(std::atan2(dy, dx)) : 0.0;
+            double arc = 0.0;
+            for (int i = 1; i < len; ++i) arc += std::hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+
+            if (has_prev && std::hypot(xs[0] - prev_ex, ys[0] - prev_ey) < 88.0) lig_pres++;
+            prev_ex = xs[len - 1];
+            prev_ey = ys[len - 1];
+            has_prev = true;
+
+            // Rule B: Orthodox waviness damping (with tail-hook protection!)
+            if (is_orthodox) {
+                double bend = std::abs(end_tangent_bend_deg(xs32, ys32, 32));
+                double max_ac = (cat_id == 2) ? 1.05 : 1.10;
+                double max_bend = (cat_id == 2) ? 16.0 : 22.0;
+                double eff_damp = (cat_id == 2) ? 0.45 : damp;
+                bool is_true_hv = (-18.0 <= ang && ang <= 16.0) || (79.0 <= ang && ang <= 101.0);
+
+                // Check for unprotected tail hook (e.g. 竖钩 in Kai)
+                int hook_split = (cat_id != 2 && n_turns == 0) ? find_tail_hook_split(xs.data(), ys.data(), len) : -1;
+                if (hook_split >= 5 && is_true_hv && chord >= 75.0 && arc / std::max(1.0, chord) < (max_ac + 0.04) && bend <= 36.0) {
+                    // Stabilize only the straight body [0..hook_split], preserving the bottom hook!
+                    double wb = compute_wobble_rms_xy(xs.data(), ys.data(), hook_split + 1);
+                    if (wb >= 1.5) {
+                        wob_b_sum += wb;
+                        stabilize_straight_xy(xs.data(), ys.data(), hook_split + 1, eff_damp * 0.90);
+                        double wa = compute_wobble_rms_xy(xs.data(), ys.data(), hook_split + 1);
+                        wob_a_sum += wa;
+                        wob_cnt++;
+                        for (int i = 1; i < hook_split; ++i) { p5[5 * i] = xs[i]; p5[5 * i + 1] = ys[i]; }
+                        hv_stab++;
+                    }
+                } else if (n_turns == 0 && chord >= 75.0 && arc / std::max(1.0, chord) < max_ac && is_true_hv && bend <= max_bend) {
+                    double wb = compute_wobble_rms_xy(xs.data(), ys.data(), len);
+                    if (wb >= 1.5) {
+                        wob_b_sum += wb;
+                        stabilize_straight_xy(xs.data(), ys.data(), len, eff_damp);
+                        double wa = compute_wobble_rms_xy(xs.data(), ys.data(), len);
+                        wob_a_sum += wa;
+                        wob_cnt++;
+                        for (int i = 1; i < len - 1; ++i) { p5[5 * i] = xs[i]; p5[5 * i + 1] = ys[i]; }
+                        hv_stab++;
+                    }
+                } else if ((cat_id == 0 || cat_id == 1) && n_turns >= 1 && n_turns <= 2 && len >= 8) {
+                    cum_l.resize(len);
+                    cum_l[0] = 0.0;
+                    for (int i = 1; i < len; ++i) cum_l[i] = cum_l[i - 1] + std::hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1]);
+                    double tot_l = std::max(1e-6, cum_l[len - 1]);
+                    int splits[6];
+                    int n_sp = 0;
+                    splits[n_sp++] = 0;
+                    for (int t = 0; t < n_turns; ++t) {
+                        double target = (turn_idx[t] / 31.0) * tot_l;
+                        int best_i = 0;
+                        double best_d = 1e30;
+                        for (int i = 0; i < len; ++i) {
+                            double d = std::abs(cum_l[i] - target);
+                            if (d < best_d) { best_d = d; best_i = i; }
+                        }
+                        best_i = std::max(2, std::min(len - 3, best_i));
+                        if (best_i > splits[n_sp - 1]) splits[n_sp++] = best_i;
+                    }
+                    splits[n_sp++] = len - 1;
+                    bool changed = false;
+                    for (int k = 0; k < n_sp - 1; ++k) {
+                        int ai = splits[k], bi = splits[k + 1];
+                        int slen = bi - ai + 1;
+                        if (slen < 5) continue;
+                        double sdx = xs[bi] - xs[ai], sdy = ys[bi] - ys[ai];
+                        double sch = std::hypot(sdx, sdy);
+                        double sarc = cum_l[bi] - cum_l[ai];
+                        double sang = (sch > 1e-3) ? rad2deg(std::atan2(sdy, sdx)) : 0.0;
+                        double sbend = std::abs(end_tangent_bend_deg(xs.data() + ai, ys.data() + ai, slen));
+                        if (sch >= 75.0 && sarc / std::max(1.0, sch) < 1.09 && sbend <= 20.0 &&
+                            ((-18.0 <= sang && sang <= 16.0) || (79.0 <= sang && sang <= 101.0))) {
+                            double wb = compute_wobble_rms_xy(xs.data() + ai, ys.data() + ai, slen);
+                            if (wb >= 1.8) {
+                                wob_b_sum += wb;
+                                stabilize_straight_xy(xs.data() + ai, ys.data() + ai, slen, eff_damp * 0.82);
+                                double wa = compute_wobble_rms_xy(xs.data() + ai, ys.data() + ai, slen);
+                                wob_a_sum += wa;
+                                wob_cnt++;
+                                for (int i = 1; i < slen - 1; ++i) {
+                                    p5[5 * (ai + i)] = xs[ai + i];
+                                    p5[5 * (ai + i) + 1] = ys[ai + i];
+                                }
+                                changed = true;
+                            }
+                        }
+                    }
+                    if (changed) subseg_stab++;
+                }
+            }
+        }
+
+        glyph_stats_int[6 * g + 0] = rev_fixed;
+        glyph_stats_int[6 * g + 1] = hv_stab;
+        glyph_stats_int[6 * g + 2] = subseg_stab;
+        glyph_stats_int[6 * g + 3] = frags_pruned;
+        glyph_stats_int[6 * g + 4] = lig_pres;
+        glyph_stats_int[6 * g + 5] = hairpin_fixed;
+        glyph_stats_dbl[2 * g + 0] = (wob_cnt > 0) ? (wob_b_sum / wob_cnt) : 0.0;
+        glyph_stats_dbl[2 * g + 1] = (wob_cnt > 0) ? (wob_a_sum / wob_cnt) : 0.0;
+    }
+}
+
+// 9. Batch Stage 1 Feature-Point Extraction (OpenMP parallel across glyphs)
+void mogu_stage1_features_batch(
+    const double* pts,
+    const int* stroke_offsets,
+    const int* stroke_len,
+    const int* stroke_active,
+    const int* glyph_st_offsets,
+    const int* glyph_cat_id,
+    int n_glyphs,
+    int* st_class_id,
+    int* st_flags,
+    double* st_scalars,
+    double* st_turns_xy,
+    double* st_spine12,
+    double* st_bank16,
+    double* glyph_macro) {
+
+    #pragma omp parallel for schedule(dynamic, 16)
+    for (int g = 0; g < n_glyphs; ++g) {
+        const int s0 = glyph_st_offsets[g];
+        const int s1 = glyph_st_offsets[g + 1];
+        const int cat_id = glyph_cat_id[g];
+        const bool is_orthodox = (cat_id == 0 || cat_id == 1 || cat_id == 2);
+
+        double min_x = 1e30, max_x = -1e30, min_y = 1e30, max_y = -1e30;
+        double sum_x = 0.0, sum_y = 0.0;
+        int tot_pts = 0;
+        std::vector<double> all_rs, heng_angs;
+        all_rs.reserve(256);
+        heng_angs.reserve(16);
+
+        int active_cnt = 0, rev_cnt = 0, wavy_cnt = 0, lig_cnt = 0;
+        bool has_prev = false;
+        double prev_ex = 0.0, prev_ey = 0.0;
+
+        for (int s = s0; s < s1; ++s) {
+            st_class_id[s] = -1;
+            st_flags[3 * s] = 0; st_flags[3 * s + 1] = 0; st_flags[3 * s + 2] = 0;
+            if (!stroke_active[s]) continue;
+            int len = stroke_len[s];
+            if (len < 2) continue;
+            const double* p5 = pts + 5 * stroke_offsets[s];
+
+            for (int i = 0; i < len; ++i) {
+                double x = p5[5 * i], y = p5[5 * i + 1], r = p5[5 * i + 2];
+                if (x < min_x) min_x = x;
+                if (x > max_x) max_x = x;
+                if (y < min_y) min_y = y;
+                if (y > max_y) max_y = y;
+                sum_x += x; sum_y += y; tot_pts++;
+                all_rs.push_back(r);
+            }
+
+            double xs32[32], ys32[32], rs32[32], rl32[32], rr32[32], arc32 = 0.0;
+            if (!resample_stroke_5(p5, len, 32, xs32, ys32, rs32, rl32, rr32, arc32)) continue;
+            int turn_idx[4];
+            double pause_idx = 1.0;
+            int n_turns = detect_turns_32(xs32, ys32, rs32, 32, cat_id, turn_idx, pause_idx);
+            int cls = classify_stroke_id(xs32, ys32, 32, n_turns);
+            int rev = is_reversed_32(xs32, ys32, rs32, 32, n_turns, !is_orthodox) != 0 ? 1 : 0;
+
+            double dx = xs32[31] - xs32[0], dy = ys32[31] - ys32[0];
+            double chord = std::hypot(dx, dy);
+            double ang = (chord > 1e-3) ? rad2deg(std::atan2(dy, dx)) : 0.0;
+            double bend = end_tangent_bend_deg(xs32, ys32, 32);
+            double wob = compute_wobble_rms_xy(xs32, ys32, 32);
+            int is_wavy = (is_orthodox && n_turns == 0 && (cls == 0 || cls == 1) && chord >= 75.0 && (arc32 / std::max(1.0, chord)) < 1.12 && std::abs(bend) <= 22.0 && wob > 6.5) ? 1 : 0;
+
+            if (rev) rev_cnt++;
+            if (is_wavy) wavy_cnt++;
+            if (cls == 0 && n_turns == 0 && chord >= 75.0 && ang >= -18.0 && ang <= 16.0) heng_angs.push_back(ang);
+
+            if (has_prev && std::hypot(xs32[0] - prev_ex, ys32[0] - prev_ey) < 88.0) lig_cnt++;
+            prev_ex = xs32[31]; prev_ey = ys32[31]; has_prev = true;
+            active_cnt++;
+
+            double r_mean = 0.0;
+            for (int i = 0; i < 32; ++i) r_mean += rs32[i];
+            r_mean /= 32.0;
+
+            st_class_id[s] = cls;
+            st_flags[3 * s + 0] = n_turns;
+            st_flags[3 * s + 1] = rev;
+            st_flags[3 * s + 2] = is_wavy;
+            st_scalars[7 * s + 0] = chord;
+            st_scalars[7 * s + 1] = arc32;
+            st_scalars[7 * s + 2] = ang;
+            st_scalars[7 * s + 3] = r_mean;
+            st_scalars[7 * s + 4] = pause_idx;
+            st_scalars[7 * s + 5] = wob;
+            st_scalars[7 * s + 6] = bend;
+
+            for (int t = 0; t < 4; ++t) {
+                if (t < n_turns) {
+                    st_turns_xy[8 * s + 2 * t + 0] = xs32[turn_idx[t]];
+                    st_turns_xy[8 * s + 2 * t + 1] = ys32[turn_idx[t]];
+                } else {
+                    st_turns_xy[8 * s + 2 * t + 0] = 0.0;
+                    st_turns_xy[8 * s + 2 * t + 1] = 0.0;
+                }
+            }
+
+            // 12-pt true spine
+            double xs12[12], ys12[12], rs12[12], rl12[12], rr12[12], a12 = 0.0;
+            resample_stroke_5(p5, len, 12, xs12, ys12, rs12, rl12, rr12, a12);
+            for (int k = 0; k < 12; ++k) {
+                st_spine12[36 * s + 3 * k + 0] = xs12[k];
+                st_spine12[36 * s + 3 * k + 1] = ys12[k];
+                st_spine12[36 * s + 3 * k + 2] = rs12[k];
+            }
+
+            // 16-pt master stroke bank profile
+            double xs16[16], ys16[16], rs16[16], rl16[16], rr16[16], a16 = 0.0;
+            resample_stroke_5(p5, len, 16, xs16, ys16, rs16, rl16, rr16, a16);
+            double ux = (chord > 1e-6) ? (dx / chord) : 1.0;
+            double uy = (chord > 1e-6) ? (dy / chord) : 0.0;
+            double nx = -uy, ny = ux;
+            double rm16 = 0.0;
+            for (int k = 0; k < 16; ++k) rm16 += rs16[k];
+            rm16 = std::max(1.0, rm16 / 16.0);
+            double* b16 = st_bank16 + 64 * s;
+            for (int k = 0; k < 16; ++k) {
+                b16[k]      = ((xs16[k] - xs16[0]) * nx + (ys16[k] - ys16[0]) * ny) / std::max(1.0, chord);
+                b16[16 + k] = rs16[k] / rm16;
+                b16[32 + k] = rl16[k] / rm16;
+                b16[48 + k] = rr16[k] / rm16;
+            }
+        }
+
+        double bw = std::max(1.0, max_x - min_x);
+        double bh = std::max(1.0, max_y - min_y);
+        double cx = (tot_pts > 0) ? (sum_x / tot_pts) : 500.0;
+        double cy = (tot_pts > 0) ? (sum_y / tot_pts) : 500.0;
+        // Zhonggong: ratio of inner 70% radial mass to bbox diag
+        double zhonggong = 0.70;
+        if (tot_pts > 0) {
+            double core_area = 0.0, tot_area = 0.0;
+            for (int s = s0; s < s1; ++s) {
+                if (!stroke_active[s]) continue;
+                int len = stroke_len[s];
+                if (len < 2) continue;
+                const double* p5 = pts + 5 * stroke_offsets[s];
+                double arc_s = st_scalars[7 * s + 1];
+                double seg_l = arc_s / std::max(1, len - 1);
+                for (int i = 0; i < len; ++i) {
+                    double px = p5[5 * i], py = p5[5 * i + 1], pr = p5[5 * i + 2];
+                    double wm = seg_l * std::max(2.0, pr * 2.0);
+                    tot_area += wm;
+                    if (px >= 250.0 && px <= 750.0 && py >= 250.0 && py <= 750.0) core_area += wm;
+                }
+            }
+            zhonggong = (tot_area > 1e-6) ? (core_area / tot_area) : 0.70;
+        }
+        double kangjian = 0.0;
+        if (!heng_angs.empty()) {
+            std::sort(heng_angs.begin(), heng_angs.end());
+            kangjian = heng_angs[heng_angs.size() / 2];
+        }
+        double thick_thin = 1.5;
+        if (all_rs.size() >= 4) {
+            std::sort(all_rs.begin(), all_rs.end());
+            double p15 = all_rs[all_rs.size() * 15 / 100];
+            double p85 = all_rs[all_rs.size() * 85 / 100];
+            thick_thin = std::min(5.0, std::max(1.0, p85 / std::max(1.5, p15)));
+        }
+        double lig_rate = (active_cnt > 1) ? static_cast<double>(lig_cnt) / (active_cnt - 1) : 0.0;
+
+        double* gm = glyph_macro + 10 * g;
+        gm[0] = (tot_pts > 0) ? min_x : 0.0;
+        gm[1] = (tot_pts > 0) ? min_y : 0.0;
+        gm[2] = (tot_pts > 0) ? max_x : 1000.0;
+        gm[3] = (tot_pts > 0) ? max_y : 1000.0;
+        gm[4] = zhonggong;
+        gm[5] = kangjian;
+        gm[6] = thick_thin;
+        gm[7] = lig_rate;
+        gm[8] = static_cast<double>(rev_cnt);
+        gm[9] = static_cast<double>(wavy_cnt);
+    }
+}
+
+// 10. Batch Stage 3 Work-Balanced 24-pt Atom Extraction (6 canonical stroke types)
+void mogu_stage3_atoms_batch(
+    const double* pts,
+    const int* stroke_offsets,
+    const int* stroke_len,
+    const int* stroke_active,
+    const int* stroke_work_id,
+    int n_strokes,
+    int n_works,
+    double* out_dperp_mean, // [6 * 24]
+    double* out_dperp_var,  // [6 * 24]
+    double* out_rnorm_mean, // [6 * 24]
+    double* out_rnorm_var,  // [6 * 24]
+    double* out_ang_mean,   // [6]
+    double* out_ang_var,    // [6]
+    int* out_counts,        // [6]
+    int* out_work_counts) { // [6]
+
+    // Per (type, work) storage
+    struct Sample { double dp[24]; double rn[24]; double ang; int wid; };
+    std::vector<Sample> buckets[6];
+    std::vector<int> work_cnt(6 * std::max(1, n_works), 0);
+
+    for (int s = 0; s < n_strokes; ++s) {
+        if (!stroke_active[s]) continue;
+        int len = stroke_len[s];
+        if (len < 3) continue;
+        const double* p5 = pts + 5 * stroke_offsets[s];
+        double dx = p5[5 * (len - 1)] - p5[0];
+        double dy = p5[5 * (len - 1) + 1] - p5[1];
+        double chord = std::hypot(dx, dy);
+        double arc = 0.0;
+        for (int i = 1; i < len; ++i) arc += std::hypot(p5[5 * i] - p5[5 * (i - 1)], p5[5 * i + 1] - p5[5 * (i - 1) + 1]);
+        if (chord < 18.0 || arc / std::max(chord, 1e-6) > 1.34) continue;
+        double ang = rad2deg(std::atan2(dy, dx));
+        int tid = -1;
+        if (chord < 115.0 && 15.0 <= ang && ang <= 75.0) tid = 4;       // dian
+        else if (-20.0 <= ang && ang <= 18.0 && chord >= 90.0) tid = 0; // heng
+        else if (78.0 <= ang && ang <= 102.0 && chord >= 90.0) tid = 1; // shu
+        else if (102.0 < ang && ang <= 165.0 && chord >= 85.0) tid = 2; // pie
+        else if (22.0 < ang && ang < 68.0 && chord >= 115.0) tid = 3;   // na
+        else if (-65.0 <= ang && ang < -22.0 && chord >= 55.0) tid = 5; // ti
+        if (tid < 0) continue;
+
+        double xs[24], ys[24], rs[24], rl[24], rr[24], a24 = 0.0;
+        if (!resample_stroke_5(p5, len, 24, xs, ys, rs, rl, rr, a24)) continue;
+        double ux = (xs[23] - xs[0]) / chord, uy = (ys[23] - ys[0]) / chord;
+        double nx = -uy, ny = ux;
+        double rm = 0.0;
+        for (int k = 0; k < 24; ++k) rm += rs[k];
+        rm = std::max(1.0, rm / 24.0);
+        Sample sm;
+        for (int k = 0; k < 24; ++k) {
+            sm.dp[k] = ((xs[k] - xs[0]) * nx + (ys[k] - ys[0]) * ny) / chord;
+            sm.rn[k] = rs[k] / rm;
+        }
+        sm.ang = ang;
+        sm.wid = stroke_work_id[s];
+        buckets[tid].push_back(sm);
+        work_cnt[tid * std::max(1, n_works) + sm.wid]++;
+    }
+
+    for (int t = 0; t < 6; ++t) {
+        const auto& B = buckets[t];
+        out_counts[t] = static_cast<int>(B.size());
+        int wc = 0;
+        for (int w = 0; w < n_works; ++w) if (work_cnt[t * std::max(1, n_works) + w] > 0) wc++;
+        out_work_counts[t] = wc;
+        if (B.empty()) {
+            for (int k = 0; k < 24; ++k) {
+                out_dperp_mean[24 * t + k] = 0.0;
+                out_dperp_var[24 * t + k] = 0.0;
+                out_rnorm_mean[24 * t + k] = 1.0;
+                out_rnorm_var[24 * t + k] = 0.0;
+            }
+            out_ang_mean[t] = 0.0;
+            out_ang_var[t] = 0.0;
+            continue;
+        }
+        double w_sum = static_cast<double>(wc);
+        double dp_m[24] = {0}, rn_m[24] = {0}, ang_m = 0.0;
+        for (const auto& sm : B) {
+            double wt = (1.0 / work_cnt[t * std::max(1, n_works) + sm.wid]) / w_sum;
+            for (int k = 0; k < 24; ++k) {
+                dp_m[k] += wt * sm.dp[k];
+                rn_m[k] += wt * sm.rn[k];
+            }
+            ang_m += wt * sm.ang;
+        }
+        double dp_v[24] = {0}, rn_v[24] = {0}, ang_v = 0.0;
+        for (const auto& sm : B) {
+            double wt = (1.0 / work_cnt[t * std::max(1, n_works) + sm.wid]) / w_sum;
+            for (int k = 0; k < 24; ++k) {
+                double d1 = sm.dp[k] - dp_m[k];
+                double d2 = sm.rn[k] - rn_m[k];
+                dp_v[k] += wt * d1 * d1;
+                rn_v[k] += wt * d2 * d2;
+            }
+            double da = sm.ang - ang_m;
+            ang_v += wt * da * da;
+        }
+        for (int k = 0; k < 24; ++k) {
+            out_dperp_mean[24 * t + k] = dp_m[k];
+            out_dperp_var[24 * t + k] = dp_v[k];
+            out_rnorm_mean[24 * t + k] = rn_m[k];
+            out_rnorm_var[24 * t + k] = rn_v[k];
+        }
+        out_ang_mean[t] = ang_m;
+        out_ang_var[t] = ang_v;
+    }
+}
+
+// 11. Ultra-fast C++17 buffered JSONL writer for Stage 3 5x10,200 full-charset statistical banks
+int mogu_write_full_charset_jsonl(
+    const char* out_path,
+    const char* cat_name,
+    const char* const* prebuilt_prefixes, // pre-serialized static prefix per char: {"char":"...","script_category":"...","in_gb2312":...,"ids":...,"components":...,"component_slots":...
+    const int* raw_stroke_counts,
+    const int* exemplar_support,
+    int n_chars,
+    double scale, double min_r, double max_r, double var_base,
+    double aspect_m, double aspect_v, double kj_m, double kj_v, double zg_m, double zg_v,
+    double base_conf) {
+
+    FILE* fp = std::fopen(out_path, "wb");
+    if (!fp) return -1;
+    std::vector<char> io_buf(1 << 20);
+    std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
+
+    char tail[512];
+    for (int i = 0; i < n_chars; ++i) {
+        int raw_n = raw_stroke_counts[i];
+        int sup = exemplar_support[i];
+        double sc_mean = std::max(1.0, std::round(raw_n * scale * 100.0) / 100.0);
+        int sc_min = std::max(1, static_cast<int>(std::floor(raw_n * min_r)));
+        int sc_max = std::max(sc_min, static_cast<int>(std::ceil(raw_n * max_r)));
+        double sc_var = std::round((var_base + 0.04 * raw_n) * 1000.0) / 1000.0;
+        double conf = std::min(0.98, base_conf + (sup > 0 ? 0.12 : 0.0));
+        conf = std::round(conf * 1000.0) / 1000.0;
+
+        const char* pref = prebuilt_prefixes[i];
+        std::fwrite(pref, 1, std::strlen(pref), fp);
+        int n = std::snprintf(
+            tail, sizeof(tail),
+            ",\"script_category\":\"%s\",\"stroke_count_prior\":{\"mean\":%.2f,\"var\":%.3f,\"min_allowed\":%d,\"max_allowed\":%d},"
+            "\"proportion_stats\":{\"aspect_mean\":%.4f,\"aspect_var\":%.4f,\"kangjian_mean\":%.4f,\"kangjian_var\":%.4f,\"zhonggong_mean\":%.4f,\"zhonggong_var\":%.4f},"
+            "\"exemplar_support_count\":%d,\"confidence\":%.3f}\n",
+            cat_name, sc_mean, sc_var, sc_min, sc_max,
+            aspect_m, aspect_v, kj_m, kj_v, zg_m, zg_v,
+            sup, conf);
+        if (n > 0) std::fwrite(tail, 1, static_cast<size_t>(n), fp);
+    }
+    std::fclose(fp);
+    return 0;
+}
+
+
+// 12. Zero-copy flat-blob C++17 buffered JSONL writer (zero ctypes char** marshaling!)
+int mogu_write_full_charset_jsonl_flat(
+    const char* out_path,
+    const char* cat_name,
+    const char* prefix_blob,
+    const int* prefix_offsets,
+    const int* prefix_lens,
+    const int* raw_stroke_counts,
+    const int* exemplar_support,
+    int n_chars,
+    double scale, double min_r, double max_r, double var_base,
+    double aspect_m, double aspect_v, double kj_m, double kj_v, double zg_m, double zg_v,
+    double base_conf) {
+
+    FILE* fp = std::fopen(out_path, "wb");
+    if (!fp) return -1;
+    std::vector<char> io_buf(2 << 20);
+    std::setvbuf(fp, io_buf.data(), _IOFBF, io_buf.size());
+
+    // Pre-format the constant category + proportion_stats fragment ONCE outside the 10,200-char loop!
+    char prop_const[256];
+    int prop_len = std::snprintf(
+        prop_const, sizeof(prop_const),
+        "},\"proportion_stats\":{\"aspect_mean\":%.4f,\"aspect_var\":%.4f,\"kangjian_mean\":%.4f,\"kangjian_var\":%.4f,\"zhonggong_mean\":%.4f,\"zhonggong_var\":%.4f},\"exemplar_support_count\":",
+        aspect_m, aspect_v, kj_m, kj_v, zg_m, zg_v);
+
+    char head_mid[160];
+    char end_mid[64];
+    for (int i = 0; i < n_chars; ++i) {
+        int raw_n = raw_stroke_counts[i];
+        int sup = exemplar_support[i];
+        double sc_mean = std::max(1.0, std::round(raw_n * scale * 100.0) / 100.0);
+        int sc_min = std::max(1, static_cast<int>(std::floor(raw_n * min_r)));
+        int sc_max = std::max(sc_min, static_cast<int>(std::ceil(raw_n * max_r)));
+        double sc_var = std::round((var_base + 0.04 * raw_n) * 1000.0) / 1000.0;
+        double conf = std::min(0.98, base_conf + (sup > 0 ? 0.12 : 0.0));
+        conf = std::round(conf * 1000.0) / 1000.0;
+
+        std::fwrite(prefix_blob + prefix_offsets[i], 1, static_cast<size_t>(prefix_lens[i]), fp);
+        int n1 = std::snprintf(
+            head_mid, sizeof(head_mid),
+            ",\"script_category\":\"%s\",\"stroke_count_prior\":{\"mean\":%.2f,\"var\":%.3f,\"min_allowed\":%d,\"max_allowed\":%d",
+            cat_name, sc_mean, sc_var, sc_min, sc_max);
+        std::fwrite(head_mid, 1, static_cast<size_t>(n1), fp);
+        std::fwrite(prop_const, 1, static_cast<size_t>(prop_len), fp);
+        int n2 = std::snprintf(end_mid, sizeof(end_mid), "%d,\"confidence\":%.3f}\n", sup, conf);
+        std::fwrite(end_mid, 1, static_cast<size_t>(n2), fp);
+    }
+    std::fclose(fp);
+    return 0;
 }
 
 }  // extern "C"

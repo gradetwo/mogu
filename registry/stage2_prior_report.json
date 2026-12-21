@@ -1,23 +1,24 @@
 {
   "schema_version": "1.1.0",
-  "generated_utc": "2026-12-21T05:15:44.141456+00:00",
+  "generated_utc": "2026-12-21T05:29:41.379019+00:00",
   "calligraphers_indexed": 11,
   "feature_point_layers": 3,
   "glyphs_processed": 1500,
   "reversed_strokes_fixed": 3,
-  "hv_stabilized_strokes": 723,
+  "hv_stabilized_strokes": 726,
   "corner_subseg_stabilized": 357,
   "micro_fragments_pruned": 9,
+  "hairpin_spikes_detangled": 848,
   "ligatures_preserved": 1088,
-  "wobble_rms_before_px": 3.27,
+  "wobble_rms_before_px": 3.25,
   "wobble_rms_after_px": 0.98,
   "residual_reversed_after": 0,
-  "residual_wavy_after": 8,
+  "residual_wavy_after": 14,
   "by_category": {
     "kai": {
       "glyphs": 1094,
       "rev_fixed": 0,
-      "hv_stab": 627,
+      "hv_stab": 626,
       "lig_pres": 758
     },
     "clerical": {
@@ -35,7 +36,7 @@
     "seal": {
       "glyphs": 120,
       "rev_fixed": 0,
-      "hv_stab": 32,
+      "hv_stab": 36,
       "lig_pres": 87
     },
     "cursive": {

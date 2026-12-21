@@ -997,9 +997,34 @@ def render_stroke_polygon(draw, prof, scale, ox, oy, entry_style="round_hidden",
     else:
         draw.ellipse([x1 - r1 * 0.95, y1 - r1 * 0.95, x1 + r1 * 0.95, y1 + r1 * 0.95], fill=fill)
 
-    poly = left_pts + exit_cap + list(reversed(right_pts)) + entry_cap
-    if len(poly) >= 3:
-        draw.polygon(poly, fill=fill)
+    # Draw per-segment simple quads + round joint disks to guarantee nonzero union fill
+    # (prevents PIL even-odd self-intersection white holes on tight Seal loops & hairpin curves)
+    for i in range(n - 1):
+        l0, l1 = left_pts[i], left_pts[i + 1]
+        r0_p, r1_p = right_pts[i], right_pts[i + 1]
+        # Guard against twisted bowtie quads when local tangent flips sharply
+        cx0 = (l1[0] - l0[0]) * (r0_p[1] - l0[1]) - (l1[1] - l0[1]) * (r0_p[0] - l0[0])
+        cx1 = (r1_p[0] - l1[0]) * (r0_p[1] - l1[1]) - (r1_p[1] - l1[1]) * (r0_p[0] - l1[0])
+        if cx0 * cx1 >= 0.0:
+            draw.polygon([l0, l1, r1_p, r0_p], fill=fill)
+        else:
+            # Degenerate twist: draw two clean triangles sharing midpoint
+            mx = 0.25 * (l0[0] + l1[0] + r0_p[0] + r1_p[0])
+            my = 0.25 * (l0[1] + l1[1] + r0_p[1] + r1_p[1])
+            draw.polygon([l0, r0_p, (mx, my)], fill=fill)
+            draw.polygon([l1, r1_p, (mx, my)], fill=fill)
+    # Fill interior joints with round disks so sharp corners never show wedge gaps
+    for i in range(1, n - 1):
+        pt = prof[i]
+        xi = ox + pt["x"] * scale
+        yi = oy + pt["y"] * scale
+        ri = max(0.8, float(pt.get("r", 12.0)) * scale * 0.96)
+        draw.ellipse([xi - ri, yi - ri, xi + ri, yi + ri], fill=fill)
+    # Draw calligraphic entry & exit organ cap polygons cleanly
+    if entry_cap:
+        draw.polygon([left_pts[0]] + entry_cap + [right_pts[0]], fill=fill)
+    if exit_cap:
+        draw.polygon([left_pts[-1]] + exit_cap + [right_pts[-1]], fill=fill)
 
 
 def render_glyph_tile(glyph, size=144, bg=(250, 246, 238), ink=(24, 22, 20)):

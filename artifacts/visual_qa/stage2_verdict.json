@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "stage": 2,
   "stage_name": "Stage 2: Script-Specific Prior Optimization",
-  "timestamp_utc": "2026-12-21T05:15:01.577229+00:00",
+  "timestamp_utc": "2026-12-21T05:31:44.089263+00:00",
   "decision": "PASS",
   "veto_active": false,
   "overall_visual_score": 94.2,
@@ -13,13 +13,13 @@
       "decision": "PASS",
       "score": 94.2,
       "confidence": 0.96,
-      "notes": "Fixed 3 reversed strokes, stabilized 723 H/V + 357 corner sub-segments, pruned 9 micro-fragments."
+      "notes": "Fixed 3 reversed strokes, stabilized 726 H/V + 357 corner sub-segments, pruned 9 micro-fragments."
     },
     "BrushworkAuditAgent": {
       "decision": "PASS",
       "score": 94.0,
       "confidence": 0.95,
-      "notes": "Orthodox wobble RMS reduced 3.27px -> 0.98px while preserving quadratic arch."
+      "notes": "Orthodox wobble RMS reduced 3.25px -> 0.98px while preserving quadratic arch."
     },
     "StyleFidelityAgent": {
       "decision": "PASS",
@@ -44,24 +44,25 @@
   "fix_suggestions": [],
   "numeric_aux_metrics": {
     "schema_version": "1.1.0",
-    "generated_utc": "2026-12-21T05:14:46.389662+00:00",
+    "generated_utc": "2026-12-21T05:29:41.379019+00:00",
     "calligraphers_indexed": 11,
     "feature_point_layers": 3,
     "glyphs_processed": 1500,
     "reversed_strokes_fixed": 3,
-    "hv_stabilized_strokes": 723,
+    "hv_stabilized_strokes": 726,
     "corner_subseg_stabilized": 357,
     "micro_fragments_pruned": 9,
+    "hairpin_spikes_detangled": 848,
     "ligatures_preserved": 1088,
-    "wobble_rms_before_px": 3.27,
+    "wobble_rms_before_px": 3.25,
     "wobble_rms_after_px": 0.98,
     "residual_reversed_after": 0,
-    "residual_wavy_after": 8,
+    "residual_wavy_after": 14,
     "by_category": {
       "kai": {
         "glyphs": 1094,
         "rev_fixed": 0,
-        "hv_stab": 627,
+        "hv_stab": 626,
         "lig_pres": 758
       },
       "clerical": {
@@ -79,7 +80,7 @@
       "seal": {
         "glyphs": 120,
         "rev_fixed": 0,
-        "hv_stab": 32,
+        "hv_stab": 36,
         "lig_pres": 87
       },
       "cursive": {
