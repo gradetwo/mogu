@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -301,14 +302,21 @@ def build_ttf_font(
     source_ir_hashes: list[str] = []
     cache_hits = 0
 
+    def _effective_min_area(ch_val: str) -> float:
+        # CJK punctuation and symbols (、，。：；·—) legitimately occupy 0.3%–0.9% of the em box.
+        cat = unicodedata.category(ch_val) if len(ch_val) == 1 else ""
+        if cat.startswith(("P", "S")):
+            return min(min_area_ratio, 0.002)
+        return min_area_ratio
+
     def _compile_outline(
-        ir_doc: dict[str, Any], gid_val: str, ir_hash_val: str, cfile: Path
+        ir_doc: dict[str, Any], ch_val: str, gid_val: str, ir_hash_val: str, cfile: Path
     ) -> tuple[list[list[tuple[float, float]]] | None, str | None]:
         try:
             polys = glyph_ir_to_stroke_polygons(ir_doc)
             ctrs, _stats = union_and_validate_polygons(
                 polys,
-                min_area_ratio=min_area_ratio,
+                min_area_ratio=_effective_min_area(ch_val),
                 max_area_ratio=max_area_ratio,
             )
             payload = json.dumps({"glyph_id": gid_val, "ir_sha256": ir_hash_val, "contours": ctrs})
@@ -332,7 +340,7 @@ def build_ttf_font(
         ir_hash_val = canonical_sha256(ir_doc)
         gid_val = str(ir_doc.get("glyph_id", gname_val))
         cache_key_val = hashlib.sha256(
-            f"{gid_val}:{ir_hash_val}:{min_area_ratio:.4f}:{max_area_ratio:.4f}".encode("utf-8")
+            f"{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}".encode("utf-8")
         ).hexdigest()[:24]
         return {
             "ir": ir_doc,
@@ -386,7 +394,7 @@ def build_ttf_font(
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(
                 pool.map(
-                    lambda e: _compile_outline(e["ir"], e["gid"], e["ir_hash"], e["cache_file"]),
+                    lambda e: _compile_outline(e["ir"], e["char"], e["gid"], e["ir_hash"], e["cache_file"]),
                     cold_entries,
                 )
             )
@@ -395,7 +403,7 @@ def build_ttf_font(
             entry["error"] = err
     else:
         for entry in cold_entries:
-            ctrs, err = _compile_outline(entry["ir"], entry["gid"], entry["ir_hash"], entry["cache_file"])
+            ctrs, err = _compile_outline(entry["ir"], entry["char"], entry["gid"], entry["ir_hash"], entry["cache_file"])
             entry["contours"] = ctrs
             entry["error"] = err
 
@@ -420,7 +428,7 @@ def build_ttf_font(
                         cfile.unlink(missing_ok=True)
                         contours = None
                 if contours is None:
-                    contours, err = _compile_outline(cand["ir"], cand["gid"], cand["ir_hash"], cfile)
+                    contours, err = _compile_outline(cand["ir"], cand["char"], cand["gid"], cand["ir_hash"], cfile)
             if err is not None or contours is None:
                 failed_glyphs.append(
                     {

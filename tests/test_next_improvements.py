@@ -661,3 +661,37 @@ def test_parallel_cold_font_build_is_deterministic(tmp_path: Path) -> None:
     assert tt_a.getBestCmap() == tt_b.getBestCmap()
     tt_a.close()
     tt_b.close()
+
+
+def test_small_cjk_punctuation_not_dropped_by_hanzi_min_area_ratio(tmp_path: Path) -> None:
+    from fontTools.ttLib import TTFont
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    dunhao = make_sample_ir(char="、", glyph_id="p/w/dun/0", master="p")
+    dunhao["strokes"] = [
+        {"stroke_id": 0, "type": "dian", "centerline": [[220.0, 720.0], [285.0, 795.0]], "widths": [55.0, 65.0]}
+    ]
+    colon = make_sample_ir(char="：", glyph_id="p/w/col/0", master="p")
+    colon["strokes"] = [
+        {"stroke_id": 0, "type": "dian", "centerline": [[490.0, 340.0], [510.0, 360.0]], "widths": [72.0, 72.0]},
+        {"stroke_id": 1, "type": "dian", "centerline": [[490.0, 680.0], [510.0, 700.0]], "widths": [72.0, 72.0]},
+    ]
+    tiny_hanzi = make_sample_ir(char="永", glyph_id="p/w/bad/0", master="p")
+    tiny_hanzi["strokes"] = [
+        {"stroke_id": 0, "type": "dian", "centerline": [[500.0, 500.0], [520.0, 520.0]], "widths": [30.0, 30.0]}
+    ]
+
+    res = build_ttf_font(cfg, master_id="p", glyph_irs=[dunhao, colon, tiny_hanzi], build_id="b_small_punct")
+    assert res.compiled_count == 2
+    assert len(res.failed_glyphs) == 1
+    assert res.failed_glyphs[0]["char"] == "永"
+    tt = TTFont(str(res.ttf_path))
+    cmap = tt.getBestCmap() or {}
+    assert cmap.get(0x3001) == "uni3001"
+    assert cmap.get(0xFF1A) == "uniFF1A"
+    assert cmap.get(0xFE11) == "uniFE11"
+    assert cmap.get(0xFE13) == "uniFE13"
+    tt.close()
