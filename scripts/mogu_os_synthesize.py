@@ -22,11 +22,26 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-ROOT = Path("/working_dir/c_5909c37f92c7c998/mogu")
+import os as _os
+
+ROOT = Path(__file__).resolve().parent.parent
 OS_DIR = ROOT / "os"
 ATOM_DIR = OS_DIR / "layer1" / "stroke_atoms"
-MMH_PATH = Path("/working_dir/c_5909c37f92c7c998/artifacts/file_generation/ttl=63d/intermediate/shoujin_poc/data/graphics.txt")
-OUT_DIR = Path("/working_dir/c_5909c37f92c7c998/artifacts/file_generation/ttl=63d/output")
+
+def _resolve_mmh_path():
+    env_p = _os.environ.get("MOGU_MMH_PATH")
+    candidates = [
+        Path(env_p) if env_p else None,
+        ROOT / "registry" / "reference" / "graphics.txt",
+        ROOT.parent / "artifacts" / "file_generation" / "ttl=63d" / "intermediate" / "shoujin_poc" / "data" / "graphics.txt",
+    ]
+    for c in candidates:
+        if c and c.exists():
+            return c
+    return candidates[-1]
+
+MMH_PATH = _resolve_mmh_path()
+OUT_DIR = ROOT.parent / "artifacts" / "file_generation" / "ttl=63d" / "output"
 
 FONT_REG_PATH = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
 FONT_BOLD_PATH = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
@@ -45,29 +60,72 @@ def load_font(size, bold=False):
 
 def load_mmh_medians():
     mmh = {}
-    with open(MMH_PATH, encoding="utf-8") as f:
-        for line in f:
-            if not line.strip():
-                continue
-            obj = json.loads(line)
-            ch = obj.get("character")
-            meds = obj.get("medians", [])
-            if not ch or not meds:
-                continue
-            sts, xs, ys = [], [], []
-            for m in meds:
-                pts = [(float(p[0]), 900.0 - float(p[1])) for p in m]
-                if len(pts) >= 2:
-                    sts.append(pts)
-                    for x, y in pts:
-                        xs.append(x)
-                        ys.append(y)
-            if not xs:
-                continue
-            minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
-            w, h = max(maxx - minx, 1.0), max(maxy - miny, 1.0)
-            norm = [[((x - minx) / w, (y - miny) / h) for x, y in st] for st in sts]
-            mmh[ch] = {"strokes": norm, "w": w, "h": h}
+    if Path(MMH_PATH).exists():
+        with open(MMH_PATH, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                obj = json.loads(line)
+                ch = obj.get("character")
+                meds = obj.get("medians", [])
+                if not ch or not meds:
+                    continue
+                sts, xs, ys = [], [], []
+                for m in meds:
+                    pts = [(float(p[0]), 900.0 - float(p[1])) for p in m]
+                    if len(pts) >= 2:
+                        sts.append(pts)
+                        for x, y in pts:
+                            xs.append(x)
+                            ys.append(y)
+                if not xs:
+                    continue
+                minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+                w, h = max(maxx - minx, 1.0), max(maxy - miny, 1.0)
+                norm = [[((x - minx) / w, (y - miny) / h) for x, y in st] for st in sts]
+                mmh[ch] = {"strokes": norm, "w": w, "h": h}
+        return mmh
+
+    # Self-contained Mogu fallback: build normalized medians directly from authentic corpora & radical banks
+    def _ingest_strokes(ch, strokes):
+        if len(ch) != 1 or ch in mmh:
+            return
+        sts, xs, ys = [], [], []
+        for st in strokes:
+            pr = st.get("profile", [])
+            if len(pr) >= 2:
+                pts = [(float(pt["x"]), float(pt["y"])) for pt in pr]
+                sts.append(pts)
+                for x, y in pts:
+                    xs.append(x); ys.append(y)
+        if not xs:
+            return
+        minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+        w, h = max(maxx - minx, 1.0), max(maxy - miny, 1.0)
+        norm = [[((x - minx) / w, (y - miny) / h) for x, y in st] for st in sts]
+        mmh[ch] = {"strokes": norm, "w": w, "h": h}
+
+    def _corpus_priority(fp):
+        n = fp.name
+        if "kai" in n: return (0, n)
+        if "shoujin_qianziwen" in n: return (1, n)
+        if "shoujin_nongfang" in n: return (2, n)
+        if "clerical" in n: return (3, n)
+        if "running" in n: return (4, n)
+        if "seal" in n: return (5, n)
+        return (6, n)
+    for fp in sorted((ROOT / "corpus").glob("*.jsonl"), key=_corpus_priority):
+        if "cursive" in fp.name:
+            continue
+        with fp.open(encoding="utf-8") as f:
+            for line in f:
+                if line.strip():
+                    g = json.loads(line)
+                    _ingest_strokes(g.get("char", ""), g.get("strokes", []))
+    for fp in sorted((ROOT / "os" / "layer2" / "radical_banks").glob("*.radicals.json")):
+        obj = json.loads(fp.read_text(encoding="utf-8"))
+        for rch, rdata in obj.get("radicals", {}).items():
+            _ingest_strokes(rch, rdata.get("strokes", []))
     return mmh
 
 
@@ -243,83 +301,436 @@ def build_bezier_nodes(prof):
     return nodes
 
 
-def apply_stroke_atom(pts_1000, cls, atom_bank, global_scale=1.0, is_major_heng=False):
+# ---------------------------------------------------------------------------
+# P0/P1 Data-Driven Synthesis Profile, Multi-Config Brush Carving & Variants
+# ---------------------------------------------------------------------------
+
+_DEFAULT_SYNTH_PROFILE = {
+    "stance_box_w": 750.0,
+    "stance_box_h": 760.0,
+    "shear_scale": 0.75,
+    "shear_clamp": [-7.0, 2.0],
+    "zhonggong_target": 0.72,
+    "zhonggong_gamma_strength": 0.55,
+    "zhonggong_gamma_clamp": [0.90, 1.10],
+    "r_min": 6.5,
+    "r_max": 34.0,
+    "r_scale": 1.0,
+    "r_floor": 6.5,
+    "density_base": 1.0,
+    "density_knee": 5,
+    "density_slope": 0.036,
+    "density_min": 0.68,
+    "bone_modulation": "kai_crisp",
+    "yan_bu_shuang_fei": False,
+    "entry_override": {},
+    "exit_override": {},
+    "target_gap_upm": 22.0,
+    "optical_height_tol": 0.09,
+    "primary_extension_pct": 0.04,
+    "stacked_heng_compress": 0.95,
+    "stacked_heng_rhythm": 0.03,
+    "corner_bevel": 0.28,
+    "chisel_angle_deg": 45.0,
+    "shoulder_lift_u": 6.0,
+    "lr_balance": -0.02,
+}
+
+_VARIANTS_CACHE = None
+
+
+def load_calligraphic_variants():
+    global _VARIANTS_CACHE
+    if _VARIANTS_CACHE is not None:
+        return _VARIANTS_CACHE
+    vp = OS_DIR / "layer0" / "calligraphic_variants.json"
+    if vp.exists():
+        _VARIANTS_CACHE = json.loads(vp.read_text(encoding="utf-8"))
+    else:
+        _VARIANTS_CACHE = {"calligraphic_variants": {}, "trad_to_simp_radicals": {}}
+    return _VARIANTS_CACHE
+
+
+def resolve_synthesis_profile(dna=None, base=None, atom_bank=None):
+    """Resolve synthesis parameters strictly from Layer 1 DNA/base JSON (zero hardcoded script checks)."""
+    out = dict(_DEFAULT_SYNTH_PROFILE)
+    if base and isinstance(base.get("synthesis_profile"), dict):
+        out.update(base["synthesis_profile"])
+    if dna and isinstance(dna.get("synthesis_profile"), dict):
+        out.update(dna["synthesis_profile"])
+    elif atom_bank and isinstance(atom_bank.get("synthesis_profile"), dict):
+        out.update(atom_bank["synthesis_profile"])
+    return out
+
+
+# Multi-configuration parameterized brush-tip carving bank (replaces uniform 1D tube sweep):
+#   heng: 5 configs, shu: 4 configs, pie: 4 configs, na: 4 configs, zhe_gou: 3 configs
+BRUSH_CONFIG_BANK = {
+    "heng": {
+        "primary_long":   {"entry": "square_chisel", "exit": "heavy_dunbi",  "waist": 0.78, "entry_bulb": 0.28, "exit_bulb": 0.38, "arch_cap": 0.032, "tail_wave": 0.055},
+        "primary_wave":   {"entry": "silkworm_head", "exit": "swallow_tail", "waist": 0.90, "entry_bulb": 0.26, "exit_bulb": 0.36, "arch_cap": 0.030, "tail_wave": 0.060},
+        "frame_top":      {"entry": "square_chisel", "exit": "round_stop",   "waist": 0.86, "entry_bulb": 0.18, "exit_bulb": 0.20, "arch_cap": 0.025, "tail_wave": 0.0},
+        "secondary_short":{"entry": "round_hidden",  "exit": "round_stop",   "waist": 0.92, "entry_bulb": 0.10, "exit_bulb": 0.14, "arch_cap": 0.018, "tail_wave": 0.0},
+        "stacked_inner":  {"entry": "sharp_tip",     "exit": "round_stop",   "waist": 0.84, "entry_bulb": 0.06, "exit_bulb": 0.16, "arch_cap": 0.022, "tail_wave": 0.0},
+    },
+    "shu": {
+        "central_needle": {"entry": "square_chisel", "exit": "needle_tip",   "waist": 0.80, "entry_bulb": 0.28, "exit_bulb": 0.0,  "arch_cap": 0.012, "tail_wave": 0.0},
+        "central_dew":    {"entry": "square_chisel", "exit": "heavy_dunbi",  "waist": 0.82, "entry_bulb": 0.26, "exit_bulb": 0.32, "arch_cap": 0.015, "tail_wave": 0.0},
+        "frame_left":     {"entry": "round_hidden",  "exit": "round_stop",   "waist": 0.90, "entry_bulb": 0.16, "exit_bulb": 0.18, "arch_cap": 0.018, "tail_wave": 0.0},
+        "frame_right":    {"entry": "square_chisel", "exit": "heavy_dunbi",  "waist": 0.88, "entry_bulb": 0.22, "exit_bulb": 0.24, "arch_cap": 0.016, "tail_wave": 0.0},
+    },
+    "pie": {
+        "primary_long":   {"entry": "square_chisel", "exit": "needle_tip",   "waist": 0.86, "entry_bulb": 0.24, "exit_bulb": 0.0,  "arch_cap": 0.040, "tail_wave": 0.0},
+        "vertical_pie":   {"entry": "round_hidden",  "exit": "needle_tip",   "waist": 0.88, "entry_bulb": 0.18, "exit_bulb": 0.0,  "arch_cap": 0.028, "tail_wave": 0.0},
+        "short_flat":     {"entry": "square_chisel", "exit": "sharp_tip",    "waist": 0.90, "entry_bulb": 0.16, "exit_bulb": 0.0,  "arch_cap": 0.020, "tail_wave": 0.0},
+        "secondary_light":{"entry": "sharp_tip",     "exit": "needle_tip",   "waist": 0.82, "entry_bulb": 0.08, "exit_bulb": 0.0,  "arch_cap": 0.025, "tail_wave": 0.0},
+    },
+    "na": {
+        "primary_diag":   {"entry": "sharp_tip",     "exit": "swallow_tail", "waist": 0.86, "entry_bulb": 0.0,  "exit_bulb": 0.36, "arch_cap": 0.042, "tail_wave": 0.055},
+        "flat_carrier":   {"entry": "round_hidden",  "exit": "swallow_tail", "waist": 0.88, "entry_bulb": 0.12, "exit_bulb": 0.40, "arch_cap": 0.036, "tail_wave": 0.060},
+        "reverse_na":     {"entry": "round_hidden",  "exit": "heavy_dunbi",  "waist": 0.92, "entry_bulb": 0.14, "exit_bulb": 0.30, "arch_cap": 0.030, "tail_wave": 0.0},
+        "secondary_dot":  {"entry": "sharp_tip",     "exit": "heavy_dunbi",  "waist": 0.95, "entry_bulb": 0.0,  "exit_bulb": 0.28, "arch_cap": 0.015, "tail_wave": 0.0},
+    },
+    "zhe_gou": {
+        "frame_shoulder": {"entry": "square_chisel", "exit": "hook_flick",   "waist": 0.84, "entry_bulb": 0.24, "exit_bulb": 0.22, "arch_cap": 0.020, "tail_wave": 0.0},
+        "box_corner":     {"entry": "round_hidden",  "exit": "round_stop",   "waist": 0.90, "entry_bulb": 0.14, "exit_bulb": 0.20, "arch_cap": 0.015, "tail_wave": 0.0},
+        "floating_hook":  {"entry": "sharp_tip",     "exit": "hook_flick",   "waist": 0.80, "entry_bulb": 0.08, "exit_bulb": 0.24, "arch_cap": 0.032, "tail_wave": 0.0},
+    },
+}
+
+
+def classify_stroke_roles(raw_strokes, classes, major_heng_idx):
+    """Decouple strokes into primary, frame, and secondary roles for component-aware bone reconstruction."""
+    if not raw_strokes:
+        return []
+    xs = [p[0] for st in raw_strokes for p in st]
+    ys = [p[1] for st in raw_strokes for p in st]
+    gx0, gx1 = min(xs), max(xs)
+    gy0, gy1 = min(ys), max(ys)
+    gw, gh = max(gx1 - gx0, 1.0), max(gy1 - gy0, 1.0)
+    lens = [math.hypot(st[-1][0] - st[0][0], st[-1][1] - st[0][1]) for st in raw_strokes]
+    max_len = max(lens) if lens else 1.0
+
+    roles = []
+    for i, (st, cls, slen) in enumerate(zip(raw_strokes, classes, lens)):
+        cx = (float(np.mean([p[0] for p in st])) - gx0) / gw
+        cy = (float(np.mean([p[1] for p in st])) - gy0) / gh
+        if i == major_heng_idx or (cls == "na" and slen > 0.42 * max_len) or (cls == "pie" and slen > 0.68 * max_len):
+            roles.append("primary")
+        elif (cls == "shu" and (cx < 0.28 or cx > 0.72)) or (cls == "zhe_gou" and slen > 0.45 * max_len) or (cls == "heng" and cy < 0.24 and slen > 0.48 * max_len):
+            roles.append("frame")
+        else:
+            roles.append("secondary")
+    return roles
+
+
+def _pick_brush_config(cls, role, bone_mod, is_major_heng, stroke_len, max_len, cx_norm, cy_norm):
+    if cls == "heng":
+        if is_major_heng:
+            return BRUSH_CONFIG_BANK["heng"]["primary_wave" if bone_mod == "clerical_wave" else "primary_long"]
+        if role == "frame" or cy_norm < 0.25:
+            return BRUSH_CONFIG_BANK["heng"]["frame_top"]
+        if stroke_len < 0.45 * max_len:
+            return BRUSH_CONFIG_BANK["heng"]["secondary_short"]
+        return BRUSH_CONFIG_BANK["heng"]["stacked_inner"]
+    if cls == "shu":
+        if 0.36 <= cx_norm <= 0.64 and stroke_len > 0.58 * max_len:
+            return BRUSH_CONFIG_BANK["shu"]["central_needle" if bone_mod == "kai_crisp" else "central_dew"]
+        return BRUSH_CONFIG_BANK["shu"]["frame_left" if cx_norm < 0.5 else "frame_right"]
+    if cls == "pie":
+        if role == "primary":
+            return BRUSH_CONFIG_BANK["pie"]["primary_long"]
+        if stroke_len < 0.35 * max_len:
+            return BRUSH_CONFIG_BANK["pie"]["short_flat"]
+        if cx_norm > 0.40:
+            return BRUSH_CONFIG_BANK["pie"]["vertical_pie"]
+        return BRUSH_CONFIG_BANK["pie"]["secondary_light"]
+    if cls == "na":
+        if bone_mod == "clerical_wave" or stroke_len > 0.52 * max_len:
+            return BRUSH_CONFIG_BANK["na"]["flat_carrier" if stroke_len > 0.62 * max_len else "primary_diag"]
+        if stroke_len < 0.32 * max_len:
+            return BRUSH_CONFIG_BANK["na"]["secondary_dot"]
+        return BRUSH_CONFIG_BANK["na"]["reverse_na"]
+    if cls == "zhe_gou":
+        if role == "frame":
+            return BRUSH_CONFIG_BANK["zhe_gou"]["frame_shoulder"]
+        if stroke_len < 0.38 * max_len:
+            return BRUSH_CONFIG_BANK["zhe_gou"]["box_corner"]
+        return BRUSH_CONFIG_BANK["zhe_gou"]["floating_hook"]
+    return {"entry": "round_hidden", "exit": "round_stop", "waist": 0.90, "entry_bulb": 0.14, "exit_bulb": 0.16, "arch_cap": 0.025, "tail_wave": 0.0}
+
+
+def apply_bone_reconstruction(raw_strokes, classes, roles, synth_profile, ch=None, variants_data=None, chassis_rec=None):
+    """
+    Component-aware structural bone reconstruction + Layer 0 calligraphic variant &
+    trad->simp geometric dimensionality reduction (zero printing-Kai lock-in).
+    """
+    if not raw_strokes:
+        return raw_strokes, []
+
+    applied_variants = []
+    ext_pct = float(synth_profile.get("primary_extension_pct", 0.04))
+    heng_comp = float(synth_profile.get("stacked_heng_compress", 0.95))
+    heng_rhythm = float(synth_profile.get("stacked_heng_rhythm", 0.03))
+    shoulder_lift = float(synth_profile.get("shoulder_lift_u", 6.0))
+    lr_bal = float(synth_profile.get("lr_balance", -0.02))
+
+    # Collect active calligraphic variants & trad->simp radicals on whole char + IDS components
+    active_var_keys = set()
+    active_simp_keys = set()
+    if variants_data:
+        cv = variants_data.get("calligraphic_variants", {})
+        raw_t2s = variants_data.get("trad_to_simp_radicals", [])
+        if isinstance(raw_t2s, list):
+            t2s = {item["trad"]: item["simp"] for item in raw_t2s if isinstance(item, dict) and "trad" in item and "simp" in item}
+            s2t = {item["simp"]: item["trad"] for item in raw_t2s if isinstance(item, dict) and "trad" in item and "simp" in item}
+        elif isinstance(raw_t2s, dict):
+            t2s = raw_t2s
+            s2t = {v: k for k, v in raw_t2s.items() if isinstance(v, str)}
+        else:
+            t2s, s2t = {}, {}
+        check_chars = [ch] if ch else []
+        if chassis_rec:
+            for c in chassis_rec.get("components", []):
+                rc = c.get("radical")
+                if rc:
+                    check_chars.append(rc)
+        for tc in check_chars:
+            if tc in cv and tc not in active_var_keys:
+                active_var_keys.add(tc)
+                applied_variants.append(cv[tc].get("variant_id", tc))
+            if tc in t2s and tc not in active_simp_keys:
+                active_simp_keys.add(tc)
+                applied_variants.append(f"t2s:{tc}->{t2s[tc]}")
+            elif tc in s2t and tc not in active_simp_keys:
+                active_simp_keys.add(tc)
+                applied_variants.append(f"s2t:{tc}<-{s2t[tc]}")
+
+    # Compute global glyph bounding box for normalized structural coordinates
+    xs_all = [p[0] for st in raw_strokes for p in st]
+    ys_all = [p[1] for st in raw_strokes for p in st]
+    gx0, gx1 = min(xs_all), max(xs_all)
+    gy0, gy1 = min(ys_all), max(ys_all)
+    gw, gh = max(gx1 - gx0, 1.0), max(gy1 - gy0, 1.0)
+    heng_indices = [idx for idx, c in enumerate(classes) if c == "heng"]
+    n_heng = len(heng_indices)
+
+    out = []
+    heng_rank = 0
+    for idx, (st, cls, role) in enumerate(zip(raw_strokes, classes, roles)):
+        pts = [list(pt) for pt in st]
+        if len(pts) >= 2:
+            cx_n = (float(np.mean([p[0] for p in pts])) - gx0) / gw
+            cy_n = (float(np.mean([p[1] for p in pts])) - gy0) / gh
+
+            # 1) Left-tight / right-open calligraphic balance (e.g. Ouyang Xun 左收右放)
+            #    Apply ONLY to horizontal structures (⿰ / ⿲); never shift symmetric vertical stacks (春) or enclosures (丙) off-axis!
+            _struct_op = (chassis_rec or {}).get("structure_op", "")
+            if abs(lr_bal) > 1e-4 and gw > 300.0 and _struct_op in ("⿰", "⿲"):
+                for p in pts:
+                    u = (p[0] - gx0) / gw
+                    # Smooth quadratic warp pinning 0 and 1, shifting interior by lr_bal
+                    u_new = u + lr_bal * 4.0 * u * (1.0 - u)
+                    p[0] = max(48.0, min(952.0, gx0 + u_new * gw))
+
+            # 2) Primary stroke directional radiation (长枪大戟 / 汉隶波磔)
+            if role == "primary" and cls in ("heng", "na", "pie", "shu") and ext_pct > 0.0:
+                dx = pts[-1][0] - pts[0][0]
+                dy = pts[-1][1] - pts[0][1]
+                ln = max(math.hypot(dx, dy), 1.0)
+                ux, uy = dx / ln, dy / ln
+                pad = min(32.0, ln * ext_pct * 0.65)
+                pts[0][0] = max(46.0, min(954.0, pts[0][0] - ux * pad * 0.40))
+                pts[0][1] = max(46.0, min(954.0, pts[0][1] - uy * pad * 0.40))
+                pts[-1][0] = max(46.0, min(954.0, pts[-1][0] + ux * pad * 0.60))
+                pts[-1][1] = max(46.0, min(954.0, pts[-1][1] + uy * pad * 0.60))
+
+            # 3) Stacked-horizontal rhythm (alternating inner micro-compression & subtle tilt)
+            elif role == "secondary" and cls == "heng":
+                mx = 0.5 * (pts[0][0] + pts[-1][0])
+                comp = heng_comp
+                if n_heng >= 3:
+                    comp *= (1.0 - heng_rhythm * (0.5 if (heng_rank % 2 == 0) else -0.35))
+                pts = [[mx + (x - mx) * comp, y] for x, y in pts]
+
+            # 4) Outer turning corner shoulder lift on zhe_gou (楷/瘦金 险劲方肩)
+            if cls == "zhe_gou" and shoulder_lift > 0.5 and len(pts) >= 3:
+                best_k, best_dot = -1, 1.0
+                for k in range(1, len(pts) - 1):
+                    v0x, v0y = pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1]
+                    v1x, v1y = pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1]
+                    n0, n1 = math.hypot(v0x, v0y), math.hypot(v1x, v1y)
+                    if n0 > 12.0 and n1 > 12.0:
+                        dt = (v0x * v1x + v0y * v1y) / (n0 * n1)
+                        if dt < best_dot:
+                            best_dot, best_k = dt, k
+                if best_k > 0 and best_dot < 0.45:
+                    pts[best_k][0] = min(950.0, pts[best_k][0] + shoulder_lift * 0.45)
+                    pts[best_k][1] = max(48.0, pts[best_k][1] - shoulder_lift * 0.75)
+
+            # 5) Real Geometric Calligraphic Variants (12 variants)
+            if "辶" in active_var_keys and cls in ("na", "heng") and cy_n > 0.62:
+                # Sweeping lower wave carrier (平捺一波三折伸展承托)
+                pts[-1][0] = min(952.0, pts[-1][0] + gw * 0.06)
+                pts[-1][1] = min(948.0, pts[-1][1] + gh * 0.02)
+            if "艹" in active_var_keys and cls == "heng" and cy_n < 0.30:
+                pts[-1][1] = max(48.0, pts[-1][1] - 8.0)
+            if "心" in active_var_keys and cy_n > 0.55 and cls in ("zhe_gou", "na"):
+                # Flatten and widen lower cradle hook
+                mx = 0.5 * (pts[0][0] + pts[-1][0])
+                pts = [[max(48.0, min(952.0, mx + (x - mx) * 1.06)), y] for x, y in pts]
+            if ("門" in active_var_keys or "门" in active_simp_keys) and cls == "shu":
+                if cx_n < 0.32:
+                    pts[-1][1] = max(pts[0][1] + 80.0, pts[-1][1] - 14.0)
+                elif cx_n > 0.68:
+                    pts[-1][1] = min(950.0, pts[-1][1] + 12.0)
+            if "雨" in active_var_keys and cls == "heng" and cy_n < 0.25:
+                mx = 0.5 * (pts[0][0] + pts[-1][0])
+                pts = [[max(48.0, min(952.0, mx + (x - mx) * 1.05)), y] for x, y in pts]
+            if "月" in active_var_keys and gw > 240.0 and ch == "月":
+                mx = 0.5 * (gx0 + gx1)
+                pts = [[mx + (x - mx) * 0.93, y] for x, y in pts]
+            if ({"馬", "鳥", "貝"} & active_var_keys) or ({"马", "鸟", "贝"} & active_simp_keys):
+                if cy_n < 0.58 and cls in ("heng", "shu", "zhe_gou"):
+                    mx = 0.5 * (gx0 + gx1)
+                    pts = [[mx + (x - mx) * 0.96, y] for x, y in pts]
+
+            # 6) Trad->Simp calligraphic posture transfer (inherit kangjian tension on simplified left radicals)
+            if active_simp_keys and cx_n < 0.42 and cls in ("heng", "ti", "zhe_gou"):
+                pts[-1][1] = max(48.0, pts[-1][1] - 5.0)
+
+        if cls == "heng":
+            heng_rank += 1
+        out.append([(p[0], p[1]) for p in pts])
+
+    # 7) Geometric symmetry & enclosure centering guards (prevents 春's bottom 日 left-drift and 丙's inner 人 wall-crowding)
+    _op_post = (chassis_rec or {}).get("structure_op", "")
+    _comps_post = (chassis_rec or {}).get("components", [])
+    if _op_post == "⿱" and len(_comps_post) == 2 and _comps_post[1].get("radical") == "日" and len(out) >= 7:
+        # Bottom 日 is the last 4 strokes in canonical stroke order; align its horizontal center under the upper core
+        day_sts = out[-4:]
+        top_sts = out[:-4]
+        dxs = [p[0] for st in day_sts for p in st]
+        txs = [p[0] for st in top_sts for p in st]
+        if dxs and txs:
+            day_cx = 0.5 * (min(dxs) + max(dxs))
+            top_cx = 0.5 * (min(txs) + max(txs))
+            # Gently center 日 toward top_cx (capped at ±48u) so 春/昌/昏/昔 stay balanced on vertical axis
+            shift_x = max(-48.0, min(48.0, (top_cx - day_cx) * 0.65))
+            if abs(shift_x) > 4.0:
+                for k in range(len(out) - 4, len(out)):
+                    out[k] = [(max(48.0, min(952.0, x + shift_x)), y) for x, y in out[k]]
+    elif ch in ("丙", "内", "肉") and len(out) >= 5:
+        # Center inner 人 strokes horizontally between the left wall (st[1]) and right wall (st[2]) of 冂
+        w_left_x = float(np.mean([p[0] for p in out[1]]))
+        # Right wall x is the lower-right leg of st[2] (after its top horizontal bar)
+        st2_pts = out[2]
+        w_right_x = max(p[0] for p in st2_pts)
+        inner_idxs = list(range(3, len(out)))
+        ixs = [p[0] for k in inner_idxs for p in out[k]]
+        if ixs and (w_right_x - w_left_x) > 260.0:
+            enc_cx = 0.5 * (w_left_x + w_right_x)
+            inn_cx = 0.5 * (min(ixs) + max(ixs))
+            # Also check right-wall clearance so right leg of 人 never crowds 冂's inward-leaning right wall
+            right_gap = w_right_x - max(ixs)
+            left_gap = min(ixs) - w_left_x
+            shift_x = max(-42.0, min(42.0, (enc_cx - inn_cx) * 0.55))
+            if right_gap < left_gap - 30.0:
+                shift_x = min(shift_x, -min(36.0, 0.40 * (left_gap - right_gap)))
+            if abs(shift_x) > 4.0:
+                for k in inner_idxs:
+                    out[k] = [(max(48.0, min(952.0, x + shift_x)), y) for x, y in out[k]]
+
+    return out, applied_variants
+
+
+def apply_stroke_atom(pts_1000, cls, atom_bank, global_scale=1.0, is_major_heng=False,
+                      synth_profile=None, role="secondary", stroke_len=None, max_len=None,
+                      cx_norm=0.5, cy_norm=0.5):
     """
     Transform a canonical 1000x1000 stroke centerline using the extracted Stroke Atom's
-    entry_organ, body_organ, exit_organ, r_curve_32, and asym_curve_32.
+    entry_organ, body_organ, exit_organ, r_curve_32, asym_curve_32, and parameterized
+    multi-configuration brush-tip carving driven strictly by Layer 1 synthesis_profile.
     """
+    prof_cfg = synth_profile or resolve_synthesis_profile(atom_bank=atom_bank)
+    bone_mod = prof_cfg.get("bone_modulation", "kai_crisp")
+    yan_limit = bool(prof_cfg.get("yan_bu_shuang_fei", False))
+
     atom = get_atom_for_class(atom_bank, cls)
     k = 32
     pts = resample_xy(pts_1000, k)
 
+    chord_vec = pts[-1] - pts[0]
+    chord_len = max(float(np.hypot(chord_vec[0], chord_vec[1])), 1.0)
+    s_len = chord_len if stroke_len is None else stroke_len
+    m_len = max(s_len, 1.0) if max_len is None else max(max_len, 1.0)
+
+    bcfg = _pick_brush_config(cls, role, bone_mod, is_major_heng, s_len, m_len, cx_norm, cy_norm)
+
     # Apply subtle arch_ratio from body_organ on straight-ish strokes
     arch = float(atom["body_organ"].get("arch_ratio", 0.0))
     if cls in ("heng", "shu", "na") and abs(arch) > 1e-4:
-        chord_vec = pts[-1] - pts[0]
-        chord_len = max(float(np.hypot(chord_vec[0], chord_vec[1])), 1.0)
         ux, uy = chord_vec[0] / chord_len, chord_vec[1] / chord_len
         nx, ny = -uy, ux
-        # Clamp arch so it stays calligraphic rather than wavy
-        arch_clamped = max(-0.045, min(0.045, arch))
+        cap = float(bcfg.get("arch_cap", 0.040))
+        arch_clamped = max(-cap, min(cap, arch))
         s = np.linspace(0.0, 1.0, k)
         bump = np.sin(np.pi * s) * (arch_clamped * chord_len)
         pts[:, 0] += nx * bump
         pts[:, 1] += ny * bump
 
-    # If clerical swallow_tail on major horizontal stroke or na, add subtle iconic wave kick at tail
-    exit_style = atom["exit_organ"].get("style", "round_stop")
+    entry_style = prof_cfg.get("entry_override", {}).get(cls, atom["entry_organ"].get("style", bcfg["entry"]))
+    exit_style = prof_cfg.get("exit_override", {}).get(cls, atom["exit_organ"].get("style", bcfg["exit"]))
+    if bcfg["entry"] in ("silkworm_head", "square_chisel") and not prof_cfg.get("entry_override", {}).get(cls):
+        entry_style = bcfg["entry"]
+    if bcfg["exit"] in ("swallow_tail", "hook_flick", "needle_tip") and not prof_cfg.get("exit_override", {}).get(cls):
+        if not (yan_limit and not (is_major_heng or cls == "na") and bcfg["exit"] == "swallow_tail"):
+            exit_style = bcfg["exit"]
+
+    # Iconic clerical swallow-tail wave kick (雁不双飞: only primary heng or na!)
     if exit_style == "swallow_tail" and (is_major_heng or cls == "na"):
-        chord_vec = pts[-1] - pts[0]
-        chord_len = max(float(np.hypot(chord_vec[0], chord_vec[1])), 1.0)
         s = np.linspace(0.0, 1.0, k)
         tail_mask = np.clip((s - 0.70) / 0.30, 0.0, 1.0) ** 1.6
-        # Gentle upward-right sweep for clerical wave
-        pts[:, 1] -= tail_mask * min(24.0, chord_len * 0.055)
+        wave_amp = float(bcfg.get("tail_wave", 0.055))
+        pts[:, 1] -= tail_mask * min(24.0, chord_len * wave_amp)
 
-    # Base radius from atom bank (clamped to QA-safe <= 36u, with script-aware optical weight)
-    cid = str(atom_bank.get("calligrapher_id", ""))
-    is_shoujin = ("shoujin" in cid) or ("nongfang" in cid)
-    is_clerical = "clerical" in cid
-
+    # Data-driven base radius clamping
     raw_base_r = float(atom.get("r_median_u", atom_bank.get("glyph_r_median_u", 20.0)))
-    if is_clerical:
-        # Prevent over-thick Han Clerical blobs so inner counters stay crisp and open
-        raw_base_r = min(raw_base_r, 21.5)
-    elif is_shoujin:
-        # Lift spindly scarce-sample radius slightly to match real Nongfang optical ink mass
-        raw_base_r = max(raw_base_r, 14.5) * 1.08
-
-    base_r = max(6.5, min(34.0, raw_base_r * global_scale))
+    r_floor = float(prof_cfg.get("r_floor", 6.5))
+    r_scale = float(prof_cfg.get("r_scale", 1.0))
+    r_min = float(prof_cfg.get("r_min", 6.5))
+    r_max = float(prof_cfg.get("r_max", 34.0))
+    raw_base_r = max(r_floor, min(r_max, raw_base_r)) * r_scale
+    base_r = max(r_min, min(34.0, raw_base_r * global_scale))
 
     r_curve = np.array(atom["r_curve_32"], dtype=float)
     asym_curve = np.array(atom["asym_curve_32"], dtype=float)
 
-    # Script-specific calligraphic bone modulation (eliminates ballpoint uniformity)
+    # Parameterized brush-carving modulation from Layer 1 bone_modulation + role config
     s_arr = np.linspace(0.0, 1.0, k)
-    if is_shoujin and cls in ("heng", "shu", "zhe_gou", "na"):
-        # Authentic Song Huizong bamboo-joint rhythm: crisp entry press -> taut slender waist -> bold dunbi exit
+    if bone_mod == "bamboo_joint" and cls in ("heng", "shu", "zhe_gou", "na"):
         waist = 0.72 + 0.28 * np.abs(2.0 * s_arr - 1.0) ** 1.35
         entry_bulb = 0.34 * np.exp(-((s_arr - 0.08) / 0.075) ** 2)
         exit_bulb = 0.46 * np.exp(-((s_arr - 0.90) / 0.085) ** 2)
         r_curve = r_curve * waist + entry_bulb + exit_bulb
-    elif is_clerical and (is_major_heng or cls == "na"):
-        # Authentic Han Clerical silkworm head + smooth flat body + graceful swallow-tail flare
-        silkworm = 0.24 * np.exp(-((s_arr - 0.06) / 0.07) ** 2)
-        wave_swell = 0.36 * np.exp(-((s_arr - 0.80) / 0.09) ** 2)
+    elif bone_mod == "clerical_wave" and (is_major_heng or cls == "na"):
+        silkworm = float(bcfg["entry_bulb"]) * np.exp(-((s_arr - 0.06) / 0.07) ** 2)
+        wave_swell = float(bcfg["exit_bulb"]) * np.exp(-((s_arr - 0.80) / 0.09) ** 2)
         r_curve = np.clip(r_curve * 0.90 + silkworm + wave_swell, 0.25, 1.55)
-    elif is_clerical:
-        # Secondary clerical strokes stay calm, uniform, and uncluttered (avoid double swallow-tails: 雁不双飞)
+    elif bone_mod == "clerical_wave":
         r_curve = np.clip(0.55 * r_curve + 0.45 * 0.88, 0.35, 1.15)
+    elif bone_mod == "seal_uniform":
+        r_curve = np.clip(0.35 * r_curve + 0.65 * 0.92, 0.62, 1.12)
+    else:
+        w_min = float(bcfg.get("waist", 0.86))
+        waist = w_min + (1.0 - w_min) * np.abs(2.0 * s_arr - 1.0) ** 1.25
+        eb = float(bcfg.get("entry_bulb", 0.14)) * np.exp(-((s_arr - 0.08) / 0.08) ** 2)
+        xb = float(bcfg.get("exit_bulb", 0.18)) * np.exp(-((s_arr - 0.90) / 0.09) ** 2)
+        r_curve = np.clip(r_curve * waist + eb + xb, 0.22, 1.55)
 
-    # Enforce natural tip tapering for pointed/swallow-tail exits and sharp entries
-    entry_style = atom["entry_organ"].get("style", "round_hidden")
-    if is_shoujin and cls in ("heng", "shu"):
-        entry_style = "square_chisel"
-        exit_style = "heavy_dunbi"
-    elif is_clerical and not (is_major_heng or cls == "na"):
-        # 雁不双飞: only primary heng / na carries swallow_tail
-        if exit_style == "swallow_tail":
-            exit_style = "round_stop"
+    # Enforce 雁不双飞 strictly when enabled by Layer 1 profile
+    if yan_limit and not (is_major_heng or cls == "na") and exit_style == "swallow_tail":
+        exit_style = "round_stop"
 
     if entry_style == "sharp_tip":
         r_curve[0] = min(r_curve[0], 0.42)
@@ -332,7 +743,6 @@ def apply_stroke_atom(pts_1000, cls, atom_bank, global_scale=1.0, is_major_heng=
         r_curve[-1] = min(r_curve[-1], 0.28)
         r_curve[-2] = min(r_curve[-2], 0.54)
 
-    # Build Mogu profile
     prof = []
     for i in range(k):
         if i == 0:
@@ -359,15 +769,19 @@ def apply_stroke_atom(pts_1000, cls, atom_bank, global_scale=1.0, is_major_heng=
 
     return {
         "stroke_class": cls,
+        "stroke_role": role,
+        "brush_config": f"{cls}:{bcfg['entry']}->{bcfg['exit']}",
         "entry_style": entry_style,
         "exit_style": exit_style,
+        "corner_bevel": round(float(prof_cfg.get("corner_bevel", 0.28)), 3),
+        "chisel_angle_deg": round(float(prof_cfg.get("chisel_angle_deg", 45.0)), 1),
         "profile": prof,
         "bezier_nodes": build_bezier_nodes(prof),
     }
 
 
-def synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map=None):
-    """Synthesize a full Mogu glyph skeleton driven by Layer 0/1/2/3 + Stroke Atom Bank."""
+def synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map=None, chassis_rec=None):
+    """Synthesize a full Mogu glyph skeleton driven by Layer 0/1/2 + multi-config brush carving."""
     if verbatim_map and ch in verbatim_map:
         g = copy.deepcopy(verbatim_map[ch])
         g["os_source"] = "VERBATIM"
@@ -377,43 +791,53 @@ def synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map=None):
         return None
 
     eff_struct, lam = blend_dna(dna, base)
-    aspect = float(eff_struct["aspect_ratio_mean"])
     zg = float(eff_struct["zhonggong_ratio"])
-    kc = eff_struct["kangjian_curve"]
+    synth_profile = resolve_synthesis_profile(dna=dna, base=base, atom_bank=atom_bank)
 
-    cid = str(atom_bank.get("calligrapher_id", ""))
-    is_clerical = "clerical" in cid
-    is_shoujin = ("shoujin" in cid) or ("nongfang" in cid)
-
-    # Map normalized [0,1]x[0,1] into 1000x1000 box respecting script-authentic aspect ratio & zhonggong
-    if is_clerical:
-        # Authentic Han Clerical (曹全碑): wide, flat, poised horizontal stance (~1.26:1)
-        box_w = 815.0
-        box_h = 645.0
-    elif is_shoujin:
-        # Authentic Song Huizong Shoujin: tall, slender, taut vertical stance (~0.84:1)
-        box_h = 795.0
-        box_w = 675.0
-    else:
-        box_h = 770.0 if aspect <= 1.0 else 770.0 / min(aspect, 1.25)
-        box_w = box_h * max(0.74, min(1.18, aspect))
-        if box_w > 790.0:
-            scale = 790.0 / box_w
-            box_w *= scale
-            box_h *= scale
+    box_w = float(synth_profile["stance_box_w"])
+    box_h = float(synth_profile["stance_box_h"])
+    # Preserve natural aspect ratio for genuinely flat or narrow characters (e.g. 一, 二, 丨, 川)
+    # so anisotropic [0,1]x[0,1] MMH normalization never stretches a 62px bar into a giant checkmark.
+    c_w = float(mmh[ch].get("w", 1.0))
+    c_h = float(mmh[ch].get("h", 1.0))
+    c_ar = c_w / max(c_h, 1.0)
+    b_ar = box_w / max(box_h, 1.0)
+    if c_ar > b_ar * 1.45:
+        box_h = max(48.0, box_w / (c_ar / 1.15))
+    elif c_ar < b_ar / 1.45:
+        box_w = max(80.0, box_h * (c_ar * 1.15))
     ox = (1000.0 - box_w) * 0.5
     oy = (1000.0 - box_h) * 0.5
 
-    # Coherent global kangjian horizontal shear (preserves 100% locked T/L/box corners!)
-    if is_clerical:
-        shear_deg = 0.0  # Han Clerical horizontals stay strictly level
+    # Data-driven global kangjian horizontal shear (residual relative to base strokes' intrinsic slope
+    # so already-tilted strokes like 春/丙 never double-shear to -12..-14 deg)
+    shear_scale = float(synth_profile.get("shear_scale", 0.75))
+    sh_lo, sh_hi = synth_profile.get("shear_clamp", [-6.0, 2.0])
+    base_heng_angs = []
+    for _st in mmh[ch]["strokes"]:
+        if len(_st) >= 2:
+            _dx = (_st[-1][0] - _st[0][0]) * box_w
+            _dy = (_st[-1][1] - _st[0][1]) * box_h
+            _ch = math.hypot(_dx, _dy)
+            if _ch >= 75.0:
+                _ang = math.degrees(math.atan2(_dy, _dx))
+                if -18.0 <= _ang <= 18.0:
+                    base_heng_angs.append(_ang)
+    base_heng_deg = max(-6.0, min(2.0, float(np.median(base_heng_angs)))) if base_heng_angs else -3.0
+    if shear_scale == 0.0:
+        # Clerical/Seal: actively flatten any intrinsic Kaiti upward tilt back toward horizontal
+        shear_deg = max(-2.0, min(4.5, -base_heng_deg * 0.78))
     else:
         raw_kj = float(eff_struct.get("kangjian_deg_mean", -4.5))
-        shear_deg = max(-7.0, min(2.0, raw_kj * 0.75))
+        target_kj = max(max(float(sh_lo), -6.2), min(float(sh_hi), raw_kj * shear_scale))
+        shear_deg = max(-4.0, min(4.0, target_kj - base_heng_deg))
     shear_tan = math.tan(math.radians(shear_deg))
 
-    # Zhonggong radial warp strength (gentle so inner boxes never collapse)
-    zg_gamma = max(0.90, min(1.10, 1.0 + (0.72 - zg) * 0.55))
+    # Data-driven zhonggong radial warp
+    zg_t = float(synth_profile.get("zhonggong_target", 0.72))
+    zg_str = float(synth_profile.get("zhonggong_gamma_strength", 0.55))
+    zg_lo, zg_hi = synth_profile.get("zhonggong_gamma_clamp", [0.90, 1.10])
+    zg_gamma = max(float(zg_lo), min(float(zg_hi), 1.0 + (zg_t - zg) * zg_str))
 
     raw_strokes = []
     for st in mmh[ch]["strokes"]:
@@ -427,48 +851,69 @@ def synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map=None):
                 cy *= scale_r
             x = ox + (cx + 0.5) * box_w
             y = oy + (cy + 0.5) * box_h
-            # Apply continuous affine horizontal shear so all box corners remain 100% sealed
             y = y + (x - 500.0) * shear_tan
             pts.append((max(55.0, min(945.0, x)), max(55.0, min(945.0, y))))
         raw_strokes.append(pts)
 
-    # Stroke-count-adaptive optical density scaling (prevents dense 9-14 stroke chars from clogging black!)
     n_st = len(raw_strokes)
-    if is_clerical:
-        density_scale = 1.0 if n_st <= 4 else max(0.60, 1.0 - 0.045 * (n_st - 4))
-    elif is_shoujin:
-        density_scale = 1.05 if n_st <= 5 else max(0.80, 1.05 - 0.025 * (n_st - 5))
-    else:
-        density_scale = 1.0 if n_st <= 5 else max(0.68, 1.0 - 0.036 * (n_st - 5))
+    d_base = float(synth_profile.get("density_base", 1.0))
+    d_knee = int(synth_profile.get("density_knee", 5))
+    d_slope = float(synth_profile.get("density_slope", 0.036))
+    d_min = float(synth_profile.get("density_min", 0.68))
+    density_scale = d_base if n_st <= d_knee else max(d_min, d_base - d_slope * (n_st - d_knee))
 
-    # Find longest horizontal stroke (candidate for clerical wave / major heng)
-    heng_lens = []
     classes = [classify_stroke(pts) for pts in raw_strokes]
-    for i, (pts, cls) in enumerate(zip(raw_strokes, classes)):
-        if cls == "heng":
-            heng_lens.append((math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]), i))
+    heng_lens = [
+        (math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]), i)
+        for i, (pts, cls) in enumerate(zip(raw_strokes, classes))
+        if cls == "heng"
+    ]
     major_heng_idx = max(heng_lens)[1] if heng_lens else -1
 
-    # Synthesize each stroke with preserved topological connectivity (no isolated per-stroke rotation!)
+    roles = classify_stroke_roles(raw_strokes, classes, major_heng_idx)
+    variants_data = load_calligraphic_variants()
+    raw_strokes, applied_variants = apply_bone_reconstruction(
+        raw_strokes, classes, roles, synth_profile, ch=ch, variants_data=variants_data, chassis_rec=chassis_rec
+    )
+
+    xs_all = [p[0] for st in raw_strokes for p in st]
+    ys_all = [p[1] for st in raw_strokes for p in st]
+    gx0, gx1 = (min(xs_all), max(xs_all)) if xs_all else (0.0, 1000.0)
+    gy0, gy1 = (min(ys_all), max(ys_all)) if ys_all else (0.0, 1000.0)
+    gw, gh = max(gx1 - gx0, 1.0), max(gy1 - gy0, 1.0)
+    all_lens = [math.hypot(st[-1][0] - st[0][0], st[-1][1] - st[0][1]) for st in raw_strokes]
+    max_len = max(all_lens) if all_lens else 1.0
+
     out_strokes = []
-    for i, (pts, cls) in enumerate(zip(raw_strokes, classes)):
+    for i, (pts, cls, role, slen) in enumerate(zip(raw_strokes, classes, roles, all_lens)):
         pts_arr = np.array(pts, dtype=float)
+        cx_n = (float(np.mean(pts_arr[:, 0])) - gx0) / gw
+        cy_n = (float(np.mean(pts_arr[:, 1])) - gy0) / gh
         st_obj = apply_stroke_atom(
             pts_arr,
             cls,
             atom_bank,
             global_scale=density_scale,
             is_major_heng=(i == major_heng_idx),
+            synth_profile=synth_profile,
+            role=role,
+            stroke_len=slen,
+            max_len=max_len,
+            cx_norm=cx_n,
+            cy_norm=cy_n,
         )
         st_obj["stroke_index"] = i
         out_strokes.append(st_obj)
 
-    return {
+    rec = {
         "char": ch,
         "calligrapher_id": atom_bank["calligrapher_id"],
         "os_source": "SYNTH",
         "strokes": out_strokes,
     }
+    if applied_variants:
+        rec["applied_variants"] = applied_variants
+    return rec
 
 
 def render_stroke_polygon(draw, prof, scale, ox, oy, entry_style="round_hidden", exit_style="round_stop", fill=(22, 20, 18)):
@@ -552,9 +997,34 @@ def render_stroke_polygon(draw, prof, scale, ox, oy, entry_style="round_hidden",
     else:
         draw.ellipse([x1 - r1 * 0.95, y1 - r1 * 0.95, x1 + r1 * 0.95, y1 + r1 * 0.95], fill=fill)
 
-    poly = left_pts + exit_cap + list(reversed(right_pts)) + entry_cap
-    if len(poly) >= 3:
-        draw.polygon(poly, fill=fill)
+    # Draw per-segment simple quads + round joint disks to guarantee nonzero union fill
+    # (prevents PIL even-odd self-intersection white holes on tight Seal loops & hairpin curves)
+    for i in range(n - 1):
+        l0, l1 = left_pts[i], left_pts[i + 1]
+        r0_p, r1_p = right_pts[i], right_pts[i + 1]
+        # Guard against twisted bowtie quads when local tangent flips sharply
+        cx0 = (l1[0] - l0[0]) * (r0_p[1] - l0[1]) - (l1[1] - l0[1]) * (r0_p[0] - l0[0])
+        cx1 = (r1_p[0] - l1[0]) * (r0_p[1] - l1[1]) - (r1_p[1] - l1[1]) * (r0_p[0] - l1[0])
+        if cx0 * cx1 >= 0.0:
+            draw.polygon([l0, l1, r1_p, r0_p], fill=fill)
+        else:
+            # Degenerate twist: draw two clean triangles sharing midpoint
+            mx = 0.25 * (l0[0] + l1[0] + r0_p[0] + r1_p[0])
+            my = 0.25 * (l0[1] + l1[1] + r0_p[1] + r1_p[1])
+            draw.polygon([l0, r0_p, (mx, my)], fill=fill)
+            draw.polygon([l1, r1_p, (mx, my)], fill=fill)
+    # Fill interior joints with round disks so sharp corners never show wedge gaps
+    for i in range(1, n - 1):
+        pt = prof[i]
+        xi = ox + pt["x"] * scale
+        yi = oy + pt["y"] * scale
+        ri = max(0.8, float(pt.get("r", 12.0)) * scale * 0.96)
+        draw.ellipse([xi - ri, yi - ri, xi + ri, yi + ri], fill=fill)
+    # Draw calligraphic entry & exit organ cap polygons cleanly
+    if entry_cap:
+        draw.polygon([left_pts[0]] + entry_cap + [right_pts[0]], fill=fill)
+    if exit_cap:
+        draw.polygon([left_pts[-1]] + exit_cap + [right_pts[-1]], fill=fill)
 
 
 def render_glyph_tile(glyph, size=144, bg=(250, 246, 238), ink=(24, 22, 20)):

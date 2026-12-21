@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mogu.wangda.today/schemas/source_quality_provenance.schema.json",
+  "title": "Mogu Stage 0 Source Quality & Provenance Record (No Copyright Tiering)",
+  "description": "Stage 0 quality and style-attribution metadata replacing copyright tiering. Distinguishes authentic gold exemplars, A/B-grade imitations, and synthetic glyphs.",
+  "type": "object",
+  "required": [
+    "id",
+    "source_type",
+    "quality_grade",
+    "work",
+    "calligrapher",
+    "script_category",
+    "medium",
+    "clarity_score",
+    "damage_ratio",
+    "production_eligible"
+  ],
+  "properties": {
+    "id": { "type": "string" },
+    "source_type": {
+      "type": "string",
+      "enum": ["authentic", "copy_A", "copy_B", "synthetic"]
+    },
+    "quality_grade": {
+      "type": "string",
+      "enum": ["A", "B", "C"]
+    },
+    "work": { "type": "string" },
+    "calligrapher": { "type": "string" },
+    "script_category": {
+      "type": "string",
+      "enum": ["kai", "running", "cursive", "clerical", "seal", "multi_script", "structural_ids"]
+    },
+    "substyle": { "type": "string" },
+    "medium": { "type": "string" },
+    "clarity_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+    "damage_ratio": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+    "copy_similarity": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+    "personal_pollution": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+    "production_eligible": { "type": "boolean" },
+    "reference_only": { "type": "boolean" },
+    "visual_gate_status": { "type": "string", "enum": ["PASS", "REJECT", "QUARANTINE"] },
+    "defect_tags": { "type": "array", "items": { "type": "string" } }
+  }
+}

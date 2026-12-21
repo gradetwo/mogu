@@ -1,0 +1,429 @@
+{
+  "total_corpus_glyphs": 1534,
+  "total_bmp_flagged": 12,
+  "corpus_summaries": {
+    "mogu_clerical_caoquan_48": {
+      "glyphs": 48,
+      "mean_bmp_score": 100.0,
+      "min_bmp_score": 100.0,
+      "flagged": 0,
+      "flag_counts": {}
+    },
+    "mogu_clerical_yiying_40": {
+      "glyphs": 40,
+      "mean_bmp_score": 100.0,
+      "min_bmp_score": 100.0,
+      "flagged": 0,
+      "flag_counts": {}
+    },
+    "mogu_cursive_shupu_40": {
+      "glyphs": 40,
+      "mean_bmp_score": 100.0,
+      "min_bmp_score": 100.0,
+      "flagged": 0,
+      "flag_counts": {}
+    },
+    "mogu_kai_jiuchenggong_54": {
+      "glyphs": 54,
+      "mean_bmp_score": 99.99,
+      "min_bmp_score": 99.2,
+      "flagged": 0,
+      "flag_counts": {
+        "bmp_off_center": 1
+      }
+    },
+    "mogu_running_chibi_zhaomengfu": {
+      "glyphs": 83,
+      "mean_bmp_score": 100.0,
+      "min_bmp_score": 100.0,
+      "flagged": 0,
+      "flag_counts": {}
+    },
+    "mogu_running_hanshi_46": {
+      "glyphs": 45,
+      "mean_bmp_score": 100.0,
+      "min_bmp_score": 100.0,
+      "flagged": 0,
+      "flag_counts": {}
+    },
+    "mogu_running_kuaixue_wangxizhi": {
+      "glyphs": 22,
+      "mean_bmp_score": 100.0,
+      "min_bmp_score": 100.0,
+      "flagged": 0,
+      "flag_counts": {}
+    },
+    "mogu_seal_lezhilun_72": {
+      "glyphs": 72,
+      "mean_bmp_score": 100.0,
+      "min_bmp_score": 100.0,
+      "flagged": 0,
+      "flag_counts": {}
+    },
+    "mogu_seal_shiguwen_50": {
+      "glyphs": 50,
+      "mean_bmp_score": 99.71,
+      "min_bmp_score": 95.1,
+      "flagged": 0,
+      "flag_counts": {
+        "bmp_off_center": 6
+      }
+    },
+    "mogu_shoujin_ids_32": {
+      "glyphs": 32,
+      "mean_bmp_score": 100.0,
+      "min_bmp_score": 100.0,
+      "flagged": 0,
+      "flag_counts": {}
+    },
+    "mogu_shoujin_nongfang_40": {
+      "glyphs": 40,
+      "mean_bmp_score": 99.91,
+      "min_bmp_score": 96.4,
+      "flagged": 0,
+      "flag_counts": {
+        "bmp_off_center": 1
+      }
+    },
+    "mogu_shoujin_qianziwen_1000": {
+      "glyphs": 1000,
+      "mean_bmp_score": 99.99,
+      "min_bmp_score": 95.9,
+      "flagged": 0,
+      "flag_counts": {
+        "bmp_off_center": 4
+      }
+    },
+    "zhaozhiqian_clerical8_pilot": {
+      "glyphs": 8,
+      "mean_bmp_score": 100.0,
+      "min_bmp_score": 100.0,
+      "flagged": 0,
+      "flag_counts": {}
+    }
+  },
+  "ttf_summaries": {
+    "Mogu-Caoquan-Harmony": {
+      "cjk_tested": 48,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.3382
+    },
+    "Mogu-Caoquan-Regular": {
+      "cjk_tested": 48,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.3372
+    },
+    "Mogu-Chibi-Regular": {
+      "cjk_tested": 79,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.2704
+    },
+    "Mogu-Hanshi-Regular": {
+      "cjk_tested": 45,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.2751
+    },
+    "Mogu-Jiuchenggong-Regular": {
+      "cjk_tested": 60,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.3233
+    },
+    "Mogu-Kuaixue-Regular": {
+      "cjk_tested": 22,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.3158
+    },
+    "Mogu-Shiguwen-Regular": {
+      "cjk_tested": 41,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.3525
+    },
+    "Mogu-Shoujin-Bold": {
+      "cjk_tested": 1332,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.3144
+    },
+    "Mogu-Shoujin-Display": {
+      "cjk_tested": 1332,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.2485
+    },
+    "Mogu-Shoujin-Light": {
+      "cjk_tested": 1332,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.231
+    },
+    "Mogu-Shoujin-Reading": {
+      "cjk_tested": 1332,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.2374
+    },
+    "Mogu-Shoujin-Regular": {
+      "cjk_tested": 1332,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.2742
+    },
+    "Mogu-Yiying-Regular": {
+      "cjk_tested": 40,
+      "blank_glyphs": 0,
+      "clogged_glyphs": 0,
+      "high_speck_glyphs": 0,
+      "mean_fill_ratio": 0.3199
+    }
+  },
+  "top_40_bitmap_offenders": [
+    {
+      "corpus": "mogu_seal_shiguwen_50",
+      "index": 32,
+      "char": "又",
+      "strokes": 2,
+      "bmp_score": 95.1,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 5827,
+        "fill_ratio": 0.289,
+        "bbox_span": 0.875,
+        "centroid_err": 0.1711,
+        "islands": 1,
+        "micro_specks": 0,
+        "edge_roughness": 9.904
+      }
+    },
+    {
+      "corpus": "mogu_seal_shiguwen_50",
+      "index": 34,
+      "char": "又",
+      "strokes": 4,
+      "bmp_score": 95.2,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 5921,
+        "fill_ratio": 0.3234,
+        "bbox_span": 0.8438,
+        "centroid_err": 0.1696,
+        "islands": 1,
+        "micro_specks": 0,
+        "edge_roughness": 9.747
+      }
+    },
+    {
+      "corpus": "mogu_shoujin_qianziwen_1000",
+      "index": 330,
+      "char": "下",
+      "strokes": 3,
+      "bmp_score": 95.9,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 3030,
+        "fill_ratio": 0.1448,
+        "bbox_span": 0.8385,
+        "centroid_err": 0.1638,
+        "islands": 1,
+        "micro_specks": 0,
+        "edge_roughness": 11.191
+      }
+    },
+    {
+      "corpus": "mogu_shoujin_nongfang_40",
+      "index": 23,
+      "char": "下",
+      "strokes": 3,
+      "bmp_score": 96.4,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 3382,
+        "fill_ratio": 0.14,
+        "bbox_span": 0.8333,
+        "centroid_err": 0.1598,
+        "islands": 1,
+        "micro_specks": 0,
+        "edge_roughness": 11.469
+      }
+    },
+    {
+      "corpus": "mogu_shoujin_qianziwen_1000",
+      "index": 531,
+      "char": "尹",
+      "strokes": 4,
+      "bmp_score": 97.1,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 4142,
+        "fill_ratio": 0.1934,
+        "bbox_span": 0.8385,
+        "centroid_err": 0.1543,
+        "islands": 1,
+        "micro_specks": 0,
+        "edge_roughness": 11.809
+      }
+    },
+    {
+      "corpus": "mogu_seal_shiguwen_50",
+      "index": 16,
+      "char": "又",
+      "strokes": 2,
+      "bmp_score": 98.5,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 5107,
+        "fill_ratio": 0.325,
+        "bbox_span": 0.8438,
+        "centroid_err": 0.1426,
+        "islands": 1,
+        "micro_specks": 0,
+        "edge_roughness": 9.152
+      }
+    },
+    {
+      "corpus": "mogu_seal_shiguwen_50",
+      "index": 48,
+      "char": "可",
+      "strokes": 3,
+      "bmp_score": 98.6,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 5811,
+        "fill_ratio": 0.2956,
+        "bbox_span": 0.8125,
+        "centroid_err": 0.1417,
+        "islands": 1,
+        "micro_specks": 0,
+        "edge_roughness": 9.629
+      }
+    },
+    {
+      "corpus": "mogu_shoujin_qianziwen_1000",
+      "index": 444,
+      "char": "甲",
+      "strokes": 5,
+      "bmp_score": 98.6,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 4491,
+        "fill_ratio": 0.2752,
+        "bbox_span": 0.8333,
+        "centroid_err": 0.1417,
+        "islands": 1,
+        "micro_specks": 0,
+        "edge_roughness": 12.132
+      }
+    },
+    {
+      "corpus": "mogu_seal_shiguwen_50",
+      "index": 12,
+      "char": "子",
+      "strokes": 3,
+      "bmp_score": 98.9,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 3853,
+        "fill_ratio": 0.3191,
+        "bbox_span": 0.8385,
+        "centroid_err": 0.1388,
+        "islands": 1,
+        "micro_specks": 0,
+        "edge_roughness": 8.506
+      }
+    },
+    {
+      "corpus": "mogu_seal_shiguwen_50",
+      "index": 38,
+      "char": "孔",
+      "strokes": 6,
+      "bmp_score": 99.1,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 3344,
+        "fill_ratio": 0.2949,
+        "bbox_span": 0.7031,
+        "centroid_err": 0.1372,
+        "islands": 1,
+        "micro_specks": 0,
+        "edge_roughness": 9.736
+      }
+    },
+    {
+      "corpus": "mogu_kai_jiuchenggong_54",
+      "index": 36,
+      "char": "下",
+      "strokes": 3,
+      "bmp_score": 99.2,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 5064,
+        "fill_ratio": 0.2285,
+        "bbox_span": 0.8073,
+        "centroid_err": 0.1369,
+        "islands": 1,
+        "micro_specks": 0,
+        "edge_roughness": 8.713
+      }
+    },
+    {
+      "corpus": "mogu_shoujin_qianziwen_1000",
+      "index": 534,
+      "char": "阿",
+      "strokes": 7,
+      "bmp_score": 99.4,
+      "flags": [
+        "bmp_off_center"
+      ],
+      "metrics": {
+        "ink_px": 5126,
+        "fill_ratio": 0.2309,
+        "bbox_span": 0.7812,
+        "centroid_err": 0.1353,
+        "islands": 2,
+        "micro_specks": 0,
+        "edge_roughness": 15.532
+      }
+    }
+  ],
+  "ttf_offenders": []
+}

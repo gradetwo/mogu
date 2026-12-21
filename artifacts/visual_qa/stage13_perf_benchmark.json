@@ -1,0 +1,33 @@
+{
+  "workload": {
+    "glyphs": 1500,
+    "strokes": 15354,
+    "points": 332452,
+    "full_charset_records": 51000
+  },
+  "stage2_prior": {
+    "python_ms": 2404.93,
+    "cpp17_ms": 20.98,
+    "speedup_x": 114.6
+  },
+  "stage1_features": {
+    "python_ms": 3941.42,
+    "cpp17_ms": 25.28,
+    "speedup_x": 155.9
+  },
+  "stage3_atoms": {
+    "python_ms": 590.39,
+    "cpp17_ms": 8.72,
+    "speedup_x": 67.7
+  },
+  "stage3_jsonl_51k": {
+    "python_ms": 401.03,
+    "cpp17_ms": 119.65,
+    "speedup_x": 3.4
+  },
+  "total_core_compute": {
+    "python_ms": 7337.77,
+    "cpp17_ms": 174.64,
+    "speedup_x": 42.0
+  }
+}

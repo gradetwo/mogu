@@ -1,0 +1,28 @@
+{
+  "schema": "mogu_needs_reextraction_v1",
+  "policy": "Characters listed here have shattered, collapsed, or incomplete upstream rubbing extractions; load_verbatim_map() skips them so synthesis falls back to clean Tier-B/C until re-extracted from high-res primary scans.",
+  "quarantined": {
+    "sushi_hanshi": [
+      {
+        "char": "但",
+        "reason": "needs_reextraction: severe upstream collapse/distortion (chamfer=0.0961, miss=0.442, ar=0.55 vs canonical 1.0, visually unreadable at 240px)"
+      }
+    ],
+    "huizong_shoujin_full": [
+      {
+        "char": "霸",
+        "reason": "needs_reextraction: missing 5/21 strokes in upstream extraction (16/21, miss=0.150)"
+      },
+      {
+        "char": "表",
+        "reason": "needs_reextraction: missing 1/8 strokes in upstream extraction (7/8)"
+      }
+    ],
+    "huizong_nongfang_scarce40": [
+      {
+        "char": "翠",
+        "reason": "needs_reextraction: missing 2/14 strokes and severely squished aspect (ar=0.55)"
+      }
+    ]
+  }
+}

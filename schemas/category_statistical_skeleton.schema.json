@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mogu.wangda.today/schemas/category_statistical_skeleton.schema.json",
+  "title": "Mogu 5-Category Full-Charset Statistical Skeleton Record",
+  "description": "Per-character statistical skeleton prior for one of the 5 canonical script categories (kai, running, cursive, clerical, seal), including balanced calligrapher/work mean, variance, and confidence.",
+  "type": "object",
+  "required": [
+    "char",
+    "script_category",
+    "in_gb2312",
+    "ids",
+    "ids_operator",
+    "components",
+    "stroke_count_prior",
+    "stroke_order_priors",
+    "proportion_stats",
+    "confidence"
+  ],
+  "properties": {
+    "char": { "type": "string" },
+    "script_category": {
+      "type": "string",
+      "enum": ["kai", "running", "cursive", "clerical", "seal"]
+    },
+    "in_gb2312": { "type": "boolean" },
+    "ids": { "type": "string" },
+    "ids_operator": { "type": ["string", "null"] },
+    "components": { "type": "array", "items": { "type": "string" } },
+    "component_slots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "component": { "type": "string" },
+          "box_mean": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+          "box_var": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 }
+        }
+      }
+    },
+    "stroke_count_prior": {
+      "type": "object",
+      "required": ["mean", "var", "min_allowed", "max_allowed"],
+      "properties": {
+        "mean": { "type": "number" },
+        "var": { "type": "number" },
+        "min_allowed": { "type": "integer" },
+        "max_allowed": { "type": "integer" }
+      }
+    },
+    "stroke_order_priors": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "proportion_stats": {
+      "type": "object",
+      "required": ["aspect_mean", "aspect_var", "kangjian_mean", "kangjian_var", "zhonggong_mean", "zhonggong_var"],
+      "properties": {
+        "aspect_mean": { "type": "number" },
+        "aspect_var": { "type": "number" },
+        "kangjian_mean": { "type": "number" },
+        "kangjian_var": { "type": "number" },
+        "zhonggong_mean": { "type": "number" },
+        "zhonggong_var": { "type": "number" }
+      }
+    },
+    "exemplar_support_count": { "type": "integer", "minimum": 0 },
+    "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+  }
+}

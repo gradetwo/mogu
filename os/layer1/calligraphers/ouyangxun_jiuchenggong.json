@@ -82,5 +82,44 @@
       "slant_jitter_deg": 0.6,
       "pressure_variance": 0.08
     }
+  },
+  "synthesis_profile": {
+    "stance_box_w": 710.0,
+    "stance_box_h": 790.0,
+    "shear_scale": 0.75,
+    "shear_clamp": [
+      -7.0,
+      2.0
+    ],
+    "zhonggong_target": 0.72,
+    "zhonggong_gamma_strength": 0.55,
+    "zhonggong_gamma_clamp": [
+      0.9,
+      1.1
+    ],
+    "r_min": 6.5,
+    "r_max": 34.0,
+    "r_scale": 1.0,
+    "r_floor": 6.5,
+    "density_base": 1.0,
+    "density_knee": 5,
+    "density_slope": 0.028,
+    "density_min": 0.74,
+    "bone_modulation": "kai_crisp",
+    "yan_bu_shuang_fei": false,
+    "entry_override": {
+      "heng": "square_chisel",
+      "shu": "square_chisel"
+    },
+    "exit_override": {},
+    "target_gap_upm": 22.0,
+    "optical_height_tol": 0.09,
+    "primary_extension_pct": 0.05,
+    "stacked_heng_compress": 0.95,
+    "corner_bevel": 0.34,
+    "chisel_angle_deg": 45.0,
+    "shoulder_lift_u": 8.0,
+    "lr_balance": -0.035,
+    "stacked_heng_rhythm": 0.035
   }
 }

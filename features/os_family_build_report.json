@@ -1,0 +1,25 @@
+{
+  "calligrapher": "zhaozhiqian_clerical_pilot8",
+  "charset": "gb2312",
+  "requested_chars": 500,
+  "weights_built": [
+    {
+      "calligrapher": "zhaozhiqian_clerical_pilot8",
+      "weight": "Regular",
+      "usWeightClass": 400,
+      "optical_size": 24,
+      "glyph_count": 617,
+      "cjk_count": 500,
+      "tier_counts": {
+        "tier_c_category_spine": 356,
+        "tier_b_category_master": 144
+      },
+      "calt_alternates": 2,
+      "vert_alternates": 15,
+      "ttf_path": "fonts/os_full_gb2312/MoguOS-zhaozhiqianclericalpilot8-Regular.ttf",
+      "ttf_kb": 316.5,
+      "woff2_kb": 178.0,
+      "elapsed_sec": 4.02
+    }
+  ]
+}

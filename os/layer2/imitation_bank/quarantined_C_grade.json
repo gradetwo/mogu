@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.1.0",
+  "quality_grade": "C",
+  "production_eligible": false,
+  "total_quarantined": 2,
+  "items": [
+    {
+      "char": "𠬪",
+      "char_mapped": false,
+      "corpus_file": "mogu_seal_shiguwen_50.jsonl",
+      "calligrapher": "吴昌硕（临石鼓文）",
+      "calligrapher_id": "wuchangshuo_shiguwen",
+      "work": "临石鼓文",
+      "script_category": "seal",
+      "substyle": "wu_changshuo_copy",
+      "medium": "ink_copy",
+      "source_type": "copy_A",
+      "quality_grade": "C",
+      "clarity_score": 0.97,
+      "damage_ratio": 0.02,
+      "copy_similarity": 0.89,
+      "personal_pollution": 0.11,
+      "defect_tags": [
+        "invalid_char_label:𠬪"
+      ],
+      "production_eligible": false
+    },
+    {
+      "char": "𠬪",
+      "char_mapped": false,
+      "corpus_file": "mogu_seal_shiguwen_50.jsonl",
+      "calligrapher": "吴昌硕（临石鼓文）",
+      "calligrapher_id": "wuchangshuo_shiguwen",
+      "work": "临石鼓文",
+      "script_category": "seal",
+      "substyle": "wu_changshuo_copy",
+      "medium": "ink_copy",
+      "source_type": "copy_A",
+      "quality_grade": "C",
+      "clarity_score": 0.97,
+      "damage_ratio": 0.02,
+      "copy_similarity": 0.89,
+      "personal_pollution": 0.11,
+      "defect_tags": [
+        "invalid_char_label:𠬪"
+      ],
+      "production_eligible": false
+    }
+  ]
+}

@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mogu.wangda.today/schemas/feature_points.schema.json",
+  "title": "Mogu Explicit 3-Layer Feature Points",
+  "description": "Explicit structural, stroke, and style keypoints for calligraphy glyphs and master assets, used for both missing-character generation and Visual Agent feature-point overlay audits.",
+  "type": "object",
+  "required": ["schema_version", "char", "calligrapher_id", "script_category", "structural_keypoints", "stroke_keypoints", "style_keypoints"],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0.0" },
+    "char": { "type": "string" },
+    "calligrapher_id": { "type": "string" },
+    "script_category": { "type": "string", "enum": ["kai", "running", "cursive", "clerical", "seal"] },
+    "substyle": { "type": "string" },
+    "provenance": {
+      "type": "object",
+      "properties": {
+        "source_type": { "type": "string", "enum": ["authentic", "copy_A", "copy_B", "synthetic"] },
+        "quality_grade": { "type": "string", "enum": ["A", "B", "C"] },
+        "visual_score": { "type": "number" },
+        "version": { "type": "string" }
+      }
+    },
+    "structural_keypoints": {
+      "type": "object",
+      "required": ["ink_bbox", "optical_centroid", "zhonggong_ratio", "aspect_ratio", "component_slots"],
+      "properties": {
+        "ink_bbox": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+        "optical_centroid": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+        "zhonggong_ratio": { "type": "number", "description": "Fraction of ink mass inside the central 50% core box (中宫紧收度)." },
+        "aspect_ratio": { "type": "number" },
+        "lr_ratio": { "type": ["number", "null"] },
+        "tb_ratio": { "type": ["number", "null"] },
+        "enclosure_leg_ratio": { "type": ["number", "null"] },
+        "component_slots": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "slot_id": { "type": "string" },
+              "bbox": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+              "centroid": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+            }
+          }
+        },
+        "avoidance_pairs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "stroke_a": { "type": "integer" },
+              "stroke_b": { "type": "integer" },
+              "min_gap": { "type": "number" }
+            }
+          }
+        }
+      }
+    },
+    "stroke_keypoints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stroke_idx", "stroke_class", "entry_pt", "turn_pts", "exit_pt", "pressure_envelope", "r_left_mean", "r_right_mean"],
+        "properties": {
+          "stroke_idx": { "type": "integer" },
+          "stroke_class": { "type": "string" },
+          "entry_pt": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+          "body_samples": {
+            "type": "array",
+            "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+          },
+          "turn_pts": {
+            "type": "array",
+            "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }
+          },
+          "exit_pt": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+          "pressure_envelope": { "type": "array", "items": { "type": "number" } },
+          "r_left_mean": { "type": "number" },
+          "r_right_mean": { "type": "number" },
+          "chord_angle_deg": { "type": "number" },
+          "arc_chord_ratio": { "type": "number" }
+        }
+      }
+    },
+    "style_keypoints": {
+      "type": "object",
+      "required": ["kangjian_deg", "arch_ratio", "thick_thin_ratio", "ligature_rate", "corner_pause_index", "ink_density"],
+      "properties": {
+        "kangjian_deg": { "type": "number" },
+        "arch_ratio": { "type": "number" },
+        "thick_thin_ratio": { "type": "number" },
+        "ligature_rate": { "type": "number" },
+        "corner_pause_index": { "type": "number" },
+        "ink_density": { "type": "number" }
+      }
+    }
+  }
+}

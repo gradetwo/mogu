@@ -1,0 +1,362 @@
+[
+  {
+    "label": "huizong_shoujin_full Regular (500)",
+    "cjk": 500,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.0642,
+    "p10_ink": 0.0488,
+    "p90_ink": 0.0797,
+    "max_ink": 0.1067,
+    "max_ink_char": "鞭",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  },
+  {
+    "label": "ouyangxun_jiuchenggong Light (500)",
+    "cjk": 500,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.0634,
+    "p10_ink": 0.0521,
+    "p90_ink": 0.0754,
+    "max_ink": 0.0912,
+    "max_ink_char": "捌",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  },
+  {
+    "label": "ouyangxun_jiuchenggong Text (500)",
+    "cjk": 500,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.0897,
+    "p10_ink": 0.075,
+    "p90_ink": 0.1049,
+    "max_ink": 0.1345,
+    "max_ink_char": "稠",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  },
+  {
+    "label": "ouyangxun_jiuchenggong Regular (500)",
+    "cjk": 500,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.0856,
+    "p10_ink": 0.071,
+    "p90_ink": 0.1007,
+    "max_ink": 0.1246,
+    "max_ink_char": "稠",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  },
+  {
+    "label": "ouyangxun_jiuchenggong Medium (500)",
+    "cjk": 500,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.096,
+    "p10_ink": 0.0802,
+    "p90_ink": 0.1127,
+    "max_ink": 0.142,
+    "max_ink_char": "稠",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  },
+  {
+    "label": "ouyangxun_jiuchenggong Display (500)",
+    "cjk": 500,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.0839,
+    "p10_ink": 0.0698,
+    "p90_ink": 0.0986,
+    "max_ink": 0.1227,
+    "max_ink_char": "稠",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  },
+  {
+    "label": "ouyangxun_jiuchenggong Bold (500)",
+    "cjk": 500,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.1051,
+    "p10_ink": 0.0874,
+    "p90_ink": 0.1239,
+    "max_ink": 0.1576,
+    "max_ink_char": "稠",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  },
+  {
+    "label": "caoquan_clerical Regular (500)",
+    "cjk": 500,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.0856,
+    "p10_ink": 0.0693,
+    "p90_ink": 0.0984,
+    "max_ink": 0.1291,
+    "max_ink_char": "酬",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  },
+  {
+    "label": "sushi_hanshi Regular (500)",
+    "cjk": 500,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.091,
+    "p10_ink": 0.0789,
+    "p90_ink": 0.1053,
+    "max_ink": 0.1393,
+    "max_ink_char": "酬",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  },
+  {
+    "label": "huizong_nongfang_scarce40 Regular (500)",
+    "cjk": 500,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.0621,
+    "p10_ink": 0.0517,
+    "p90_ink": 0.0714,
+    "max_ink": 0.0965,
+    "max_ink_char": "酬",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  },
+  {
+    "label": "zhaozhiqian_clerical_pilot8 Regular (500)",
+    "cjk": 500,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.0939,
+    "p10_ink": 0.081,
+    "p90_ink": 0.1069,
+    "max_ink": 0.1271,
+    "max_ink_char": "册",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  },
+  {
+    "label": "ouyangxun_jiuchenggong FULL GB2312 (6763)",
+    "cjk": 6763,
+    "lsb_bad": 0,
+    "blank": 0,
+    "clog": 0,
+    "med_ink": 0.087,
+    "p10_ink": 0.0725,
+    "p90_ink": 0.1009,
+    "max_ink": 0.1528,
+    "max_ink_char": "跚",
+    "os2_v": 4,
+    "vhea": true,
+    "gasp": 10,
+    "gsub": [
+      "calt",
+      "pnum",
+      "salt",
+      "ss01",
+      "tnum",
+      "vert"
+    ],
+    "gpos": [
+      "halt",
+      "kern",
+      "palt",
+      "vhal",
+      "vpal"
+    ]
+  }
+]
