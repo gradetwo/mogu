@@ -47,9 +47,9 @@ DESCENT = -120
 WEIGHT_PROFILES = {
     "Light": {
         "usWeightClass": 300,
-        "r_scale": 0.74,
-        "min_r": 5.2,
-        "contrast_boost": 0.96,
+        "r_scale": 0.72,
+        "min_r": 5.0,
+        "contrast_boost": 0.95,
         "zhonggong_open": 0.0,
         "dense_damp": 0.96,
         "optical_size": 18,
@@ -58,8 +58,8 @@ WEIGHT_PROFILES = {
     },
     "Text": {
         "usWeightClass": 400,
-        "r_scale": 1.02,
-        "min_r": 6.8,
+        "r_scale": 1.12,
+        "min_r": 7.2,
         "contrast_boost": 0.86,
         "zhonggong_open": 0.04,
         "dense_damp": 0.94,
@@ -69,20 +69,20 @@ WEIGHT_PROFILES = {
     },
     "Regular": {
         "usWeightClass": 400,
-        "r_scale": 1.00,
-        "min_r": 5.8,
+        "r_scale": 1.08,
+        "min_r": 6.4,
         "contrast_boost": 1.00,
         "zhonggong_open": 0.0,
-        "dense_damp": 0.96,
+        "dense_damp": 0.95,
         "optical_size": 24,
         "fs_bold": False,
         "zh_style": "常规",
     },
     "Medium": {
         "usWeightClass": 500,
-        "r_scale": 1.12,
-        "min_r": 6.2,
-        "contrast_boost": 1.02,
+        "r_scale": 1.20,
+        "min_r": 6.8,
+        "contrast_boost": 1.04,
         "zhonggong_open": 0.0,
         "dense_damp": 0.92,
         "optical_size": 28,
@@ -91,22 +91,22 @@ WEIGHT_PROFILES = {
     },
     "Display": {
         "usWeightClass": 600,
-        "r_scale": 0.96,
-        "min_r": 4.6,
-        "contrast_boost": 1.20,
+        "r_scale": 1.26,
+        "min_r": 5.6,
+        "contrast_boost": 1.24,
         "zhonggong_open": 0.0,
-        "dense_damp": 0.95,
+        "dense_damp": 0.92,
         "optical_size": 72,
         "fs_bold": False,
         "zh_style": "展示",
     },
     "Bold": {
         "usWeightClass": 700,
-        "r_scale": 1.24,
-        "min_r": 6.6,
-        "contrast_boost": 1.00,
+        "r_scale": 1.40,
+        "min_r": 7.4,
+        "contrast_boost": 1.02,
         "zhonggong_open": 0.0,
-        "dense_damp": 0.84,
+        "dense_damp": 0.89,
         "optical_size": 32,
         "fs_bold": True,
         "zh_style": "粗体",
@@ -424,8 +424,8 @@ def _stroke_to_pathops(st, wp, n_strokes=8):
         if abs(contrast - 1.0) > 1e-3 and med_r > 1e-3:
             base_l = med_r + (base_l - med_r) * contrast
             base_r = med_r + (base_r - med_r) * contrast
-        rl[i] = max(min_r, min(46.0, base_l * r_scale))
-        rr[i] = max(min_r, min(46.0, base_r * r_scale))
+        rl[i] = max(min_r, min(52.0, base_l * r_scale))
+        rr[i] = max(min_r, min(52.0, base_r * r_scale))
 
     entry_style = st.get("entry_style", "round_hidden")
     exit_style = st.get("exit_style", "round_stop")

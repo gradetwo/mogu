@@ -478,6 +478,61 @@ def _radical_stroke_geom_max_err(g_rad, rad_ch, mmh):
     return max_d
 
 
+
+def _comp_ink_bbox(strokes):
+    """Return actual ink bbox (x0, y0, x1, y1) including per-point stroke radius."""
+    xs0, xs1, ys0, ys1 = [], [], [], []
+    for st in strokes:
+        for p in st.get("profile", []):
+            r = max(float(p.get("r", 10.0)), float(p.get("left_r", 0.0)), float(p.get("right_r", 0.0)))
+            x, y = float(p["x"]), float(p["y"])
+            xs0.append(x - r)
+            xs1.append(x + r)
+            ys0.append(y - r)
+            ys1.append(y + r)
+    if not xs0:
+        return None
+    return (min(xs0), min(ys0), max(xs1), max(ys1))
+
+
+def _translate_comp(strokes, dx, dy):
+    for st in strokes:
+        for p in st.get("profile", []):
+            p["x"] = float(p["x"]) + dx
+            p["y"] = float(p["y"]) + dy
+
+
+def _enforce_ink_component_gap(comp_stroke_lists, op, min_ink_gap=16.0):
+    """Separate adjacent Tier-B/C components when actual ink bboxes collide."""
+    n = len(comp_stroke_lists)
+    if n < 2 or op not in ("⿰", "⿲", "⿱", "⿳"):
+        return
+    is_h = op in ("⿰", "⿲")
+    lo_bound, hi_bound = 60.0, 940.0
+    for k in range(n - 1):
+        b0 = _comp_ink_bbox(comp_stroke_lists[k])
+        b1 = _comp_ink_bbox(comp_stroke_lists[k + 1])
+        if b0 is None or b1 is None:
+            continue
+        gap = (b1[0] - b0[2]) if is_h else (b1[1] - b0[3])
+        if gap >= min_ink_gap:
+            continue
+        need = min_ink_gap - gap
+        # Available margin before hitting glyph canvas bounds
+        m0 = max(0.0, (b0[0] - lo_bound) if is_h else (b0[1] - lo_bound))
+        m1 = max(0.0, (hi_bound - b1[2]) if is_h else (hi_bound - b1[3]))
+        d0 = min(need * 0.5, m0)
+        d1 = min(need - d0, m1)
+        if d0 + d1 < need and m0 > d0:
+            d0 = min(need - d1, m0)
+        if is_h:
+            _translate_comp(comp_stroke_lists[k], -d0, 0.0)
+            _translate_comp(comp_stroke_lists[k + 1], d1, 0.0)
+        else:
+            _translate_comp(comp_stroke_lists[k], 0.0, -d0)
+            _translate_comp(comp_stroke_lists[k + 1], 0.0, d1)
+
+
 def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis_map=None, mmh=None, atom_bank=None, base=None, tps_layout=None):
     """
     Tier B (Full & Partial): Assemble an unseen character from curated real exemplar radicals.
@@ -580,6 +635,9 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
 
     if any(len(s) == 0 for s in comp_stroke_lists):
         return None
+
+    # Enforce real ink-bbox breathing gap between adjacent components (radius-aware)
+    _enforce_ink_component_gap(comp_stroke_lists, op, min_ink_gap=16.0)
 
     # Bitmap EDT stroke-width calibration across all grafted components against paired/synthesized anchor
     edt_ratio = None

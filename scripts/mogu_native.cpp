@@ -214,28 +214,28 @@ int mogu_sculpt_stroke_polygon(
             if (cross_turn < 0.0) {
                 // Outer side (left): crisp beveled square shoulder (外方)
                 const double r_out = rl[i];
-                const double miter_x = x + (n0x + n1x) * 0.65 * r_out * bevel_lift + (t0x - t1x) * 0.28 * r_out * corner_bevel;
-                const double miter_y = y + (n0y + n1y) * 0.65 * r_out * bevel_lift + (t0y - t1y) * 0.28 * r_out * corner_bevel;
-                lx.push_back(x + n0x * r_out * 1.05);
-                ly.push_back(y + n0y * r_out * 1.05);
+                const double miter_x = x + (n0x + n1x) * 0.56 * r_out * bevel_lift + (t0x - t1x) * 0.20 * r_out * corner_bevel;
+                const double miter_y = y + (n0y + n1y) * 0.56 * r_out * bevel_lift + (t0y - t1y) * 0.20 * r_out * corner_bevel;
+                lx.push_back(x + n0x * r_out * 1.02);
+                ly.push_back(y + n0y * r_out * 1.02);
                 lx.push_back(miter_x);
                 ly.push_back(miter_y);
-                lx.push_back(x + n1x * r_out * 1.05);
-                ly.push_back(y + n1y * r_out * 1.05);
+                lx.push_back(x + n1x * r_out * 1.02);
+                ly.push_back(y + n1y * r_out * 1.02);
                 // Inner side (right): smooth clamped inner fillet (内圆)
                 rx.push_back(x - nx * rr[i] * 0.82);
                 ry.push_back(y - ny * rr[i] * 0.82);
             } else {
                 // Outer side (right): crisp beveled square shoulder
                 const double r_out = rr[i];
-                const double miter_x = x - (n0x + n1x) * 0.65 * r_out * bevel_lift + (t0x - t1x) * 0.28 * r_out * corner_bevel;
-                const double miter_y = y - (n0y + n1y) * 0.65 * r_out * bevel_lift + (t0y - t1y) * 0.28 * r_out * corner_bevel;
-                rx.push_back(x - n0x * r_out * 1.05);
-                ry.push_back(y - n0y * r_out * 1.05);
+                const double miter_x = x - (n0x + n1x) * 0.56 * r_out * bevel_lift + (t0x - t1x) * 0.20 * r_out * corner_bevel;
+                const double miter_y = y - (n0y + n1y) * 0.56 * r_out * bevel_lift + (t0y - t1y) * 0.20 * r_out * corner_bevel;
+                rx.push_back(x - n0x * r_out * 1.02);
+                ry.push_back(y - n0y * r_out * 1.02);
                 rx.push_back(miter_x);
                 ry.push_back(miter_y);
-                rx.push_back(x - n1x * r_out * 1.05);
-                ry.push_back(y - n1y * r_out * 1.05);
+                rx.push_back(x - n1x * r_out * 1.02);
+                ry.push_back(y - n1y * r_out * 1.02);
                 // Inner side (left): smooth clamped inner fillet
                 lx.push_back(x + nx * rl[i] * 0.82);
                 ly.push_back(y + ny * rl[i] * 0.82);
@@ -263,10 +263,10 @@ int mogu_sculpt_stroke_polygon(
             // Lower-right bevel corner -> sharp upper-left chisel blade -> shoulder press
             cap_entry_x.push_back(x0 - tx * back_r - nx * rr[0] * 0.92);
             cap_entry_y.push_back(y0 - ty * back_r - ny * rr[0] * 0.92);
-            cap_entry_x.push_back(x0 - tx * back_l + nx * rl[0] * 1.18);
-            cap_entry_y.push_back(y0 - ty * back_l + ny * rl[0] * 1.18);
-            cap_entry_x.push_back(x0 + tx * (r0 * 0.12) + nx * rl[0] * 1.14);
-            cap_entry_y.push_back(y0 + ty * (r0 * 0.12) + ny * rl[0] * 1.14);
+            cap_entry_x.push_back(x0 - tx * back_l + nx * rl[0] * 1.11);
+            cap_entry_y.push_back(y0 - ty * back_l + ny * rl[0] * 1.11);
+            cap_entry_x.push_back(x0 + tx * (r0 * 0.12) + nx * rl[0] * 1.07);
+            cap_entry_y.push_back(y0 + ty * (r0 * 0.12) + ny * rl[0] * 1.07);
         } else if (entry_code == 2) {
             // silkworm_head (蚕头): rounded reverse-entry teardrop head
             for (int k = 1; k <= 5; ++k) {
