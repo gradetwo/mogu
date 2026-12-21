@@ -30,8 +30,8 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _normalize_square(image_path: Path, size: int = 1024) -> Image.Image:
-    """Resize preserving aspect ratio onto a background-matched square canvas (handles dark rubbings)."""
+def _normalize_square_with_meta(image_path: Path, size: int = 1024) -> tuple[Image.Image, dict[str, float]]:
+    """Resize preserving aspect ratio onto a background-matched square canvas and return transform metadata."""
     img = Image.open(image_path).convert("RGB")
     w, h = img.size
     arr = np.asarray(img, dtype=np.uint8)
@@ -41,10 +41,98 @@ def _normalize_square(image_path: Path, size: int = 1024) -> Image.Image:
     fill_rgb = bg_rgb if float(np.mean(bg_rgb)) < 110.0 else (255, 255, 255)
     scale = min(size / max(1, w), size / max(1, h))
     nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    pad_x = (size - nw) // 2
+    pad_y = (size - nh) // 2
     resized = img.resize((nw, nh), Image.Resampling.BILINEAR)
     canvas = Image.new("RGB", (size, size), fill_rgb)
-    canvas.paste(resized, ((size - nw) // 2, (size - nh) // 2))
+    canvas.paste(resized, (pad_x, pad_y))
+    return canvas, {
+        "w": float(w),
+        "h": float(h),
+        "scale": float(scale),
+        "nw": float(nw),
+        "nh": float(nh),
+        "pad_x": float(pad_x),
+        "pad_y": float(pad_y),
+    }
+
+
+def _normalize_square(image_path: Path, size: int = 1024) -> Image.Image:
+    """Resize preserving aspect ratio onto a background-matched square canvas (handles dark rubbings)."""
+    canvas, _ = _normalize_square_with_meta(image_path, size=size)
     return canvas
+
+
+def _em_bbox_to_panel_px(
+    bbox_em: list[float],
+    ir_doc: dict[str, Any],
+    target_meta: dict[str, float],
+    render_meta: dict[str, float],
+    panel_size: int,
+) -> tuple[int, int, int, int]:
+    """Map an em-space bbox [x0, y0, x1, y1] accurately into normalized square panel pixel coordinates.
+
+    Uses inverse `source_to_em` + `source_crop` + target letterbox transform when available;
+    otherwise maps through the render image's letterbox transform.
+    """
+    x0, y0, x1, y1 = [float(v) for v in bbox_em]
+    src = ir_doc.get("source") if isinstance(ir_doc.get("source"), dict) else {}
+    affine = ir_doc.get("source_to_em") if ir_doc.get("source_to_em") is not None else src.get("source_to_em")
+    sc = src.get("source_crop") if isinstance(src.get("source_crop"), dict) else None
+    crop_rect: tuple[float, float, float, float] | None = None
+    if sc is not None:
+        if all(k in sc for k in ("x", "y", "w", "h")):
+            crop_rect = (float(sc["x"]), float(sc["y"]), float(sc["w"]), float(sc["h"]))
+        elif isinstance(sc.get("crop_box"), dict) and all(k in sc["crop_box"] for k in ("x", "y", "w", "h")):
+            cb = sc["crop_box"]
+            crop_rect = (float(cb["x"]), float(cb["y"]), float(cb["w"]), float(cb["h"]))
+        elif isinstance(sc.get("bbox_px"), list) and len(sc["bbox_px"]) == 4:
+            bp = sc["bbox_px"]
+            crop_rect = (float(bp[0]), float(bp[1]), float(bp[2]), float(bp[3]))
+
+    if (
+        crop_rect is not None
+        and crop_rect[2] > 0
+        and crop_rect[3] > 0
+        and isinstance(affine, list)
+        and len(affine) == 2
+        and all(isinstance(r, list) and len(r) == 3 for r in affine)
+    ):
+        a, b, tx = float(affine[0][0]), float(affine[0][1]), float(affine[0][2])
+        c, d, ty = float(affine[1][0]), float(affine[1][1]), float(affine[1][2])
+        det = a * d - b * c
+        if abs(det) > 1e-9:
+            cx, cy, cw, ch = crop_rect
+            sx_img = target_meta["w"] / cw
+            sy_img = target_meta["h"] / ch
+            t_scale = target_meta["scale"]
+            t_px = target_meta["pad_x"]
+            t_py = target_meta["pad_y"]
+            xs: list[float] = []
+            ys: list[float] = []
+            for ex, ey in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+                plate_x = (d * (ex - tx) - b * (ey - ty)) / det
+                plate_y = (-c * (ex - tx) + a * (ey - ty)) / det
+                qx = t_px + ((plate_x - cx) * sx_img) * t_scale
+                qy = t_py + ((plate_y - cy) * sy_img) * t_scale
+                xs.append(qx)
+                ys.append(qy)
+            px0 = max(0, min(panel_size - 1, int(round(min(xs)))))
+            py0 = max(0, min(panel_size - 1, int(round(min(ys)))))
+            px1 = max(px0 + 1, min(panel_size - 1, int(round(max(xs)))))
+            py1 = max(py0 + 1, min(panel_size - 1, int(round(max(ys)))))
+            return px0, py0, px1, py1
+
+    # Fallback: map em [0, 1000] into render's letterboxed region
+    r_px = render_meta["pad_x"]
+    r_py = render_meta["pad_y"]
+    r_nw = render_meta["nw"]
+    r_nh = render_meta["nh"]
+    px0 = max(0, min(panel_size - 1, int(round(r_px + (x0 / 1000.0) * r_nw))))
+    py0 = max(0, min(panel_size - 1, int(round(r_py + (y0 / 1000.0) * r_nh))))
+    px1 = max(px0 + 1, min(panel_size - 1, int(round(r_px + (x1 / 1000.0) * r_nw))))
+    py1 = max(py0 + 1, min(panel_size - 1, int(round(r_py + (y1 / 1000.0) * r_nh))))
+    return px0, py0, px1, py1
 
 
 def _otsu_threshold(arr: np.ndarray) -> float:
@@ -345,18 +433,19 @@ def generate_fit_critic_panel(
 ) -> dict[str, Any]:
     """Deterministically generate 4-up Fit Critic evidence panel + hotspot zooms."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = _normalize_square(target_path, size=panel_size)
-    render = _normalize_square(render_path, size=panel_size)
+    target, target_meta = _normalize_square_with_meta(target_path, size=panel_size)
+    render, render_meta = _normalize_square_with_meta(render_path, size=panel_size)
     diff_img, diff_map = _make_diff_image(target, render)
+    hotspot_boxes_px: list[list[int]] = []
     if yanshi_hotspots:
         hdraw = ImageDraw.Draw(diff_img)
-        hscale = panel_size / 1000.0
         for h_item in yanshi_hotspots[:6]:
             if not isinstance(h_item, dict):
                 continue
             hb = h_item.get("bbox_em")
             if isinstance(hb, list) and len(hb) == 4:
-                hx0, hy0, hx1, hy1 = [int(round(float(v) * hscale)) for v in hb]
+                hx0, hy0, hx1, hy1 = _em_bbox_to_panel_px(hb, ir_doc, target_meta, render_meta, panel_size)
+                hotspot_boxes_px.append([hx0, hy0, hx1, hy1])
                 hdraw.rectangle([hx0, hy0, hx1, hy1], outline=(235, 130, 0), width=3)
                 if h_item.get("score") is not None:
                     hdraw.text((hx0 + 4, max(2, hy0 - 12)), f"H:{float(h_item['score']):.2f}", fill=(200, 90, 0))
@@ -398,6 +487,7 @@ def generate_fit_critic_panel(
         "diff_path": str(diff_out),
         "overlay_path": str(overlay_out),
         "zooms": zooms,
+        "hotspot_boxes_px": hotspot_boxes_px,
         "max_hotspot_residual": round(max((z["residual_score"] for z in zooms), default=0.0), 4),
     }
 

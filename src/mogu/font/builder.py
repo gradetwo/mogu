@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,49 @@ class FontBuildResult:
     failed_glyphs: list[dict[str, str]]
     coverage: dict[str, Any]
     cache_hits: int = 0
+
+
+
+
+def gc_outline_cache(
+    cache_dir: Path,
+    *,
+    max_entries: int = 20000,
+    max_age_days: float = 30.0,
+) -> dict[str, int]:
+    """Evict expired or excess LRU outline cache entries so disk usage stays bounded."""
+    if not cache_dir.exists():
+        return {"removed_expired": 0, "removed_lru": 0, "remaining": 0}
+    now = time.time()
+    cutoff = now - max(0.0, float(max_age_days)) * 86400.0
+    entries: list[tuple[float, Path]] = []
+    removed_expired = 0
+    for f in cache_dir.glob("*.json"):
+        try:
+            st = f.stat()
+            if max_age_days >= 0 and st.st_mtime < cutoff:
+                f.unlink(missing_ok=True)
+                removed_expired += 1
+            else:
+                entries.append((st.st_mtime, f))
+        except OSError:
+            continue
+    removed_lru = 0
+    if max_entries >= 0 and len(entries) > max_entries:
+        entries.sort(key=lambda item: item[0])  # oldest first
+        excess = len(entries) - max_entries
+        for _, f in entries[:excess]:
+            try:
+                f.unlink(missing_ok=True)
+                removed_lru += 1
+            except OSError:
+                continue
+        entries = entries[excess:]
+    return {
+        "removed_expired": removed_expired,
+        "removed_lru": removed_lru,
+        "remaining": len(entries),
+    }
 
 
 def _sha256_file(path: Path) -> str:
@@ -268,6 +312,7 @@ def build_ttf_font(
     manifest_path = out_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    gc_outline_cache(cache_dir)
     return FontBuildResult(
         build_id=bid,
         ttf_path=ttf_path,

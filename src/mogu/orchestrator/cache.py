@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -47,3 +48,30 @@ class IdempotencyCache:
         path = self.cache_dir / f"{key}.json"
         path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         return path
+
+    def gc(self, *, max_entries: int = 10000, max_age_days: float = 30.0) -> dict[str, int]:
+        """Evict expired or excess oldest cache entries."""
+        if not self.cache_dir.exists():
+            return {"removed_expired": 0, "removed_lru": 0, "remaining": 0}
+        cutoff = time.time() - max(0.0, float(max_age_days)) * 86400.0
+        entries: list[tuple[float, Path]] = []
+        removed_expired = 0
+        for f in self.cache_dir.glob("*.json"):
+            try:
+                st = f.stat()
+                if max_age_days >= 0 and st.st_mtime < cutoff:
+                    f.unlink(missing_ok=True)
+                    removed_expired += 1
+                else:
+                    entries.append((st.st_mtime, f))
+            except OSError:
+                continue
+        removed_lru = 0
+        if max_entries >= 0 and len(entries) > max_entries:
+            entries.sort(key=lambda item: item[0])
+            excess = len(entries) - max_entries
+            for _, f in entries[:excess]:
+                f.unlink(missing_ok=True)
+                removed_lru += 1
+            entries = entries[excess:]
+        return {"removed_expired": removed_expired, "removed_lru": removed_lru, "remaining": len(entries)}

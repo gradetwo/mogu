@@ -47,6 +47,21 @@ def _clamp(val: float, lo: float, hi: float) -> tuple[float, bool]:
         return hi, True
     return val, False
 
+def normalize_nib_ar(val: float) -> tuple[float, bool]:
+    """Normalize nib aspect ratio into yanshi's canonical minor/major [0.25, 1.0] range.
+
+    Values > 1.0 (major/minor aspect ratio, e.g. 2.2) are inverted to 1.0 / val so flat nibs
+    are never silently clipped to a circular 1.0 brush by yanshi.
+    """
+    v = float(val)
+    changed = False
+    if v > 1.0:
+        v = 1.0 / v
+        changed = True
+    clamped_v, was_clamped = _clamp(v, 0.25, 1.0)
+    return round(clamped_v, 4), (changed or was_clamped)
+
+
 
 def rasterize_weight_map(
     bboxes_em: list[list[float]],
@@ -155,9 +170,9 @@ def build_agent_constraints(
             item["nib_angle_deg"] = round(na, 3)
             item["clamped"] = clamped
         if hint.get("nib_ar") is not None:
-            nar, c6 = _clamp(float(hint["nib_ar"]), 0.5, 10.0)
+            nar, c6 = normalize_nib_ar(float(hint["nib_ar"]))
             clamped = clamped or c6
-            item["nib_ar"] = round(nar, 4)
+            item["nib_ar"] = nar
             item["clamped"] = clamped
         if "value" in hint:
             item["value"] = hint["value"]
@@ -264,9 +279,9 @@ def translate_constraints_for_yanshi(
                     if item.get("nib_ar") is None and item.get("scale") is None:
                         continue
             if item.get("nib_ar") is not None:
-                hint["nib_ar"] = round(float(item["nib_ar"]), 4)
+                hint["nib_ar"], _ = normalize_nib_ar(float(item["nib_ar"]))
             elif item.get("scale") is not None:
-                hint["nib_ar"] = round(float(item["scale"]), 4)
+                hint["nib_ar"], _ = normalize_nib_ar(float(item["scale"]))
             if "nib_angle_deg" not in hint and "nib_ar" not in hint:
                 dropped.append({"kind": "stroke_hint", "stroke_id": sid, "action": raw_act, "reason": "missing_nib_params"})
                 continue

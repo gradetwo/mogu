@@ -469,6 +469,7 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 script=args.script,
                 provenance_grade=args.grade,
                 existing_manifest=Path(args.manifest_in) if args.manifest_in else None,
+                use_curator_crops=bool(args.use_curator_crops),
             )
             _print_json(res)
             return 0 if res["state"] == "accepted" else 2
@@ -502,6 +503,8 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 weight=args.weight,
                 charset=args.charset,
                 render_only=bool(args.render_only),
+                authentic_only=bool(args.authentic_only),
+                max_overview_pages=args.max_overview_pages,
             )
             _print_json(res)
             return 0 if (res["qa_status"] == "passed" or (args.render_only and res["qa_status"] == "pending_qa")) else 2
@@ -651,6 +654,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pp.add_argument("--script", default="kai")
     p_pp.add_argument("--grade", default="authentic")
     p_pp.add_argument("--manifest-in", default=None)
+    p_pp.add_argument("--use-curator-crops", action="store_true", help="Crop each Curator-approved box and fit individually")
     p_pp.set_defaults(func=_cmd_pipeline)
 
     p_pu = pipe_sub.add_parser("unseen")
@@ -667,6 +671,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_pf.add_argument("--weight", default="Regular")
     p_pf.add_argument("--charset", default="gb2312")
     p_pf.add_argument("--render-only", action="store_true")
+    p_pf.add_argument("--authentic-only", action="store_true", help="Exclude synthetic/imitation glyphs from font build")
+    p_pf.add_argument("--max-overview-pages", type=int, default=None, help="Cap overview specimen pages rendered")
     p_pf.set_defaults(func=_cmd_pipeline)
 
     return parser

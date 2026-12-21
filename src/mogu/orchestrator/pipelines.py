@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import uuid
 from datetime import datetime, timezone
@@ -71,19 +72,29 @@ def _extract_crop_box(ir_doc: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
-def _find_glyph_images(out_dir: Path, glyph_id: str, char: str) -> tuple[Path | None, Path | None]:
+def _find_glyph_images(
+    out_dir: Path, glyph_id: str, char: str, *, glyph_idx: int | None = None
+) -> tuple[Path | None, Path | None]:
     """Locate target and render PNGs for a glyph inside a yanshi-fit output directory."""
     safe_gid = glyph_id.replace("/", "__")
-    candidates = [
+    candidates: list[tuple[Path, Path]] = []
+    if glyph_idx is not None:
+        candidates.append((out_dir / "crops" / f"glyph_{glyph_idx}_target.png", out_dir / "crops" / f"glyph_{glyph_idx}_render.png"))
+    candidates.extend([
         (out_dir / f"{safe_gid}_target.png", out_dir / f"{safe_gid}_render.png"),
         (out_dir / f"{glyph_id}_target.png", out_dir / f"{glyph_id}_render.png"),
         (out_dir / "target.png", out_dir / "render.png"),
         (out_dir / "target_1024.png", out_dir / "render_1024.png"),
         (out_dir / f"{char}_target.png", out_dir / f"{char}_render.png"),
-    ]
+    ])
     for t_path, r_path in candidates:
         if t_path.exists() and r_path.exists():
             return t_path, r_path
+    # Partial match: curator crops target exists even if render uses IR preview fallback
+    if glyph_idx is not None:
+        crop_t = out_dir / "crops" / f"glyph_{glyph_idx}_target.png"
+        if crop_t.exists():
+            return crop_t, None
     return None, None
 
 
@@ -96,10 +107,11 @@ def _ensure_glyph_evidence_images(
     *,
     plate_img_obj: Image.Image | None = None,
     reuse_target_path: Path | None = None,
+    glyph_idx: int | None = None,
 ) -> tuple[Path | None, Path | None]:
     """Find yanshi-emitted target/render PNGs, or synthesize them deterministically from plate crop + IR."""
     ch = str(ir_doc.get("char") or "")
-    t_path, r_path = _find_glyph_images(out_dir, glyph_id, ch)
+    t_path, r_path = _find_glyph_images(out_dir, glyph_id, ch, glyph_idx=glyph_idx)
     if t_path is not None and r_path is not None:
         return t_path, r_path
 
@@ -340,6 +352,9 @@ def run_plate_pipeline(
             plate_img_cached = Image.open(plate_image).convert("RGB") if plate_image.exists() else None
             plate_sha256 = sha256_file(plate_image) if plate_image.exists() else None
             initial_res_index = _index_residual_reports(fit_res.out_dir)
+
+            # Prepare Round-1 evidence & metadata on main thread (SQLite-safe)
+            prepared_glyphs: list[dict[str, Any]] = []
             for g_idx, row in enumerate(glyph_rows):
                 gid = row["glyph_id"]
                 safe_gid = gid.replace("/", "_")
@@ -352,7 +367,54 @@ def run_plate_pipeline(
                     plate_image,
                     run_dir / "evidence_cache" / safe_gid / "r1",
                     plate_img_obj=plate_img_cached,
+                    glyph_idx=g_idx,
                 )
+                prepared_glyphs.append(
+                    {
+                        "g_idx": g_idx,
+                        "row": row,
+                        "gid": gid,
+                        "safe_gid": safe_gid,
+                        "ir_doc": ir_doc,
+                        "orig_crop_box": orig_crop_box,
+                        "t_path": t_path,
+                        "r_path": r_path,
+                        "res_summary": _lookup_residual_summary(initial_res_index, gid, g_idx),
+                    }
+                )
+
+            # Execute Round-1 FitCritic concurrently up to max_vlm_concurrency (pure VLM + isolated dirs)
+            r1_results: dict[str, tuple[dict[str, Any], Any, dict[str, Any]]] = {}
+            ready_items = [item for item in prepared_glyphs if item["t_path"] is not None and item["r_path"] is not None]
+            max_workers = max(1, int(cfg.vision.max_vlm_concurrency))
+            if max_workers > 1 and len(ready_items) > 1:
+                def _run_r1(item: dict[str, Any]) -> tuple[str, tuple[dict[str, Any], Any, dict[str, Any]]]:
+                    return item["gid"], run_fit_critic(
+                        critic,
+                        glyph_id=item["gid"],
+                        ir_doc=item["ir_doc"],
+                        target_path=item["t_path"],
+                        render_path=item["r_path"],
+                        out_dir=run_dir / "critic" / item["safe_gid"] / "r1",
+                        gates=cfg.gates,
+                        round_num=1,
+                        residual_summary=item["res_summary"],
+                        prev_overall=None,
+                    )
+
+                with ThreadPoolExecutor(max_workers=min(max_workers, len(ready_items))) as pool:
+                    for gid_done, r1_tuple in pool.map(_run_r1, ready_items):
+                        r1_results[gid_done] = r1_tuple
+
+            for item in prepared_glyphs:
+                g_idx = item["g_idx"]
+                row = item["row"]
+                gid = item["gid"]
+                safe_gid = item["safe_gid"]
+                ir_doc = item["ir_doc"]
+                orig_crop_box = item["orig_crop_box"]
+                t_path = item["t_path"]
+                r_path = item["r_path"]
                 if t_path is None or r_path is None:
                     escalated_glyphs.append(gid)
                     queue.enqueue(
@@ -369,19 +431,22 @@ def run_plate_pipeline(
                 passed = False
                 prev_overall = None
                 for r_num in range(1, rounds_limit + 1):
-                    res_summary = _lookup_residual_summary(current_res_index, gid, g_idx)
-                    v, decision, _panel_info = run_fit_critic(
-                        critic,
-                        glyph_id=gid,
-                        ir_doc=ir_doc,
-                        target_path=t_path,
-                        render_path=r_path,
-                        out_dir=run_dir / "critic" / safe_gid / f"r{r_num}",
-                        gates=cfg.gates,
-                        round_num=r_num,
-                        residual_summary=res_summary,
-                        prev_overall=prev_overall,
-                    )
+                    if r_num == 1 and gid in r1_results:
+                        v, decision, _panel_info = r1_results[gid]
+                    else:
+                        res_summary = _lookup_residual_summary(current_res_index, gid, g_idx)
+                        v, decision, _panel_info = run_fit_critic(
+                            critic,
+                            glyph_id=gid,
+                            ir_doc=ir_doc,
+                            target_path=t_path,
+                            render_path=r_path,
+                            out_dir=run_dir / "critic" / safe_gid / f"r{r_num}",
+                            gates=cfg.gates,
+                            round_num=r_num,
+                            residual_summary=res_summary,
+                            prev_overall=prev_overall,
+                        )
                     prev_overall = float((v.get("scores") or {}).get("overall", 0.0))
                     verdicts.append(v)
                     repo.set_verdict(v, evidence_dir=str(run_dir / "critic" / safe_gid / f"r{r_num}"))
@@ -729,6 +794,7 @@ def run_font_pipeline(
     render_only: bool = False,
     max_pages_per_qa_batch: int = 4,
     authentic_only: bool = False,
+    max_overview_pages: int | None = None,
 ) -> dict[str, Any]:
     """Full font release pipeline: Collect -> Build TTF -> DB register -> Specimens -> Raster Veto -> Batched FontQA."""
     cfg.ensure_dirs()
@@ -763,7 +829,7 @@ def run_font_pipeline(
         sm.transition("compiled", payload={"build_id": res.build_id, "compiled_count": res.compiled_count})
 
         build_dir = res.manifest_path.parent
-        sheets = render_font_qa_sheets(res.ttf_path, build_dir / "qa_sheets")
+        sheets = render_font_qa_sheets(res.ttf_path, build_dir / "qa_sheets", max_overview_pages=max_overview_pages)
         coverage = analyze_ttf_coverage(res.ttf_path)
         raster_check = sheets.get("raster_check") or {}
 
@@ -793,21 +859,30 @@ def run_font_pipeline(
             page_batches = [
                 overview_paths[i : i + batch_size] for i in range(0, max(1, len(overview_paths)), batch_size)
             ]
-            batch_verdicts: list[dict[str, Any]] = []
-            for b_idx, ov_batch in enumerate(page_batches):
-                specimen_paths = base_sheets + ov_batch
-                v_batch = run_font_qa(
+            def _run_qa_batch(args_tuple: tuple[int, list[Path]]) -> dict[str, Any]:
+                b_i, ov_b = args_tuple
+                return run_font_qa(
                     prov,
                     build_id=res.build_id,
                     master_id=master_id,
-                    specimen_paths=specimen_paths,
+                    specimen_paths=base_sheets + ov_b,
                     coverage_report=coverage,
-                    manifest_summary={**manifest_data, "qa_page_batch": b_idx + 1, "qa_page_batches": len(page_batches)},
-                    round_num=b_idx + 1,
-                    batch_index=b_idx + 1,
+                    manifest_summary={**manifest_data, "qa_page_batch": b_i + 1, "qa_page_batches": len(page_batches)},
+                    round_num=b_i + 1,
+                    batch_index=b_i + 1,
                 )
-                batch_verdicts.append(v_batch)
-                repo.set_verdict(v_batch, evidence_dir=str(build_dir / "qa_sheets"))
+
+            max_qa_workers = max(1, int(cfg.vision.max_vlm_concurrency))
+            indexed_batches = list(enumerate(page_batches))
+            if max_qa_workers > 1 and len(indexed_batches) > 1:
+                with ThreadPoolExecutor(max_workers=min(max_qa_workers, len(indexed_batches))) as pool:
+                    batch_verdicts = list(pool.map(_run_qa_batch, indexed_batches))
+            else:
+                batch_verdicts = [_run_qa_batch(ib) for ib in indexed_batches]
+
+            with repo.transaction():
+                for v_batch in batch_verdicts:
+                    repo.set_verdict(v_batch, evidence_dir=str(build_dir / "qa_sheets"))
 
             all_passed = all(v.get("verdict") == "pass" for v in batch_verdicts)
             qa_verdict = batch_verdicts[0] if all_passed else next(v for v in batch_verdicts if v.get("verdict") != "pass")

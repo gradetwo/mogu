@@ -71,6 +71,7 @@ def render_font_qa_sheets(
     sizes: tuple[int, ...] = DEFAULT_SIZES,
     page_size: int = 100,
     max_specimen_chars: int = 200,
+    max_overview_pages: int | None = None,
 ) -> dict[str, Any]:
     """Render multi-size horizontal, vertical, and full paginated glyph overview PNGs using FreeType."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -130,7 +131,9 @@ def render_font_qa_sheets(
     ofnt = ImageFont.truetype(str(ttf_path), size=64)
     overview_paths: list[str] = []
 
-    pages = [chars[i : i + per_page] for i in range(0, len(chars), per_page)] or [[]]
+    all_pages = [chars[i : i + per_page] for i in range(0, len(chars), per_page)] or [[]]
+    total_overview_pages = len(all_pages)
+    pages = all_pages if max_overview_pages is None else all_pages[: max(0, int(max_overview_pages))]
     for page_idx, page_chars in enumerate(pages, start=1):
         rows = max(1, (len(page_chars) + cols - 1) // cols)
         ov_img = Image.new("RGB", (cols * cell, rows * cell), (255, 255, 255))
@@ -151,6 +154,7 @@ def render_font_qa_sheets(
         "vertical_path": str(vert_path),
         "overview_paths": overview_paths,
         "overview_page_count": len(overview_paths),
+        "total_overview_pages": total_overview_pages,
         "rendered_glyph_count": len(chars),
         "raster_check": raster_check,
     }

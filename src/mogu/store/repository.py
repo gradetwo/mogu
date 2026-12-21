@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from contextlib import contextmanager
+from typing import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,30 @@ class Repository:
         self.db_path = Path(db_path)
         self.os_v2_root = Path(os_v2_root)
         self.conn = init_db(self.db_path)
+        self._tx_depth = 0
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Batch multiple repository writes into a single SQLite commit."""
+        self._tx_depth += 1
+        try:
+            yield
+            if self._tx_depth == 1:
+                self.conn.commit()
+        except Exception:
+            if self._tx_depth == 1:
+                self.conn.rollback()
+            raise
+        finally:
+            self._tx_depth -= 1
+
+    @contextmanager
+    def _write_scope(self) -> Iterator[None]:
+        if self._tx_depth > 0:
+            yield
+        else:
+            with self.conn:
+                yield
 
     def close(self) -> None:
         self.conn.close()
@@ -36,7 +62,7 @@ class Repository:
         seed: int | None = None,
         params: dict[str, Any] | None = None,
     ) -> None:
-        with self.conn:
+        with self._write_scope():
             self.conn.execute(
                 """INSERT OR REPLACE INTO runs
                    (run_id, kind, status, yanshi_version, config_hash, seed, started_at, params_json)
@@ -45,14 +71,14 @@ class Repository:
             )
 
     def finish_run(self, run_id: str, status: str, error: str | None = None) -> None:
-        with self.conn:
+        with self._write_scope():
             self.conn.execute(
                 "UPDATE runs SET status = ?, finished_at = ?, error = ? WHERE run_id = ?",
                 (status, utc_now(), error, run_id),
             )
 
     def record_event(self, run_id: str, entity_id: str, state: str, detail: dict[str, Any] | None = None) -> None:
-        with self.conn:
+        with self._write_scope():
             self.conn.execute(
                 "INSERT INTO events (run_id, entity_id, state, detail_json, created_at) VALUES (?, ?, ?, ?, ?)",
                 (run_id, entity_id, state, json.dumps(detail or {}, ensure_ascii=False), utc_now()),
@@ -77,7 +103,7 @@ class Repository:
         qual = ir.get("quality", {})
         accepted = qual.get("accepted")
         acc_int = None if accepted is None else (1 if accepted else 0)
-        with self.conn:
+        with self._write_scope():
             self.conn.execute(
                 """INSERT OR REPLACE INTO glyphs
                    (glyph_id, master_id, work_id, char, script, variant, provenance_grade,
@@ -113,7 +139,7 @@ class Repository:
         validate_verdict(verdict)
         task = verdict["task"]
         inp = verdict["inputs"]
-        with self.conn:
+        with self._write_scope():
             self.conn.execute(
                 """INSERT OR REPLACE INTO verdicts
                    (verdict_id, glyph_id, role, round, verdict, overall_score, hard_veto_json,
@@ -146,7 +172,7 @@ class Repository:
         if agent_review is not None:
             ir["quality"]["agent_review"] = agent_review
         ir_sha = atomic_write_json(ir_path, ir)
-        with self.conn:
+        with self._write_scope():
             self.conn.execute(
                 "UPDATE glyphs SET accepted = ?, ir_sha256 = ? WHERE glyph_id = ?",
                 (1 if accepted else 0, ir_sha, glyph_id),
@@ -219,7 +245,7 @@ class Repository:
         qa_status: str,
         manifest_path: Path,
     ) -> None:
-        with self.conn:
+        with self._write_scope():
             self.conn.execute(
                 """INSERT OR REPLACE INTO fonts
                    (build_id, master_id, style, weight, ttf_path, glyph_count, gb2312_coverage, qa_status, manifest_path, created_at)
@@ -240,7 +266,7 @@ class Repository:
 
 
     def update_font_qa_status(self, build_id: str, qa_status: str) -> None:
-        with self.conn:
+        with self._write_scope():
             self.conn.execute(
                 "UPDATE fonts SET qa_status = ? WHERE build_id = ?",
                 (qa_status, build_id),

@@ -1224,7 +1224,7 @@ if args[0] == "fit-plate":
 if args[0] == "fit-single":
     print("未知参数: --help\n" + USAGE, file=sys.stderr)
     sys.exit(2)
-print(f"未知子命令: {{args[0]}}\n" + USAGE, file=sys.stderr)
+print(f"未知参数: {{args[0]}}\n" + USAGE, file=sys.stderr)
 sys.exit(2)
 """,
         encoding="utf-8",
@@ -1317,3 +1317,216 @@ out.write_text(json.dumps(plate_ir, ensure_ascii=False), encoding="utf-8")
     assert [g["char"] for g in merged["glyphs"]] == ["永", "和"]
     assert merged["glyphs"][0]["source_crop"]["bbox_px"] == [10, 15, 80, 80]
     assert merged["glyphs"][1]["source_crop"]["bbox_px"] == [110, 20, 90, 90]
+
+
+def test_nib_ar_parity_and_reciprocal_normalization(tmp_path: Path) -> None:
+    """Verify P1-4: nib_ar > 1.0 is inverted to yanshi's canonical [0.25, 1.0] minor/major ratio."""
+    from mogu.compose.constraints import normalize_nib_ar, translate_constraints_for_yanshi
+
+    assert normalize_nib_ar(2.2) == (0.4545, True)
+    assert normalize_nib_ar(0.45) == (0.45, False)
+    assert normalize_nib_ar(0.1) == (0.25, True)
+    assert normalize_nib_ar(8.0) == (0.25, True)
+
+    ir = _make_sample_glyph_ir(glyph_id="g_nib", char="永")
+    verdict = {
+        "schema_version": "agent-verdict/1.0",
+        "verdict_id": "vc_nib",
+        "role": "fit_critic",
+        "task": {"glyph_id": "g_nib", "round": 1},
+        "verdict": "revise",
+        "hard_veto": [],
+        "defects": [{"stroke_id": 0, "severity": "minor", "param_hint": {"action": "rotate_nib", "nib_ar": 2.2}}],
+    }
+    doc, _ = build_agent_constraints(verdict, ir, tmp_path / "wm_nib.png")
+    assert doc["stroke_constraints"][0]["nib_ar"] == 0.4545
+    y_doc, dropped = translate_constraints_for_yanshi(doc, ir_doc=ir)
+    assert y_doc["stroke_hints"][0]["nib_ar"] == 0.4545
+    assert dropped == []
+
+
+def test_curator_crops_merged_metadata_residuals_evidence_and_constraints(tmp_path: Path) -> None:
+    """Verify P1-2: use_curator_crops merges plate source, shifts source_to_em, merges residuals & crops, forwards constraints."""
+    from PIL import Image
+    from mogu.ir.canonical import sha256_file
+    from mogu.orchestrator.pipelines import _index_residual_reports
+
+    plate_img = tmp_path / "full_plate.png"
+    Image.new("RGB", (400, 300), (245, 245, 245)).save(plate_img)
+    expected_sha = sha256_file(plate_img)
+
+    fake_bin = tmp_path / "fake-yanshi-curator"
+    fake_bin.write_text(
+        rf"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+from PIL import Image
+
+args = sys.argv[1:]
+if "--help" in args:
+    if args[0] in ("--help", "fit-plate", "fit-single"):
+        print("未知参数: --help\n用法: yanshi-fit <fit-plate|fit-single> --image <p> --out-ir <p> --out-compare <p> --out-residual-dir <p> --constraints <p>", file=sys.stderr)
+        sys.exit(2)
+    print(f"未知参数: {{args[0]}}\n用法: yanshi-fit <fit-plate|fit-single> --image <p>", file=sys.stderr)
+    sys.exit(2)
+
+def arg_val(flag, default=""):
+    return args[args.index(flag) + 1] if flag in args else default
+
+out_ir = Path(arg_val("--out-ir"))
+out_cmp = Path(arg_val("--out-compare"))
+res_dir = Path(arg_val("--out-residual-dir"))
+ch = arg_val("--text", "永")
+c_path = arg_val("--constraints", "")
+out_ir.parent.mkdir(parents=True, exist_ok=True)
+res_dir.mkdir(parents=True, exist_ok=True)
+
+Image.new("RGB", (64, 64), (255, 255, 255)).save(out_cmp)
+(res_dir / "glyph_0_residual.json").write_text(
+    json.dumps({{"char": ch, "soft_iou": 0.88, "hotspots": [{{"bbox_em": [100, 100, 300, 300], "score": 0.41}}]}}),
+    encoding="utf-8",
+)
+doc = {{
+    "ir_version": "callig-ir/2.0",
+    "kind": "plate",
+    "source": {{"plate_id": "crop_only", "image_sha256": "crop_sha_placeholder", "width": 80, "height": 80}},
+    "glyphs": [{{
+        "ir_version": "callig-ir/2.0",
+        "glyph_id": f"m/w/{{ch}}/0",
+        "char": ch,
+        "script": "kai",
+        "source_to_em": [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+        "source": {{"plate_id": "crop_only", "image_sha256": "crop_sha_placeholder"}},
+        "strokes": [{{
+            "stroke_index": 0, "kind": "heng", "centerline_em": [[200, 500], [800, 500]],
+            "widths_em": [40, 40], "constraints_seen": bool(c_path)
+        }}],
+    }}],
+}}
+out_ir.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+
+    manifest = {
+        "plate_id": "stele_p01",
+        "chars": [
+            {"char": "永", "action": "keep", "crop_box": {"x": 20, "y": 30, "w": 100, "h": 100}},
+            {"char": "残", "action": "skip", "crop_box": {"x": 140, "y": 30, "w": 100, "h": 100}},
+            {"char": "和", "action": "keep", "crop_box": {"x": 260, "y": 40, "w": 100, "h": 100}},
+        ],
+    }
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="auto"))
+    res = runner.fit_plate(
+        manifest,
+        tmp_path / "run_cur",
+        plate_image=plate_img,
+        script="kai",
+        master="m",
+        constraints_doc={"stroke_constraints": [{"stroke_id": 0, "action": "widen", "scale": 1.2}]},
+        use_curator_crops=True,
+    )
+    merged = json.loads((res.out_dir / "plate_ir.json").read_text(encoding="utf-8"))
+    # Plate-level source metadata restored from original plate image
+    assert merged["source"]["plate_id"] == "stele_p01"
+    assert merged["source"]["image_sha256"] == expected_sha
+    assert merged["source"]["width"] == 400
+    assert merged["source"]["height"] == 300
+    # Manifest alignment verified (skipped char excluded)
+    assert merged["plate_stats"]["manifest_alignment"]["aligned"] is True
+    assert merged["plate_stats"]["manifest_alignment"]["actual_chars"] == ["永", "和"]
+    # Per-glyph source_to_em shifted to full-plate coords: tx' = 0 - 10*20 = -200, ty' = 0 - 10*30 = -300
+    g0, g1 = merged["glyphs"][0], merged["glyphs"][1]
+    assert g0["source_to_em"] == [[10.0, 0.0, -200.0], [0.0, 10.0, -300.0]]
+    assert g1["source_to_em"] == [[10.0, 0.0, -2600.0], [0.0, 10.0, -400.0]]
+    assert g0["source"]["image_sha256"] == expected_sha
+    assert g0["strokes"][0]["constraints_seen"] is True
+    # Residuals merged and indexed
+    by_gid, by_idx, _ = _index_residual_reports(res.out_dir)
+    assert 0 in by_idx and 1 in by_idx
+    assert by_gid["m/w/永/0"]["max_hotspot_residual"] == 0.41
+    # Per-glyph crops & compare copied
+    assert (res.out_dir / "crops" / "glyph_0_target.png").exists()
+    assert (res.out_dir / "crops" / "glyph_0_compare.png").exists()
+    assert (res.out_dir / "crops" / "glyph_1_target.png").exists()
+
+
+def test_hotspot_overlay_exact_affine_letterbox_mapping(tmp_path: Path) -> None:
+    """Verify P2-1: yanshi hotspot bbox_em maps through inverse source_to_em + non-square letterbox."""
+    from PIL import Image
+    from mogu.vision.panels import generate_fit_critic_panel
+
+    # Non-square target (200x100) -> letterboxed onto 1000x1000 with scale=5.0, pad_x=0, pad_y=250
+    t_path = tmp_path / "target_rect.png"
+    r_path = tmp_path / "render_sq.png"
+    Image.new("RGB", (200, 100), (255, 255, 255)).save(t_path)
+    Image.new("RGB", (512, 512), (255, 255, 255)).save(r_path)
+
+    # source_crop at (50, 20, 200, 100); affine maps crop-local [0..200, 0..100] -> em [0..1000, 0..1000]:
+    # x_em = 5*(x_plate - 50) = 5*x_plate - 250; y_em = 10*(y_plate - 20) = 10*y_plate - 200
+    ir_doc = _make_sample_glyph_ir(glyph_id="g_hs", char="永")
+    ir_doc["source_to_em"] = [[5.0, 0.0, -250.0], [0.0, 10.0, -200.0]]
+    ir_doc.setdefault("source", {})["source_crop"] = {"x": 50, "y": 20, "w": 200, "h": 100}
+
+    info = generate_fit_critic_panel(
+        t_path,
+        r_path,
+        ir_doc,
+        tmp_path / "panel_out",
+        panel_size=1000,
+        yanshi_hotspots=[{"bbox_em": [0.0, 0.0, 1000.0, 1000.0], "score": 0.55}],
+    )
+    # Full em [0..1000, 0..1000] maps to crop [0..200, 0..100] -> panel [0..999, 250..750] (NOT [0..1000, 0..1000]!)
+    assert len(info["hotspot_boxes_px"]) == 1
+    hx0, hy0, hx1, hy1 = info["hotspot_boxes_px"][0]
+    assert hx0 == 0 and hx1 == 999
+    assert hy0 == 250 and hy1 == 750
+
+
+def test_p2_cache_gc_cli_flags_and_repo_transaction_rollback(tmp_path: Path) -> None:
+    """Verify P2-2: outline cache GC, CLI flags, and atomic repository transaction rollback."""
+    import os
+    import time
+    from mogu.cli import build_parser
+    from mogu.font.builder import gc_outline_cache
+    from mogu.store.repository import Repository
+
+    # 1. Outline cache GC
+    cdir = tmp_path / "ocache"
+    cdir.mkdir()
+    now = time.time()
+    for i in range(5):
+        f = cdir / f"entry_{i}.json"
+        f.write_text("{}", encoding="utf-8")
+        os.utime(f, (now - (5 - i) * 10, now - (5 - i) * 10))
+    stats = gc_outline_cache(cdir, max_entries=2, max_age_days=30.0)
+    assert stats["removed_lru"] == 3
+    assert stats["remaining"] == 2
+    assert (cdir / "entry_3.json").exists() and (cdir / "entry_4.json").exists()
+
+    # 2. CLI parser exposes --use-curator-crops, --authentic-only, --max-overview-pages
+    parser = build_parser()
+    ns_plate = parser.parse_args(
+        ["pipeline", "plate", "--plate", "p1", "--image", "a.png", "--master", "m", "--work", "w", "--use-curator-crops"]
+    )
+    assert ns_plate.use_curator_crops is True
+    ns_font = parser.parse_args(
+        ["pipeline", "font", "--master", "m", "--authentic-only", "--max-overview-pages", "2"]
+    )
+    assert ns_font.authentic_only is True
+    assert ns_font.max_overview_pages == 2
+
+    # 3. Repository transaction rollback
+    repo = Repository(tmp_path / "tx.db", tmp_path / "os_v2")
+    try:
+        try:
+            with repo.transaction():
+                repo.insert_run("r_tx_test", "fit_ingest", status="running")
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        row = repo.conn.execute("SELECT * FROM runs WHERE run_id = ?", ("r_tx_test",)).fetchone()
+        assert row is None
+    finally:
+        repo.close()

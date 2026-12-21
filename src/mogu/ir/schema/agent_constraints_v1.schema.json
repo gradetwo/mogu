@@ -118,8 +118,8 @@
           },
           "nib_ar": {
             "type": "number",
-            "minimum": 0.5,
-            "maximum": 10.0
+            "minimum": 0.25,
+            "maximum": 1.0
           }
         }
       }
