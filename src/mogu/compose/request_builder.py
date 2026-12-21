@@ -58,38 +58,228 @@ def _load_style_pack(cfg: MoguConfig, master_id: str) -> dict[str, Any] | None:
 
 
 
+_YANSHI_SCRIPT_NAMES = {
+    "kai": "kaishu",
+    "kaishu": "kaishu",
+    "xing": "xingshu",
+    "xingshu": "xingshu",
+    "running": "xingshu",
+    "cao": "caoshu",
+    "caoshu": "caoshu",
+    "cursive": "caoshu",
+    "li": "lishu",
+    "lishu": "lishu",
+    "clerical": "lishu",
+    "zhuan": "zhuanshu",
+    "zhuanshu": "zhuanshu",
+    "seal": "zhuanshu",
+}
+
+
+def yanshi_script_name(script: str) -> str:
+    """Map mogu canonical short script code to yanshi's full script name."""
+    low = str(script or "kai").strip().lower()
+    return _YANSHI_SCRIPT_NAMES.get(low, "kaishu")
+
+
+def _robust_stat(raw: Any, *, fallback_n: int = 0) -> dict[str, Any]:
+    """Convert a mogu robust_summary dict into yanshi RobustStat serde layout."""
+    if not isinstance(raw, dict):
+        return {
+            "median": 0.0,
+            "mad": 0.0,
+            "q10": 0.0,
+            "q90": 0.0,
+            "sample_count": int(fallback_n),
+            "rejected_outliers": 0,
+            "n_eff": float(fallback_n),
+        }
+    median = raw.get("median", 0.0)
+    mad = raw.get("mad", 0.0)
+    q10 = raw.get("q10", median)
+    q90 = raw.get("q90", median)
+    sample_count = raw.get("sample_count", raw.get("n", fallback_n))
+    n_eff = raw.get("n_eff", sample_count)
+    try:
+        sample_count = int(sample_count or 0)
+    except (TypeError, ValueError):
+        sample_count = 0
+    return {
+        "median": float(median or 0.0),
+        "mad": float(mad or 0.0),
+        "q10": float(q10 or 0.0),
+        "q90": float(q90 or 0.0),
+        "sample_count": sample_count,
+        "rejected_outliers": int(raw.get("rejected_outliers", 0) or 0),
+        "n_eff": float(n_eff or 0.0),
+    }
+
+
+def _dominant_label(raw: Any, default: str = "round") -> str:
+    if isinstance(raw, dict) and raw:
+        return str(max(raw.items(), key=lambda kv: float(kv[1] or 0.0))[0])
+    if isinstance(raw, str) and raw:
+        return raw
+    return default
+
+
+def _slot_id_from_key(key: Any, value: Any = None, fallback: int = 0) -> int:
+    if isinstance(value, dict):
+        for k in ("slot", "component_slot"):
+            if k in value:
+                try:
+                    return int(value[k])
+                except (TypeError, ValueError):
+                    pass
+    text = str(key)
+    if "@" in text:
+        try:
+            return int(text.rsplit("@", 1)[1])
+        except (TypeError, ValueError):
+            pass
+    if text.isdigit():
+        return int(text)
+    return int(fallback)
+
+
 def convert_mogu_style_pack_to_yanshi_ir(
     style_pack: dict[str, Any] | None,
     *,
     master_id: str,
     script: str,
-) -> dict[str, Any]:
-    """Convert mogu L2 style_pack.json into yanshi@next StylePackIr (callig-style-pack/2.0)."""
-    sp = style_pack or {}
-    mat = sp.get("material") or {}
-    fitted_material: dict[str, Any] = {}
-    for k, v in mat.items():
-        if isinstance(v, dict) and "median" in v:
-            fitted_material[k] = float(v["median"])
-        elif isinstance(v, (int, float, str)):
-            fitted_material[k] = v
+) -> dict[str, Any] | None:
+    """Convert mogu L2 style_pack.json into a complete yanshi StylePackIr, or None if absent.
 
+    The output matches yanshi's ``callig-style-pack/2.0`` (StylePackIr) serde schema exactly so
+    ``yanshi-fit style-fit --request`` can deserialize it without lossy/unknown fields.
+    """
+    if not style_pack:
+        return None
+    sp = style_pack
+    created = sp.get("created_from") or {}
+    total_glyphs = int(created.get("glyph_count", 0) or 0)
+    accepted_glyphs = total_glyphs
+    mat_section = sp.get("material") if isinstance(sp.get("material"), dict) else {}
+    mat_med = mat_section.get("median") if isinstance(mat_section.get("median"), dict) else {}
+    mat_dist = mat_section.get("distribution") if isinstance(mat_section.get("distribution"), dict) else {}
+    mat_n_eff = float(mat_section.get("n_eff", 0.0) or 0.0)
+
+    def _mf(key: str, default: float) -> float:
+        v = mat_med.get(key, default)
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return float(default)
+
+    brush_name = _dominant_label(mat_dist.get("brush_name"), "maobi-jianhao")
+    paper_kind = str(mat_med.get("paper_kind") or "xuan_half")
+    material: dict[str, Any] = {
+        "fitted_material": {
+            "brush_name": brush_name,
+            "paper_kind": paper_kind,
+            "water_load": min(0.90, max(0.15, _mf("water_load", 0.45))),
+            "dry_edge_crispness": min(1.0, max(0.0, _mf("dry_edge_crispness", 0.35))),
+            "ink_floor_luma": 0.0,
+            "tip_ink": min(1.0, max(0.25, _mf("tip_ink", 0.88))),
+            "belly_ink": min(0.95, max(0.20, _mf("belly_ink", 0.72))),
+            "size_scale": min(2.2, max(0.5, _mf("size_scale", 1.0))),
+        },
+        "fitted_nib_angle_deg": float(mat_med["fitted_nib_angle_deg"])
+        if mat_med.get("fitted_nib_angle_deg") is not None
+        else None,
+        "fitted_nib_ar": float(mat_med["fitted_nib_ar"])
+        if mat_med.get("fitted_nib_ar") is not None
+        else None,
+        "side_brush_ratio": 0.0,
+        "confidence": min(1.0, max(0.0, mat_n_eff / (mat_n_eff + 3.0))) if mat_n_eff > 0 else 0.0,
+    }
+
+    tokens = sp.get("style_tokens") if isinstance(sp.get("style_tokens"), dict) else {}
+    global_tokens = tokens.get("global") if isinstance(tokens.get("global"), dict) else {}
+    by_kind = tokens.get("by_stroke_kind") if isinstance(tokens.get("by_stroke_kind"), dict) else {}
     stroke_kind_distributions: dict[str, Any] = {}
-    raw_tokens = sp.get("style_tokens") or {}
-    if isinstance(raw_tokens, dict):
-        for k, v in raw_tokens.items():
-            if isinstance(v, dict):
-                stroke_kind_distributions[k] = dict(v)
+    for kind, raw in by_kind.items():
+        if not isinstance(raw, dict):
+            continue
+        width_em = _robust_stat(raw.get("width_mean_em"))
+        length_sum = _robust_stat(raw.get("chord_angle_deg"))
+        nib_angle = _robust_stat(raw.get("nib_angle_deg"))
+        nib_ar = _robust_stat(raw.get("nib_ar"))
+        stroke_kind_distributions[str(kind)] = {
+            "kind": str(kind),
+            "width_em": width_em,
+            "length_em": length_sum,
+            "nib_angle_deg": nib_angle,
+            "nib_ar": nib_ar,
+            "dominant_entry_style": _dominant_label(raw.get("entry_style"), "round"),
+            "dominant_exit_style": _dominant_label(raw.get("exit_style"), "round"),
+            "dominant_corner_style": _dominant_label(raw.get("corner_style"), "round"),
+            "dominant_edge_mode": _dominant_label(raw.get("edge_mode"), "smooth"),
+        }
 
+    by_slot = tokens.get("by_component_slot") if isinstance(tokens.get("by_component_slot"), dict) else {}
+    slot_distributions: dict[str, Any] = {}
+    for idx, (key, raw) in enumerate(sorted(by_slot.items())):
+        if not isinstance(raw, dict):
+            continue
+        slot = _slot_id_from_key(key, raw, fallback=idx)
+        slot_distributions[str(slot)] = {
+            "slot": slot,
+            "stroke_count": _robust_stat(raw.get("stroke_count")),
+            "width_ratio": _robust_stat(raw.get("width_ratio")),
+            "height_ratio": _robust_stat(raw.get("height_ratio")),
+            "center_x_em": _robust_stat(raw.get("center_x_em")),
+            "center_y_em": _robust_stat(raw.get("center_y_em")),
+        }
+
+    radical_prototypes: list[dict[str, Any]] = []
+    for idx, raw in enumerate(sp.get("radical_prototypes") or []):
+        if not isinstance(raw, dict):
+            continue
+        centerlines = raw.get("canonical_centerlines_em")
+        if not isinstance(centerlines, list) or not centerlines:
+            continue
+        widths = raw.get("canonical_widths_em")
+        if not isinstance(widths, list):
+            widths = []
+        radical_prototypes.append(
+            {
+                "radical_key": str(raw.get("radical_key") or raw.get("radical") or raw.get("component_id") or f"rad_{idx}"),
+                "component_slot": int(raw.get("component_slot", raw.get("slot", 0)) or 0),
+                "sample_count": int(raw.get("sample_count", raw.get("n", 0)) or 0),
+                "n_eff": float(raw.get("n_eff", 0.0) or 0.0),
+                "mean_iou": float(raw.get("mean_iou", raw.get("mean_soft_iou", 0.0)) or 0.0),
+                "stroke_kinds": [str(x) for x in (raw.get("stroke_kinds") or [])],
+                "canonical_centerlines_em": [
+                    [[float(p[0]), float(p[1])] for p in cl if isinstance(p, (list, tuple)) and len(p) >= 2]
+                    for cl in centerlines
+                    if isinstance(cl, list)
+                ],
+                "canonical_widths_em": [float(w) for w in widths],
+            }
+        )
+
+    n_eff = float(mat_n_eff or 0.0)
     return {
-        "ir_version": "callig-style-pack/2.0",
-        "master_id": master_id,
-        "script": canonical_script(script),
-        "version": str(sp.get("version", "2.0.0")),
-        "fitted_material": fitted_material,
+        "schema_version": "callig-style-pack/2.0",
+        "style_id": f"{master_id}:{yanshi_script_name(script)}",
+        "script": yanshi_script_name(script),
+        "master": master_id,
+        "source_plate_ids": [str(x) for x in (sp.get("source_plate_ids") or []) if x],
+        "total_glyphs": total_glyphs,
+        "accepted_glyphs": accepted_glyphs,
+        "n_eff": n_eff,
+        "zhonggong_ratio": _robust_stat(global_tokens.get("zhonggong_ratio")),
+        "aspect_ratio": _robust_stat(global_tokens.get("aspect_ratio")),
+        "ink_fill_ratio": _robust_stat(global_tokens.get("ink_fill_ratio")),
+        "bbox_area_ratio": _robust_stat(global_tokens.get("bbox_area_ratio")),
+        "material": material,
         "stroke_kind_distributions": stroke_kind_distributions,
-        "slot_distributions": dict(sp.get("slot_distributions") or {}),
-        "radical_prototypes": list(sp.get("radical_prototypes") or []),
+        "slot_distributions": slot_distributions,
+        "radical_prototypes": radical_prototypes,
+        "warnings": [],
+        "created_at": None,
+        "input_files": [],
     }
 
 
@@ -175,9 +365,7 @@ def build_style_fit_request(
         "schema_version": "style-fit-request/1.0",
         "text": char,
         "master": master_id,
-        "master_id": master_id,
-        "char": char,
-        "script": canonical_script(script),
+        "script": yanshi_script_name(script),
         "style_pack": yanshi_style_pack,
         "variant": variant,
         "num_candidates": num_candidates,

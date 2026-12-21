@@ -148,8 +148,17 @@ def _find_glyph_images(
     return None, None
 
 
-def _find_fit_state(run_dir: Path, glyph_id: str) -> Path | None:
-    """Locate a per-glyph fit_state.bin emitted by yanshi@next or Curator merge."""
+def _find_fit_state(
+    run_dir: Path,
+    glyph_id: str,
+    *,
+    state_glyph_id: str | None = None,
+) -> tuple[Path | None, str | None]:
+    """Locate a glyph's fit_state.bin and the raw glyph_id yanshi uses inside that state.
+
+    Supports Curator merged crops index, crop-level legacy names, yanshi's root-level
+    ``out_dir/fit_state.bin`` (written by both fit-plate and refine), and per-glyph dirs.
+    """
     safe_gid = glyph_id.replace("/", "__")
     crops_dir = run_dir / "crops"
     idx_file = crops_dir / "index.json"
@@ -160,26 +169,60 @@ def _find_fit_state(run_dir: Path, glyph_id: str) -> Path | None:
             if isinstance(entry, dict) and entry.get("fit_state"):
                 p = Path(entry["fit_state"])
                 if p.exists():
-                    return p
+                    sid = str(entry.get("state_glyph_id") or entry.get("yanshi_glyph_id") or state_glyph_id or glyph_id)
+                    return p, sid
         except Exception:  # noqa: BLE001
             pass
     direct = crops_dir / f"{safe_gid}_fit_state.bin"
     if direct.exists():
-        return direct
+        return direct, state_glyph_id or glyph_id
+
+    raw_gid: str | None = state_glyph_id
+    legacy_state: Path | None = None
+    char = glyph_id.split("/")[2] if len(glyph_id.split("/")) >= 3 else None
     for ir_name in ("plate_ir.json", "ir.json"):
         ir_p = run_dir / ir_name
         if not ir_p.exists():
             continue
         try:
             doc = json.loads(ir_p.read_text(encoding="utf-8"))
-            for i, g in enumerate(doc.get("glyphs") or []):
-                if str(g.get("glyph_id") or "") == glyph_id:
-                    cand = run_dir / "glyphs" / f"{i:03d}" / "fit_state.bin"
-                    if cand.exists():
-                        return cand
+            glyphs = doc.get("glyphs") or []
+            chosen_idx: int | None = None
+            for i, g in enumerate(glyphs):
+                g_raw = str(g.get("glyph_id") or "")
+                if g_raw == glyph_id or (raw_gid and g_raw == raw_gid):
+                    chosen_idx = i
+                    raw_gid = raw_gid or g_raw
+                    break
+            if chosen_idx is None and state_glyph_id:
+                for i, g in enumerate(glyphs):
+                    if str(g.get("glyph_id") or "") == state_glyph_id:
+                        chosen_idx = i
+                        raw_gid = state_glyph_id
+                        break
+            if chosen_idx is None and char:
+                for i, g in enumerate(glyphs):
+                    if str(g.get("char") or "") == char:
+                        chosen_idx = i
+                        raw_gid = raw_gid or str(g.get("glyph_id") or "")
+                        break
+            if chosen_idx is None and len(glyphs) == 1:
+                chosen_idx = 0
+                raw_gid = raw_gid or str(glyphs[0].get("glyph_id") or "")
+            if chosen_idx is not None:
+                cand = run_dir / "glyphs" / f"{chosen_idx:03d}" / "fit_state.bin"
+                if cand.exists():
+                    legacy_state = cand
         except Exception:  # noqa: BLE001
             pass
-    return None
+        break
+
+    root_state = run_dir / "fit_state.bin"
+    if root_state.exists():
+        return root_state, raw_gid or glyph_id
+    if legacy_state is not None and legacy_state.exists():
+        return legacy_state, raw_gid or glyph_id
+    return None, raw_gid or state_glyph_id or glyph_id
 
 
 def _ensure_glyph_evidence_images(
@@ -248,25 +291,32 @@ def _index_residual_reports(out_dir: Path) -> tuple[dict[str, dict[str, Any]], d
     by_idx: dict[int, dict[str, Any]] = {}
     fallback_single: dict[str, Any] | None = None
     search_dirs = [d for d in (out_dir / "residuals", out_dir) if d.exists()]
+    residual_files: list[Path] = []
     for sdir in search_dirs:
-        for p in sorted(sdir.glob("*residual*.json")):
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001
-                continue
-            if not isinstance(raw, dict):
-                continue
-            norm = _normalize_residual_report(raw)
-            gid = str(norm.get("glyph_id") or "")
-            if gid:
-                by_gid[gid] = norm
-            name = p.name
-            if name.startswith("glyph_") and name.endswith("_residual.json"):
-                middle = name[len("glyph_") : -len("_residual.json")]
-                if middle.isdigit():
-                    by_idx[int(middle)] = norm
-            if fallback_single is None:
-                fallback_single = norm
+        residual_files.extend(sorted(sdir.glob("*residual*.json")))
+    glyphs_dir = out_dir / "glyphs"
+    if glyphs_dir.exists():
+        residual_files.extend(sorted(glyphs_dir.glob("*/residual*.json")))
+    for p in residual_files:
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(raw, dict):
+            continue
+        norm = _normalize_residual_report(raw)
+        gid = str(norm.get("glyph_id") or "")
+        if gid:
+            by_gid[gid] = norm
+        name = p.name
+        if name.startswith("glyph_") and name.endswith("_residual.json"):
+            middle = name[len("glyph_") : -len("_residual.json")]
+            if middle.isdigit():
+                by_idx[int(middle)] = norm
+        elif p.parent.parent.name == "glyphs" and p.parent.parent.parent == out_dir and p.parent.name.isdigit():
+            by_idx[int(p.parent.name)] = norm
+        if fallback_single is None:
+            fallback_single = norm
     return by_gid, by_idx, fallback_single
 
 
@@ -292,6 +342,7 @@ def _discover_unseen_candidates(out_dir: Path, char: str) -> tuple[list[Candidat
     """Collect and deduplicate style-fit candidates (supports yanshi@next PlateIR, subdirs, and flat cand_*)."""
     # 1. yanshi@next real output: single ir.json / plate_ir.json with glyphs[] + glyphs/NNN/render.png
     from mogu.ir.plate_adapter import is_plate_ir, split_plate_ir_to_glyph_irs
+    from mogu.compose.candidates import canonicalize_candidate_ir, extract_energy_fields
 
     for plate_name in ("ir.json", "plate_ir.json"):
         plate_p = out_dir / plate_name
@@ -312,12 +363,13 @@ def _discover_unseen_candidates(out_dir: Path, char: str) -> tuple[list[Candidat
                             png_cand = split_dir / f"cand_{i + 1:03d}.png"
                             _render_ir_preview(can_g, png_cand)
                         sc_meta = raw_g.get("style_candidate") if isinstance(raw_g.get("style_candidate"), dict) else {}
-                        energy_val = float(sc_meta.get("energy", sc_meta.get("total_energy", 0.0)) or 0.0)
-                        breakdown = {
-                            k: float(v)
-                            for k, v in (sc_meta.get("energy_breakdown") or sc_meta.get("breakdown") or {}).items()
-                            if isinstance(v, (int, float))
-                        }
+                        energy_val, breakdown = extract_energy_fields(sc_meta)
+                        for src_key in ("energy_breakdown", "breakdown"):
+                            raw_bd = sc_meta.get(src_key)
+                            if isinstance(raw_bd, dict):
+                                for bk, bv in raw_bd.items():
+                                    if isinstance(bv, (int, float)):
+                                        breakdown.setdefault(str(bk), float(bv))
                         plate_records.append(
                             CandidateRecord(
                                 candidate_id=f"{char}_c{i + 1}",
@@ -350,7 +402,7 @@ def _discover_unseen_candidates(out_dir: Path, char: str) -> tuple[list[Candidat
             except Exception:  # noqa: BLE001
                 pass
 
-    kept, dups = collect_and_deduplicate_candidates(out_dir)
+    kept, dups = collect_and_deduplicate_candidates(out_dir, char=char)
     if kept or dups:
         return kept, dups
 
@@ -370,9 +422,12 @@ def _discover_unseen_candidates(out_dir: Path, char: str) -> tuple[list[Candidat
         breakdown: dict[str, float] = {}
         e_file = out_dir / f"{stem}_energy.json"
         if e_file.exists():
-            meta = json.loads(e_file.read_text(encoding="utf-8"))
-            energy_val = float(meta.get("total_energy", 0.0))
-            breakdown = {k: float(v) for k, v in (meta.get("breakdown") or {}).items()}
+            try:
+                meta = json.loads(e_file.read_text(encoding="utf-8"))
+            except Exception:  # noqa: BLE001
+                meta = {}
+            energy_val, breakdown = extract_energy_fields(meta)
+        ir_file = canonicalize_candidate_ir(ir_file, out_dir=out_dir, cand_id=f"{stem}_{idx}", char=char)
         raw_records.append(
             CandidateRecord(
                 candidate_id=f"{char}_c{idx + 1}",
@@ -455,6 +510,8 @@ def run_plate_pipeline(
         # 2. Initial fit-plate
         sm.transition("fit_queued", payload={"glyph_count": len(manifest.get("chars") or manifest.get("glyphs") or [])})
         sm.transition("fitting", payload={"round": 1})
+        existing_rows = repo.query_glyphs(master_id=master_id)
+        existing_glyph_ids = {str(r["glyph_id"]) for r in existing_rows}
         fit_res = fit_runner.fit_plate(
             manifest,
             run_dir / "round_1",
@@ -462,6 +519,8 @@ def run_plate_pipeline(
             script=script,
             master=master_id,
             use_curator_crops=use_curator_crops,
+            work_id=work_id,
+            existing_glyph_ids=existing_glyph_ids,
         )
         sm.transition("fit_done", payload={"out_dir": str(fit_res.out_dir), "protocol": fit_res.protocol})
 
@@ -476,9 +535,22 @@ def run_plate_pipeline(
             provenance_grade=provenance_grade,
         )
 
-        # 4. FitCritic <-> Refine loop on ingested glyphs (NEVER auto-accept if critic/evidence is missing!)
+        # 3b. Escalate any glyphs that failed validation/ingest instead of silently dropping them.
         verdicts: list[dict[str, Any]] = []
         escalated_glyphs: list[str] = []
+        for failed in ingest_summary.get("failed_glyphs", []) or []:
+            fgid = str(failed.get("glyph_id") or f"{master_id}/{work_id}/{failed.get('char', '?')}/ingest_failed")
+            if fgid not in escalated_glyphs:
+                escalated_glyphs.append(fgid)
+            queue.enqueue(
+                glyph_id=fgid,
+                reason=f"fit_ingest_failed:{failed.get('error', 'unknown')}",
+                evidence_paths=[str(fit_res.out_dir)],
+                agent_verdict_id=None,
+                metadata={"item_type": "fit_ingest_failure", "run_id": run_id, "error": failed.get("error")},
+            )
+
+        # 4. FitCritic <-> Refine loop on ingested glyphs (NEVER auto-accept if critic/evidence is missing!)
         critic = critic_provider
         if critic is None and cfg.vision.model_fit_critic:
             critic = create_vlm_provider(
@@ -616,6 +688,7 @@ def run_plate_pipeline(
                 current_out = fit_res.out_dir
                 current_res_index = initial_res_index
                 current_render_source = item["render_source"]
+                current_state_gid: str | None = None
                 passed = False
                 prev_overall = None
                 for r_num in range(1, rounds_limit + 1):
@@ -655,7 +728,9 @@ def run_plate_pipeline(
                             wm_path,
                         )
                         ref_cb = _extract_crop_box(ir_doc) or orig_crop_box
-                        fs_path = _find_fit_state(current_out, gid)
+                        fs_path, state_gid = _find_fit_state(
+                            current_out, gid, state_glyph_id=current_state_gid
+                        )
                         ref_res = fit_runner.refine(
                             constraints,
                             run_dir / f"refine_{safe_gid}_r{r_num + 1}",
@@ -667,10 +742,12 @@ def run_plate_pipeline(
                             ir_doc=ir_doc,
                             fit_state_path=fs_path,
                             weight_map_path=wm_path if wm_path.exists() else None,
+                            state_glyph_id=state_gid,
                         )
                         current_out = ref_res.out_dir
+                        current_state_gid = ref_res.state_glyph_id or state_gid
                         current_res_index = _index_residual_reports(current_out)
-                        ingest_fit_run(
+                        refine_ingest = ingest_fit_run(
                             cfg,
                             repo,
                             blobs,
@@ -680,12 +757,24 @@ def run_plate_pipeline(
                             provenance_grade=provenance_grade,
                             allow_update=True,
                             target_glyph_id=gid,
+                            source_glyph_id=state_gid,
                             roi_origin=ref_res.roi_origin,
                             original_crop_box=ref_res.original_crop_box or ref_cb,
                             plate_id_override=plate_id,
                             original_image_sha256=plate_sha256,
                             fit_round=r_num + 1,
                         )
+                        for failed in refine_ingest.get("failed_glyphs", []) or []:
+                            fgid = gid
+                            if fgid not in escalated_glyphs:
+                                escalated_glyphs.append(fgid)
+                            queue.enqueue(
+                                glyph_id=fgid,
+                                reason=f"refine_ingest_failed:{failed.get('error', 'unknown')}",
+                                evidence_paths=[str(current_out)],
+                                agent_verdict_id=None,
+                                metadata={"item_type": "refine_ingest_failure", "run_id": run_id, "round": r_num + 1},
+                            )
                         # Reload exact glyph_id row so next round reviews the newly refined IR
                         exact_rows = [r for r in repo.query_glyphs(master_id=master_id, char=row["char"]) if r["glyph_id"] == gid]
                         if exact_rows:
@@ -804,22 +893,39 @@ def run_unseen_pipeline(
             kept_cands, dup_cands = _discover_unseen_candidates(fit_res.out_dir, ch)
             return (ch, req, char_dir, kept_cands, len(dup_cands))
 
+        def _safe_prepare_unseen_char(ch: str) -> tuple[str, dict[str, Any] | None, Path, list[CandidateRecord], int, str | None]:
+            try:
+                ch_, req_, cdir_, kept_, dup_ = _prepare_unseen_char(ch)
+                return ch_, req_, cdir_, kept_, dup_, None
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("style fit failed for unseen char %s: %s", ch, exc)
+                return ch, None, run_dir / f"u{ord(ch):04X}", [], 0, str(exc)
+
         max_unseen_workers = min(max(1, int(cfg.yanshi.jobs)), max(1, len(chars)))
         if max_unseen_workers > 1 and len(chars) > 1:
             with ThreadPoolExecutor(max_workers=max_unseen_workers) as pool:
-                per_char_cands = list(pool.map(_prepare_unseen_char, chars))
+                per_char_cands = list(pool.map(_safe_prepare_unseen_char, chars))
         else:
-            per_char_cands = [_prepare_unseen_char(ch) for ch in chars]
+            per_char_cands = [_safe_prepare_unseen_char(ch) for ch in chars]
 
         sm.transition("candidates_ready", payload={"total_chars": len(per_char_cands)})
         sm.transition("blind_ranking", payload={"master_id": master_id})
 
-        for ch, req, char_dir, cand_records, dup_count in per_char_cands:
+        for ch, req, char_dir, cand_records, dup_count, prep_error in per_char_cands:
             winner_id: str | None = None
             verdict_id: str | None = None
             persisted_gid: str | None = None
 
-            if not cand_records:
+            if req is None:
+                escalated.append(ch)
+                queue.enqueue(
+                    glyph_id=f"unseen:{master_id}:{ch}",
+                    reason=f"style_fit_failed:{prep_error or 'unknown'}",
+                    evidence_paths=[str(char_dir)],
+                    agent_verdict_id=None,
+                    metadata={"item_type": "style_fit_runtime_error", "run_id": run_id, "error": prep_error},
+                )
+            elif not cand_records:
                 escalated.append(ch)
                 queue.enqueue(
                     glyph_id=f"unseen:{master_id}:{ch}",
@@ -857,31 +963,42 @@ def run_unseen_pipeline(
                     if win_rec:
                         accepted_renders.append(win_rec.render_path)
                         # Persist winning unseen IR into Repository & mark_accepted so font pipeline can use it!
-                        win_ir = json.loads(win_rec.ir_path.read_text(encoding="utf-8"))
-                        win_ir["char"] = ch
-                        win_ir["script"] = canonical_script(win_ir.get("script") or script)
-                        existing_unseen = [
-                            r
-                            for r in repo.query_glyphs(master_id=master_id, char=ch)
-                            if r.get("work_id") == "unseen_synth"
-                        ]
-                        persisted_gid = make_glyph_id(master_id, "unseen_synth", ch, len(existing_unseen))
-                        win_ir["glyph_id"] = persisted_gid
-                        prov = win_ir.setdefault("provenance", {})
-                        prov["master_id"] = master_id
-                        prov["work_id"] = "unseen_synth"
-                        prov["provenance_grade"] = "synthetic"
-                        prov.setdefault("license", cfg.fonts.license)
-                        qual = win_ir.setdefault("quality", {})
-                        qual["accepted"] = True
-                        qual["agent_review"] = v
-                        validate_ir(win_ir)
-                        safe_name = persisted_gid.replace("/", "__") + ".json"
-                        dest_path = cfg.paths.glyphs_dir / master_id / "unseen_synth" / safe_name
-                        repo.insert_glyph(win_ir, dest_path, fit_run_id=run_id)
-                        repo.mark_accepted(persisted_gid, True, agent_review=v)
-                        persisted_glyph_ids.append(persisted_gid)
-                        accepted_glyph_ids.append(persisted_gid)
+                        try:
+                            win_ir = json.loads(win_rec.ir_path.read_text(encoding="utf-8"))
+                            win_ir["char"] = ch
+                            win_ir["script"] = canonical_script(win_ir.get("script") or script)
+                            existing_unseen = [
+                                r
+                                for r in repo.query_glyphs(master_id=master_id, char=ch)
+                                if r.get("work_id") == "unseen_synth"
+                            ]
+                            persisted_gid = make_glyph_id(master_id, "unseen_synth", ch, len(existing_unseen))
+                            win_ir["glyph_id"] = persisted_gid
+                            prov = win_ir.setdefault("provenance", {})
+                            prov["master_id"] = master_id
+                            prov["work_id"] = "unseen_synth"
+                            prov["provenance_grade"] = "synthetic"
+                            prov.setdefault("license", cfg.fonts.license)
+                            qual = win_ir.setdefault("quality", {})
+                            qual["accepted"] = True
+                            qual["agent_review"] = v
+                            validate_ir(win_ir)
+                            safe_name = persisted_gid.replace("/", "__") + ".json"
+                            dest_path = cfg.paths.glyphs_dir / master_id / "unseen_synth" / safe_name
+                            repo.insert_glyph(win_ir, dest_path, fit_run_id=run_id)
+                            repo.mark_accepted(persisted_gid, True, agent_review=v)
+                            persisted_glyph_ids.append(persisted_gid)
+                            accepted_glyph_ids.append(persisted_gid)
+                        except Exception as persist_exc:  # noqa: BLE001
+                            persisted_gid = None
+                            escalated.append(ch)
+                            queue.enqueue(
+                                glyph_id=f"unseen:{master_id}:{ch}",
+                                reason=f"candidate_persist_failed:{persist_exc}",
+                                evidence_paths=[str(char_dir)],
+                                agent_verdict_id=verdict_id,
+                                metadata={"item_type": "unseen_persist_failure", "run_id": run_id, "error": str(persist_exc)},
+                            )
                 else:
                     escalated.append(ch)
                     queue.enqueue(
@@ -894,7 +1011,7 @@ def run_unseen_pipeline(
             results.append(
                 {
                     "char": ch,
-                    "request_sha256": req["request_sha256"],
+                    "request_sha256": req.get("request_sha256") if isinstance(req, dict) else None,
                     "candidate_count": len(cand_records),
                     "deduplicated_count": dup_count,
                     "winner_id": winner_id,
@@ -1110,7 +1227,7 @@ def run_font_pipeline(
             res.manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
             repo.update_font_qa_status(res.build_id, qa_status)
-            sm.transition("published" if qa_status == "passed" else "failed", payload={"qa_status": qa_status})
+            sm.transition("published" if qa_status in ("passed", "passed_sampled") else "failed", payload={"qa_status": qa_status})
 
         return {
             "run_id": sm.run_id,

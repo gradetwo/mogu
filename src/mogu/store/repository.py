@@ -25,14 +25,16 @@ class Repository:
         self.conn = init_db(self.db_path)
         self._tx_depth = 0
         self._tx_created_files: list[list[Path]] = []
+        self._tx_backups: list[list[tuple[Path, bytes]]] = []
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """Batch multiple repository writes with SAVEPOINT nesting and orphan file cleanup on rollback."""
+        """Batch repository writes with SAVEPOINT nesting, rollback file backups, and orphan cleanup."""
         self._tx_depth += 1
         depth = self._tx_depth
         sp_name = f"mogu_sp_{depth}"
         self._tx_created_files.append([])
+        self._tx_backups.append([])
         if depth > 1:
             self.conn.execute(f"SAVEPOINT {sp_name}")
         try:
@@ -43,12 +45,19 @@ class Repository:
                 self.conn.execute(f"RELEASE SAVEPOINT {sp_name}")
             if depth > 1:
                 self._tx_created_files[-2].extend(self._tx_created_files[-1])
+                self._tx_backups[-2].extend(self._tx_backups[-1])
         except Exception:
             if depth == 1:
                 self.conn.rollback()
             else:
                 self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
                 self.conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            for path, old_bytes in reversed(self._tx_backups[-1]):
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(old_bytes)
+                except OSError:
+                    pass
             for orphan in self._tx_created_files[-1]:
                 try:
                     orphan.unlink(missing_ok=True)
@@ -57,6 +66,7 @@ class Repository:
             raise
         finally:
             self._tx_created_files.pop()
+            self._tx_backups.pop()
             self._tx_depth -= 1
 
     @contextmanager
@@ -117,6 +127,11 @@ class Repository:
     def insert_glyph(self, ir: dict[str, Any], ir_path: Path, *, fit_run_id: str = "") -> str:
         validate_ir(ir)
         existed_before = ir_path.exists()
+        if existed_before and self._tx_backups:
+            try:
+                self._tx_backups[-1].append((ir_path, ir_path.read_bytes()))
+            except OSError:
+                pass
         ir_sha = atomic_write_json(ir_path, ir)
         if not existed_before and self._tx_created_files:
             self._tx_created_files[-1].append(ir_path)

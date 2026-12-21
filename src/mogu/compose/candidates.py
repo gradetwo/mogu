@@ -11,6 +11,9 @@ from typing import Any
 import numpy as np
 from PIL import Image
 
+from mogu.ir.canonical import atomic_write_json
+from mogu.ir.plate_adapter import is_plate_ir, split_plate_ir_to_glyph_irs
+
 
 @dataclass
 class CandidateRecord:
@@ -22,6 +25,69 @@ class CandidateRecord:
     energy_breakdown: dict[str, float]
     duplicate_of: str | None = None
 
+
+
+def extract_energy_fields(meta: Any) -> tuple[float, dict[str, float]]:
+    """Extract (total, breakdown) from legacy mogu or real yanshi energy.json payloads.
+
+    yanshi writes ``{"energy": {"total": ..., "struct_e": ..., "layout": ..., ...}}`` while
+    older fixtures/mogu used ``{"total_energy": ..., "breakdown": {...}}``. Both are accepted.
+    """
+    if not isinstance(meta, dict):
+        return 0.0, {}
+    raw_energy = meta.get("energy")
+    if isinstance(raw_energy, dict):
+        total = float(raw_energy.get("total", 0.0) or 0.0)
+        breakdown = {
+            str(k): float(v)
+            for k, v in raw_energy.items()
+            if k != "total" and isinstance(v, (int, float))
+        }
+        return total, breakdown
+    if isinstance(raw_energy, (int, float)):
+        total = float(raw_energy)
+    else:
+        total = float(meta.get("total_energy", meta.get("total", 0.0)) or 0.0)
+    raw_bd = meta.get("breakdown")
+    if not isinstance(raw_bd, dict):
+        raw_bd = {}
+        for k in ("struct_e", "layout", "stroke", "radical", "smooth", "layout_e"):
+            if isinstance(meta.get(k), (int, float)):
+                raw_bd[k] = meta[k]
+    breakdown = {str(k): float(v) for k, v in raw_bd.items() if isinstance(v, (int, float))}
+    return total, breakdown
+
+
+def canonicalize_candidate_ir(
+    ir_path: Path,
+    *,
+    out_dir: Path,
+    cand_id: str,
+    char: str | None = None,
+) -> Path:
+    """Return a single-glyph canonical IR path, splitting yanshi PlateIR candidates if needed."""
+    try:
+        doc = json.loads(ir_path.read_text(encoding="utf-8"))
+    except Exception:
+        return ir_path
+    if not isinstance(doc, dict) or not is_plate_ir(doc):
+        return ir_path
+    glyphs = split_plate_ir_to_glyph_irs(doc)
+    if not glyphs:
+        return ir_path
+    chosen = None
+    if char:
+        for g_doc in glyphs:
+            if str(g_doc.get("char")) == char:
+                chosen = g_doc
+                break
+    if chosen is None:
+        chosen = glyphs[0]
+    split_dir = out_dir / "_split_candidates"
+    split_dir.mkdir(parents=True, exist_ok=True)
+    dst = split_dir / f"{cand_id}.ir.json"
+    atomic_write_json(dst, chosen)
+    return dst
 
 def compute_dhash(image_path: Path, hash_size: int = 8) -> int:
     """Compute a deterministic 64-bit difference hash (dHash) of an image."""
@@ -49,6 +115,7 @@ def collect_and_deduplicate_candidates(
     out_dir: Path,
     *,
     similarity_threshold: float = 0.98,
+    char: str | None = None,
 ) -> tuple[list[CandidateRecord], list[CandidateRecord]]:
     """Collect candidate IR/renders from out_dir and deduplicate near-identical renders.
 
@@ -65,9 +132,12 @@ def collect_and_deduplicate_candidates(
         energy = 0.0
         breakdown: dict[str, float] = {}
         if meta_path.exists():
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            energy = float(meta.get("total_energy", 0.0))
-            breakdown = {k: float(v) for k, v in meta.get("breakdown", {}).items()}
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+            energy, breakdown = extract_energy_fields(meta)
+        ir_path = canonicalize_candidate_ir(ir_path, out_dir=out_dir, cand_id=cand_dir.name, char=char)
         raw_records.append(
             CandidateRecord(
                 candidate_id=cand_dir.name,

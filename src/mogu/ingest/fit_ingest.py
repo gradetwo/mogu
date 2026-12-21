@@ -62,6 +62,7 @@ def ingest_fit_run(
     run_id: str | None = None,
     allow_update: bool = False,
     target_glyph_id: str | None = None,
+    source_glyph_id: str | None = None,
     roi_origin: tuple[int, int] | None = None,
     original_crop_box: dict[str, Any] | None = None,
     plate_id_override: str | None = None,
@@ -100,6 +101,43 @@ def ingest_fit_run(
         with repo.transaction():
             for ir_file in ir_files:
                 raw_doc = json.loads(ir_file.read_text(encoding="utf-8"))
+                selected_orig_indices: list[int | None] | None = None
+                if is_plate_ir(raw_doc):
+                    raw_glyphs = raw_doc.get("glyphs") or []
+                    raw_gid_to_idx = {
+                        str(g.get("glyph_id") or ""): i for i, g in enumerate(raw_glyphs)
+                    }
+                    wanted = source_glyph_id or (
+                        target_glyph_id if target_glyph_id and len(raw_glyphs) > 1 else None
+                    )
+                    if wanted:
+                        matched = [
+                            (i, g)
+                            for i, g in enumerate(raw_glyphs)
+                            if str(g.get("glyph_id") or "") == wanted
+                        ]
+                        if matched:
+                            raw_doc = {**raw_doc, "glyphs": [g for _, g in matched]}
+                            selected_orig_indices = [i for i, _ in matched]
+                        elif source_glyph_id and len(raw_glyphs) > 1:
+                            # Multi-glyph state: never ingest sibling glyphs into the target glyph row.
+                            alt = [
+                                (i, g)
+                                for i, g in enumerate(raw_glyphs)
+                                if target_glyph_id and str(g.get("glyph_id") or "") == target_glyph_id
+                            ]
+                            if alt:
+                                raw_doc = {**raw_doc, "glyphs": [g for _, g in alt]}
+                                selected_orig_indices = [i for i, _ in alt]
+                            else:
+                                raise ValidationError(
+                                    f"source_glyph_id {source_glyph_id!r} not found in {ir_file} (available: {list(raw_gid_to_idx)[:6]})"
+                                )
+                    if selected_orig_indices is None:
+                        selected_orig_indices = [
+                            raw_gid_to_idx.get(str(g.get("glyph_id") or ""))
+                            for g in (raw_doc.get("glyphs") or [])
+                        ]
                 glyph_docs = (
                     split_plate_ir_to_glyph_irs(
                         raw_doc,
@@ -113,7 +151,7 @@ def ingest_fit_run(
 
                 all_pngs = sorted(ir_file.parent.glob("*.png"))
                 is_multi = len(glyph_docs) > 1
-                for ir in glyph_docs:
+                for doc_pos, ir in enumerate(glyph_docs):
                     ir["script"] = canonical_script(ir["script"])
                     prov = ir.setdefault("provenance", {})
                     prov["master_id"] = master_id
@@ -126,6 +164,8 @@ def ingest_fit_run(
                     idx = instance_counter.get(ch, 0)
                     instance_counter[ch] = idx + 1
                     if target_glyph_id and len(glyph_docs) == 1:
+                        ir["glyph_id"] = target_glyph_id
+                    elif source_glyph_id and len(glyph_docs) == 1 and target_glyph_id:
                         ir["glyph_id"] = target_glyph_id
                     elif not ir.get("glyph_id") or "/" not in str(ir["glyph_id"]) or str(ir["glyph_id"]) in seen_gids_in_run:
                         cand_gid = make_glyph_id(master_id, work_id, ch, idx)
@@ -218,6 +258,7 @@ def ingest_fit_run(
 
                             ev_blobs: dict[str, str] = {}
                             safe_gid_prefix = ir["glyph_id"].replace("/", "__")
+                            ev_pngs: list[Path] = []
                             for img_p in all_pngs:
                                 if is_multi and not (
                                     safe_gid_prefix in img_p.name
@@ -226,6 +267,20 @@ def ingest_fit_run(
                                     or img_p.name == "compare.png"
                                 ):
                                     continue
+                                ev_pngs.append(img_p)
+                            orig_idx = (
+                                selected_orig_indices[doc_pos]
+                                if selected_orig_indices and doc_pos < len(selected_orig_indices)
+                                else None
+                            )
+                            if orig_idx is not None:
+                                gdir = ir_file.parent / "glyphs" / f"{orig_idx:03d}"
+                                ev_pngs.extend(sorted(gdir.glob("*.png")))
+                            seen_ev_names: set[str] = set()
+                            for img_p in ev_pngs:
+                                if img_p.name in seen_ev_names:
+                                    continue
+                                seen_ev_names.add(img_p.name)
                                 digest, _ = blobs.put_file(img_p)
                                 ev_blobs[img_p.name] = digest
                             if ev_blobs:

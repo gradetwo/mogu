@@ -885,7 +885,7 @@ def test_yanshi_agent_constraints_serde_contract(tmp_path: Path) -> None:
     )
     y_doc, dropped = translate_constraints_for_yanshi(doc, ir_doc=ir_doc)
     assert isinstance(y_doc["global_hints"], list)
-    assert y_doc["global_hints"] == [{"action": "shift", "delta_em": [5.0, -3.0]}]
+    assert y_doc["global_hints"] == [{"action": "shift_all", "delta_em": [5.0, -3.0]}]
     assert any(d.get("key") == "rebalance_zhonggong" for d in dropped)
     assert y_doc["weight_map"] == str(tmp_path / "wm.png")
     assert len(y_doc["stroke_hints"]) == 4
@@ -1546,7 +1546,8 @@ def test_real_yanshi_next_7param_affine_duplicate_chars_and_db_order_evidence(tm
 
     # 1. Verify _affine_to_2x3 honors both shear_x and shear_y
     m = _affine_to_2x3({"scale_x": 4.0, "scale_y": 5.0, "rotation_deg": 0.0, "shear_x": 0.5, "shear_y": -0.25, "tx": 10.0, "ty": 20.0})
-    assert m == [[4.0, 0.5, 10.0], [-0.25, 5.0, 20.0]]
+    # M = R(rotation) * Shear * Scale, identical to yanshi SourceToEmAffine::matrix()
+    assert m == [[4.0, 2.5, 10.0], [-1.0, 5.0, 20.0]]
 
     # 2. Fake yanshi@next binary emitting real 7-param geometry.source_to_em, SourceCropIr {plate_id,x,y,w,h,pad},
     #    plate_stats, and --out-dir glyphs/000/{target,render}.png with distinct colors per char
@@ -1640,9 +1641,10 @@ out_ir.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
     # P0-3: all 4 glyphs have unique glyph_ids
     gids = [g["glyph_id"] for g in merged["glyphs"]]
     assert len(gids) == 4 and len(set(gids)) == 4
-    # P0-1: 7-param geometry.source_to_em shifted in place (tx' = 0 - 10*10 - 0.5*20 = -110, ty' = 0 - 10*20 = -200)
+    # P0-1: 7-param geometry.source_to_em shifted in place using yanshi M = R*Shear*Scale:
+    # a=10, b=0.5*10=5 -> tx' = 0 - 10*10 - 5*20 = -200, ty' = 0 - 10*20 = -200
     g0 = merged["glyphs"][0]
-    assert g0["geometry"]["source_to_em"]["tx"] == -110.0
+    assert g0["geometry"]["source_to_em"]["tx"] == -200.0
     assert g0["geometry"]["source_to_em"]["ty"] == -200.0
     assert g0["geometry"]["source_to_em"]["shear_x"] == 0.5
     # SourceCropIr preserved pad=6 and shifted x/y
@@ -1687,7 +1689,7 @@ def test_style_fit_request_and_yanshi_next_plate_ir_candidate_discovery(tmp_path
     req = build_style_fit_request(cfg, master_id="ouyang_xun", char="永", script="kai", num_candidates=2)
     assert req["text"] == "永"
     assert req["master"] == "ouyang_xun"
-    assert req["style_pack"]["ir_version"] == "callig-style-pack/2.0"
+    assert req["style_pack"] is None  # no L2 style_pack yet -> JSON null, never a bogus stub object
 
     # Real yanshi@next style-fit output: single ir.json (PlateIR kind="style_fit") + glyphs/000/render.png
     sf_out = tmp_path / "sf_out"
@@ -2055,4 +2057,4 @@ def test_fit_ingest_per_glyph_savepoint_isolation_sharded_vlm_cache_and_cli_gc(t
     # 4. Preloaded skeleton_index matches single-char build_style_fit_request
     sk_idx, sk_ver = load_skeleton_index(cfg, "kai")
     req_pre = build_style_fit_request(cfg, master_id="m", char="永", script="kai", skeleton_index=sk_idx, skeleton_version_override=sk_ver, style_pack_doc={})
-    assert req_pre["text"] == "永" and req_pre["style_pack"]["ir_version"] == "callig-style-pack/2.0"
+    assert req_pre["text"] == "永" and req_pre["style_pack"] is None

@@ -362,14 +362,23 @@ def translate_constraints_for_yanshi(
             dropped.append({"kind": "topology_action_fields", "action": act_name, "fields": extra_unsupported, "reason": "unsupported_by_yanshi"})
         topology_actions.append(t_out)
 
+    def _global_action(raw_action: Any) -> str:
+        act = str(raw_action)
+        return {
+            "shift": "shift_all",
+            "translate": "translate_all",
+            "widen": "widen_all",
+            "narrow": "narrow_all",
+        }.get(act, act)
+
     raw_global = constraints_doc.get("global_hints")
     global_hints_arr: list[dict[str, Any]] = []
     if isinstance(raw_global, dict):
         for k, v in raw_global.items():
             if k in ("shift", "delta_em", "global_shift") and isinstance(v, (list, tuple)) and len(v) == 2:
-                global_hints_arr.append({"action": "shift", "delta_em": [round(float(v[0]), 3), round(float(v[1]), 3)]})
+                global_hints_arr.append({"action": "shift_all", "delta_em": [round(float(v[0]), 3), round(float(v[1]), 3)]})
             elif isinstance(v, dict) and "action" in v:
-                gh: dict[str, Any] = {"action": str(v["action"])}
+                gh: dict[str, Any] = {"action": _global_action(v["action"])}
                 if "delta_em" in v and isinstance(v["delta_em"], (list, tuple)) and len(v["delta_em"]) == 2:
                     gh["delta_em"] = [round(float(v["delta_em"][0]), 3), round(float(v["delta_em"][1]), 3)]
                 global_hints_arr.append(gh)
@@ -378,7 +387,7 @@ def translate_constraints_for_yanshi(
     elif isinstance(raw_global, list):
         for g_item in raw_global:
             if isinstance(g_item, dict) and g_item.get("action"):
-                gh = {"action": str(g_item["action"])}
+                gh = {"action": _global_action(g_item["action"])}
                 if "delta_em" in g_item and isinstance(g_item["delta_em"], (list, tuple)) and len(g_item["delta_em"]) == 2:
                     gh["delta_em"] = [round(float(g_item["delta_em"][0]), 3), round(float(g_item["delta_em"][1]), 3)]
                 global_hints_arr.append(gh)

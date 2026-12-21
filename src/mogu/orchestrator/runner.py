@@ -53,19 +53,43 @@ def _filter_constraints_for_crop(
     entry_glyph_id: str | None,
     char: str,
 ) -> dict[str, Any] | None:
-    """Return constraints_doc only if it explicitly targets this crop's glyph_id or char (never broadcast)."""
+    """Select per-glyph constraints for a Curator crop without dropping global directives."""
     if not constraints_doc:
         return None
     target_gid = str(constraints_doc.get("glyph_id") or "").strip()
     target_char = str(constraints_doc.get("char") or "").strip()
+    canonical_gid = str(constraints_doc.get("canonical_glyph_id") or "").strip()
+    if not target_gid and not target_char:
+        # Untargeted document: global directives apply to every crop as-is.
+        return constraints_doc
+    matched = False
     if target_gid:
-        if entry_glyph_id and entry_glyph_id == target_gid:
-            return constraints_doc
-        return None
-    if target_char:
-        return constraints_doc if target_char == char else None
-    return None
+        gids = {target_gid}
+        if canonical_gid:
+            gids.add(canonical_gid)
+        if entry_glyph_id:
+            entry = str(entry_glyph_id)
+            matched = entry in gids or entry == f"export:{target_gid}" or (
+                bool(canonical_gid) and entry == f"export:{canonical_gid}"
+            )
+        elif "/" in target_gid:
+            # No exact manifest glyph_id available: fall back to the char segment of `master/work/char/idx`.
+            parts = target_gid.split("/")
+            if len(parts) >= 3 and parts[2] == char:
+                matched = True
+    elif target_char:
+        matched = target_char == char
 
+    if matched:
+        return constraints_doc
+    global_only: dict[str, Any] = {}
+    for key in ("global_hints", "hard_veto", "weight_map_path", "weight_map", "schema_version"):
+        if key in constraints_doc and constraints_doc[key]:
+            global_only[key] = constraints_doc[key]
+    if global_only:
+        global_only["glyph_id"] = ""
+        return global_only
+    return None
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +111,7 @@ class YanshiRunResult:
     dropped_constraints: list[dict[str, Any]] | None = None
     skipped_invalid_crops: list[dict[str, Any]] | None = None
     fallback_reason: str | None = None
+    state_glyph_id: str | None = None
 
 
 class YanshiFitRunner:
@@ -145,12 +170,33 @@ class YanshiFitRunner:
         if rc_cap == 0 and out_cap.strip().startswith("{"):
             try:
                 parsed = json.loads(out_cap.strip())
-                if isinstance(parsed, dict) and any(k in parsed for k in ("fit_plate", "style_fit", "fit_single")):
+                if isinstance(parsed, dict) and any(
+                    k in parsed for k in ("fit_plate", "style_fit", "fit_single", "subcommands", "options")
+                ):
+                    sub = set()
+                    if isinstance(parsed.get("subcommands"), list):
+                        sub = {str(x).replace("-", "_") for x in parsed["subcommands"]}
+                    opts = parsed.get("options") if isinstance(parsed.get("options"), dict) else {}
+                    def _cap(name: str, sub_name: str, opt_flag: str | None = None) -> bool:
+                        if name in parsed and isinstance(parsed[name], bool):
+                            return bool(parsed[name])
+                        if sub_name in sub:
+                            return True
+                        if opt_flag:
+                            if opt_flag in opts:
+                                return bool(opts[opt_flag])
+                            if any(str(x) == opt_flag for x in (parsed.get("options") or [])):
+                                return True
+                        return False
                     self._capabilities = {
-                        "fit_plate": bool(parsed.get("fit_plate", True)),
-                        "fit_single": bool(parsed.get("fit_single", False)),
-                        "style_fit": bool(parsed.get("style_fit", False)),
-                        "refine": bool(parsed.get("refine", False)),
+                        "fit_plate": _cap("fit_plate", "fit_plate"),
+                        "fit_single": _cap("fit_single", "fit_single"),
+                        "style_fit": _cap("style_fit", "style_fit"),
+                        "refine": _cap("refine", "refine"),
+                        "out_dir": _cap("out_dir", "out_dir", "--out-dir"),
+                        "weight_map": _cap("weight_map", "weight_map", "--weight-map"),
+                        "work_id": _cap("work_id", "work_id", "--work-id"),
+                        "plate_id": _cap("plate_id", "plate_id", "--plate-id"),
                     }
                     return dict(self._capabilities)
             except Exception:  # noqa: BLE001
@@ -158,7 +204,10 @@ class YanshiFitRunner:
 
         proto = self.detect_protocol()
         if proto == "v2_request":
-            self._capabilities = {"fit_plate": True, "fit_single": True, "style_fit": True, "refine": True}
+            self._capabilities = {
+                "fit_plate": True, "fit_single": True, "style_fit": True, "refine": True,
+                "out_dir": True, "weight_map": True, "work_id": True, "plate_id": True,
+            }
             return dict(self._capabilities)
 
         _, fp_help = self._run_help(["fit-plate", "--help"])
@@ -171,6 +220,8 @@ class YanshiFitRunner:
             "refine": False,
             "out_dir": ("--out-dir" in combined_help),
             "weight_map": ("--weight-map" in combined_help),
+            "work_id": ("--work-id" in combined_help),
+            "plate_id": ("--plate-id" in combined_help),
         }
         for key, subcmd in (("fit_single", "fit-single"), ("style_fit", "style-fit"), ("refine", "refine")):
             # If root usage explicitly lists the subcommand (outside an error echo), accept it
@@ -298,6 +349,8 @@ class YanshiFitRunner:
         work_size: int | None = None,
         master: str | None = None,
         weight_map_path: Path | None = None,
+        work_id: str | None = None,
+        plate_id: str | None = None,
     ) -> YanshiRunResult:
         """Invoke real yanshi-fit `fit-plate` CLI with `--image/--text/--script/--out-ir/--out-compare`."""
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -338,6 +391,10 @@ class YanshiFitRunner:
             cmd.extend(["--out-dir", str(out_dir)])
         if weight_map_path is not None and weight_map_path.exists() and caps.get("weight_map", False):
             cmd.extend(["--weight-map", str(weight_map_path)])
+        if work_id and caps.get("work_id", False):
+            cmd.extend(["--work-id", str(work_id)])
+        if plate_id and caps.get("plate_id", False):
+            cmd.extend(["--plate-id", str(plate_id)])
 
         return self._execute(
             cmd,
@@ -358,6 +415,9 @@ class YanshiFitRunner:
         constraints_path: Path | None = None,
         work_size: int | None = None,
         master: str | None = None,
+        work_id: str | None = None,
+        plate_id: str | None = None,
+        weight_map_path: Path | None = None,
     ) -> YanshiRunResult:
         """Invoke real yanshi-fit `fit-single --layout single_char` on a single Curator crop."""
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -393,8 +453,15 @@ class YanshiFitRunner:
             cmd.extend(["--master", master])
         if constraints_path is not None:
             cmd.extend(["--constraints", str(constraints_path)])
-        if self.probe_capabilities().get("out_dir", False):
+        caps = self.probe_capabilities()
+        if caps.get("out_dir", False):
             cmd.extend(["--out-dir", str(out_dir)])
+        if work_id and caps.get("work_id", False):
+            cmd.extend(["--work-id", str(work_id)])
+        if plate_id and caps.get("plate_id", False):
+            cmd.extend(["--plate-id", str(plate_id)])
+        if weight_map_path is not None and weight_map_path.exists() and caps.get("weight_map", False):
+            cmd.extend(["--weight-map", str(weight_map_path)])
 
         return self._execute(
             cmd,
@@ -415,6 +482,8 @@ class YanshiFitRunner:
         master: str | None = None,
         constraints_doc: dict[str, Any] | None = None,
         use_curator_crops: bool = False,
+        work_id: str | None = None,
+        existing_glyph_ids: set[str] | None = None,
     ) -> YanshiRunResult:
         proto = self.detect_protocol()
         if proto == "yanshi_cli" and plate_image is not None:
@@ -510,6 +579,7 @@ class YanshiFitRunner:
                             "crop_p": crop_p,
                             "crop_sha": crop_sha,
                             "constraints_path": crop_constraints_path,
+                            "plate_id": f"{plate_id_val}_c{c_idx:03d}",
                         }
                     )
 
@@ -522,6 +592,8 @@ class YanshiFitRunner:
                             run_dir=task["c_dir"],
                             constraints_path=task["constraints_path"],
                             master=master,
+                            work_id=work_id or plate_id_val,
+                            plate_id=task["plate_id"],
                         )
                     return self.fit_plate_cli(
                         plate_image=task["crop_p"],
@@ -531,6 +603,8 @@ class YanshiFitRunner:
                         constraints_path=task["constraints_path"],
                         layout="single_char",
                         master=master,
+                        work_id=work_id or plate_id_val,
+                        plate_id=task["plate_id"],
                     )
 
                 max_crop_workers = min(max(1, int(self.cfg.jobs)), max(1, len(crop_tasks)))
@@ -547,9 +621,11 @@ class YanshiFitRunner:
                 total_elapsed_ms = 0
                 expected_chars: list[str] = []
                 char_counts: dict[str, int] = {}
-                sub_plate_stats: list[dict[str, Any]] = []
+                sub_plate_stats: list[tuple[dict[str, Any], int]] = []
                 sub_materials: list[dict[str, Any]] = []
                 agg_timing: dict[str, float] = {}
+                agg_warnings: list[str] = []
+                used_gids: set[str] = set(existing_glyph_ids or ())
 
                 for task, sub_res in zip(crop_tasks, crop_results):
                     ch = task["ch"]
@@ -560,11 +636,22 @@ class YanshiFitRunner:
                     last_res = sub_res
                     total_elapsed_ms += sub_res.elapsed_ms
 
-                    sub_ir = json.loads((sub_res.out_dir / "plate_ir.json").read_text(encoding="utf-8"))
+                    sub_ir_path = sub_res.out_dir / "plate_ir.json"
+                    if not sub_ir_path.exists():
+                        alt_ir = sub_res.out_dir / "ir.json"
+                        if alt_ir.exists():
+                            sub_ir_path = alt_ir
+                        else:
+                            continue
+                    sub_ir = json.loads(sub_ir_path.read_text(encoding="utf-8"))
                     if base_envelope is None:
                         base_envelope = {k: v for k, v in sub_ir.items() if k != "glyphs"}
+                    sub_glyph_count = max(1, len(sub_ir.get("glyphs") or []))
                     if isinstance(sub_ir.get("plate_stats"), dict):
-                        sub_plate_stats.append(sub_ir["plate_stats"])
+                        sub_plate_stats.append((sub_ir["plate_stats"], sub_glyph_count))
+                    for w in sub_ir.get("warnings") or []:
+                        if str(w) not in agg_warnings:
+                            agg_warnings.append(str(w))
                     if isinstance(sub_ir.get("material"), dict):
                         sub_materials.append(sub_ir["material"])
                     if isinstance(sub_ir.get("timing"), dict):
@@ -580,11 +667,16 @@ class YanshiFitRunner:
 
                     for sub_g_idx, g_item in enumerate(sub_ir.get("glyphs") or []):
                         g_item = dict(g_item)
+                        raw_yanshi_gid = str(g_item.get("glyph_id") or "")
                         g_ch = str(g_item.get("char") or ch)
-                        # P0-3: guarantee unique glyph_id per (master, plate, char, occurrence)
+                        # Guarantee unique glyph_id consistent with provenance work_id and existing DB rows
                         occ = char_counts.get(g_ch, 0)
+                        if existing_glyph_ids:
+                            while make_glyph_id(master or "unknown_master", work_id or plate_id_val, g_ch, occ) in used_gids:
+                                occ += 1
                         char_counts[g_ch] = occ + 1
-                        unique_gid = make_glyph_id(master or "unknown_master", plate_id_val, g_ch, occ)
+                        unique_gid = make_glyph_id(master or "unknown_master", work_id or plate_id_val, g_ch, occ)
+                        used_gids.add(unique_gid)
                         g_item["glyph_id"] = unique_gid
                         safe_gid = unique_gid.replace("/", "__")
 
@@ -597,18 +689,22 @@ class YanshiFitRunner:
                             shifted_sc["y"] = int(round(float(raw_sc["y"]))) + y0
                             shifted_sc["w"] = max(1, int(round(float(raw_sc["w"]))))
                             shifted_sc["h"] = max(1, int(round(float(raw_sc["h"]))))
-                            shifted_sc["crop_image_sha256"] = crop_sha
+                            shifted_sc.pop("crop_image_sha256", None)
                             g_item["source_crop"] = shifted_sc
                         else:
+                            raw_pad = raw_sc.get("pad") if isinstance(raw_sc, dict) else None
+                            if not isinstance(raw_pad, dict):
+                                raw_pad = {"left": 0, "top": 0, "right": 0, "bottom": 0}
                             g_item["source_crop"] = {
                                 "plate_id": plate_id_val,
                                 "x": x0,
                                 "y": y0,
                                 "w": x1 - x0,
                                 "h": y1 - y0,
-                                "pad": int(raw_sc.get("pad", 0)) if isinstance(raw_sc, dict) else 0,
-                                "crop_image_sha256": crop_sha,
+                                "pad": dict(raw_pad),
                             }
+                        # Keep crop hash outside yanshi SourceCropIr (not part of its serde schema)
+                        g_item["crop_image_sha256"] = crop_sha
 
                         # P0-1: shift geometry.source_to_em (real yanshi 7-param dict OR 2x3 list), top-level, and source.source_to_em
                         if isinstance(g_item.get("geometry"), dict) and g_item["geometry"].get("source_to_em") is not None:
@@ -644,7 +740,10 @@ class YanshiFitRunner:
                             shutil.copy2(r_src, r_dst)
                             idx_entry["render"] = str(r_dst)
 
-                        y_state = sub_glyphs_dir / f"{sub_g_idx:03d}" / "fit_state.bin"
+                        idx_entry["state_glyph_id"] = raw_yanshi_gid or unique_gid
+                        y_state = sub_res.out_dir / "fit_state.bin"
+                        if not y_state.exists():
+                            y_state = sub_glyphs_dir / f"{sub_g_idx:03d}" / "fit_state.bin"
                         if y_state.exists():
                             fs_dst = merged_crops / f"{safe_gid}_fit_state.bin"
                             shutil.copy2(y_state, fs_dst)
@@ -697,11 +796,16 @@ class YanshiFitRunner:
                 # P1-8: aggregate plate_stats, timing, & material across sub-runs instead of dropping them
                 agg_stats: dict[str, Any] = {"glyph_count": len(merged_glyphs)}
                 for mean_key in ("mean_final_loss", "mean_final_iou", "mean_final_l1"):
-                    vals = [float(s[mean_key]) for s in sub_plate_stats if isinstance(s.get(mean_key), (int, float))]
-                    if vals:
-                        agg_stats[mean_key] = round(sum(vals) / len(vals), 5)
+                    pairs = [
+                        (float(s[mean_key]), w)
+                        for s, w in sub_plate_stats
+                        if isinstance(s.get(mean_key), (int, float))
+                    ]
+                    if pairs:
+                        wsum = sum(w for _, w in pairs) or 1
+                        agg_stats[mean_key] = round(sum(v * w for v, w in pairs) / wsum, 5)
                 for sum_key in ("outer_evaluations", "total_inner_iterations", "elapsed_ms"):
-                    vals = [int(s[sum_key]) for s in sub_plate_stats if isinstance(s.get(sum_key), (int, float))]
+                    vals = [int(s[sum_key]) for s, _ in sub_plate_stats if isinstance(s.get(sum_key), (int, float))]
                     if vals:
                         agg_stats[sum_key] = sum(vals)
                 agg_stats.setdefault("elapsed_ms", total_elapsed_ms)
@@ -729,16 +833,21 @@ class YanshiFitRunner:
                     "unknown_actions": unknown_actions,
                 }
                 merged_doc["plate_stats"] = agg_stats
-                (merged_out / "plate_ir.json").write_text(json.dumps(merged_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                merged_doc["warnings"] = agg_warnings
+                if isinstance(merged_doc.get("producer"), dict):
+                    merged_prod = dict(merged_doc["producer"])
+                    merged_prod["run_id"] = f"curator_merge_{plate_id_val}"
+                    merged_doc["producer"] = merged_prod
 
                 if not aligned:
                     raise RuntimeError(
                         f"Curator crop merge manifest alignment failed: expected={expected_chars} actual={actual_chars}"
                     )
-                if last_res is None:
+                if last_res is None or not merged_glyphs:
                     raise RuntimeError(
                         f"No valid curator crops remained after bounds validation (skipped={len(skipped_invalid_crops)})"
                     )
+                (merged_out / "plate_ir.json").write_text(json.dumps(merged_doc, ensure_ascii=False, indent=2), encoding="utf-8")
                 return YanshiRunResult(
                     command=last_res.command,
                     returncode=0,
@@ -770,6 +879,8 @@ class YanshiFitRunner:
                 run_dir=run_dir,
                 constraints_path=constraints_path,
                 master=master,
+                work_id=work_id,
+                plate_id=str(crop_manifest.get("plate_id") or plate_image.stem),
             )
             res.dropped_constraints = dropped
             res.fallback_reason = fallback_reason
@@ -789,6 +900,7 @@ class YanshiFitRunner:
         ir_doc: dict[str, Any] | None = None,
         fit_state_path: Path | None = None,
         weight_map_path: Path | None = None,
+        state_glyph_id: str | None = None,
     ) -> YanshiRunResult:
         proto = self.detect_protocol()
         if proto == "yanshi_cli":
@@ -799,7 +911,12 @@ class YanshiFitRunner:
             if wm_resolved is None and isinstance(constraints_doc.get("weight_map_path"), str) and constraints_doc["weight_map_path"]:
                 wm_resolved = Path(constraints_doc["weight_map_path"])
             if wm_resolved is not None and wm_resolved.exists():
-                yanshi_doc["weight_map_path"] = str(wm_resolved)
+                # yanshi AgentConstraints.weight_map uses serde alias="weight_map_path":
+                # emit exactly one key to avoid duplicate-field deserialization errors.
+                yanshi_doc.pop("weight_map_path", None)
+                yanshi_doc["weight_map"] = str(wm_resolved)
+            if state_glyph_id:
+                yanshi_doc["glyph_id"] = str(state_glyph_id)
             c_path.write_text(json.dumps(yanshi_doc, ensure_ascii=False, indent=2), encoding="utf-8")
             if dropped:
                 (run_dir / "dropped_constraints.json").write_text(
@@ -826,6 +943,8 @@ class YanshiFitRunner:
                         {
                             "mode": "state_refine",
                             "glyph_id": str(constraints_doc.get("glyph_id") or (ir_doc or {}).get("glyph_id") or ""),
+                            "state_glyph_id": state_glyph_id
+                            or str(constraints_doc.get("glyph_id") or (ir_doc or {}).get("glyph_id") or ""),
                             "fit_state_path": str(fit_state_path),
                             "weight_map_path": str(wm_resolved) if wm_resolved is not None else None,
                         },
@@ -843,6 +962,9 @@ class YanshiFitRunner:
                     ir_candidates=[out_dir / "ir.json", out_dir / "plate_ir.json"],
                 )
                 res.dropped_constraints = dropped
+                res.state_glyph_id = state_glyph_id or str(
+                    constraints_doc.get("glyph_id") or (ir_doc or {}).get("glyph_id") or ""
+                ) or None
                 return res
             if plate_image is None:
                 raise RuntimeError("yanshi_cli refine requires either fit_state_path (with refine subcommand) or plate_image")

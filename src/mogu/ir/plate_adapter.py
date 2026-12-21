@@ -35,10 +35,11 @@ def _affine_to_2x3(raw: Any) -> list[list[float]]:
         tx = float(raw.get("tx", raw.get("offset_x", 0.0)) or 0.0)
         ty = float(raw.get("ty", raw.get("offset_y", 0.0)) or 0.0)
         c, s = math.cos(rot), math.sin(rot)
-        a = c * sx - s * shy
-        b = c * shx - s * sy
-        c_row = s * sx + c * shy
-        d_row = s * shx + c * sy
+        # Must match yanshi SourceToEmAffine::matrix(): M = R(rotation) * Shear * Scale
+        a = (c + s * shy) * sx
+        b = (c * shx - s) * sy
+        c_row = (s + c * shy) * sx
+        d_row = (s * shx + c) * sy
         return [
             [round(a, 6), round(b, 6), round(tx, 4)],
             [round(c_row, 6), round(d_row, 6), round(ty, 4)],
@@ -333,7 +334,12 @@ def split_plate_ir_to_glyph_irs(
         )
         crop_sha = str(g_source_crop.get("crop_sha256") or "")
         if not crop_sha:
-            raw_img_sha = str(g_source_crop.get("crop_image_sha256") or "")
+            raw_img_sha = str(
+                g_source_crop.get("crop_image_sha256")
+                or g.get("crop_image_sha256")
+                or g_prov.get("crop_image_sha256")
+                or ""
+            )
             if raw_img_sha and crop_box_key is not None:
                 # Bind image hash with spatial crop_box so distinct positions on the same plate
                 # never falsely deduplicate even if two crops have identical pixels, while
