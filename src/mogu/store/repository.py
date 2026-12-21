@@ -1,0 +1,247 @@
+"""Domain repository encapsulating all SQLite & IR file transactions."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from mogu.ir.canonical import atomic_write_json
+from mogu.ir.validate import validate_ir, validate_verdict
+from mogu.store.db import init_db
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class Repository:
+    def __init__(self, db_path: Path, os_v2_root: Path) -> None:
+        self.db_path = Path(db_path)
+        self.os_v2_root = Path(os_v2_root)
+        self.conn = init_db(self.db_path)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def insert_run(
+        self,
+        run_id: str,
+        kind: str,
+        *,
+        status: str = "running",
+        yanshi_version: str = "",
+        config_hash: str = "",
+        seed: int | None = None,
+        params: dict[str, Any] | None = None,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """INSERT OR REPLACE INTO runs
+                   (run_id, kind, status, yanshi_version, config_hash, seed, started_at, params_json)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (run_id, kind, status, yanshi_version, config_hash, seed, utc_now(), json.dumps(params or {}, ensure_ascii=False)),
+            )
+
+    def finish_run(self, run_id: str, status: str, error: str | None = None) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE runs SET status = ?, finished_at = ?, error = ? WHERE run_id = ?",
+                (status, utc_now(), error, run_id),
+            )
+
+    def record_event(self, run_id: str, entity_id: str, state: str, detail: dict[str, Any] | None = None) -> None:
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO events (run_id, entity_id, state, detail_json, created_at) VALUES (?, ?, ?, ?, ?)",
+                (run_id, entity_id, state, json.dumps(detail or {}, ensure_ascii=False), utc_now()),
+            )
+
+    def find_duplicate_glyph(self, master_id: str, work_id: str, char: str, crop_sha256: str) -> dict[str, Any] | None:
+        if not crop_sha256:
+            return None
+        row = self.conn.execute(
+            """SELECT * FROM glyphs
+               WHERE master_id = ? AND work_id = ? AND char = ? AND crop_sha256 = ?
+               LIMIT 1""",
+            (master_id, work_id, char, crop_sha256),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def insert_glyph(self, ir: dict[str, Any], ir_path: Path, *, fit_run_id: str = "") -> str:
+        validate_ir(ir)
+        ir_sha = atomic_write_json(ir_path, ir)
+        prov = ir["provenance"]
+        src = ir.get("source", {})
+        qual = ir.get("quality", {})
+        accepted = qual.get("accepted")
+        acc_int = None if accepted is None else (1 if accepted else 0)
+        with self.conn:
+            self.conn.execute(
+                """INSERT OR REPLACE INTO glyphs
+                   (glyph_id, master_id, work_id, char, script, variant, provenance_grade,
+                    ir_path, ir_sha256, crop_sha256, confidence, accepted, source_plate_id, fit_run_id, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    ir["glyph_id"],
+                    prov["master_id"],
+                    prov["work_id"],
+                    ir["char"],
+                    ir["script"],
+                    ir.get("variant", "traditional"),
+                    prov["provenance_grade"],
+                    str(ir_path),
+                    ir_sha,
+                    src.get("crop_sha256", ""),
+                    float(qual.get("confidence", 0.0)),
+                    acc_int,
+                    src.get("plate_id", ""),
+                    fit_run_id or prov.get("ingest_run_id", ""),
+                    utc_now(),
+                ),
+            )
+        return ir_sha
+
+    def set_verdict(
+        self,
+        verdict: dict[str, Any],
+        *,
+        evidence_dir: str = "",
+        raw_response_path: str = "",
+    ) -> None:
+        validate_verdict(verdict)
+        task = verdict["task"]
+        inp = verdict["inputs"]
+        with self.conn:
+            self.conn.execute(
+                """INSERT OR REPLACE INTO verdicts
+                   (verdict_id, glyph_id, role, round, verdict, overall_score, hard_veto_json,
+                    evidence_dir, vlm_provider, vlm_model, prompt_version, raw_response_path, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    verdict["verdict_id"],
+                    task["glyph_id"],
+                    verdict["role"],
+                    int(task["round"]),
+                    verdict["verdict"],
+                    float(verdict["scores"]["overall"]),
+                    json.dumps(verdict["hard_veto"], ensure_ascii=False),
+                    evidence_dir,
+                    inp.get("provider", ""),
+                    inp.get("model", ""),
+                    inp.get("prompt_version", ""),
+                    raw_response_path,
+                    utc_now(),
+                ),
+            )
+
+    def mark_accepted(self, glyph_id: str, accepted: bool, agent_review: dict[str, Any] | None = None) -> None:
+        row = self.conn.execute("SELECT ir_path FROM glyphs WHERE glyph_id = ?", (glyph_id,)).fetchone()
+        if not row:
+            raise KeyError(f"Unknown glyph_id: {glyph_id}")
+        ir_path = Path(row["ir_path"])
+        ir = json.loads(ir_path.read_text(encoding="utf-8"))
+        ir.setdefault("quality", {})["accepted"] = bool(accepted)
+        if agent_review is not None:
+            ir["quality"]["agent_review"] = agent_review
+        ir_sha = atomic_write_json(ir_path, ir)
+        with self.conn:
+            self.conn.execute(
+                "UPDATE glyphs SET accepted = ?, ir_sha256 = ? WHERE glyph_id = ?",
+                (1 if accepted else 0, ir_sha, glyph_id),
+            )
+
+    def query_glyphs(
+        self,
+        *,
+        master_id: str | None = None,
+        script: str | None = None,
+        accepted: bool | None = None,
+        min_confidence: float | None = None,
+        grades: tuple[str, ...] | None = None,
+        char: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if master_id is not None:
+            clauses.append("master_id = ?")
+            params.append(master_id)
+        if script is not None:
+            clauses.append("script = ?")
+            params.append(script)
+        if accepted is not None:
+            clauses.append("accepted = ?")
+            params.append(1 if accepted else 0)
+        if min_confidence is not None:
+            clauses.append("confidence >= ?")
+            params.append(float(min_confidence))
+        if grades:
+            placeholders = ",".join("?" for _ in grades)
+            clauses.append(f"provenance_grade IN ({placeholders})")
+            params.extend(grades)
+        if char is not None:
+            clauses.append("char = ?")
+            params.append(char)
+        sql = "SELECT * FROM glyphs"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY glyph_id"
+        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    def load_ir(self, glyph_row: dict[str, Any]) -> dict[str, Any]:
+        return json.loads(Path(glyph_row["ir_path"]).read_text(encoding="utf-8"))
+
+    def get_verdicts(self, glyph_id: str | None = None, role: str | None = None) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if glyph_id is not None:
+            clauses.append("glyph_id = ?")
+            params.append(glyph_id)
+        if role is not None:
+            clauses.append("role = ?")
+            params.append(role)
+        sql = "SELECT * FROM verdicts"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at"
+        return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+
+    def create_font_build(
+        self,
+        build_id: str,
+        master_id: str,
+        style: str,
+        weight: str,
+        ttf_path: Path,
+        glyph_count: int,
+        gb2312_coverage: int,
+        qa_status: str,
+        manifest_path: Path,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """INSERT OR REPLACE INTO fonts
+                   (build_id, master_id, style, weight, ttf_path, glyph_count, gb2312_coverage, qa_status, manifest_path, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    build_id,
+                    master_id,
+                    style,
+                    weight,
+                    str(ttf_path),
+                    int(glyph_count),
+                    int(gb2312_coverage),
+                    qa_status,
+                    str(manifest_path),
+                    utc_now(),
+                ),
+            )
+
+
+    def update_font_qa_status(self, build_id: str, qa_status: str) -> None:
+        with self.conn:
+            self.conn.execute(
+                "UPDATE fonts SET qa_status = ? WHERE build_id = ?",
+                (qa_status, build_id),
+            )

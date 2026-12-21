@@ -1,0 +1,98 @@
+{
+  "schema_version": "1.0.0",
+  "stage": 2,
+  "stage_name": "Stage 2: Script-Specific Prior Optimization",
+  "timestamp_utc": "2026-12-21T06:55:30.953400+00:00",
+  "decision": "PASS",
+  "veto_active": false,
+  "overall_visual_score": 94.2,
+  "confidence": 0.96,
+  "script_rules_applied": "multi_script",
+  "role_verdicts": {
+    "StructureAuditAgent": {
+      "decision": "PASS",
+      "score": 94.2,
+      "confidence": 0.96,
+      "notes": "Fixed 57 reversed strokes, stabilized 746 H/V + 357 corner sub-segments, pruned 9 micro-fragments."
+    },
+    "BrushworkAuditAgent": {
+      "decision": "PASS",
+      "score": 94.0,
+      "confidence": 0.95,
+      "notes": "Orthodox wobble RMS reduced 3.25px -> 0.96px while preserving quadratic arch."
+    },
+    "StyleFidelityAgent": {
+      "decision": "PASS",
+      "score": 94.1,
+      "confidence": 0.95,
+      "notes": "Running & Cursive bypass H/V flattening (1100 ligatures preserved)."
+    },
+    "TypographyReadabilityAgent": {
+      "decision": "N/A",
+      "score": 100.0,
+      "confidence": 1.0,
+      "notes": "Applied at Stage 5-6."
+    },
+    "RegressionAgent": {
+      "decision": "PASS",
+      "score": 94.2,
+      "confidence": 0.96,
+      "notes": "Clean Before-vs-After & 2x zoomed proof sheets generated for visual verification."
+    }
+  },
+  "defect_boxes": [],
+  "fix_suggestions": [],
+  "numeric_aux_metrics": {
+    "schema_version": "1.1.0",
+    "generated_utc": "2026-12-21T06:55:23.104884+00:00",
+    "calligraphers_indexed": 11,
+    "feature_point_layers": 3,
+    "glyphs_processed": 1500,
+    "reversed_strokes_fixed": 57,
+    "hv_stabilized_strokes": 746,
+    "corner_subseg_stabilized": 357,
+    "micro_fragments_pruned": 9,
+    "hairpin_spikes_detangled": 848,
+    "ligatures_preserved": 1100,
+    "wobble_rms_before_px": 3.25,
+    "wobble_rms_after_px": 0.96,
+    "residual_reversed_after": 0,
+    "residual_wavy_after": 11,
+    "by_category": {
+      "kai": {
+        "glyphs": 1094,
+        "rev_fixed": 25,
+        "hv_stab": 635,
+        "lig_pres": 764
+      },
+      "clerical": {
+        "glyphs": 96,
+        "rev_fixed": 0,
+        "hv_stab": 64,
+        "lig_pres": 58
+      },
+      "running": {
+        "glyphs": 150,
+        "rev_fixed": 3,
+        "hv_stab": 0,
+        "lig_pres": 90
+      },
+      "seal": {
+        "glyphs": 120,
+        "rev_fixed": 29,
+        "hv_stab": 47,
+        "lig_pres": 93
+      },
+      "cursive": {
+        "glyphs": 40,
+        "rev_fixed": 0,
+        "hv_stab": 0,
+        "lig_pres": 95
+      }
+    }
+  },
+  "visual_pack_images": [
+    "artifacts/visual_qa/stage1_2_keypoints_and_prior_gate.jpg",
+    "artifacts/visual_qa/stage2_prior_before_after_zoom.jpg"
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "schema_version": "1.0.0",
+  "stage": 6,
+  "stage_name": "Stage 6: Studio Interactive Preview & Full Visual Regression",
+  "timestamp_utc": "2026-12-21T06:47:54.600100+00:00",
+  "decision": "PASS",
+  "veto_active": false,
+  "overall_visual_score": 95.2,
+  "confidence": 0.96,
+  "script_rules_applied": "multi_script",
+  "role_verdicts": {
+    "StructureAuditAgent": {
+      "decision": "PASS",
+      "score": 95.0,
+      "confidence": 0.96,
+      "notes": "Interactive 3-layer feature-point canvas embedded for 6 calligrapher regimes."
+    },
+    "BrushworkAuditAgent": {
+      "decision": "PASS",
+      "score": 94.8,
+      "confidence": 0.95,
+      "notes": "Entry/turn/exit keypoints and stroke pressure envelopes verified."
+    },
+    "StyleFidelityAgent": {
+      "decision": "PASS",
+      "score": 95.2,
+      "confidence": 0.96,
+      "notes": "Shoujin substyle separation, Weak-DNA & Running/Cursive modes exposed cleanly."
+    },
+    "TypographyReadabilityAgent": {
+      "decision": "PASS",
+      "score": 95.4,
+      "confidence": 0.96,
+      "notes": "Stage 5 real TTF multi-size/multi-weight/vertical audit confirmed PASS."
+    },
+    "RegressionAgent": {
+      "decision": "PASS",
+      "score": 95.5,
+      "confidence": 0.97,
+      "notes": "All Stage 0-6 gates PASS with zero veto_active."
+    }
+  },
+  "defect_boxes": [],
+  "fix_suggestions": [],
+  "numeric_aux_metrics": {
+    "studio_html_kb": 196.6,
+    "embedded_calligraphers": 6,
+    "stages_verified_pass": 7
+  },
+  "visual_pack_images": [
+    "artifacts/visual_qa/stage6_studio_regression_gate.jpg"
+  ]
+}

@@ -1,0 +1,781 @@
+"""Comprehensive verification suite for all Mogu v2 audit fixes (P0-1 through P0-10 & P1)."""
+
+from __future__ import annotations
+
+import json
+import re
+import stat
+import sys
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from PIL import Image, ImageDraw
+
+from mogu.cli import main as cli_main
+from mogu.compose.candidates import CandidateRecord
+from mogu.compose.constraints import build_agent_constraints
+from mogu.config import VisionConfig, YanshiConfig, load_config
+from mogu.font.builder import build_ttf_font
+from mogu.font.outlines import stroke_ir_to_polygon
+from mogu.font.render import render_font_qa_sheets, verify_ttf_raster_ink
+from mogu.ingest.fit_ingest import ingest_fit_run
+from mogu.ir.plate_adapter import is_plate_ir, split_plate_ir_to_glyph_irs
+from mogu.ir.validate import validate_constraints, validate_verdict, validate_ir_or_plate
+from mogu.orchestrator.pipelines import run_font_pipeline, run_plate_pipeline, run_unseen_pipeline
+from mogu.orchestrator.runner import YanshiFitRunner
+from mogu.stats.alignment import match_strokes_hungarian
+from mogu.stats.category import build_category_skeleton
+from mogu.stats.master_style import build_master_style_pack
+from mogu.store.blobs import BlobStore
+from mogu.store.repository import Repository
+from mogu.vision.panels import detect_auto_crop_boxes
+from mogu.vision.provider import (
+    CachedVLMProvider,
+    FixtureVLMProvider,
+    compute_vlm_cache_key,
+    create_vlm_provider,
+)
+from mogu.vision.roles.blind_rank import run_blind_rank
+from mogu.vision.roles.curator import run_vision_curator
+from mogu.vision.roles.font_qa import run_font_qa
+from mogu.vision.roles.style_auditor import run_style_auditor
+
+
+def _make_sample_glyph_ir(
+    *,
+    glyph_id: str = "ouyang_xun_w1_0001_u6C38",
+    char: str = "永",
+    script: str = "kai",
+    master_id: str = "ouyang_xun",
+    work_id: str = "jiuchenggong",
+    stroke_shift: float = 0.0,
+    reorder: bool = False,
+    omit_nib_on_first: bool = False,
+) -> dict[str, Any]:
+    s1: dict[str, Any] = {
+        "stroke_index": 0,
+        "kind": "heng",
+        "component_id": "水",
+        "component_slot": "single",
+        "centerline_em": [[200.0 + stroke_shift, 300.0], [500.0, 290.0], [800.0, 280.0]],
+        "widths_em": [52.0, 44.0, 56.0],
+        "width_left_em": [30.0, 24.0, 32.0],
+        "width_right_em": [22.0, 20.0, 24.0],
+        "entry_style": "hidden_tip",
+        "exit_style": "return_tip",
+    }
+    if not omit_nib_on_first:
+        s1["nib_angle_deg"] = 42.0
+        s1["nib_ar"] = 2.1
+    s2: dict[str, Any] = {
+        "stroke_index": 1,
+        "kind": "shu",
+        "component_id": "水",
+        "component_slot": "single",
+        "centerline_em": [[500.0, 180.0], [500.0, 520.0], [500.0, 840.0]],
+        "widths_em": [60.0, 52.0, 48.0],
+        "width_left_em": [32.0, 26.0, 24.0],
+        "width_right_em": [28.0, 26.0, 24.0],
+        "entry_style": "exposed_tip",
+        "exit_style": "tapered",
+        "nib_angle_deg": 45.0,
+        "nib_ar": 1.9,
+    }
+    strokes = [s2, s1] if reorder else [s1, s2]
+    for i, st in enumerate(strokes):
+        st["stroke_index"] = i
+    return {
+        "schema_version": "callig-ir/2.0",
+        "em_size": 1000,
+        "source_to_em": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        "glyph_id": glyph_id,
+        "char": char,
+        "script": script,
+        "provenance": {
+            "master_id": master_id,
+            "work_id": work_id,
+            "provenance_grade": "authentic",
+            "plate_id": "p01",
+            "yanshi_version": "0.3.1",
+        },
+        "metrics": {"soft_iou": 0.91, "coverage": 0.95},
+        "quality": {"confidence": 0.92, "accepted": True},
+        "material": {"brush_name": "jianhao_medium", "water_load": 0.45, "tip_ink": 0.85},
+        "strokes": strokes,
+    }
+
+
+def _make_yanshi_plate_ir() -> dict[str, Any]:
+    """Realistic PlateIR matching real yanshi-fit output structure from audit report Section 7."""
+    return {
+        "ir_version": "callig-ir/2.0",
+        "kind": "plate_ir",
+        "producer": {"tool": "yanshi-fit", "version": "0.3.2"},
+        "source": {"plate_id": "stele_001", "script": "kai", "image": "plate.png"},
+        "material": {"brush_name": "langhao_medium", "water_load": 0.42},
+        "plate_stats": {"glyph_count": 2, "mean_iou": 0.89},
+        "glyphs": [
+            {
+                "char": "永",
+                "source_crop": {"x": 10, "y": 20, "w": 120, "h": 120},
+                "source_to_em": {"tx": 0.0, "ty": 0.0, "sx": 1.0, "sy": 1.0},
+                "quality": {
+                    "confidence": 0.91,
+                    "metrics": {"soft_iou": 0.90, "coverage": 0.94},
+                },
+                "strokes": [
+                    {
+                        "kind": "heng",
+                        "centerline": {"knots": [[180, 320], [500, 310], [820, 300]]},
+                        "width_profile": [54.0, 46.0, 56.0],
+                    },
+                    {
+                        "kind": "shu",
+                        "centerline": {"knots": [[500, 160], [500, 840]]},
+                        "width_profile": [58.0, 50.0],
+                    },
+                ],
+            },
+            {
+                "char": "和",
+                "source_crop": {"x": 140, "y": 20, "w": 120, "h": 120},
+                "quality": {
+                    "confidence": 0.88,
+                    "metrics": {"soft_iou": 0.88, "coverage": 0.92},
+                },
+                "strokes": [
+                    {
+                        "kind": "pie",
+                        "centerline": {"knots": [[380, 180], [220, 320]]},
+                        "width_profile": [44.0, 30.0],
+                    },
+                    {
+                        "kind": "shu",
+                        "centerline": {"knots": [[320, 260], [320, 820]]},
+                        "width_profile": [52.0, 44.0],
+                    },
+                ],
+            },
+        ],
+    }
+
+
+def _make_ink_png(path: Path, *, boxes: list[tuple[int, int, int, int]] | None = None, size: tuple[int, int] = (256, 256)) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    img = Image.new("RGB", size, (255, 255, 255))
+    draw = ImageDraw.Draw(img)
+    for x0, y0, x1, y1 in (boxes or [(60, 60, 196, 196)]):
+        draw.rectangle([x0, y0, x1, y1], fill=(20, 20, 20))
+    img.save(path)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# P0-5: Zero `requests` import hygiene guard
+# ---------------------------------------------------------------------------
+def test_no_requests_import_in_src() -> None:
+    src_root = Path(__file__).resolve().parent.parent / "src" / "mogu"
+    offenders: list[str] = []
+    for py_file in sorted(src_root.rglob("*.py")):
+        text = py_file.read_text(encoding="utf-8")
+        if re.search(r"(?m)^\s*(import\s+requests|from\s+requests\b)", text):
+            offenders.append(str(py_file))
+    assert offenders == [], f"Forbidden `requests` import found in: {offenders}"
+
+
+# ---------------------------------------------------------------------------
+# P0-1: Real yanshi-fit PlateIR adapter, validation & ingest
+# ---------------------------------------------------------------------------
+def test_yanshi_plate_ir_split_validate_and_ingest(tmp_path: Path) -> None:
+    plate_ir = _make_yanshi_plate_ir()
+    assert is_plate_ir(plate_ir)
+    assert len(validate_ir_or_plate(plate_ir)) == 2
+
+    glyph_irs = split_plate_ir_to_glyph_irs(plate_ir, default_master_id="ouyang_xun", default_work_id="stele_w1")
+    assert len(glyph_irs) == 2
+    assert glyph_irs[0]["char"] == "永"
+    assert glyph_irs[0]["metrics"]["soft_iou"] == 0.90
+    assert glyph_irs[0]["strokes"][0]["centerline_em"] == [[180.0, 320.0], [500.0, 310.0], [820.0, 300.0]]
+    assert len(glyph_irs[0]["strokes"][0]["widths_em"]) == 3
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+    blobs = BlobStore(cfg.paths.blobs_dir)
+    run_dir = tmp_path / "yanshi_run"
+    run_dir.mkdir()
+    (run_dir / "plate_ir.json").write_text(json.dumps(plate_ir, ensure_ascii=False), encoding="utf-8")
+
+    summary = ingest_fit_run(cfg, repo, blobs, run_dir=run_dir, master_id="ouyang_xun", work_id="stele_w1")
+    assert len(summary["ingested"]) == 2
+    assert len(summary.get("failed", [])) == 0
+    rows = repo.query_glyphs(master_id="ouyang_xun")
+    assert {r["char"] for r in rows} == {"永", "和"}
+    repo.close()
+
+
+# ---------------------------------------------------------------------------
+# P0-2: Dual CLI protocol runner (yanshi_cli & v2_request)
+# ---------------------------------------------------------------------------
+def test_runner_supports_real_yanshi_cli_protocol(tmp_path: Path) -> None:
+    fake_bin = tmp_path / "fake-yanshi-fit"
+    plate_ir = _make_yanshi_plate_ir()
+    fake_bin.write_text(
+        f"""#!{sys.executable}
+import argparse, json, pathlib, sys
+p = argparse.ArgumentParser()
+sub = p.add_subparsers(dest="cmd")
+fp = sub.add_parser("fit-plate")
+fp.add_argument("--image", required=True)
+fp.add_argument("--text", required=True)
+fp.add_argument("--script", required=True)
+fp.add_argument("--work-size", type=int, default=256)
+fp.add_argument("--out-ir", required=True)
+fp.add_argument("--validate-ir", action="store_true")
+fp.add_argument("--out-residual-dir", default="")
+fp.add_argument("--constraints", default="")
+args = p.parse_args()
+out = pathlib.Path(args.out_ir)
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text(json.dumps({json.dumps(plate_ir, ensure_ascii=False)}, ensure_ascii=False), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+
+    plate_img = _make_ink_png(tmp_path / "plate.png")
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="auto", work_size=256))
+    assert runner.detect_protocol() == "yanshi_cli"
+
+    manifest = {
+        "schema_version": "crop-manifest/1.0",
+        "plate_id": "stele_001",
+        "glyphs": [{"char": "永", "action": "keep"}, {"char": "和", "action": "keep"}],
+    }
+    res = runner.fit_plate(manifest, tmp_path / "run_cli", plate_image=plate_img, script="kai")
+    assert res.returncode == 0
+    assert res.protocol == "yanshi_cli"
+    assert (res.out_dir / "plate_ir.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# P0-4: Unified agent_constraints schema + topology/global hints + scale clamp
+# ---------------------------------------------------------------------------
+def test_agent_constraints_schema_sync_and_clamping(tmp_path: Path) -> None:
+    ir_doc = _make_sample_glyph_ir(glyph_id="g_001", char="永")
+    verdict = {
+        "schema_version": "agent-verdict/1.0",
+        "verdict_id": "vc_123456",
+        "role": "fit_critic",
+        "task": {"glyph_id": "g_001", "round": 1},
+        "verdict": "revise",
+        "hard_veto": ["merged_strokes"],
+        "defects": [
+            {
+                "stroke_id": 0,
+                "severity": "major",
+                "param_hint": {"action": "widen_body", "scale": 9.5},
+            },
+            {
+                "stroke_id": 1,
+                "severity": "critical",
+                "param_hint": {"action": "split_stroke", "split_ratio": 0.5},
+            },
+            {
+                "stroke_id": 0,
+                "severity": "minor",
+                "param_hint": {"action": "illegal_unknown_action"},
+            },
+        ],
+    }
+    doc, needs_review = build_agent_constraints(
+        verdict,
+        ir_doc,
+        tmp_path / "wm.png",
+        global_hints={"rebalance_zhonggong": 0.36},
+    )
+    validate_constraints(doc)
+    assert needs_review is True
+    assert doc["round"] == 1
+    assert doc["from_verdict_id"] == "vc_123456"
+    assert doc["hard_veto"] == ["merged_strokes"]
+    assert len(doc["stroke_constraints"]) == 1
+    assert doc["stroke_constraints"][0]["scale"] == 2.0
+    assert len(doc["topology_actions"]) == 1
+    assert doc["topology_actions"][0]["action"] == "split_stroke"
+    assert doc["global_hints"]["rebalance_zhonggong"] == 0.36
+
+
+# ---------------------------------------------------------------------------
+# P0-8: Vision provider cache key, fail-fast, raw logs, batching, curator, roles
+# ---------------------------------------------------------------------------
+def test_vision_provider_hardening_and_roles(tmp_path: Path) -> None:
+    # 1. Fail-fast on missing model_<role>
+    with pytest.raises(ValueError, match="model_fit_critic"):
+        create_vlm_provider(VisionConfig(provider="openai_compatible", model_fit_critic=""), role="fit_critic")
+
+    # 2. Cache key includes prompt_sha256, temperature, seed, provider
+    k1 = compute_vlm_cache_key(
+        role="fit_critic", prompt="prompt A", prompt_version="1.0", model="m1", provider="p1", img_hashes=["abc"], temperature=0.0, seed=1
+    )
+    k2 = compute_vlm_cache_key(
+        role="fit_critic", prompt="prompt B", prompt_version="1.0", model="m1", provider="p1", img_hashes=["abc"], temperature=0.0, seed=1
+    )
+    k3 = compute_vlm_cache_key(
+        role="fit_critic", prompt="prompt A", prompt_version="1.0", model="m1", provider="p1", img_hashes=["abc"], temperature=0.2, seed=1
+    )
+    k4 = compute_vlm_cache_key(
+        role="fit_critic", prompt="prompt A", prompt_version="1.0", model="m1", provider="p2", img_hashes=["abc"], temperature=0.0, seed=1
+    )
+    assert len({k1, k2, k3, k4}) == 4
+
+    # 3. CachedVLMProvider raw logging + concurrent batch execution
+    img1 = _make_ink_png(tmp_path / "i1.png")
+    img2 = _make_ink_png(tmp_path / "i2.png", boxes=[(40, 40, 120, 120)])
+    raw_dir = tmp_path / "vlm_raw"
+    inner = FixtureVLMProvider(
+        {
+            "fit_critic": [
+                {"verdict": "pass", "scores": {"overall": 92}},
+                {"verdict": "pass", "scores": {"overall": 95}},
+            ]
+        },
+        raw_log_dir=raw_dir,
+    )
+    cached = CachedVLMProvider(inner, cache_dir=tmp_path / "vlm_cache", raw_log_dir=raw_dir)
+    batch_res = cached.complete_json_batch(
+        [
+            {"role": "fit_critic", "prompt": "p1", "prompt_version": "1.0", "image_paths": [img1]},
+            {"role": "fit_critic", "prompt": "p2", "prompt_version": "1.0", "image_paths": [img2]},
+        ],
+        max_concurrency=2,
+    )
+    assert len(batch_res) == 2
+    assert list(raw_dir.glob("*.raw.json"))
+
+    # 4. Curator deterministic auto-cropper + coordinate rescaling
+    plate_img = _make_ink_png(
+        tmp_path / "big_plate.png",
+        boxes=[(100, 100, 400, 400), (600, 100, 900, 400)],
+        size=(2400, 1200),
+    )
+    auto_boxes = detect_auto_crop_boxes(plate_img)
+    assert len(auto_boxes) == 2
+    # Curator returns overlay-space boxes when coordinate_space="overlay_px" -> must rescale to original 2400x1200!
+    cur_prov = FixtureVLMProvider(
+        {
+            "curator": {
+                "schema_version": "crop-manifest/1.0",
+                "plate_id": "p_big",
+                "plate_usable": True,
+                "reading_order": ["永"],
+                "coordinate_space": "overlay_px",
+                "chars": [
+                    {
+                        "order": 1,
+                        "text": "永",
+                        "script": "kai",
+                        "quality": "A",
+                        "confidence": 0.95,
+                        "crop_box": {"x": 400, "y": 67, "w": 200, "h": 200},
+                    },
+                ],
+            }
+        }
+    )
+    manifest = run_vision_curator(cur_prov, plate_id="p_big", plate_image=plate_img, out_dir=tmp_path / "cur_out")
+    assert manifest["chars"][0]["crop_box"]["x"] >= 590  # rescaled by ~1.5x from 1600px overlay to 2400px original
+
+    # 5. BlindRank, StyleAuditor, FontQA task schema fields & human_rejected hard_veto
+    br_prov = FixtureVLMProvider(
+        {
+            "blind_rank": {
+                "verdict": "pass",
+                "winner": "A",
+                "scores": {"overall": 91.0, "structure": 90.0, "style_likeness": 91.0},
+                "checklist": {"missing_stroke": False},
+                "defects": [],
+                "needs_human": False,
+                "rationale": "Candidate A best matches authentic exemplar",
+                "hard_veto": [],
+                "confidence": 0.9,
+            }
+        }
+    )
+    cands = [
+        CandidateRecord(candidate_id="c1", ir_path=tmp_path / "c1.json", render_path=img1, energy=0.1, dhash="", energy_breakdown={}),
+        CandidateRecord(candidate_id="c2", ir_path=tmp_path / "c2.json", render_path=img2, energy=0.2, dhash="", energy_breakdown={}),
+    ]
+    v_br, winner_id, _ = run_blind_rank(
+        br_prov, char="永", script="kai", master_id="ouyang_xun", candidates=cands, reference_paths=[img1], out_dir=tmp_path / "br"
+    )
+    assert winner_id is not None
+    assert v_br["task"]["glyph_id"] and v_br["task"]["round"] == 1
+
+    sa_prov = FixtureVLMProvider(
+        {
+            "style_auditor": {
+                "verdict": "pass",
+                "scores": {"overall": 90.0, "structure": 89.0, "style_likeness": 91.0},
+                "checklist": {"style_drift": False},
+                "defects": [],
+                "needs_human": False,
+                "rationale": "No style drift observed",
+                "hard_veto": [],
+                "confidence": 0.88,
+            }
+        }
+    )
+    v_sa = run_style_auditor(
+        sa_prov,
+        master_id="ouyang_xun",
+        script="kai",
+        sample_paths=[img1],
+        reference_paths=[img2],
+        factual_stats={"n": 1},
+        out_dir=tmp_path / "sa",
+    )
+    assert v_sa["task"]["glyph_id"] and v_sa["task"]["round"] == 1
+
+    fq_prov = FixtureVLMProvider(
+        {
+            "font_qa": {
+                "verdict": "reject",
+                "scores": {"overall": 40.0, "structure": 40.0},
+                "checklist": {"blank_glyph": False},
+                "defects": [],
+                "needs_human": True,
+                "rationale": "Rejected by human reviewer",
+                "hard_veto": ["human_rejected"],
+                "confidence": 0.95,
+            }
+        }
+    )
+    v_fq = run_font_qa(
+        fq_prov,
+        build_id="b1",
+        master_id="ouyang_xun",
+        specimen_paths=[img1],
+        coverage_report={},
+        manifest_summary={},
+    )
+    validate_verdict(v_fq)
+    assert v_fq["task"]["glyph_id"] == "font_qa:b1"
+
+
+# ---------------------------------------------------------------------------
+# P0-7 & P0-3: Asymmetric outlines, charset filter, outline cache, paginated specimens, raster check, CLI font build/qa
+# ---------------------------------------------------------------------------
+def test_font_plane_asymmetric_outlines_charset_pagination_and_cli(tmp_path: Path) -> None:
+    # 1. Asymmetric width_left_em / width_right_em changes polygon geometry
+    st_asym = {
+        "centerline_em": [[200.0, 500.0], [800.0, 500.0]],
+        "widths_em": [40.0, 40.0],
+        "width_left_em": [60.0, 60.0],
+        "width_right_em": [10.0, 10.0],
+    }
+    st_sym = {
+        "centerline_em": [[200.0, 500.0], [800.0, 500.0]],
+        "widths_em": [40.0, 40.0],
+    }
+    poly_asym = stroke_ir_to_polygon(st_asym)
+    poly_sym = stroke_ir_to_polygon(st_sym)
+    max_y_asym = max(p[1] for p in poly_asym)
+    max_y_sym = max(p[1] for p in poly_sym)
+    assert max_y_asym > max_y_sym + 15.0
+
+    # 2. Build TTF with charset filter, contour caching, and vertical_gsub_supported: false
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    irs = [
+        _make_sample_glyph_ir(glyph_id="g_yong", char="永"),
+        _make_sample_glyph_ir(glyph_id="g_he", char="和"),
+        _make_sample_glyph_ir(glyph_id="g_da", char="大"),
+    ]
+    res1 = build_ttf_font(cfg, master_id="ouyang_xun", glyph_irs=irs, charset="永和", build_id="b_filter")
+    assert res1.compiled_count == 2
+    manifest1 = json.loads(res1.manifest_path.read_text(encoding="utf-8"))
+    assert manifest1["capabilities"]["vertical_gsub_supported"] is False
+    assert manifest1["skipped_by_charset"] == 1
+
+    # Rebuild hits contour cache
+    res2 = build_ttf_font(cfg, master_id="ouyang_xun", glyph_irs=irs, charset="永和大", build_id="b_cached")
+    assert res2.compiled_count == 3
+    assert res2.cache_hits == 2
+
+    # 3. Paginated overview (page_size=2 over 3 chars -> 2 pages) + FreeType raster check
+    sheets = render_font_qa_sheets(res2.ttf_path, tmp_path / "qa_sheets", page_size=2)
+    assert sheets["overview_page_count"] == 2
+    assert len(sheets["overview_paths"]) == 2
+    assert sheets["raster_check"]["passed"] is True
+    assert sheets["raster_check"]["blank_count"] == 0
+    raster = verify_ttf_raster_ink(res2.ttf_path)
+    assert raster["passed"] is True
+
+    # 4. CLI `font build` does not crash and registers in SQLite
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+    blobs = BlobStore(cfg.paths.blobs_dir)
+    for ir in irs:
+        ir_p = cfg.paths.glyphs_dir / f"{ir['glyph_id']}.json"
+        ir_p.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+        repo.insert_glyph(ir, ir_path=ir_p)
+    repo.close()
+
+    cfg_path = tmp_path / "mogu.toml"
+    cfg_path.write_text(f'[paths]\nroot = "{tmp_path}"\n', encoding="utf-8")
+    rc = cli_main(["--config", str(cfg_path), "font", "build", "--master", "ouyang_xun", "--charset", "gb2312"])
+    assert rc == 0
+
+
+# ---------------------------------------------------------------------------
+# P0-10 & P1: Alignment, observed category skeleton, master style by_component_slot & shrinkage, ON CONFLICT DO UPDATE
+# ---------------------------------------------------------------------------
+def test_stats_alignment_component_slot_shrinkage_and_upsert(tmp_path: Path) -> None:
+    # 1. Hungarian matching handles reordered strokes by kind + geometry
+    c_heng = np.linspace([200.0, 300.0], [800.0, 300.0], 16)
+    c_shu = np.linspace([500.0, 180.0], [500.0, 840.0], 16)
+    matches = match_strokes_hungarian(
+        [c_heng, c_shu],
+        [c_shu, c_heng],
+        ref_kinds=["heng", "shu"],
+        cand_kinds=["shu", "heng"],
+    )
+    assert dict((r, c) for r, c, _ in matches) == {0: 1, 1: 0}
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+
+    ir1 = _make_sample_glyph_ir(glyph_id="ouyang_xun_g001", char="永", stroke_shift=0.0, reorder=False, omit_nib_on_first=True)
+    ir2 = _make_sample_glyph_ir(glyph_id="ouyang_xun_g002", char="永", stroke_shift=6.0, reorder=True, omit_nib_on_first=False)
+    for ir in (ir1, ir2):
+        p = cfg.paths.glyphs_dir / f"{ir['glyph_id']}.json"
+        p.write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+        repo.insert_glyph(ir, ir_path=p)
+
+    # Record a verdict for g1, then re-insert g1 (ON CONFLICT DO UPDATE must preserve verdict row)
+    repo.set_verdict(
+        {
+            "schema_version": "agent-verdict/1.0",
+            "verdict_id": "v_keep_1",
+            "role": "fit_critic",
+            "task": {"glyph_id": "ouyang_xun_g001", "round": 1},
+            "inputs": {"panel_sha256": "abc", "model": "m", "provider": "fixture", "prompt_version": "1.0"},
+            "verdict": "pass",
+            "scores": {"overall": 91.0, "structure": 90.0},
+            "checklist": {"missing_stroke": False},
+            "defects": [],
+            "hard_veto": [],
+            "needs_human": False,
+            "rationale": "Looks good",
+            "confidence": 0.91,
+        }
+    )
+    repo.insert_glyph(ir1, ir_path=cfg.paths.glyphs_dir / "ouyang_xun_g001.json")
+    assert len(repo.get_verdicts(glyph_id="ouyang_xun_g001")) == 1
+
+    # L1 observed category skeleton stores width_means & centerline_stds in npz
+    meta = build_category_skeleton(cfg, repo, script="kai", full_charset=False)
+    assert meta["counts"]["observed"] == 1
+    npz = np.load(cfg.paths.layer1_dir / "kai" / "skeleton.npz")
+    assert "width_means" in npz.files and "centerline_stds" in npz.files
+
+    # L2 master style populates by_component_slot, handles partial nib fields, and shrinks multiple stroke tokens
+    sp = build_master_style_pack(cfg, repo, master_id="ouyang_xun")
+    assert "水@single" in sp["style_tokens"]["by_component_slot"]
+    assert "shrunk_fields" in sp["shrinkage_to_category"]["heng"]
+    assert len(sp["shrinkage_to_category"]["heng"]["shrunk_fields"]) >= 3
+    repo.close()
+
+
+# ---------------------------------------------------------------------------
+# P0-3: End-to-end production pipelines (plate, unseen, font)
+# ---------------------------------------------------------------------------
+def test_end_to_end_production_pipelines(tmp_path: Path) -> None:
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+    blobs = BlobStore(cfg.paths.blobs_dir)
+
+    plate_img = _make_ink_png(tmp_path / "plate.png")
+    glyph_ir = _make_sample_glyph_ir(glyph_id="ouyang_xun_w1_0001_u6C38", char="永")
+
+    # Fake yanshi-fit binary supporting fit-plate, refine, style-fit in v2_request mode
+    fake_bin = tmp_path / "fake-yanshi-v2"
+    fake_bin.write_text(
+        f"""#!{sys.executable}
+import argparse, json, pathlib
+from PIL import Image, ImageDraw
+p = argparse.ArgumentParser()
+p.add_argument("subcmd")
+p.add_argument("--request", required=True)
+p.add_argument("--out-dir", required=True)
+p.add_argument("--jobs", default="1")
+args = p.parse_args()
+out = pathlib.Path(args.out_dir)
+out.mkdir(parents=True, exist_ok=True)
+ir = json.loads({json.dumps(json.dumps(glyph_ir, ensure_ascii=False))})
+def make_png(path):
+    img = Image.new("RGB", (128, 128), (255, 255, 255))
+    ImageDraw.Draw(img).rectangle([32, 32, 96, 96], fill=(15, 15, 15))
+    img.save(path)
+if args.subcmd in ("fit-plate", "refine"):
+    (out / "ir.json").write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+    make_png(out / "target.png")
+    make_png(out / "render.png")
+elif args.subcmd == "style-fit":
+    for idx in (1, 2):
+        (out / f"cand_{{idx}}_ir.json").write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+        make_png(out / f"cand_{{idx}}.png")
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="v2_request"))
+
+    # 1. Plate pipeline: Curator -> fit-plate -> FitCritic revise -> refine -> FitCritic pass -> accepted
+    cur_prov = FixtureVLMProvider(
+        {
+            "curator": {
+                "schema_version": "crop-manifest/1.0",
+                "plate_id": "p01",
+                "plate_usable": True,
+                "reading_order": ["永"],
+                "chars": [
+                    {
+                        "order": 1,
+                        "text": "永",
+                        "script": "kai",
+                        "quality": "A",
+                        "confidence": 0.96,
+                        "crop_box": {"x": 50, "y": 50, "w": 150, "h": 150},
+                    }
+                ],
+            }
+        }
+    )
+    critic_prov = FixtureVLMProvider(
+        {
+            "fit_critic": [
+                {
+                    "verdict": "revise",
+                    "scores": {"overall": 78.0, "structure": 82.0, "brushwork": 74.0, "style": 78.0},
+                    "checklist": {"missing_stroke": False},
+                    "defects": [{"stroke_id": 0, "type": "stroke_width", "description": "Stroke 0 slightly thin", "severity": "major", "param_hint": {"action": "widen_body", "scale": 1.15}}],
+                    "needs_human": False,
+                    "rationale": "Stroke 0 needs slight widening",
+                    "hard_veto": [],
+                    "confidence": 0.85,
+                },
+                {
+                    "verdict": "pass",
+                    "scores": {"overall": 92.0, "structure": 91.0, "brushwork": 93.0, "style": 91.0},
+                    "checklist": {"missing_stroke": False},
+                    "defects": [],
+                    "needs_human": False,
+                    "rationale": "Refined fit passes",
+                    "hard_veto": [],
+                    "confidence": 0.94,
+                },
+            ]
+        }
+    )
+    plate_res = run_plate_pipeline(
+        cfg,
+        repo,
+        blobs,
+        plate_id="p01",
+        plate_image=plate_img,
+        master_id="ouyang_xun",
+        work_id="jiuchenggong",
+        runner=runner,
+        curator_provider=cur_prov,
+        critic_provider=critic_prov,
+    )
+    assert plate_res["state"] == "accepted"
+    assert plate_res["verdict_count"] == 2
+    assert plate_res["escalated_glyphs"] == []
+
+    # Build L1 + L2 so unseen pipeline can build style_fit_request
+    build_category_skeleton(cfg, repo, script="kai", full_charset=False)
+    build_master_style_pack(cfg, repo, master_id="ouyang_xun")
+
+    # 2. Unseen pipeline: style-fit -> BlindRank -> StyleAuditor -> accepted
+    br_prov = FixtureVLMProvider(
+        {
+            "blind_rank": {
+                "verdict": "pass",
+                "winner": "A",
+                "scores": {"overall": 90.0, "structure": 90.0, "style_likeness": 90.0},
+                "checklist": {"missing_stroke": False},
+                "defects": [],
+                "needs_human": False,
+                "rationale": "Candidate A selected",
+                "hard_veto": [],
+                "confidence": 0.9,
+            }
+        }
+    )
+    sa_prov = FixtureVLMProvider(
+        {
+            "style_auditor": {
+                "verdict": "pass",
+                "scores": {"overall": 91.0, "structure": 90.0, "style_likeness": 92.0},
+                "checklist": {"style_drift": False},
+                "defects": [],
+                "needs_human": False,
+                "rationale": "No style drift",
+                "hard_veto": [],
+                "confidence": 0.91,
+            }
+        }
+    )
+    unseen_res = run_unseen_pipeline(
+        cfg,
+        repo,
+        blobs,
+        master_id="ouyang_xun",
+        chars=["永"],
+        script="kai",
+        runner=runner,
+        blind_rank_provider=br_prov,
+        style_auditor_provider=sa_prov,
+        reference_paths=[plate_img],
+    )
+    assert unseen_res["state"] == "accepted"
+    assert unseen_res["style_audit"]["verdict"] == "pass"
+
+    # 3. Font pipeline: build TTF -> DB register -> paginated specimens + raster check -> FontQA -> published
+    fq_prov = FixtureVLMProvider(
+        {
+            "font_qa": {
+                "verdict": "pass",
+                "scores": {"overall": 94.0, "structure": 93.0, "style_likeness": 95.0},
+                "checklist": {"blank_glyph": False},
+                "defects": [],
+                "needs_human": False,
+                "rationale": "Clean specimens",
+                "hard_veto": [],
+                "confidence": 0.95,
+            }
+        }
+    )
+    font_res = run_font_pipeline(
+        cfg,
+        repo,
+        master_id="ouyang_xun",
+        style="kai",
+        weight="Regular",
+        charset="gb2312",
+        qa_provider=fq_prov,
+    )
+    assert font_res["state"] == "published"
+    assert font_res["qa_status"] == "passed"
+    manifest = json.loads(Path(font_res["manifest_path"]).read_text(encoding="utf-8"))
+    assert manifest["qa_status"] == "passed"
+    assert manifest["qa_verdict_id"] == font_res["qa_verdict"]["verdict_id"]
+    row = repo.conn.execute("SELECT qa_status FROM fonts WHERE build_id=?", (font_res["build_id"],)).fetchone()
+    assert row is not None and row["qa_status"] == "passed"
+    repo.close()

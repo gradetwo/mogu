@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mogu"
+version = "0.0.25"
+description = "Mogu Calligraphy Asset, Style Statistics, Vision-Agent QA, and Font Compilation Platform"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "Pillow>=10.0",
+    "fonttools>=4.50",
+    "brotli>=1.1",
+    "skia-pathops>=0.8",
+    "shapely>=2.0",
+    "jsonschema>=4.20",
+    "httpx>=0.23",
+]
+
+[project.optional-dependencies]
+vision = [
+    "httpx>=0.23",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+mogu = "mogu.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mogu = [
+    "ir/schema/*.json",
+    "vision/rubrics/*.md",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"

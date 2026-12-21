@@ -1,0 +1,52 @@
+[paths]
+root = "."
+os_v2 = "os/v2"
+runs = "os/v2/runs"
+plates = "os/v2/plates"
+legacy = "legacy"
+
+[yanshi]
+fit_bin = "yanshi-fit"
+version = "0.3.x"
+timeout_sec = 300
+jobs = 4
+
+[vision]
+provider = "openai_compatible"
+model_curator = ""
+model_fit_critic = ""
+model_style_auditor = ""
+model_blind_rank = ""
+model_font_qa = ""
+temperature = 0.0
+max_vlm_concurrency = 4
+max_refine_rounds = 4
+max_style_refine_rounds = 2
+cache_dir = "os/v2/vlm_cache"
+
+[gates]
+ingest_min_confidence = 0.50
+skeleton_min_confidence = 0.65
+fit_pass_overall = 88.0
+fit_pass_structure = 85.0
+fit_pass_min_dimension = 82.0
+fit_min_confidence = 0.70
+style_pass_likeness = 80.0
+calibration_min_agreement = 0.85
+outlier_robust_z = 3.5
+shrinkage_prior_strength = 25.0
+
+[provenance.weights]
+authentic = 1.0
+tracing_copy = 0.6
+later_copy = 0.3
+imitation_A = 0.25
+synthetic = 0.0
+
+[fonts]
+units_per_em = 1000
+ascender = 880
+descender = -120
+line_gap = 0
+charset = "gb2312"
+license = "MITNC-1.0"

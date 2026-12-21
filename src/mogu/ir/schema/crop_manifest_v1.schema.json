@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mogu.local/schemas/crop_manifest_v1.schema.json",
+  "title": "Curator Crop Manifest 1.0",
+  "type": "object",
+  "required": ["schema_version", "plate_id", "plate_usable", "reading_order", "chars"],
+  "properties": {
+    "schema_version": { "const": "crop-manifest/1.0" },
+    "plate_id": { "type": "string", "minLength": 1 },
+    "plate_usable": { "type": "boolean" },
+    "reading_order": { "type": "array", "items": { "type": "string" } },
+    "reading_order_confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+    "seal_regions": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "minItems": 4,
+        "maxItems": 4,
+        "items": { "type": "number" }
+      }
+    },
+    "damage_weight_map": { "type": ["string", "null"] },
+    "chars": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["order", "crop_box", "text", "script", "quality", "confidence"],
+        "properties": {
+          "order": { "type": "integer", "minimum": 1 },
+          "crop_box": {
+            "type": "object",
+            "required": ["x", "y", "w", "h"],
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" },
+              "w": { "type": "number", "exclusiveMinimum": 0 },
+              "h": { "type": "number", "exclusiveMinimum": 0 }
+            }
+          },
+          "text": { "type": "string" },
+          "text_candidates": { "type": "array", "maxItems": 3, "items": { "type": "string" } },
+          "script": { "type": "string" },
+          "variant": { "type": "string" },
+          "quality": { "type": "string", "enum": ["A", "B", "C"] },
+          "is_imitation": { "type": "boolean" },
+          "imitation_confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+          "notes": { "type": "string" },
+          "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+        }
+      }
+    },
+    "warnings": { "type": "array", "items": { "type": "string" } }
+  }
+}

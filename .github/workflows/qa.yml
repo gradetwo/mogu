@@ -2,7 +2,7 @@ name: Mogu QA
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
 
 jobs:
@@ -13,5 +13,17 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - run: pip install fonttools brotli
-      - run: python3 scripts/mogu_qa.py
+      - name: Install mogu and dev dependencies
+        run: pip install -e ".[dev]"
+      - name: Verify dependency integrity and test discovery
+        run: |
+          pip check
+          pytest --collect-only -q
+      - name: Run full pytest suite (schemas, hygiene, stats, vision, font, pipelines, CLI)
+        run: pytest -v
+      - name: Verify L0 chassis schema, L1 skeleton audit & golden calibration
+        run: |
+          python -m mogu.cli migrate l0
+          python -m mogu.cli stats build-category --script kai --full-charset --out-version ci_check
+          python -m mogu.cli stats audit --script kai
+          python -m mogu.cli benchmark run --suite golden

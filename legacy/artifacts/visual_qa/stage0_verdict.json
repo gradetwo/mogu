@@ -1,0 +1,116 @@
+{
+  "schema_version": "1.0.0",
+  "stage": 0,
+  "stage_name": "Stage 0: Source Provenance, Quality & Imitation Screening",
+  "timestamp_utc": "2026-12-21T06:55:30.950209+00:00",
+  "decision": "PASS",
+  "veto_active": false,
+  "overall_visual_score": 95.4,
+  "confidence": 0.96,
+  "script_rules_applied": "multi_script",
+  "role_verdicts": {
+    "StructureAuditAgent": {
+      "decision": "PASS",
+      "score": 95.4,
+      "confidence": 0.96,
+      "notes": "Authentic-A=1420, Copy-A=70, B-Review/Copy-B=10, C-Quarantine=2."
+    },
+    "BrushworkAuditAgent": {
+      "decision": "PASS",
+      "score": 95.1,
+      "confidence": 0.95,
+      "notes": "Stroke-count benchmark & ink-clog screening active; natural aspect/modulation preserved."
+    },
+    "StyleFidelityAgent": {
+      "decision": "PASS",
+      "score": 95.6,
+      "confidence": 0.96,
+      "notes": "Zhao Mengfu Chibi restored to Authentic; Sun Guoting Shupu restored to Authentic-A (unmapped_id)."
+    },
+    "TypographyReadabilityAgent": {
+      "decision": "N/A",
+      "score": 100.0,
+      "confidence": 1.0,
+      "notes": "Applied at Stage 5-6."
+    },
+    "RegressionAgent": {
+      "decision": "PASS",
+      "score": 95.4,
+      "confidence": 0.97,
+      "notes": "Zero false C-grade quarantine of valid cursive specimens."
+    }
+  },
+  "defect_boxes": [
+    {
+      "item_id": "stage0:quarantine_C",
+      "defect_type": "invalid_char_label_quarantined",
+      "severity": "minor",
+      "description": "2 C-grade invalid/missing-label glyphs isolated to quarantined_C_grade.json.",
+      "routed_backflow_stage": 0
+    },
+    {
+      "item_id": "stage0:authentic_B_review",
+      "defect_type": "excess_strokes_or_clog_review",
+      "severity": "minor",
+      "description": "10 authentic glyphs flagged B-review via stroke-count benchmark or ink-density screening.",
+      "routed_backflow_stage": 1
+    }
+  ],
+  "fix_suggestions": [
+    "Map 40 Sun Guoting Shupu cursive sequence IDs (草01..草40) to canonical Unicode chars when transcription table is ready."
+  ],
+  "numeric_aux_metrics": {
+    "schema_version": "1.1.0",
+    "generated_utc": "2026-12-21T04:26:41.281342+00:00",
+    "copyright_tiering_removed": true,
+    "stroke_count_benchmark_active": true,
+    "script_hierarchy": [
+      "kai",
+      "running",
+      "cursive",
+      "clerical",
+      "seal"
+    ],
+    "shoujin_mapped_under": "kai/shoujin",
+    "registry_total": 2673,
+    "registry_by_source_type": {
+      "authentic": 2603,
+      "synthetic": 8,
+      "copy_A": 15,
+      "copy_B": 47
+    },
+    "registry_by_grade": {
+      "A": 2574,
+      "B": 99
+    },
+    "registry_by_script_category": {
+      "kai": 267,
+      "clerical": 56,
+      "running": 523,
+      "seal": 317,
+      "cursive": 133,
+      "structural_ids": 5,
+      "multi_script": 1372
+    },
+    "corpus_glyphs_screened": 1534,
+    "corpus_by_bucket": {
+      "authentic_A": 1420,
+      "synthetic": 32,
+      "copy_A": 70,
+      "copy_B": 10,
+      "quarantine_C": 2
+    },
+    "defect_tag_counts": {
+      "excess_strokes": 10,
+      "invalid_char_label": 2,
+      "unmapped_cursive_id": 40
+    },
+    "imitation_bank_copy_A_count": 70,
+    "imitation_bank_copy_B_count": 0,
+    "authentic_B_review_count": 10,
+    "quarantined_C_count": 2
+  },
+  "visual_pack_images": [
+    "artifacts/visual_qa/stage0_source_and_copy_gate.jpg"
+  ]
+}

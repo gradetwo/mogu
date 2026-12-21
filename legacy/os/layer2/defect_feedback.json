@@ -1,0 +1,29 @@
+{
+  "schema_version": "1.0.0",
+  "updated_utc": "2026-12-21T06:55:30.949428+00:00",
+  "policy": "Visual Agent holds hard veto; numeric localization auto-routes adjustments to Stage 3/4.",
+  "total_routed_adjustments": 1,
+  "char_adjustments": {
+    "ouyangxun_jiuchenggong:产": {
+      "reason": "stage5_thin_ink_density",
+      "measured_ink_density": 0.036,
+      "r_scale": 1.18,
+      "routed_stage": 4
+    }
+  },
+  "calligrapher_rules": {
+    "zhaozhiqian_clerical_pilot8": {
+      "mode": "weak_dna",
+      "category_structure_weight": 0.72
+    },
+    "sushi_hanshi": {
+      "mode": "weak_dna",
+      "allow_ligature_bridges": true
+    },
+    "sunguoting_shupu": {
+      "mode": "cursive_independent",
+      "disable_kai_hv_prior": true,
+      "disable_radical_graft": true
+    }
+  }
+}

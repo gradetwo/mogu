@@ -1,0 +1,169 @@
+"""Ingest yanshi-fit run outputs (single-glyph IR or PlateIR) into Mogu v2 store and SQLite index."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from mogu.config import MoguConfig
+from mogu.ingest.provenance import ProvenanceGrade
+from mogu.ir.canonical import canonical_script, make_glyph_id, sha256_json
+from mogu.ir.plate_adapter import is_plate_ir, split_plate_ir_to_glyph_irs
+from mogu.ir.validate import ValidationError, validate_ir
+from mogu.store.blobs import BlobStore
+from mogu.store.repository import Repository
+
+
+def compute_ingest_confidence(metrics: dict[str, Any] | None) -> float:
+    """Section 5.2.1 initial ingest confidence formula."""
+    m = metrics or {}
+    soft_iou = float(m.get("soft_iou", m.get("iou", 0.0)))
+    edge_chamfer = float(m.get("edge_chamfer_em", 12.0))
+    skel_dist = float(m.get("skeleton_dist_em", 10.0))
+    width_err = float(m.get("width_rel_err", 0.25))
+    kin_stab = float(m.get("kinematics_stability", 0.5))
+
+    raw = (
+        0.35 * min(1.0, max(0.0, soft_iou) / 0.90)
+        + 0.20 * (1.0 - min(1.0, max(0.0, edge_chamfer) / 12.0))
+        + 0.15 * (1.0 - min(1.0, max(0.0, skel_dist) / 10.0))
+        + 0.15 * (1.0 - min(1.0, max(0.0, width_err) / 0.25))
+        + 0.15 * min(1.0, max(0.0, kin_stab))
+    )
+    return round(min(1.0, max(0.0, raw)), 4)
+
+
+def _discover_ir_files(run_dir: Path) -> list[Path]:
+    if run_dir.is_file():
+        return [run_dir]
+    found = sorted(run_dir.glob("**/ir.json"))
+    if not found:
+        found = sorted(run_dir.glob("**/*_ir.json"))
+    if not found:
+        found = sorted(
+            p
+            for p in run_dir.glob("*.json")
+            if p.name not in ("evidence.json", "energy.json", "manifest.json", "crop_manifest.json")
+        )
+    return found
+
+
+def ingest_fit_run(
+    cfg: MoguConfig,
+    repo: Repository,
+    blobs: BlobStore,
+    run_dir: str | Path,
+    *,
+    master_id: str,
+    work_id: str,
+    provenance_grade: str = ProvenanceGrade.AUTHENTIC.value,
+    expected_image_sha256: str | None = None,
+    run_id: str | None = None,
+) -> dict[str, Any]:
+    """Validate and ingest single-glyph or PlateIR JSON files from a yanshi-fit run directory."""
+    rdir = Path(run_dir)
+    if not rdir.exists():
+        raise FileNotFoundError(f"yanshi-fit run_dir not found: {rdir}")
+    if provenance_grade not in {g.value for g in ProvenanceGrade}:
+        raise ValueError(f"Invalid provenance_grade: {provenance_grade}")
+
+    ir_files = _discover_ir_files(rdir)
+    if not ir_files:
+        raise FileNotFoundError(f"No IR JSON files found in {rdir}")
+
+    rid = run_id or f"ingest_{rdir.name}"
+    repo.insert_run(
+        rid,
+        "fit_ingest",
+        status="running",
+        params={"run_dir": str(rdir), "master_id": master_id, "work_id": work_id},
+    )
+
+    ingested: list[str] = []
+    skipped_duplicates: list[str] = []
+    low_confidence: list[str] = []
+    instance_counter: dict[str, int] = {}
+
+    for ir_file in ir_files:
+        raw_doc = json.loads(ir_file.read_text(encoding="utf-8"))
+        glyph_docs = (
+            split_plate_ir_to_glyph_irs(
+                raw_doc,
+                default_master_id=master_id,
+                default_work_id=work_id,
+                default_provenance_grade=provenance_grade,
+            )
+            if is_plate_ir(raw_doc)
+            else [raw_doc]
+        )
+
+        for ir in glyph_docs:
+            ir["script"] = canonical_script(ir["script"])
+            prov = ir.setdefault("provenance", {})
+            prov["master_id"] = master_id
+            prov["work_id"] = work_id
+            prov["provenance_grade"] = provenance_grade
+            prov["ingest_run_id"] = rid
+            prov.setdefault("license", cfg.fonts.license)
+
+            ch = ir["char"]
+            idx = instance_counter.get(ch, 0)
+            instance_counter[ch] = idx + 1
+            if not ir.get("glyph_id") or "/" not in str(ir["glyph_id"]):
+                ir["glyph_id"] = make_glyph_id(master_id, work_id, ch, idx)
+
+            src = ir.setdefault("source", {})
+            if expected_image_sha256 and src.get("image_sha256") and src["image_sha256"] != expected_image_sha256:
+                raise ValidationError(
+                    f"Source image sha256 mismatch for {ir['glyph_id']}: {src['image_sha256']} != {expected_image_sha256}"
+                )
+
+            validate_ir(ir)
+
+            # Collision-proof deduplication key even when crop_sha256 is empty
+            crop_sha = str(src.get("crop_sha256") or "")
+            if not crop_sha:
+                crop_sha = sha256_json(
+                    {
+                        "source_crop": src.get("source_crop") or src.get("crop_box") or ir["glyph_id"],
+                        "stroke_count": len(ir.get("strokes", [])),
+                    }
+                )[:32]
+                src["crop_sha256"] = crop_sha
+
+            existing = repo.find_duplicate_glyph(master_id, work_id, ch, crop_sha)
+            if existing is not None:
+                skipped_duplicates.append(existing["glyph_id"])
+                continue
+
+            # Read metrics from quality.metrics (yanshi PlateIR) or top-level metrics
+            metrics_src = (ir.get("quality") or {}).get("metrics") or ir.get("metrics")
+            conf = compute_ingest_confidence(metrics_src)
+            qual = ir.setdefault("quality", {})
+            qual["confidence"] = conf
+            qual["accepted"] = None  # Pending Vision Fit Critic review (NEVER auto-accepted!)
+            qual.setdefault("agent_review", None)
+
+            ev_blobs: dict[str, str] = {}
+            for img_p in sorted(ir_file.parent.glob("*.png")):
+                digest, _ = blobs.put_file(img_p)
+                ev_blobs[img_p.name] = digest
+            if ev_blobs:
+                ir["evidence_blobs"] = ev_blobs
+
+            safe_name = ir["glyph_id"].replace("/", "__") + ".json"
+            dest_path = cfg.paths.glyphs_dir / master_id / work_id / safe_name
+            repo.insert_glyph(ir, dest_path, fit_run_id=rid)
+            repo.record_event(rid, ir["glyph_id"], "pending_review", {"confidence": conf, "blobs": len(ev_blobs)})
+            ingested.append(ir["glyph_id"])
+            if conf < cfg.gates.ingest_min_confidence:
+                low_confidence.append(ir["glyph_id"])
+
+    repo.finish_run(rid, "completed")
+    return {
+        "run_id": rid,
+        "ingested": ingested,
+        "skipped_duplicates": skipped_duplicates,
+        "low_confidence": low_confidence,
+    }

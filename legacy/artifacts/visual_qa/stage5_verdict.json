@@ -1,0 +1,122 @@
+{
+  "schema_version": "1.0.0",
+  "stage": 5,
+  "stage_name": "Stage 5: Compiled TTF Multi-Size / Weight / Vertical Visual QA",
+  "timestamp_utc": "2026-12-21T06:55:30.953987+00:00",
+  "decision": "PASS",
+  "veto_active": false,
+  "overall_visual_score": 94.8,
+  "confidence": 0.96,
+  "script_rules_applied": "multi_script",
+  "role_verdicts": {
+    "StructureAuditAgent": {
+      "decision": "PASS",
+      "score": 95.0,
+      "confidence": 0.96,
+      "notes": "Zero blank glyphs and zero LSB mismatches across audited TTFs."
+    },
+    "BrushworkAuditAgent": {
+      "decision": "PASS",
+      "score": 94.4,
+      "confidence": 0.95,
+      "notes": "Multi-weight Light/Regular/Bold strokes clean at 16px-96px."
+    },
+    "StyleFidelityAgent": {
+      "decision": "PASS",
+      "score": 94.8,
+      "confidence": 0.95,
+      "notes": "Calligrapher distinction preserved across Kai, Shoujin, Running, Clerical."
+    },
+    "TypographyReadabilityAgent": {
+      "decision": "PASS",
+      "score": 95.2,
+      "confidence": 0.96,
+      "notes": "Vertical (vert), CJK punctuation, and Latin mixed text legible at 16-96px."
+    },
+    "RegressionAgent": {
+      "decision": "PASS",
+      "score": 94.6,
+      "confidence": 0.96,
+      "notes": "1 minor ink-density items auto-routed to defect_feedback.json."
+    }
+  },
+  "defect_boxes": [
+    {
+      "item_id": "MoguOS-ouyangxunjiuchenggong-Light:产",
+      "char": "产",
+      "defect_type": "thin_ink_stroke_risk",
+      "severity": "minor",
+      "bbox": [
+        20,
+        14,
+        61,
+        63
+      ],
+      "description": "Ink density 0.036 < 0.036 at 64px; routed r_scale=1.18 backflow.",
+      "routed_backflow_stage": 4
+    }
+  ],
+  "fix_suggestions": [
+    "Review any routed defect_feedback.json items on next full GB2312 rebuild."
+  ],
+  "numeric_aux_metrics": {
+    "0:MoguOS-ouyangxunjiuchenggong-Regular.ttf": {
+      "label": "Ouyang Xun Kai (Full GB2312)",
+      "file": "MoguOS-ouyangxunjiuchenggong-Regular.ttf",
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "blanks_sampled": 0,
+      "clogs_sampled": 0,
+      "clips_sampled": 0,
+      "ink_density_mean": 0.084
+    },
+    "1:MoguOS-ouyangxunjiuchenggong-Light.ttf": {
+      "label": "Ouyang Xun Kai (Light)",
+      "file": "MoguOS-ouyangxunjiuchenggong-Light.ttf",
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "blanks_sampled": 0,
+      "clogs_sampled": 0,
+      "clips_sampled": 0,
+      "ink_density_mean": 0.056
+    },
+    "2:MoguOS-ouyangxunjiuchenggong-Bold.ttf": {
+      "label": "Ouyang Xun Kai (Bold)",
+      "file": "MoguOS-ouyangxunjiuchenggong-Bold.ttf",
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "blanks_sampled": 0,
+      "clogs_sampled": 0,
+      "clips_sampled": 0,
+      "ink_density_mean": 0.11
+    },
+    "3:MoguOS-huizongshoujinfull-Regular.ttf": {
+      "label": "Huizong Shoujin (Kai Sub)",
+      "file": "MoguOS-huizongshoujinfull-Regular.ttf",
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "blanks_sampled": 0,
+      "clogs_sampled": 0,
+      "clips_sampled": 0,
+      "ink_density_mean": 0.059
+    },
+    "4:MoguOS-caoquanclerical-Regular.ttf": {
+      "label": "Caoquan Clerical (Regular)",
+      "file": "MoguOS-caoquanclerical-Regular.ttf",
+      "glyphs": 615,
+      "lsb_bad": 0,
+      "vert_tables": true,
+      "blanks_sampled": 0,
+      "clogs_sampled": 0,
+      "clips_sampled": 0,
+      "ink_density_mean": 0.083
+    }
+  },
+  "visual_pack_images": [
+    "artifacts/visual_qa/stage5_ttf_multisize_vert_gate.jpg"
+  ]
+}
