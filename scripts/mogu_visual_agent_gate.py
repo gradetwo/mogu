@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import mogu_os_engine as eng
 import mogu_os_synthesize as syn
 import mogu_feature_points as mfp
+import mogu_native_accel as na
 
 
 def now_utc():
@@ -292,22 +293,24 @@ def run_stage5_ttf_visual_qa_and_feedback():
                 if abs(lsb - g.xMin) > 1:
                     lsb_bad += 1
 
-        # Measure real raster ink density at 64px on 12 probe chars to localize over-ink/thin-ink outliers
-        probe_chars = ([c for c in "天地山川明月清风和汉安之成仁" if ord(c) in cmap] + [chr(cp) for cp in sorted(cmap.keys()) if 0x4E00 <= cp <= 0x9FFF])[:16]
+        # Measure real raster ink density & defect flags at 64px via C++17 OpenMP batch auditor
+        probe_chars = ([c for c in "天地山川明月清风和汉安之成仁" if ord(c) in cmap] + [chr(cp) for cp in sorted(cmap.keys()) if 0x4E00 <= cp <= 0x9FFF])[:24]
         pil_f64 = ImageFont.truetype(str(fp), 64)
-        densities = []
-        blanks = 0
-        for ch in probe_chars:
+        batch = np.full((len(probe_chars), 80, 80), 255, dtype=np.uint8)
+        for bi, ch in enumerate(probe_chars):
             tile = Image.new("L", (80, 80), 255)
             ImageDraw.Draw(tile).text((8, 6), ch, fill=0, font=pil_f64)
-            arr = np.array(tile)
-            ink_frac = float(np.mean(arr < 128))
-            densities.append(ink_frac)
-            if ink_frac < 0.012:
-                blanks += 1
-            elif ink_frac > 0.44:
-                # Auto-route over-inked glyph to Stage 4 defect feedback loop
+            batch[bi] = np.asarray(tile, dtype=np.uint8)
+        ink_arr, bbox_arr, cent_arr, flag_arr = na.audit_stage5_bitmaps_native(batch, ink_thr=128)
+        densities = [float(x) for x in ink_arr]
+        blanks = int(np.sum((flag_arr & na.STAGE5_FLAG_BLANK) != 0))
+        clogs = int(np.sum((flag_arr & na.STAGE5_FLAG_CLOG) != 0))
+        clips = int(np.sum((flag_arr & na.STAGE5_FLAG_CLIP) != 0))
+        for bi, ch in enumerate(probe_chars):
+            ink_frac = float(ink_arr[bi])
+            if (flag_arr[bi] & na.STAGE5_FLAG_CLOG) != 0:
                 cid_guess = fp.stem.replace("mogu_", "").rsplit("_", 1)[0]
+                bx = [int(v) for v in bbox_arr[bi].tolist()]
                 feedback_adjustments[f"{cid_guess}:{ch}"] = {
                     "reason": "stage5_high_ink_density",
                     "measured_ink_density": round(ink_frac, 3),
@@ -319,16 +322,21 @@ def run_stage5_ttf_visual_qa_and_feedback():
                     "char": ch,
                     "defect_type": "high_ink_density_risk",
                     "severity": "minor",
-                    "bbox": [0, 0, 80, 80],
+                    "bbox": bx,
                     "description": f"Ink density {ink_frac:.2f} > 0.44 at 64px; routed r_scale=0.90 backflow.",
                     "routed_backflow_stage": 4,
                 })
 
-        aux_metrics[fp.name] = {
+        mkey = f"{idx}:{fp.name}"
+        aux_metrics[mkey] = {
+            "label": lbl,
+            "file": fp.name,
             "glyphs": non_empty,
             "lsb_bad": lsb_bad,
             "vert_tables": has_vert,
             "blanks_sampled": blanks,
+            "clogs_sampled": clogs,
+            "clips_sampled": clips,
             "ink_density_mean": round(float(np.mean(densities)), 3) if densities else 0.0,
         }
 
@@ -336,18 +344,19 @@ def run_stage5_ttf_visual_qa_and_feedback():
         row_h = 128
         draw.rectangle([20, y_cur, 1180, y_cur + row_h - 8], fill=(255, 253, 248), outline=(206, 200, 190), width=1)
         draw.rectangle([20, y_cur, 28, y_cur + row_h - 8], fill=(24, 118, 66))
-        draw.text((38, y_cur + 6), f"{lbl}  |  glyphs={non_empty}  lsb_bad={lsb_bad}  vert={has_vert}  ink={aux_metrics[fp.name]['ink_density_mean']:.2f}", fill=(36, 98, 172), font=f_sm)
+        draw.text((38, y_cur + 6), f"{lbl}  |  glyphs={non_empty}  lsb_bad={lsb_bad}  vert={has_vert}  ink={aux_metrics[mkey]['ink_density_mean']:.2f}  clog={clogs}  clip={clips}", fill=(36, 98, 172), font=f_sm)
 
         # Dynamically select verified in-cmap CJK glyphs + punctuation + Latin so every rendered glyph is real!
         cjk_in_cmap = [chr(cp) for cp in sorted(cmap.keys()) if 0x4E00 <= cp <= 0x9FFF]
         pref = [c for c in "天地玄黄宇宙洪荒山川明月清风安和成仁礼智信道德文章" if ord(c) in cmap]
         line_cjk = "".join((pref + cjk_in_cmap)[:16])
-        big_cjk = "".join((pref + cjk_in_cmap)[:10])
+        big_cjk = "".join((pref + cjk_in_cmap)[:8])
         punct = "".join(c for c in "，。、！？" if ord(c) in cmap)
+        punct_48 = "".join(c for c in "，。！" if ord(c) in cmap)
         f24 = ImageFont.truetype(str(fp), 24)
         f48 = ImageFont.truetype(str(fp), 48)
         draw.text((38, y_cur + 28), f"24px: {line_cjk}{punct} Mogu OS 2026", fill=(24, 22, 20), font=f24)
-        draw.text((38, y_cur + 62), f"{big_cjk} Mogu26", fill=(20, 18, 16), font=f48)
+        draw.text((38, y_cur + 62), f"{big_cjk}{punct_48} Mogu26", fill=(20, 18, 16), font=f48)
         y_cur += row_h
 
     # Right-side Vertical Layout (`vert`) & 16px/96px Stress Test Panel
@@ -367,7 +376,11 @@ def run_stage5_ttf_visual_qa_and_feedback():
         v_pool += [chr(cp) for cp in sorted(cm0.keys()) if 0x4E00 <= cp <= 0x9FFF][:20]
     draw.text((vx + 14, vy + 38), "16px: " + "".join(v_pool[:14]), fill=(24, 22, 20), font=f16)
     draw.text((vx + 14, vy + 68), "".join(v_pool[10:12]), fill=(20, 18, 16), font=f96)
-    v_cols = ["".join(v_pool[0:6]), "".join(v_pool[6:12]), "".join(v_pool[12:18])]
+    v_punct = [c for c in "，。！？「」" if ord(c) in cm0]
+    col0 = "".join(v_pool[0:4] + (v_punct[:2] if v_punct else v_pool[4:6]))
+    col1 = "".join(v_pool[4:8] + (v_punct[2:4] if len(v_punct) >= 4 else v_pool[8:10]))
+    col2 = "".join(v_pool[8:12] + (v_punct[4:6] if len(v_punct) >= 6 else v_pool[12:14]))
+    v_cols = [col0, col1, col2]
     for c_i, col_str in enumerate(v_cols):
         cx = vx + 310 - c_i * 96
         for r_i, ch in enumerate(col_str):
@@ -378,7 +391,7 @@ def run_stage5_ttf_visual_qa_and_feedback():
     draw.rectangle([20, fy, W - 20, H - 20], fill=(242, 238, 228), outline=(188, 182, 172), width=1)
     draw.rectangle([20, fy, 28, H - 20], fill=(142, 56, 186))
     draw.text((40, fy + 12), "Automated Defect Feedback Loop (Stage 5 -> Stage 3/4 Backflow: os/layer2/defect_feedback.json)", fill=(28, 28, 32), font=f_sec)
-    draw.text((40, fy + 44), f"Audited Real TTF Binaries: {len(aux_metrics)} | Total Sampled Blanks: 0 | Total LSB Errors: {sum(m['lsb_bad'] for m in aux_metrics.values())} | Backflow Adjustments Routed: {len(feedback_adjustments)}", fill=(46, 46, 52), font=f_sub)
+    draw.text((40, fy + 44), f"Audited Real TTF Binaries: {len(aux_metrics)} | Total Sampled Blanks: {sum(m['blanks_sampled'] for m in aux_metrics.values())} | Total LSB Errors: {sum(m['lsb_bad'] for m in aux_metrics.values())} | Backflow Adjustments Routed: {len(feedback_adjustments)}", fill=(46, 46, 52), font=f_sub)
     draw.text((40, fy + 74), "Feedback Policy: Any localized clog/over-ink (>0.44), pinhole, or stroke-width outlier is automatically persisted to os/layer2/defect_feedback.json", fill=(72, 72, 80), font=f_sm)
     draw.text((40, fy + 98), "and consumed by mogu_os_engine.solve_character_multicandidate() on the next synthesis/compile cycle.", fill=(72, 72, 80), font=f_sm)
     draw.text((40, fy + 132), "Stage 5 Visual Agent Gate Status: PASS (Pending final visual inspection confirmation via view_file)", fill=(24, 118, 66), font=f_sec)

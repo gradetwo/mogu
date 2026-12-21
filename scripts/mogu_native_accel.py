@@ -344,3 +344,93 @@ def write_full_charset_jsonl_flat_native(
     )
     if rc != 0:
         raise RuntimeError(f"mogu_write_full_charset_jsonl_flat failed with rc={rc}")
+
+
+def score_stage4_candidates_native(
+    n_strokes: np.ndarray,
+    cx: np.ndarray,
+    cy: np.ndarray,
+    bw: np.ndarray,
+    bh: np.ndarray,
+    zg: np.ndarray,
+    kj: np.ndarray,
+    r_min: np.ndarray,
+    r_max: np.ndarray,
+    prov_bonus: np.ndarray,
+    tgt_kj: np.ndarray,
+    tgt_zg: np.ndarray,
+):
+    """Batch C++17 OpenMP Stage 4 pairwise candidate scorer."""
+    lib = get_native_lib()
+    n = int(len(n_strokes))
+    ns = np.ascontiguousarray(n_strokes, dtype=np.int32)
+    f_cx = np.ascontiguousarray(cx, dtype=np.float64)
+    f_cy = np.ascontiguousarray(cy, dtype=np.float64)
+    f_bw = np.ascontiguousarray(bw, dtype=np.float64)
+    f_bh = np.ascontiguousarray(bh, dtype=np.float64)
+    f_zg = np.ascontiguousarray(zg, dtype=np.float64)
+    f_kj = np.ascontiguousarray(kj, dtype=np.float64)
+    f_rmin = np.ascontiguousarray(r_min, dtype=np.float64)
+    f_rmax = np.ascontiguousarray(r_max, dtype=np.float64)
+    f_pb = np.ascontiguousarray(prov_bonus, dtype=np.float64)
+    f_tkj = np.ascontiguousarray(tgt_kj, dtype=np.float64)
+    f_tzg = np.ascontiguousarray(tgt_zg, dtype=np.float64)
+
+    out_struct = np.empty(n, dtype=np.float64)
+    out_brush = np.empty(n, dtype=np.float64)
+    out_style = np.empty(n, dtype=np.float64)
+    out_read = np.empty(n, dtype=np.float64)
+    out_total = np.empty(n, dtype=np.float64)
+
+    lib.mogu_stage4_score_candidates_batch(
+        ctypes.c_int(n),
+        ns.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+        f_cx.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        f_cy.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        f_bw.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        f_bh.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        f_zg.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        f_kj.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        f_rmin.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        f_rmax.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        f_pb.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        f_tkj.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        f_tzg.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_struct.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_brush.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_style.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_read.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_total.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+    )
+    return out_struct, out_brush, out_style, out_read, out_total
+
+
+STAGE5_FLAG_BLANK = 1
+STAGE5_FLAG_CLOG = 2
+STAGE5_FLAG_SPARSE = 4
+STAGE5_FLAG_CLIP = 8
+STAGE5_FLAG_OFF_CENTER = 16
+
+
+def audit_stage5_bitmaps_native(bitmaps: np.ndarray, ink_thr: int = 128):
+    """Batch C++17 OpenMP Stage 5 raster bitmap defect auditor over [N, H, W] uint8."""
+    lib = get_native_lib()
+    arr = np.ascontiguousarray(bitmaps, dtype=np.uint8)
+    n, h, w = arr.shape
+    out_ink = np.empty(n, dtype=np.float64)
+    out_bbox = np.empty(4 * n, dtype=np.int32)
+    out_centroid = np.empty(2 * n, dtype=np.float64)
+    out_flags = np.empty(n, dtype=np.int32)
+
+    lib.mogu_stage5_bitmap_audit_batch(
+        arr.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)),
+        ctypes.c_int(n),
+        ctypes.c_int(h),
+        ctypes.c_int(w),
+        ctypes.c_ubyte(ink_thr),
+        out_ink.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_bbox.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+        out_centroid.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        out_flags.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+    )
+    return out_ink, out_bbox.reshape(n, 4), out_centroid.reshape(n, 2), out_flags

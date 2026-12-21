@@ -1274,7 +1274,7 @@ def apply_running_cursive_modeling(g, script_category):
         x1, y1 = float(p1[-1]["x"]), float(p1[-1]["y"])
         x2, y2 = float(p2[0]["x"]), float(p2[0]["y"])
         gap = math.hypot(x2 - x1, y2 - y1)
-        if 32.0 <= gap <= 96.0 and len(bridges) < 2:
+        if 26.0 <= gap <= 132.0 and len(bridges) < 2:
             mx = (x1 + x2) * 0.5 + (y2 - y1) * 0.08
             my = (y1 + y2) * 0.5 - (x2 - x1) * 0.08
             bridges.append({
@@ -1465,6 +1465,164 @@ def score_candidate_against_master(g, fp_bank, script_category):
     }
 
 
+def _stabilize_stage4_candidate(g, fp_bank, script_cat, weak_dna=False, cand_variant=0):
+    """
+    Stage 4 targeted visual stabilizer:
+      - Kai / Clerical: clamp excessive heng tilt (扛肩) toward master's authentic kangjian_mean
+        (fixes Ouyang Xun 天 -14.6° overshoot -> ~ -7.7°).
+      - Weak-DNA Clerical: damp perpendicular wobble on horizontal strokes (fixes 赵之谦 漢 𦰩 wobble/collision).
+      - Running: gently differentiate K=3 candidates with subtle lively slant/elasticity.
+    """
+    if not g or not g.get("strokes"):
+        return g
+    agg = (fp_bank or {}).get("aggregate_stats", {})
+    tgt_kj = float(agg.get("kangjian_mean", -7.5 if script_cat == "kai" else -2.0))
+    if script_cat == "kai":
+        lo_kj, hi_kj = tgt_kj - 3.2, tgt_kj + 3.2
+    elif script_cat == "clerical":
+        lo_kj, hi_kj = max(-8.0, tgt_kj - 3.0), min(4.0, tgt_kj + 3.0)
+    else:
+        lo_kj, hi_kj = -18.0, 12.0
+
+    for st in g.get("strokes", []):
+        if st.get("is_ligature_bridge"):
+            continue
+        pr = st.get("profile", [])
+        if len(pr) < 2:
+            continue
+        x0, y0 = float(pr[0]["x"]), float(pr[0]["y"])
+        x1, y1 = float(pr[-1]["x"]), float(pr[-1]["y"])
+        dx, dy = x1 - x0, y1 - y0
+        chord = math.hypot(dx, dy)
+        if chord < 85.0:
+            continue
+        ang = math.degrees(math.atan2(dy, dx))
+        if -24.0 <= ang <= 24.0:
+            # Clamp excessive tilt on Kai / Clerical
+            if script_cat in ("kai", "clerical"):
+                target_ang = max(lo_kj, min(hi_kj, ang))
+                delta_deg = target_ang - ang
+                if abs(delta_deg) > 0.4:
+                    rad = math.radians(delta_deg * (0.88 if script_cat == "kai" else 0.92))
+                    ca, sa = math.cos(rad), math.sin(rad)
+                    mx, my = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+                    for pt in pr:
+                        rx, ry = float(pt["x"]) - mx, float(pt["y"]) - my
+                        pt["x"] = round(mx + rx * ca - ry * sa, 2)
+                        pt["y"] = round(my + rx * sa + ry * ca, 2)
+                # Weak-DNA Clerical horizontal anti-wobble smoothing
+                if script_cat == "clerical" and weak_dna and len(pr) >= 4:
+                    nx0, ny0 = float(pr[0]["x"]), float(pr[0]["y"])
+                    nx1, ny1 = float(pr[-1]["x"]), float(pr[-1]["y"])
+                    ndx, ndy = nx1 - nx0, ny1 - ny0
+                    nch = max(1e-6, math.hypot(ndx, ndy))
+                    ux, uy = ndx / nch, ndy / nch
+                    px, py = -uy, ux
+                    for i in range(1, len(pr) - 1):
+                        vx, vy = float(pr[i]["x"]) - nx0, float(pr[i]["y"]) - ny0
+                        along = vx * ux + vy * uy
+                        perp = vx * px + vy * py
+                        # Keep gentle arch (capped) while stripping high-frequency wobble
+                        perp_d = perp * 0.35
+                        pr[i]["x"] = round(nx0 + along * ux + perp_d * px, 2)
+                        pr[i]["y"] = round(ny0 + along * uy + perp_d * py, 2)
+
+    # Differentiate Running script K=3 candidates slightly for authentic expressiveness
+    if script_cat == "running" and cand_variant in (0, 1, 2):
+        # variant 0: subtle upward momentum, variant 1: balanced + slight thicker-thinner contrast, variant 2: relaxed sweep
+        tilt_deg = [-2.2, 0.0, 1.8][cand_variant]
+        rad_mul = [0.96, 1.06, 1.00][cand_variant]
+        if abs(tilt_deg) > 0.1 or abs(rad_mul - 1.0) > 0.01:
+            rad = math.radians(tilt_deg)
+            ca, sa = math.cos(rad), math.sin(rad)
+            for st in g.get("strokes", []):
+                pr = st.get("profile", [])
+                for pt in pr:
+                    rx, ry = float(pt["x"]) - 500.0, float(pt["y"]) - 500.0
+                    pt["x"] = round(500.0 + rx * ca - ry * sa, 2)
+                    pt["y"] = round(500.0 + rx * sa + ry * ca, 2)
+                    if not st.get("is_ligature_bridge"):
+                        r0 = float(pt.get("r", 15.0))
+                        pt["r"] = round(max(4.5, min(42.0, r0 * rad_mul)), 3)
+    return g
+
+
+def _score_candidates_batch_native(glyph_list, fp_bank, script_category):
+    """Batch-score Stage 4 candidates using C++17 OpenMP kernel (falls back cleanly to Python if unavailable)."""
+    n = len(glyph_list)
+    if n == 0:
+        return []
+    try:
+        import numpy as _np
+        import mogu_native_accel as _na
+        n_strokes = _np.zeros(n, dtype=_np.int32)
+        cx = _np.zeros(n, dtype=_np.float64)
+        cy = _np.zeros(n, dtype=_np.float64)
+        bw = _np.zeros(n, dtype=_np.float64)
+        bh = _np.zeros(n, dtype=_np.float64)
+        zg = _np.zeros(n, dtype=_np.float64)
+        kj = _np.zeros(n, dtype=_np.float64)
+        r_min = _np.zeros(n, dtype=_np.float64)
+        r_max = _np.zeros(n, dtype=_np.float64)
+        prov_bonus = _np.zeros(n, dtype=_np.float64)
+        agg = (fp_bank or {}).get("aggregate_stats", {})
+        t_kj = float(agg.get("kangjian_mean", -4.5 if script_category == "kai" else -2.0))
+        t_zg = float(agg.get("zhonggong_mean", 0.70))
+        tgt_kj = _np.full(n, t_kj, dtype=_np.float64)
+        tgt_zg = _np.full(n, t_zg, dtype=_np.float64)
+
+        for i, g in enumerate(glyph_list):
+            if not g or not g.get("strokes"):
+                continue
+            xs, ys, rs, kjs = [], [], [], []
+            core, tot = 0, 0
+            for st in g["strokes"]:
+                pr = st.get("profile", [])
+                if len(pr) < 2:
+                    continue
+                pxs = [float(p["x"]) for p in pr]
+                pys = [float(p["y"]) for p in pr]
+                prs = [float(p.get("r", 15.0)) for p in pr]
+                xs.extend(pxs); ys.extend(pys); rs.extend(prs)
+                for px, py in zip(pxs, pys):
+                    tot += 1
+                    if 250.0 <= px <= 750.0 and 250.0 <= py <= 750.0:
+                        core += 1
+                dx, dy = pxs[-1] - pxs[0], pys[-1] - pys[0]
+                if math.hypot(dx, dy) >= 85.0:
+                    ang = math.degrees(math.atan2(dy, dx))
+                    if -24.0 <= ang <= 24.0:
+                        kjs.append(ang)
+            if not xs:
+                continue
+            n_strokes[i] = len(g["strokes"])
+            bw[i] = max(1.0, max(xs) - min(xs))
+            bh[i] = max(1.0, max(ys) - min(ys))
+            cx[i] = (min(xs) + max(xs)) * 0.5
+            cy[i] = (min(ys) + max(ys)) * 0.5
+            zg[i] = core / max(1, tot)
+            kj[i] = sum(kjs) / len(kjs) if kjs else 0.0
+            r_max[i] = max(rs)
+            r_min[i] = min(rs)
+            tier = g.get("provenance_tier", "")
+            prov_bonus[i] = 3.2 if "copy_a" in tier else (2.4 if "radical" in tier else (1.6 if "master_stroke" in tier else 0.8))
+
+        os_, ob_, of_, or_, ot_ = _na.score_stage4_candidates_native(
+            n_strokes, cx, cy, bw, bh, zg, kj, r_min, r_max, prov_bonus, tgt_kj, tgt_zg
+        )
+        return [
+            (round(float(ot_[i]), 2), {
+                "structure": round(float(os_[i]), 1),
+                "brushwork": round(float(ob_[i]), 1),
+                "style": round(float(of_[i]), 1),
+                "readability": round(float(or_[i]), 1),
+            })
+            for i in range(n)
+        ]
+    except Exception:
+        return [score_candidate_against_master(g, fp_bank, script_category) for g in glyph_list]
+
+
 def solve_character_multicandidate(ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_map, rad_bank, overrides_map,
                                    exemplar_taming=0.45, synth_rhythm=0.35, use_overrides=True, use_category_master=True):
     """
@@ -1505,6 +1663,7 @@ def solve_character_multicandidate(ch, cid, chassis_map, mmh, dna, base, atom_ba
             if script_cat == "running":
                 g1 = apply_running_cursive_modeling(g1, script_cat)
             apply_homogenization(g1, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm)
+            _stabilize_stage4_candidate(g1, fp_bank, script_cat, weak_dna=weak_dna, cand_variant=0)
             g1["provenance_tier"] = f"c1_master_radical_stroke_m{m_cnt}"
             sc1, d1 = score_candidate_against_master(g1, fp_bank, script_cat)
             candidates.append({"candidate_id": "C1_MasterRadical+Stroke", "score": sc1, "dims": d1, "glyph": g1})
@@ -1518,6 +1677,7 @@ def solve_character_multicandidate(ch, cid, chassis_map, mmh, dna, base, atom_ba
         if script_cat in ("running", "cursive"):
             g2 = apply_running_cursive_modeling(g2, script_cat)
         apply_homogenization(g2, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm)
+        _stabilize_stage4_candidate(g2, fp_bank, script_cat, weak_dna=weak_dna, cand_variant=1)
         g2["provenance_tier"] = f"c2_semantic_master_stroke_m{m_cnt2}"
         sc2, d2 = score_candidate_against_master(g2, fp_bank, script_cat)
         candidates.append({"candidate_id": "C2_SemanticDTW+Keypoint", "score": sc2, "dims": d2, "glyph": g2})
@@ -1528,6 +1688,7 @@ def solve_character_multicandidate(ch, cid, chassis_map, mmh, dna, base, atom_ba
         g3 = {"char": ch, "strokes": copy.deepcopy(copy_a_hit["strokes"])}
         g3, m_cnt3 = apply_master_stroke_semantic_transfer(g3, master_strokes, script_cat, weak_dna=weak_dna, blend=0.45)
         apply_homogenization(g3, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm * 0.7)
+        _stabilize_stage4_candidate(g3, fp_bank, script_cat, weak_dna=weak_dna, cand_variant=2)
         g3["provenance_tier"] = f"c3_copy_a_patch_m{m_cnt3}"
         sc3, d3 = score_candidate_against_master(g3, fp_bank, script_cat)
         candidates.append({"candidate_id": "C3_CopyA_ImitationPatch", "score": sc3, "dims": d3, "glyph": g3})
@@ -1545,6 +1706,7 @@ def solve_character_multicandidate(ch, cid, chassis_map, mmh, dna, base, atom_ba
             if script_cat in ("running", "cursive"):
                 g3 = apply_running_cursive_modeling(g3, script_cat)
             apply_homogenization(g3, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm * 0.8)
+            _stabilize_stage4_candidate(g3, fp_bank, script_cat, weak_dna=weak_dna, cand_variant=2)
             g3["provenance_tier"] = f"c3_5cat_anchored_m{m_cnt3}"
             sc3, d3 = score_candidate_against_master(g3, fp_bank, script_cat)
             candidates.append({"candidate_id": "C3_5CatAnchored", "score": sc3, "dims": d3, "glyph": g3})
@@ -1557,6 +1719,7 @@ def solve_character_multicandidate(ch, cid, chassis_map, mmh, dna, base, atom_ba
             if script_cat in ("running", "cursive"):
                 g1b = apply_running_cursive_modeling(g1b, script_cat)
             apply_homogenization(g1b, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm)
+            _stabilize_stage4_candidate(g1b, fp_bank, script_cat, weak_dna=weak_dna, cand_variant=0)
             g1b["provenance_tier"] = f"c1_master_stroke_heavy_m{m_cnt1b}"
             sc1b, d1b = score_candidate_against_master(g1b, fp_bank, script_cat)
             candidates.insert(0, {"candidate_id": "C1_MasterStrokeHeavy", "score": sc1b, "dims": d1b, "glyph": g1b})
@@ -1564,7 +1727,11 @@ def solve_character_multicandidate(ch, cid, chassis_map, mmh, dna, base, atom_ba
     if not candidates:
         return None, []
 
-    # Pairwise rank candidates and select winner
+    # Pairwise rank candidates via C++17 OpenMP batch scorer and select winner
+    native_scores = _score_candidates_batch_native([c["glyph"] for c in candidates], fp_bank, script_cat)
+    for c, (sc_n, d_n) in zip(candidates, native_scores):
+        c["score"] = sc_n
+        c["dims"] = d_n
     candidates.sort(key=lambda x: x["score"], reverse=True)
     for idx, c in enumerate(candidates):
         c["selected"] = (idx == 0)

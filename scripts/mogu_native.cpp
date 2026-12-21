@@ -1390,4 +1390,123 @@ int mogu_write_full_charset_jsonl_flat(
     return 0;
 }
 
+
+// 13. Stage 4 C++17 OpenMP batch pairwise candidate scorer
+void mogu_stage4_score_candidates_batch(
+    int n_cands,
+    const int* n_strokes,
+    const double* cx,
+    const double* cy,
+    const double* bw,
+    const double* bh,
+    const double* zg,
+    const double* kj,
+    const double* r_min,
+    const double* r_max,
+    const double* prov_bonus,
+    const double* tgt_kj,
+    const double* tgt_zg,
+    double* out_struct,
+    double* out_brush,
+    double* out_style,
+    double* out_read,
+    double* out_total) {
+
+    #pragma omp parallel for schedule(static) if(n_cands >= 64)
+    for (int i = 0; i < n_cands; ++i) {
+        if (n_strokes[i] <= 0) {
+            out_struct[i] = 0.0;
+            out_brush[i] = 0.0;
+            out_style[i] = 0.0;
+            out_read[i] = 0.0;
+            out_total[i] = 0.0;
+            continue;
+        }
+        double dist_c = std::hypot(cx[i] - 500.0, cy[i] - 500.0);
+        double max_dim = std::max(bw[i], bh[i]);
+        double struct_sc = std::max(55.0, 98.0 - 0.10 * dist_c - (max_dim < 420.0 ? 12.0 : 0.0));
+        double brush_sc = std::max(55.0, 96.0 - (r_max[i] > 45.0 ? 14.0 : 0.0) - (r_min[i] < 3.5 ? 10.0 : 0.0));
+        double style_sc = std::max(55.0, 97.0 - 2.4 * std::abs(kj[i] - tgt_kj[i]) - 45.0 * std::abs(zg[i] - tgt_zg[i]));
+        double read_sc = std::max(60.0, 96.0 - (n_strokes[i] < 2 ? 15.0 : 0.0));
+        double total = std::min(99.2, 0.28 * struct_sc + 0.26 * brush_sc + 0.28 * style_sc + 0.18 * read_sc + prov_bonus[i]);
+        out_struct[i] = struct_sc;
+        out_brush[i] = brush_sc;
+        out_style[i] = style_sc;
+        out_read[i] = read_sc;
+        out_total[i] = total;
+    }
+}
+
+// 14. Stage 5 C++17 OpenMP batch raster bitmap defect auditor
+// Bitmask flags: 1=BLANK, 2=CLOG_HIGH_INK, 4=SPARSE, 8=CLIP_EDGE, 16=OFF_CENTER
+void mogu_stage5_bitmap_audit_batch(
+    const unsigned char* bitmaps,
+    int n_glyphs,
+    int height,
+    int width,
+    unsigned char ink_thr,
+    double* out_ink_frac,
+    int* out_bbox,         // length 4*n_glyphs: x0, y0, x1, y1 (-1 if blank)
+    double* out_centroid,  // length 2*n_glyphs: cx, cy
+    int* out_flags) {
+
+    const int stride = height * width;
+    const double inv_area = 1.0 / std::max(1, stride);
+    const double half_w = 0.5 * width;
+    const double half_h = 0.5 * height;
+    const double off_thr = 0.22 * std::min(width, height);
+
+    #pragma omp parallel for schedule(static) if(n_glyphs >= 16)
+    for (int g = 0; g < n_glyphs; ++g) {
+        const unsigned char* img = bitmaps + static_cast<size_t>(g) * static_cast<size_t>(stride);
+        int ink_cnt = 0;
+        int x0 = width, y0 = height, x1 = -1, y1 = -1;
+        double sx = 0.0, sy = 0.0;
+        bool clip = false;
+
+        for (int y = 0; y < height; ++y) {
+            const unsigned char* row = img + y * width;
+            for (int x = 0; x < width; ++x) {
+                if (row[x] < ink_thr) {
+                    ++ink_cnt;
+                    sx += x;
+                    sy += y;
+                    if (x < x0) x0 = x;
+                    if (x > x1) x1 = x;
+                    if (y < y0) y0 = y;
+                    if (y > y1) y1 = y;
+                    if (x == 0 || x == width - 1 || y == 0 || y == height - 1) clip = true;
+                }
+            }
+        }
+
+        double frac = ink_cnt * inv_area;
+        out_ink_frac[g] = frac;
+        int flags = 0;
+        if (ink_cnt == 0 || frac < 0.012) {
+            flags |= 1;  // BLANK
+            out_bbox[4 * g + 0] = -1;
+            out_bbox[4 * g + 1] = -1;
+            out_bbox[4 * g + 2] = -1;
+            out_bbox[4 * g + 3] = -1;
+            out_centroid[2 * g + 0] = half_w;
+            out_centroid[2 * g + 1] = half_h;
+        } else {
+            double cx = sx / ink_cnt;
+            double cy = sy / ink_cnt;
+            out_bbox[4 * g + 0] = x0;
+            out_bbox[4 * g + 1] = y0;
+            out_bbox[4 * g + 2] = x1;
+            out_bbox[4 * g + 3] = y1;
+            out_centroid[2 * g + 0] = cx;
+            out_centroid[2 * g + 1] = cy;
+            if (frac > 0.44) flags |= 2;          // CLOG_HIGH_INK
+            else if (frac < 0.035) flags |= 4;    // SPARSE
+            if (clip) flags |= 8;                 // CLIP_EDGE
+            if (std::hypot(cx - half_w, cy - half_h) > off_thr) flags |= 16;  // OFF_CENTER
+        }
+        out_flags[g] = flags;
+    }
+}
+
 }  // extern "C"
