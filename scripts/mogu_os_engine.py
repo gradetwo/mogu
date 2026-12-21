@@ -629,6 +629,10 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
         return None
     if not all(_is_cjk(c.get("radical", "")) for c in comps):
         return None
+    # Structural coupling guard: do not split off 1-stroke primitives (e.g. 一/丨/丿 in 丙/百/天/下)
+    # where component-gap enforcement detaches coupled strokes; let category stroke spine handle holistically.
+    if mmh and any(len(mmh.get(c["radical"], {}).get("strokes", [])) == 1 for c in comps):
+        return None
 
     _H_SLOTS = {"top", "bottom"}
     _V_SLOTS = {"left", "right"}
@@ -697,6 +701,11 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
     target_r = max(r_floor, min(r_max, target_r))
 
     tot_strokes = sum(len(m["strokes"]) if m else len((mmh or {}).get(c["radical"], {}).get("strokes", [])) for m, c in zip(matched, comps))
+    # Whole-character canonical stroke count gate for structured scripts (catches incomplete radicals outside mmh, e.g. 𡗗@top<-秦 with 4/5 strokes in 春)
+    if effective_dna.get("script_family") not in ("running", "cursive") and mmh and ch in mmh:
+        expected_tot = len(mmh[ch].get("strokes", []))
+        if expected_tot > 0 and tot_strokes != expected_tot:
+            return None
     d_base = float(synth_profile.get("density_base", 1.0))
     d_knee = int(synth_profile.get("density_knee", 5))
     d_slope = float(synth_profile.get("density_slope", 0.032))
@@ -755,7 +764,7 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
 _INHERENTLY_FLAT_CHARS = {"一", "二", "三", "四", "心", "皿", "夕", "八", "儿", "乙", "工", "匕", "山"}
 
 
-def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=0.35, target_r=None):
+def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=0.35, target_r=None, synth_profile=None):
     """Pillar 5: Bidirectional typesetting homogenization (tame raw exemplars + inject rhythm into synth)."""
     sts = glyph.get("strokes", [])
     if not sts:
@@ -791,14 +800,24 @@ def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=
             rs = [float(p.get("r", 0.0)) for st in sts for p in st.get("profile", []) if float(p.get("r", 0.0)) > 0.5]
             if rs:
                 mean_r = float(np.mean(rs))
-                # Slight natural stroke-count density factor: sparse 2-4 stroke chars ~1.05x, dense 10+ ~0.88x
+                # Match Tier-B/C stroke-count density attenuation so dense Tier-A exemplars never clog
                 n_st = len(sts)
-                dens_f = 1.05 if n_st <= 4 else max(0.86, 1.05 - 0.025 * (n_st - 4))
+                if synth_profile:
+                    d_base = float(synth_profile.get("density_base", 1.0))
+                    d_knee = int(synth_profile.get("density_knee", 5))
+                    d_slope = float(synth_profile.get("density_slope", 0.036))
+                    d_min = float(synth_profile.get("density_min", 0.65))
+                    dens_f = d_base if n_st <= d_knee else max(d_min, d_base - d_slope * (n_st - d_knee))
+                else:
+                    dens_f = 1.02 if n_st <= 4 else max(0.72, 1.02 - 0.036 * (n_st - 4))
                 eff_target_r = target_r * dens_f
                 ratio = mean_r / max(eff_target_r, 1.0)
-                if ratio > 1.10 or ratio < 0.86:
+                hi_thr = 1.06 if n_st >= 8 else 1.10
+                if ratio > hi_thr or (ratio < 0.86 and n_st < 8):
                     raw_adj = eff_target_r / max(mean_r, 1.0)
-                    r_sc = 1.0 + min(0.88, exemplar_taming * 1.80) * (max(0.66, min(1.36, raw_adj)) - 1.0)
+                    if n_st >= 8:
+                        raw_adj = min(1.0, raw_adj)
+                    r_sc = 1.0 + min(0.92, exemplar_taming * 1.90) * (max(0.66, min(1.32, raw_adj)) - 1.0)
 
         for st in sts:
             for p in st["profile"]:
@@ -1036,7 +1055,10 @@ def solve_character(ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_ma
     if ch in verbatim_map:
         g = copy.deepcopy(verbatim_map[ch])
         g["provenance_tier"] = "tier_a_verbatim_exemplar"
-        apply_homogenization(g, is_exemplar=True, exemplar_taming=exemplar_taming, synth_rhythm=0.0, target_r=float(atom_bank.get('glyph_r_median_u', 0.0)) if atom_bank else None)
+        sp_a = syn.resolve_synthesis_profile(dna=dna, base=base, atom_bank=atom_bank)
+        raw_r = float(atom_bank.get('glyph_r_median_u', 0.0)) if atom_bank else 0.0
+        t_r = max(float(sp_a.get('r_floor', 10.0)), min(float(sp_a.get('r_max', 32.0)), raw_r)) if raw_r > 0 else None
+        apply_homogenization(g, is_exemplar=True, exemplar_taming=exemplar_taming, synth_rhythm=0.0, target_r=t_r, synth_profile=sp_a)
     else:
         # Tier B: Sub-Character Harvested / Cross-Slot Migrated Radical Assembly
         crec = chassis_map.get(ch)

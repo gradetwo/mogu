@@ -26,6 +26,8 @@ VIS_DIR.mkdir(parents=True, exist_ok=True)
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import mogu_os_synthesize as syn
+import mogu_subchar_harvester as harv
+import mogu_os_engine as eng
 
 # Public-domain exemplar pools per script category
 CATEGORY_CORPORA = {
@@ -253,63 +255,90 @@ def _radical_quality_score(rad_obj, mmh):
     all_rs = [float(pt[2]) for st in sts for pt in st.get("pts", []) if len(pt) >= 3]
     if all_rs and max(all_rs) <= 0.085:
         score += 1.0
+    # Strongly prefer lowest geometric distortion vs canonical reference
+    if r_ch in mmh:
+        err = eng._radical_stroke_geom_max_err(rad_obj, r_ch, mmh)
+        score -= err * 10.0
     return score
 
 
-def pool_category_radicals(family, glyphs, mmh):
+def _passes_category_radical_gate(r_ch, obj, mmh, family):
+    sts = obj.get("strokes", [])
+    if len(sts) < 2:
+        return False
+    if mmh and r_ch in mmh:
+        if len(sts) != len(mmh[r_ch].get("strokes", [])):
+            return False
+        err = eng._radical_stroke_geom_max_err(obj, r_ch, mmh)
+        max_err = 0.20 if family == "running" else (0.30 if family == "seal" else 0.22)
+        if err > max_err:
+            return False
+    return True
+
+
+def pool_category_radicals(family, glyphs, mmh, chassis_map=None, heng_ang=-4.5):
     merged = {}
     scores = {}
+
+    def _consider(key, r_ch, obj):
+        if not _passes_category_radical_gate(r_ch, obj, mmh, family):
+            return
+        obj["radical"] = r_ch
+        sc = _radical_quality_score(obj, mmh)
+        if key not in merged or sc > scores[key]:
+            merged[key] = obj
+            scores[key] = sc
+
+    # 1. Pool existing harvested radical banks for this script family
     for fn in CATEGORY_RAD_BANKS.get(family, []):
         p = RAD_DIR / fn
         if not p.exists():
             continue
         d = json.loads(p.read_text(encoding="utf-8"))
         for key, obj in d.get("radicals", {}).items():
-            if len(obj.get("strokes", [])) < 2:
+            r_ch = key.split("@", 1)[0]
+            _consider(key, r_ch, obj)
+
+    # 2. Directly harvest sub-character (@left/@right/@top/@bottom) & @single radicals
+    #    from ALL authentic corpora in this script family (e.g. Yiying, Chibi, Kuaixue, Lezhilun, Shiguwen)
+    if chassis_map is not None:
+        for g in glyphs:
+            ch = g.get("char", "")
+            if not ch or len(ch) != 1 or ord(ch) < 0x4E00:
                 continue
-            sc = _radical_quality_score(obj, mmh)
-            if key not in merged or sc > scores[key]:
-                merged[key] = obj
-                scores[key] = sc
-    # Also harvest whole-char @single entries directly from authentic family exemplars
-    # (gives Clerical/Running/Seal/Cursive massive rich self-made @single coverage!)
-    for g in glyphs:
-        ch = g.get("char", "")
-        if not ch or len(ch) != 1 or ord(ch) < 0x4E00:
-            continue
-        sts = g.get("strokes", [])
-        if len(sts) < 2:
-            continue
-        key = f"{ch}@single"
-        if key in merged:
-            continue
-        pts = [p for st in sts for p in st.get("profile", [])]
-        if not pts:
-            continue
-        xs = [p["x"] for p in pts]; ys = [p["y"] for p in pts]
-        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-        w, h = max(x1 - x0, 1.0), max(y1 - y0, 1.0)
-        norm_sts = []
-        for st in sts:
-            npts = []
-            for p in st.get("profile", []):
-                npts.append([
-                    round((p["x"] - x0) / w, 4),
-                    round((p["y"] - y0) / h, 4),
-                    round(float(p.get("r", 15.0)) / max(w, h), 4),
-                ])
-            norm_sts.append({"type": st.get("stroke_type", "heng"), "pts": npts})
-        merged[key] = {
-            "aspect": round(w / h, 3),
-            "stroke_count": len(norm_sts),
-            "strokes": norm_sts,
-            "source_char": ch,
-            "provenance": f"category_master:{family}",
-        }
+            crec = chassis_map.get(ch)
+            if crec:
+                for rad, slot, geom in harv.slice_component_strokes(g, crec, chassis_map):
+                    geom["source_char"] = ch
+                    geom["provenance"] = f"category_master:{family}"
+                    _consider(f"{rad}@{slot}", rad, geom)
+            else:
+                norm_full = harv.normalize_strokes(g.get("strokes", []))
+                if norm_full:
+                    norm_full["source_char"] = ch
+                    norm_full["provenance"] = f"category_master:{family}"
+                    _consider(f"{ch}@single", ch, norm_full)
+
+    # 3. Cross-slot homologous migration for classic left-side radicals (木/氵/亻/口/日/月/火/土/王/女/言/金/糸/禾/米/石/竹/山/心...)
+    if family not in ("running", "cursive"):
+        left_candidates = set("木氵扌亻口日月火土王女言金糸禾米石竹足车贝马鸟山示衣心")
+        rad_slots = defaultdict(list)
+        for k in list(merged.keys()):
+            r_ch, sl = k.split("@", 1)
+            rad_slots[r_ch].append(sl)
+        pseudo_dna = {"macro_metrics": {"kangjian_deg": heng_ang}}
+        for r_ch, slots in rad_slots.items():
+            if r_ch in left_candidates and "left" not in slots:
+                src_sl = "single" if "single" in slots else slots[0]
+                m_geom = harv.migrate_radical_slot(r_ch, src_sl, "left", merged[f"{r_ch}@{src_sl}"], pseudo_dna)
+                m_geom["source_char"] = merged[f"{r_ch}@{src_sl}"].get("source_char", r_ch)
+                m_geom["provenance"] = f"category_master_migrated:{family}"
+                _consider(f"{r_ch}@left", r_ch, m_geom)
+
     return merged
 
 
-def render_stage1_radicals(cat_banks):
+def render_stage1_radicals(cat_banks, raw_glyphs_by_fam=None):
     """Render Stage 1 mandatory visual inspection sheet: harvested authentic master radicals per category."""
     families = ["shoujin", "kai", "clerical", "running", "seal", "cursive"]
     COLS, SZ = 10, 108
@@ -331,6 +360,31 @@ def render_stage1_radicals(cat_banks):
         dr.text((16, y0 + 26), fam.upper(), fill=(140, 48, 28), font=f_lbl)
         dr.text((16, y0 + 48), f"{len(rads)} radicals", fill=(90, 82, 74), font=f_sm)
         dr.text((16, y0 + 66), f"{bank['stance']['exemplar_count']} exemplars", fill=(110, 102, 92), font=f_sm)
+
+        if not rads and raw_glyphs_by_fam and raw_glyphs_by_fam.get(fam):
+            dr.text((16, y0 + 82), "unlabeled crops (atoms active)", fill=(155, 65, 35), font=f_sm)
+            specs = raw_glyphs_by_fam[fam][:10]
+            for c, g_sp in enumerate(specs):
+                x0 = LEFT_W + c * SZ
+                dr.rectangle([x0, y0, x0 + SZ - 6, y0 + SZ - 6], fill=(252, 248, 240), outline=(215, 198, 178))
+                norm_sp = harv.normalize_strokes(g_sp.get("strokes", []))
+                if norm_sp:
+                    pad = 14
+                    inner = SZ - 6 - 2 * pad
+                    ar = max(0.35, min(2.4, float(norm_sp.get("aspect", 1.0))))
+                    gw, gh = (inner, inner / ar) if ar >= 1.0 else (inner * ar, inner)
+                    ox = x0 + pad + 0.5 * (inner - gw)
+                    oy = y0 + pad + 0.5 * (inner - gh)
+                    for st in norm_sp["strokes"]:
+                        pts = st.get("pts", [])
+                        for i in range(1, len(pts)):
+                            p0, p1 = pts[i - 1], pts[i]
+                            ax, ay = ox + p0[0] * gw, oy + p0[1] * gh
+                            bx, by = ox + p1[0] * gw, oy + p1[1] * gh
+                            w_px = max(2, int(round(max(p0[2], 0.020) * max(gw, gh) * 1.35)))
+                            dr.line([(ax, ay), (bx, by)], fill=(65, 58, 52), width=w_px)
+                dr.text((x0 + 4, y0 + 2), f"sp{c+1:02d}", fill=(140, 75, 45), font=f_sm)
+            continue
 
         # Pick 10 diverse, representative radicals (prefer non-@single sub-components first!)
         sub_keys = [k for k in rads.keys() if "@single" not in k]
@@ -434,12 +488,16 @@ def render_stage2_stroke_atoms(cat_banks):
 
 def main():
     mmh = syn.load_mmh_medians()
+    chassis_map = harv.load_chassis()
     cat_banks = {}
+    raw_glyphs_by_fam = {}
     for fam in ["shoujin", "kai", "clerical", "running", "seal", "cursive"]:
         glyphs = load_glyphs(fam)
+        raw_glyphs_by_fam[fam] = glyphs
         stance = compute_category_stance(glyphs)
         atoms = extract_category_atoms(glyphs, fam)
-        radicals = pool_category_radicals(fam, glyphs, mmh)
+        heng_ang = atoms.get("heng", {}).get("median_angle_deg", -4.5)
+        radicals = pool_category_radicals(fam, glyphs, mmh, chassis_map=chassis_map, heng_ang=heng_ang)
         bank = {
             "schema_version": "1.0.0",
             "script_family": fam,
@@ -448,12 +506,15 @@ def main():
             "master_stroke_atoms": atoms,
             "master_radicals": radicals,
         }
+        if fam == "cursive" and not radicals:
+            bank["radical_bank_note"] = "40 unlabeled Shupu crops (草01-草40); authentic cursive stroke atoms active, no CJK-keyed radicals"
         cat_banks[fam] = bank
         out_json = OUT_CAT_DIR / f"{fam}.master_skeleton.json"
         out_json.write_text(json.dumps(bank, ensure_ascii=False), encoding="utf-8")
-        print(f"  [category] {fam:10s} exemplars={stance['exemplar_count']:4d} ar={stance['median_aspect']:.2f} r={stance['median_r']:4.1f} radicals={len(radicals):4d} heng_ang={atoms['heng']['median_angle_deg']:+5.1f}° (n={atoms['heng']['sample_count']})")
+        sub_cnt = sum(1 for k in radicals if "@single" not in k)
+        print(f"  [category] {fam:10s} exemplars={stance['exemplar_count']:4d} ar={stance['median_aspect']:.2f} r={stance['median_r']:4.1f} radicals={len(radicals):4d} (sub={sub_cnt:4d}) heng_ang={atoms['heng']['median_angle_deg']:+5.1f}° (n={atoms['heng']['sample_count']})")
 
-    s1 = render_stage1_radicals(cat_banks)
+    s1 = render_stage1_radicals(cat_banks, raw_glyphs_by_fam=raw_glyphs_by_fam)
     s2 = render_stage2_stroke_atoms(cat_banks)
     print("Saved visual QA images:")
     print(" ", s1)
