@@ -149,6 +149,16 @@ def build_agent_constraints(
             item["scale"] = clean_scale
         if clean_angle is not None:
             item["angle_delta_deg"] = clean_angle
+        if hint.get("nib_angle_deg") is not None:
+            na, c5 = _clamp(float(hint["nib_angle_deg"]), -180.0, 180.0)
+            clamped = clamped or c5
+            item["nib_angle_deg"] = round(na, 3)
+            item["clamped"] = clamped
+        if hint.get("nib_ar") is not None:
+            nar, c6 = _clamp(float(hint["nib_ar"]), 0.5, 10.0)
+            clamped = clamped or c6
+            item["nib_ar"] = round(nar, 4)
+            item["clamped"] = clamped
         if "value" in hint:
             item["value"] = hint["value"]
         stroke_constraints.append(item)
@@ -234,6 +244,9 @@ def translate_constraints_for_yanshi(
                 hint["ratio"] = 1.2 if y_act == "widen" else 0.8
         elif y_act == "set_nib":
             base_ang = stroke_by_id.get(sid, {}).get("nib_angle_deg")
+            if base_ang is None and isinstance(ir_doc, dict):
+                mat = ir_doc.get("material") or {}
+                base_ang = mat.get("fitted_nib_angle_deg")
             if item.get("nib_angle_deg") is not None:
                 hint["nib_angle_deg"] = round(float(item["nib_angle_deg"]), 3)
             elif item.get("angle_delta_deg") is not None:
@@ -241,7 +254,15 @@ def translate_constraints_for_yanshi(
                 if base_ang is not None:
                     hint["nib_angle_deg"] = round(float(base_ang) + delta_ang, 3)
                 else:
-                    hint["nib_angle_deg"] = round(delta_ang, 3)
+                    dropped.append({
+                        "kind": "stroke_hint",
+                        "stroke_id": sid,
+                        "action": raw_act,
+                        "angle_delta_deg": delta_ang,
+                        "reason": "missing_base_nib_angle",
+                    })
+                    if item.get("nib_ar") is None and item.get("scale") is None:
+                        continue
             if item.get("nib_ar") is not None:
                 hint["nib_ar"] = round(float(item["nib_ar"]), 4)
             elif item.get("scale") is not None:
@@ -254,8 +275,10 @@ def translate_constraints_for_yanshi(
             hint["value"] = str(val) if val is not None and str(val).strip() else "sharp"
         elif y_act == "shorten":
             if "delta_em" in item and isinstance(item["delta_em"], list) and len(item["delta_em"]) == 2:
-                # yanshi `shorten` multiplies delta_em by -1; pass non-negative magnitude so shorten never extends
-                hint["delta_em"] = [round(abs(float(item["delta_em"][0])), 3), round(abs(float(item["delta_em"][1])), 3)]
+                # yanshi `shorten` multiplies delta_em by -1; negate desired vector to preserve exact 2D direction
+                dx = -float(item["delta_em"][0])
+                dy = -float(item["delta_em"][1])
+                hint["delta_em"] = [round(0.0 if dx == 0.0 else dx, 3), round(0.0 if dy == 0.0 else dy, 3)]
             elif "value" in item and item["value"] is not None:
                 hint["value"] = item["value"]
         else:

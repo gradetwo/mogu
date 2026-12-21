@@ -871,7 +871,7 @@ def test_yanshi_agent_constraints_serde_contract(tmp_path: Path) -> None:
         "hard_veto": [],
         "defects": [
             {"stroke_id": 0, "severity": "major", "param_hint": {"action": "narrow", "scale": 0.85}},
-            {"stroke_id": 1, "severity": "major", "param_hint": {"action": "shorten_exit", "delta_em": [-12.0, 0.0]}},
+            {"stroke_id": 1, "severity": "major", "param_hint": {"action": "shorten_exit", "delta_em": [-12.0, 4.0]}},
             {"stroke_id": 0, "severity": "minor", "param_hint": {"action": "rotate_nib", "angle_delta_deg": 8.0}},
             {"stroke_id": 0, "severity": "minor", "param_hint": {"action": "sharpen_corner"}},
             {"stroke_id": 1, "severity": "major", "param_hint": {"action": "split_stroke", "split_ratio": 0.45}},
@@ -890,7 +890,7 @@ def test_yanshi_agent_constraints_serde_contract(tmp_path: Path) -> None:
     assert y_doc["weight_map"] == str(tmp_path / "wm.png")
     assert len(y_doc["stroke_hints"]) == 4
     assert y_doc["stroke_hints"][0] == {"stroke_id": 0, "action": "thin", "ratio": 0.85}
-    assert y_doc["stroke_hints"][1] == {"stroke_id": 1, "action": "shorten", "delta_em": [12.0, 0.0]}
+    assert y_doc["stroke_hints"][1] == {"stroke_id": 1, "action": "shorten", "delta_em": [12.0, -4.0]}
     assert y_doc["stroke_hints"][2] == {"stroke_id": 0, "action": "set_nib", "nib_angle_deg": 48.0}
     assert y_doc["stroke_hints"][3] == {"stroke_id": 0, "action": "set_corner_style", "value": "sharp"}
     assert y_doc["topology_actions"][0] == {"action": "split_stroke", "stroke_id": 1, "at_s": 0.45}
@@ -1173,6 +1173,10 @@ if args.constraints:
     assert updated_ir["strokes"][0]["centerline_em"][0][0] == 235.0
     assert updated_ir["source"]["source_crop"]["bbox_px"] == [24, 36, 150, 150]
     assert updated_ir["quality"]["fit_round"] == 2
+    # P1-4: source_to_em affine shifted from ROI-local to full-plate space (tx - 4*20 = -80, ty - 4*30 = -120)
+    assert updated_ir["source_to_em"] == [[4.0, 0.0, -80.0], [0.0, 4.0, -120.0]]
+    from mogu.ir.canonical import sha256_file
+    assert updated_ir["source"]["image_sha256"] == sha256_file(plate_img)
 
     sp = build_master_style_pack(cfg, repo, master_id="ouyang_xun")
     assert sp["style_tokens"]["by_stroke_kind"]["heng"]["tilt_roll"]["identified_rate"] == 1.0
@@ -1198,3 +1202,118 @@ def test_residual_report_indexing_by_glyph_id_and_hotspot_score(tmp_path: Path) 
     summary = _lookup_residual_summary(idx_map, "m/w/永/0", 0)
     assert summary is not None
     assert summary["max_hotspot_residual"] == 0.52
+
+def test_real_yanshi_d8e8e93_usage_protocol_and_capability_detection(tmp_path: Path) -> None:
+    """Verify P0-1/P0-2: real yanshi@d8e8e93 usage (NO --out-ir!) is detected as yanshi_cli with accurate capabilities."""
+    fake_bin = tmp_path / "real-style-yanshi-fit"
+    fake_bin.write_text(
+        rf"""#!{sys.executable}
+import sys
+USAGE = (
+    "用法: yanshi-fit <fit-plate|validate> --image <path> --text <str> --script <kai> "
+    "--layout <grid> --master <id> --variant <v> --work-size <n> --passes <n> "
+    "--out-json <path> --out-compare <path> --synthesize-text <t> --out-synth <p>"
+)
+args = sys.argv[1:]
+if not args or args[0] == "--help":
+    print("未知参数: --help\n" + USAGE, file=sys.stderr)
+    sys.exit(2)
+if args[0] == "fit-plate":
+    print("未知参数: --help\n" + USAGE, file=sys.stderr)
+    sys.exit(2)
+if args[0] == "fit-single":
+    print("未知参数: --help\n" + USAGE, file=sys.stderr)
+    sys.exit(2)
+print(f"未知子命令: {{args[0]}}\n" + USAGE, file=sys.stderr)
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="auto"))
+    assert runner.detect_protocol() == "yanshi_cli"
+    caps = runner.probe_capabilities()
+    assert caps["fit_plate"] is True
+    assert caps["fit_single"] is True
+    assert caps["style_fit"] is False
+    assert caps["refine"] is False
+    with pytest.raises(RuntimeError, match="style-fit"):
+        runner.style_fit({"char": "永"}, tmp_path / "sf")
+
+
+def test_rotate_nib_missing_base_drops_and_curator_crops_mode(tmp_path: Path) -> None:
+    """Verify P1-1 (rotate_nib drops cleanly when no base nib angle) and P1-5 (use_curator_crops skips rejected chars)."""
+    from mogu.compose.constraints import translate_constraints_for_yanshi
+
+    ir_no_nib = _make_sample_glyph_ir(glyph_id="g_nonib", char="永")
+    ir_no_nib["strokes"][0].pop("nib_angle_deg", None)
+    ir_no_nib["material"].pop("fitted_nib_angle_deg", None)
+    verdict = {
+        "schema_version": "agent-verdict/1.0",
+        "verdict_id": "vc_nonib",
+        "role": "fit_critic",
+        "task": {"glyph_id": "g_nonib", "round": 1},
+        "verdict": "revise",
+        "hard_veto": [],
+        "defects": [{"stroke_id": 0, "severity": "minor", "param_hint": {"action": "rotate_nib", "angle_delta_deg": 10.0}}],
+    }
+    doc, _ = build_agent_constraints(verdict, ir_no_nib, tmp_path / "wm2.png")
+    y_doc, dropped = translate_constraints_for_yanshi(doc, ir_doc=ir_no_nib)
+    assert y_doc["stroke_hints"] == []
+    assert any(d.get("reason") == "missing_base_nib_angle" for d in dropped)
+
+    # P1-5: use_curator_crops crops only kept entries and calls fit-single --layout single_char
+    plate_img = _make_ink_png(tmp_path / "plate_crops.png")
+    fake_bin = tmp_path / "fake-yanshi-single"
+    fake_bin.write_text(
+        f"""#!{sys.executable}
+import argparse, json, pathlib
+p = argparse.ArgumentParser()
+sub = p.add_subparsers(dest="subcmd")
+for name in ("fit-plate", "fit-single"):
+    sp = sub.add_parser(name)
+    sp.add_argument("--image", required=True)
+    sp.add_argument("--text", required=True)
+    sp.add_argument("--script", required=True)
+    sp.add_argument("--layout", default="")
+    sp.add_argument("--work-size", type=int, default=256)
+    sp.add_argument("--out-ir", required=True)
+    sp.add_argument("--out-compare", default="")
+    sp.add_argument("--validate-ir", action="store_true")
+    sp.add_argument("--out-residual-dir", default="")
+    sp.add_argument("--master", default="m")
+args = p.parse_args()
+out = pathlib.Path(args.out_ir)
+out.parent.mkdir(parents=True, exist_ok=True)
+plate_ir = {{
+    "ir_version": "callig-ir/2.0",
+    "kind": "plate",
+    "source": {{"plate_id": "p", "master_id": args.master, "work_id": "w", "script": "kai"}},
+    "glyphs": [{{
+        "glyph_id": f"{{args.master}}/w/{{args.text}}/0",
+        "char": args.text,
+        "geometry": {{"em_size": 1000}},
+        "strokes": [{{"stroke_index": 0, "kind": "heng", "centerline": {{"knots": [{{"x_em": 100, "y_em": 500}}, {{"x_em": 900, "y_em": 500}}]}}, "width_profile": {{"samples_s": [0.0, 1.0], "width_left_em": [20.0, 20.0], "width_right_em": [20.0, 20.0]}}}}],
+    }}],
+}}
+out.write_text(json.dumps(plate_ir, ensure_ascii=False), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="auto"))
+    manifest = {
+        "schema_version": "crop-manifest/1.0",
+        "plate_id": "p_crops",
+        "chars": [
+            {"order": 1, "text": "永", "action": "keep", "crop_box": {"x": 10, "y": 15, "w": 80, "h": 80}},
+            {"order": 2, "text": "坏", "action": "skip", "crop_box": {"x": 100, "y": 15, "w": 80, "h": 80}},
+            {"order": 3, "text": "和", "action": "keep", "crop_box": {"x": 110, "y": 20, "w": 90, "h": 90}},
+        ],
+    }
+    res = runner.fit_plate(manifest, tmp_path / "run_crops", plate_image=plate_img, script="kai", master="ouyang_xun", use_curator_crops=True)
+    merged = json.loads((res.out_dir / "plate_ir.json").read_text(encoding="utf-8"))
+    assert [g["char"] for g in merged["glyphs"]] == ["永", "和"]
+    assert merged["glyphs"][0]["source_crop"]["bbox_px"] == [10, 15, 80, 80]
+    assert merged["glyphs"][1]["source_crop"]["bbox_px"] == [110, 20, 90, 90]

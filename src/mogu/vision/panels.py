@@ -341,12 +341,25 @@ def generate_fit_critic_panel(
     out_dir: Path,
     *,
     panel_size: int = 1024,
+    yanshi_hotspots: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Deterministically generate 4-up Fit Critic evidence panel + hotspot zooms."""
     out_dir.mkdir(parents=True, exist_ok=True)
     target = _normalize_square(target_path, size=panel_size)
     render = _normalize_square(render_path, size=panel_size)
     diff_img, diff_map = _make_diff_image(target, render)
+    if yanshi_hotspots:
+        hdraw = ImageDraw.Draw(diff_img)
+        hscale = panel_size / 1000.0
+        for h_item in yanshi_hotspots[:6]:
+            if not isinstance(h_item, dict):
+                continue
+            hb = h_item.get("bbox_em")
+            if isinstance(hb, list) and len(hb) == 4:
+                hx0, hy0, hx1, hy1 = [int(round(float(v) * hscale)) for v in hb]
+                hdraw.rectangle([hx0, hy0, hx1, hy1], outline=(235, 130, 0), width=3)
+                if h_item.get("score") is not None:
+                    hdraw.text((hx0 + 4, max(2, hy0 - 12)), f"H:{float(h_item['score']):.2f}", fill=(200, 90, 0))
     overlay = _make_stroke_overlay(render, ir_doc)
 
     target_out = out_dir / "target_1024.png"

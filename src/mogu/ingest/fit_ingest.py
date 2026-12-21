@@ -65,6 +65,7 @@ def ingest_fit_run(
     roi_origin: tuple[int, int] | None = None,
     original_crop_box: dict[str, Any] | None = None,
     plate_id_override: str | None = None,
+    original_image_sha256: str | None = None,
     fit_round: int | None = None,
 ) -> dict[str, Any]:
     """Validate and ingest single-glyph or PlateIR JSON files from a yanshi-fit run directory."""
@@ -104,6 +105,8 @@ def ingest_fit_run(
             else [raw_doc]
         )
 
+        all_pngs = sorted(ir_file.parent.glob("*.png"))
+        is_multi = len(glyph_docs) > 1
         for ir in glyph_docs:
             ir["script"] = canonical_script(ir["script"])
             prov = ir.setdefault("provenance", {})
@@ -126,6 +129,24 @@ def ingest_fit_run(
                 src["plate_id"] = plate_id_override
             if roi_origin is not None:
                 ox, oy = int(roi_origin[0]), int(roi_origin[1])
+                if original_image_sha256:
+                    if src.get("image_sha256") and src["image_sha256"] != original_image_sha256:
+                        src["refine_roi_image_sha256"] = src["image_sha256"]
+                    src["image_sha256"] = original_image_sha256
+                # Shift 2x3 source_to_em affine from ROI-local to full-plate pixel coordinates:
+                # x_em = a*(x_plate - ox) + b*(y_plate - oy) + tx = a*x_plate + b*y_plate + (tx - a*ox - b*oy)
+                affine = ir.get("source_to_em") if ir.get("source_to_em") is not None else src.get("source_to_em")
+                if isinstance(affine, list) and len(affine) == 2 and all(isinstance(r, list) and len(r) == 3 for r in affine):
+                    a, b, tx = float(affine[0][0]), float(affine[0][1]), float(affine[0][2])
+                    c, d, ty = float(affine[1][0]), float(affine[1][1]), float(affine[1][2])
+                    shifted_affine = [
+                        [round(a, 6), round(b, 6), round(tx - a * ox - b * oy, 4)],
+                        [round(c, 6), round(d, 6), round(ty - c * ox - d * oy, 4)],
+                    ]
+                    if "source_to_em" in ir:
+                        ir["source_to_em"] = shifted_affine
+                    else:
+                        src["source_to_em"] = shifted_affine
                 sc = src.get("source_crop")
                 if isinstance(sc, dict):
                     if all(k in sc for k in ("x", "y", "w", "h")):
@@ -182,8 +203,6 @@ def ingest_fit_run(
 
             ev_blobs: dict[str, str] = {}
             safe_gid_prefix = ir["glyph_id"].replace("/", "__")
-            all_pngs = sorted(ir_file.parent.glob("*.png"))
-            is_multi = len(glyph_docs) > 1
             for img_p in all_pngs:
                 if is_multi and not (
                     safe_gid_prefix in img_p.name

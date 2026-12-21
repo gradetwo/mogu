@@ -34,7 +34,7 @@ def run_fit_critic(
     rubric_text = RUBRIC_PATH.read_text(encoding="utf-8")
     rubric_hash = hashlib.sha256(rubric_text.encode("utf-8")).hexdigest()[:16]
 
-    panel_info = generate_fit_critic_panel(target_path, render_path, ir_doc, out_dir)
+    panel_info = generate_fit_critic_panel(target_path, render_path, ir_doc, out_dir, yanshi_hotspots=(residual_summary or {}).get('hotspots'))
     image_paths = [Path(panel_info["panel_path"])] + [Path(z["path"]) for z in panel_info["zooms"]]
 
     context = {

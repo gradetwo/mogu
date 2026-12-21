@@ -45,52 +45,81 @@ class YanshiFitRunner:
         self._detected_protocol: str | None = None
         self._capabilities: dict[str, bool] | None = None
 
+    def _run_help(self, args: list[str]) -> tuple[int, str]:
+        try:
+            proc = subprocess.run(
+                [self.cfg.fit_bin, *args],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            return proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or "")
+        except Exception:  # noqa: BLE001
+            return -1, ""
+
     def detect_protocol(self) -> str:
         proto = (self.cfg.cli_protocol or "auto").lower()
         if proto in ("yanshi_cli", "v2_request"):
             return proto
         if self._detected_protocol is not None:
             return self._detected_protocol
-        try:
-            proc = subprocess.run(
-                [self.cfg.fit_bin, "fit-plate", "--help"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            help_text = (proc.stdout or "") + (proc.stderr or "")
-            if "--image" in help_text and "--out-ir" in help_text:
-                self._detected_protocol = "yanshi_cli"
-            else:
-                self._detected_protocol = "v2_request"
-        except Exception:  # noqa: BLE001
+        _, fp_help = self._run_help(["fit-plate", "--help"])
+        _, root_help = self._run_help(["--help"])
+        combined = fp_help + "\n" + root_help
+        has_yanshi_flags = "--image" in combined and any(
+            flag in combined for flag in ("--out-ir", "--out-compare", "--out-json", "--constraints", "--work-size")
+        )
+        has_v2_request_flags = "--request" in combined and "--out-dir" in combined
+        if has_yanshi_flags and not has_v2_request_flags:
+            self._detected_protocol = "yanshi_cli"
+        else:
             self._detected_protocol = "v2_request"
         return self._detected_protocol
 
     def probe_capabilities(self) -> dict[str, bool]:
-        """Probe supported yanshi-fit subcommands (fit-plate, fit-single, style-fit, refine)."""
+        """Probe supported yanshi-fit subcommands via --capabilities JSON or per-subcommand probing."""
         if self._capabilities is not None:
             return dict(self._capabilities)
+
+        # 1. Machine-readable --capabilities JSON if supported by binary
+        rc_cap, out_cap = self._run_help(["--capabilities"])
+        if rc_cap == 0 and out_cap.strip().startswith("{"):
+            try:
+                parsed = json.loads(out_cap.strip())
+                if isinstance(parsed, dict) and any(k in parsed for k in ("fit_plate", "style_fit", "fit_single")):
+                    self._capabilities = {
+                        "fit_plate": bool(parsed.get("fit_plate", True)),
+                        "fit_single": bool(parsed.get("fit_single", False)),
+                        "style_fit": bool(parsed.get("style_fit", False)),
+                        "refine": bool(parsed.get("refine", False)),
+                    }
+                    return dict(self._capabilities)
+            except Exception:  # noqa: BLE001
+                pass
+
         proto = self.detect_protocol()
         if proto == "v2_request":
             self._capabilities = {"fit_plate": True, "fit_single": True, "style_fit": True, "refine": True}
             return dict(self._capabilities)
+
+        _, root_help = self._run_help(["--help"])
         caps = {"fit_plate": True, "fit_single": False, "style_fit": False, "refine": False}
-        try:
-            proc = subprocess.run(
-                [self.cfg.fit_bin, "--help"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            help_text = (proc.stdout or "") + (proc.stderr or "")
-            caps["fit_single"] = "fit-single" in help_text
-            caps["style_fit"] = "style-fit" in help_text
-            caps["refine"] = "refine" in help_text
-        except Exception:  # noqa: BLE001
-            pass
+        reject_markers = ("未知子命令", "unknown subcommand", "invalid choice", "unrecognized arguments: fit-single", "unrecognized arguments: style-fit", "unrecognized arguments: refine")
+        for key, subcmd in (("fit_single", "fit-single"), ("style_fit", "style-fit"), ("refine", "refine")):
+            if subcmd in root_help:
+                caps[key] = True
+                continue
+            rc_sub, sub_text = self._run_help([subcmd, "--help"])
+            low = sub_text.lower()
+            if rc_sub == 0 and "--image" in sub_text:
+                caps[key] = True
+            elif sub_text.strip() and not any(m in low or m in sub_text for m in reject_markers) and (
+                f"unrecognized arguments: {subcmd}" not in low
+            ) and ("未知参数: --help" in sub_text or f"{subcmd}" in sub_text):
+                # Real yanshi-fit prints usage + "未知参数: --help" for valid subcommands, vs "未知子命令" for invalid ones
+                if "未知子命令" not in sub_text and "unknown" not in low:
+                    caps[key] = True
         self._capabilities = caps
         return dict(caps)
 
@@ -233,6 +262,61 @@ class YanshiFitRunner:
             ir_candidates=[out_ir],
         )
 
+    def fit_single_cli(
+        self,
+        *,
+        crop_image: Path,
+        char: str,
+        script: str,
+        run_dir: Path,
+        constraints_path: Path | None = None,
+        work_size: int | None = None,
+        master: str | None = None,
+    ) -> YanshiRunResult:
+        """Invoke real yanshi-fit `fit-single --layout single_char` on a single Curator crop."""
+        run_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = run_dir / "fit-single_out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_ir = out_dir / "plate_ir.json"
+        out_compare = out_dir / "compare.png"
+        residual_dir = out_dir / "residuals"
+        residual_dir.mkdir(parents=True, exist_ok=True)
+
+        cmd = [
+            self.cfg.fit_bin,
+            "fit-single",
+            "--image",
+            str(crop_image),
+            "--text",
+            char,
+            "--script",
+            script,
+            "--layout",
+            "single_char",
+            "--work-size",
+            str(work_size or self.cfg.work_size),
+            "--out-ir",
+            str(out_ir),
+            "--out-compare",
+            str(out_compare),
+            "--validate-ir",
+            "--out-residual-dir",
+            str(residual_dir),
+        ]
+        if master:
+            cmd.extend(["--master", master])
+        if constraints_path is not None:
+            cmd.extend(["--constraints", str(constraints_path)])
+
+        return self._execute(
+            cmd,
+            subcommand="fit-single",
+            run_dir=run_dir,
+            out_dir=out_dir,
+            protocol="yanshi_cli",
+            ir_candidates=[out_ir],
+        )
+
     def fit_plate(
         self,
         crop_manifest: dict[str, Any],
@@ -242,15 +326,69 @@ class YanshiFitRunner:
         script: str = "kai",
         master: str | None = None,
         constraints_doc: dict[str, Any] | None = None,
+        use_curator_crops: bool = False,
     ) -> YanshiRunResult:
         proto = self.detect_protocol()
         if proto == "yanshi_cli" and plate_image is not None:
             entries = crop_manifest.get("chars") or crop_manifest.get("glyphs") or []
-            text = "".join(
-                str(g.get("text") or g.get("char") or "")
+            kept_entries = [
+                g
                 for g in entries
                 if g.get("action", "keep") != "skip" and (g.get("text") or g.get("char"))
-            )
+            ]
+            if use_curator_crops and kept_entries and all(isinstance(g.get("crop_box"), dict) for g in kept_entries):
+                # Crop each Curator-approved box and run fit-single (or fit-plate single_char), then merge into plate_ir.json
+                run_dir.mkdir(parents=True, exist_ok=True)
+                merged_out = run_dir / "fit-plate_out"
+                merged_out.mkdir(parents=True, exist_ok=True)
+                img = Image.open(plate_image).convert("RGB")
+                iw, ih = img.size
+                use_single_subcmd = self.probe_capabilities().get("fit_single", False)
+                merged_glyphs: list[dict[str, Any]] = []
+                base_envelope: dict[str, Any] | None = None
+                last_res: YanshiRunResult | None = None
+                for c_idx, g in enumerate(kept_entries):
+                    ch = str(g.get("text") or g.get("char"))
+                    cb = g["crop_box"]
+                    x0 = max(0, int(round(float(cb["x"]))))
+                    y0 = max(0, int(round(float(cb["y"]))))
+                    x1 = min(iw, max(x0 + 4, x0 + int(round(float(cb["w"])))))
+                    y1 = min(ih, max(y0 + 4, y0 + int(round(float(cb["h"])))))
+                    c_dir = run_dir / f"curator_crop_{c_idx:03d}"
+                    c_dir.mkdir(parents=True, exist_ok=True)
+                    crop_p = c_dir / f"crop_{c_idx:03d}.png"
+                    img.crop((x0, y0, x1, y1)).save(crop_p)
+                    if use_single_subcmd:
+                        last_res = self.fit_single_cli(
+                            crop_image=crop_p, char=ch, script=script, run_dir=c_dir, master=master
+                        )
+                    else:
+                        last_res = self.fit_plate_cli(
+                            plate_image=crop_p, text=ch, script=script, run_dir=c_dir, layout="single_char", master=master
+                        )
+                    sub_ir = json.loads((last_res.out_dir / "plate_ir.json").read_text(encoding="utf-8"))
+                    if base_envelope is None:
+                        base_envelope = {k: v for k, v in sub_ir.items() if k != "glyphs"}
+                    for g_item in sub_ir.get("glyphs") or []:
+                        g_item = dict(g_item)
+                        g_item["source_crop"] = {"bbox_px": [x0, y0, x1 - x0, y1 - y0]}
+                        merged_glyphs.append(g_item)
+                merged_doc = dict(base_envelope or {"ir_version": "callig-ir/2.0", "kind": "plate"})
+                merged_doc["glyphs"] = merged_glyphs
+                merged_doc["plate_stats"] = {"glyph_count": len(merged_glyphs)}
+                (merged_out / "plate_ir.json").write_text(json.dumps(merged_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                assert last_res is not None
+                return YanshiRunResult(
+                    command=last_res.command,
+                    returncode=0,
+                    out_dir=merged_out,
+                    stdout_log=last_res.stdout_log,
+                    stderr_log=last_res.stderr_log,
+                    elapsed_ms=last_res.elapsed_ms,
+                    attempts=1,
+                    protocol="yanshi_cli",
+                )
+            text = "".join(str(g.get("text") or g.get("char") or "") for g in kept_entries)
             constraints_path: Path | None = None
             dropped: list[dict[str, Any]] = []
             if constraints_doc is not None:

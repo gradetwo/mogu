@@ -26,7 +26,7 @@ from mogu.font.outlines import glyph_ir_to_stroke_polygons
 from mogu.font.render import render_font_qa_sheets
 from mogu.ingest.curator import consume_crop_manifest
 from mogu.ingest.fit_ingest import ingest_fit_run
-from mogu.ir.canonical import canonical_script, make_glyph_id
+from mogu.ir.canonical import canonical_script, make_glyph_id, sha256_file
 from mogu.ir.validate import validate_ir
 from mogu.orchestrator.jobs import JobStateMachine
 from mogu.orchestrator.runner import YanshiFitRunner
@@ -95,6 +95,7 @@ def _ensure_glyph_evidence_images(
     evidence_cache_dir: Path,
     *,
     plate_img_obj: Image.Image | None = None,
+    reuse_target_path: Path | None = None,
 ) -> tuple[Path | None, Path | None]:
     """Find yanshi-emitted target/render PNGs, or synthesize them deterministically from plate crop + IR."""
     ch = str(ir_doc.get("char") or "")
@@ -103,6 +104,8 @@ def _ensure_glyph_evidence_images(
         return t_path, r_path
 
     evidence_cache_dir.mkdir(parents=True, exist_ok=True)
+    if t_path is None and reuse_target_path is not None and reuse_target_path.exists():
+        t_path = reuse_target_path
     if t_path is None and (plate_img_obj is not None or (plate_image is not None and plate_image.exists())):
         cb = _extract_crop_box(ir_doc)
         if cb is not None:
@@ -252,6 +255,7 @@ def run_plate_pipeline(
     existing_manifest: Path | None = None,
     draft_transcription: list[str] | None = None,
     max_refine_rounds: int | None = None,
+    use_curator_crops: bool = False,
 ) -> dict[str, Any]:
     """Full plate pipeline: Curator -> yanshi-fit -> FitCritic <-> Refine loop -> Ingest -> Queue."""
     cfg.ensure_dirs()
@@ -291,6 +295,7 @@ def run_plate_pipeline(
             plate_image=plate_image,
             script=script,
             master=master_id,
+            use_curator_crops=use_curator_crops,
         )
         sm.transition("fit_done", payload={"out_dir": str(fit_res.out_dir), "protocol": fit_res.protocol})
 
@@ -333,6 +338,7 @@ def run_plate_pipeline(
                 )
         else:
             plate_img_cached = Image.open(plate_image).convert("RGB") if plate_image.exists() else None
+            plate_sha256 = sha256_file(plate_image) if plate_image.exists() else None
             initial_res_index = _index_residual_reports(fit_res.out_dir)
             for g_idx, row in enumerate(glyph_rows):
                 gid = row["glyph_id"]
@@ -417,12 +423,14 @@ def run_plate_pipeline(
                             roi_origin=ref_res.roi_origin,
                             original_crop_box=ref_res.original_crop_box or ref_cb,
                             plate_id_override=plate_id,
+                            original_image_sha256=plate_sha256,
                             fit_round=r_num + 1,
                         )
                         # Reload exact glyph_id row so next round reviews the newly refined IR
                         exact_rows = [r for r in repo.query_glyphs(master_id=master_id, char=row["char"]) if r["glyph_id"] == gid]
                         if exact_rows:
                             ir_doc = repo.load_ir(exact_rows[0])
+                        same_cb = (_extract_crop_box(ir_doc) == orig_crop_box)
                         new_t, new_r = _ensure_glyph_evidence_images(
                             current_out,
                             gid,
@@ -430,6 +438,7 @@ def run_plate_pipeline(
                             plate_image,
                             run_dir / "evidence_cache" / safe_gid / f"r{r_num + 1}",
                             plate_img_obj=plate_img_cached,
+                            reuse_target_path=t_path if same_cb else None,
                         )
                         if new_t and new_r:
                             t_path, r_path = new_t, new_r
@@ -629,7 +638,8 @@ def run_unseen_pipeline(
                 if not allow_unverified_style_audit:
                     audit_blocked = True
                     for gid in accepted_glyph_ids:
-                        repo.mark_accepted(gid, False, agent_review={"verdict": "human_queue", "reason": "style_auditor_not_configured"})
+                        repo.mark_accepted(gid, False, agent_review=None)
+                        repo.record_event(run_id, gid, "style_audit_missing_provider", {"reason": "style_auditor_not_configured"})
                     accepted_glyph_ids = []
                     queue.enqueue(
                         glyph_id=f"style_audit:{master_id}:{run_id}",
@@ -641,7 +651,8 @@ def run_unseen_pipeline(
             elif not refs:
                 audit_blocked = True
                 for gid in accepted_glyph_ids:
-                    repo.mark_accepted(gid, False, agent_review={"verdict": "human_queue", "reason": "no_authentic_references_for_style_audit"})
+                    repo.mark_accepted(gid, False, agent_review=None)
+                    repo.record_event(run_id, gid, "style_audit_missing_refs", {"reason": "no_authentic_references_for_style_audit"})
                 accepted_glyph_ids = []
                 queue.enqueue(
                     glyph_id=f"style_audit:{master_id}:{run_id}",

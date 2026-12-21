@@ -3,17 +3,43 @@
   "$id": "https://mogu.local/schemas/agent_constraints_v1.schema.json",
   "title": "Agent Refine Constraints 1.0",
   "type": "object",
-  "required": ["schema_version", "glyph_id", "source_verdict_id", "stroke_constraints"],
+  "required": [
+    "schema_version",
+    "glyph_id",
+    "source_verdict_id",
+    "stroke_constraints"
+  ],
   "properties": {
-    "schema_version": { "const": "agent-constraints/1.0" },
-    "glyph_id": { "type": "string", "minLength": 1 },
-    "source_verdict_id": { "type": "string", "minLength": 1 },
-    "from_verdict_id": { "type": "string", "minLength": 1 },
-    "round": { "type": "integer", "minimum": 1 },
-    "weight_map_path": { "type": ["string", "null"] },
+    "schema_version": {
+      "const": "agent-constraints/1.0"
+    },
+    "glyph_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source_verdict_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "from_verdict_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "round": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "weight_map_path": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "hard_veto": {
       "type": "array",
-      "items": { "type": "string" }
+      "items": {
+        "type": "string"
+      }
     },
     "global_hints": {
       "type": "object",
@@ -23,9 +49,15 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["stroke_id", "action"],
+        "required": [
+          "stroke_id",
+          "action"
+        ],
         "properties": {
-          "stroke_id": { "type": "integer", "minimum": 0 },
+          "stroke_id": {
+            "type": "integer",
+            "minimum": 0
+          },
           "action": {
             "type": "string",
             "enum": [
@@ -52,12 +84,43 @@
             "type": "array",
             "minItems": 2,
             "maxItems": 2,
-            "items": { "type": "number", "minimum": -300.0, "maximum": 300.0 }
+            "items": {
+              "type": "number",
+              "minimum": -300.0,
+              "maximum": 300.0
+            }
           },
-          "scale": { "type": "number", "minimum": 0.5, "maximum": 2.0 },
-          "angle_delta_deg": { "type": "number", "minimum": -45.0, "maximum": 45.0 },
-          "value": { "type": ["string", "number", "boolean", "null"] },
-          "clamped": { "type": "boolean" }
+          "scale": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 2.0
+          },
+          "angle_delta_deg": {
+            "type": "number",
+            "minimum": -45.0,
+            "maximum": 45.0
+          },
+          "value": {
+            "type": [
+              "string",
+              "number",
+              "boolean",
+              "null"
+            ]
+          },
+          "clamped": {
+            "type": "boolean"
+          },
+          "nib_angle_deg": {
+            "type": "number",
+            "minimum": -180.0,
+            "maximum": 180.0
+          },
+          "nib_ar": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 10.0
+          }
         }
       }
     },
@@ -65,7 +128,9 @@
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["action"],
+        "required": [
+          "action"
+        ],
         "properties": {
           "action": {
             "type": "string",
@@ -79,15 +144,29 @@
               "move_stroke_to_slot"
             ]
           },
-          "stroke_id": { "type": ["integer", "null"] },
-          "target_slot": { "type": ["string", "null"] },
-          "params": { "type": "object" }
+          "stroke_id": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "target_slot": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "params": {
+            "type": "object"
+          }
         }
       }
     },
     "dropped_hints": {
       "type": "array",
-      "items": { "type": "object" }
+      "items": {
+        "type": "object"
+      }
     }
   }
 }
