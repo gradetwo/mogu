@@ -1,5 +1,8 @@
 # Mogu（墨骨）
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/LICENSE)
+
+
 中文书法笔画骨架数据集、四级笔锋原子合成引擎与开源字库（当前版本 `0.0.25`）。取材自公版历代碑帖与馆藏墨迹，覆盖篆、隶、楷、瘦金、行、草六大书体，已入库 **13 份**骨架语料（**1,534 字 / 15,694 笔**）、**13 款**生产级 OpenType 字体与 **2,673 条**分级原始碑帖源索引。
 
 ![字库样张](assets/mogu_all13_specimen.jpg)
@@ -71,4 +74,4 @@ python3 scripts/mogu_os_synthesize.py
 
 ## 开源协议
 
-本项目代码、工具页与公版碑帖提取成果采用 **MIT License**（见 [LICENSE](LICENSE)）。工整书体的标准笔顺与破损拓扑修复参考了 Make Me a Hanzi 笔画中轴数据（上游字形数据基于 Arphic Public License），特此注明。
+本项目代码、工具页与公版碑帖提取成果采用 **MITNC-1.0**（见 [LICENSE](LICENSE)）。工整书体的标准笔顺与破损拓扑修复参考了 Make Me a Hanzi 笔画中轴数据（上游字形数据基于 Arphic Public License），特此注明。
