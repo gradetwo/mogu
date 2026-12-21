@@ -262,9 +262,15 @@ def _radical_quality_score(rad_obj, mmh):
     return score
 
 
+_RECT_BOX_RADICALS = set("日曰口目田白四皿贝貝见見且月")
+
+
 def _passes_category_radical_gate(r_ch, obj, mmh, family):
     sts = obj.get("strokes", [])
     if len(sts) < 2:
+        return False
+    # Reject unverified non-standard / Extension-B radicals absent from MMH (e.g. 𡗗 with missing stroke)
+    if mmh and r_ch not in mmh:
         return False
     if mmh and r_ch in mmh:
         exp_n = len(mmh[r_ch].get("strokes", []))
@@ -293,6 +299,28 @@ def _passes_category_radical_gate(r_ch, obj, mmh, family):
             }.get(family, 0.28)
             if err > max_err:
                 return False
+        # Structural leg-balance guard for rectangular enclosures (日/口/目/田/白/月 etc.):
+        # rejects malformed slices where one vertical leg stops far short (e.g. 嘗 -> 日@bottom)
+        if r_ch in _RECT_BOX_RADICALS and len(sts) >= 3:
+            s0_pts = sts[0].get("pts", [])
+            if len(s0_pts) >= 2:
+                s0_ys = [pt[1] for pt in s0_pts]
+                left_span = max(s0_ys) - min(s0_ys)
+                left_bot = max(s0_ys)
+                # Find right-side vertical / zhe stroke with largest vertical span & right x
+                right_cands = []
+                for st in sts[1:]:
+                    pts = st.get("pts", [])
+                    if len(pts) >= 2:
+                        ys = [pt[1] for pt in pts]
+                        xs = [pt[0] for pt in pts]
+                        if (max(ys) - min(ys)) >= 0.45 and max(xs) >= 0.55:
+                            right_cands.append((max(ys) - min(ys), max(ys)))
+                if right_cands:
+                    right_cands.sort(reverse=True)
+                    _, right_bot = right_cands[0]
+                    if left_span < 0.58 or abs(left_bot - right_bot) > 0.22:
+                        return False
     return True
 
 
@@ -378,9 +406,18 @@ def pool_category_radicals(family, glyphs, mmh, chassis_map=None, heng_ang=-4.5)
             r_ch, sl = k.split("@", 1)
             rad_slots[r_ch].append(sl)
         pseudo_dna = {"macro_metrics": {"kangjian_deg": heng_ang}}
+        versatile_sq = set("口日月木火土王田目白石山立言金心女子寸力又十八人大中止正古可合生主平贝见车马鸟虫米禾斤欠攵戈文方巾牛犬食")
         for r_ch, slots in list(rad_slots.items()):
-            # Vertical-axis slots (left / right) from single or opposite vertical slot
-            v_src = "single" if "single" in slots else ("left" if "left" in slots else ("right" if "right" in slots else None))
+            # Allow guarded cross-axis fallback source only when source radical has balanced aspect (0.58..1.65)
+            def _balanced_fallback():
+                for cand_sl in ("single", "top", "bottom", "left", "right"):
+                    if cand_sl in slots:
+                        ar0 = float(merged[f"{r_ch}@{cand_sl}"].get("aspect", 1.0))
+                        if 0.58 <= ar0 <= 1.65:
+                            return cand_sl
+                return None
+            # Vertical-axis slots (left / right) from single or opposite vertical slot (or balanced square cross-axis)
+            v_src = "single" if "single" in slots else ("left" if "left" in slots else ("right" if "right" in slots else (_balanced_fallback() if r_ch in versatile_sq else None)))
             if v_src is not None:
                 if r_ch in left_cands and "left" not in slots:
                     m_geom = harv.migrate_radical_slot(r_ch, v_src, "left", merged[f"{r_ch}@{v_src}"], pseudo_dna)
@@ -392,8 +429,8 @@ def pool_category_radicals(family, glyphs, mmh, chassis_map=None, heng_ang=-4.5)
                     m_geom["source_char"] = merged[f"{r_ch}@{v_src}"].get("source_char", r_ch)
                     m_geom["provenance"] = f"category_master_migrated:{family}"
                     _consider(f"{r_ch}@right", r_ch, m_geom)
-            # Horizontal-axis slots (top / bottom) from single or opposite horizontal slot
-            h_src = "single" if "single" in slots else ("top" if "top" in slots else ("bottom" if "bottom" in slots else None))
+            # Horizontal-axis slots (top / bottom) from single or opposite horizontal slot (or balanced square cross-axis)
+            h_src = "single" if "single" in slots else ("top" if "top" in slots else ("bottom" if "bottom" in slots else (_balanced_fallback() if r_ch in versatile_sq else None)))
             if h_src is not None:
                 if r_ch in top_cands and "top" not in slots:
                     m_geom = harv.migrate_radical_slot(r_ch, h_src, "top", merged[f"{r_ch}@{h_src}"], pseudo_dna)

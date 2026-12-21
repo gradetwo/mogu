@@ -829,8 +829,9 @@ def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=
                     if n_st >= 7:
                         raw_adj = min(1.0, raw_adj)
                     r_sc = 1.0 + min(0.96, exemplar_taming * 2.05) * (max(0.60, min(1.32, raw_adj)) - 1.0)
-                # Local bbox ink-fill guard for dense Tier-A exemplars (opens clogged counters like 日/三横)
-                if n_st >= 7:
+                # Global bbox + peak local 24x24 window ink-fill guard for dense Tier-A exemplars
+                # (opens locally clogged cores like Su Shi 春/寒 even when wide 撇/捺 lower global bbox fill)
+                if n_st >= 6:
                     _im = Image.new("L", (96, 96), 0)
                     _dr = ImageDraw.Draw(_im)
                     _sc96 = 96.0 / 1000.0
@@ -840,15 +841,24 @@ def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=
                             _p0, _p1 = _pr[_i], _pr[_i + 1]
                             _rr = max(1.0, float(_p0.get("r", 12.0)) * r_sc * _sc96)
                             _dr.line([(_p0["x"] * _sc96, _p0["y"] * _sc96), (_p1["x"] * _sc96, _p1["y"] * _sc96)], fill=255, width=max(1, int(round(_rr * 2.0))))
+                    _arr = (np.array(_im) > 127).astype(np.float32)
                     _bw96 = max(12.0, w * sc_x * _sc96)
                     _bh96 = max(12.0, h * sc_y * _sc96)
-                    _bbox_fill = float((np.array(_im) > 127).sum()) / (_bw96 * _bh96)
+                    _bbox_fill = float(_arr.sum()) / (_bw96 * _bh96)
+                    _win = 24
+                    _cs = np.pad(np.cumsum(np.cumsum(_arr, axis=0), axis=1), ((1, 0), (1, 0)), mode="constant")
+                    _peak_local = float((_cs[_win:, _win:] - _cs[:-_win, _win:] - _cs[_win:, :-_win] + _cs[:-_win, :-_win]).max()) / (_win * _win)
+                    _clogged = False
                     if _bbox_fill > 0.23:
                         _att = max(0.64, min(1.0, math.sqrt(0.215 / _bbox_fill)))
                         r_sc *= _att
-                        # Gently widen overly compressed narrow dense exemplars (e.g. Su Shi 春) to open inner counters
-                        if (w * sc_x) < 675.0 and n_st >= 8:
-                            sc_x *= min(1.10, 680.0 / max(w * sc_x, 1.0))
+                        _clogged = True
+                    if _peak_local > 0.50:
+                        _loc_att = max(0.66, min(1.0, math.sqrt(0.45 / _peak_local)))
+                        r_sc *= _loc_att
+                        _clogged = True
+                    if _clogged and (w * sc_x) < 685.0 and n_st >= 8:
+                        sc_x *= min(1.10, 690.0 / max(w * sc_x, 1.0))
 
         for st in sts:
             for p in st["profile"]:
@@ -1063,6 +1073,42 @@ def apply_category_stroke_spine(g, cat_master, dna, blend=0.68):
                 pt["r_left"] = round(new_r * 1.03, 3)
             if "r_right" in pt:
                 pt["r_right"] = round(new_r * 0.97, 3)
+
+    # Thin-stroke enclosure corner closure (prevents open top-left gaps in 冂/口/日/丙/内/同 in slender scripts like shoujin)
+    sts = g.get("strokes", [])
+    all_rs = [float(p.get("r", 18.0)) for s in sts for p in s.get("profile", [])]
+    if all_rs and (sum(all_rs) / len(all_rs)) < 18.5:
+        vert_tops = []
+        for idx, s in enumerate(sts):
+            pr = s.get("profile", [])
+            if len(pr) >= 2:
+                sdx = pr[-1]["x"] - pr[0]["x"]
+                sdy = pr[-1]["y"] - pr[0]["y"]
+                if sdy > 140.0 and abs(sdx) < sdy * 0.35:
+                    vert_tops.append((idx, pr[0]["x"], pr[0]["y"]))
+        for idx, s in enumerate(sts):
+            pr = s.get("profile", [])
+            if len(pr) < 3:
+                continue
+            # Check initial segment heading rightward (top bar of 冂/口/日)
+            seg_dx = pr[min(3, len(pr) - 1)]["x"] - pr[0]["x"]
+            seg_dy = pr[min(3, len(pr) - 1)]["y"] - pr[0]["y"]
+            if seg_dx > 45.0 and abs(seg_dy) < seg_dx * 0.65:
+                for v_idx, vx, vy in vert_tops:
+                    if v_idx == idx:
+                        continue
+                    gap_x = pr[0]["x"] - vx
+                    gap_y = pr[0]["y"] - vy
+                    if 18.0 < gap_x < 85.0 and -35.0 < gap_y < 55.0:
+                        # Gently pull the opening corner of the horizontal bar toward the vertical top
+                        shift_x = -(gap_x - 10.0) * 0.72
+                        shift_y = -(gap_y - 8.0) * 0.40
+                        n_pull = min(4, len(pr) - 1)
+                        for k in range(n_pull):
+                            w_pull = 1.0 - (k / float(n_pull))
+                            pr[k]["x"] = round(pr[k]["x"] + shift_x * w_pull, 2)
+                            pr[k]["y"] = round(pr[k]["y"] + shift_y * w_pull, 2)
+                        break
     return g
 
 
