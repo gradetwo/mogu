@@ -24,20 +24,39 @@ class Repository:
         self.os_v2_root = Path(os_v2_root)
         self.conn = init_db(self.db_path)
         self._tx_depth = 0
+        self._tx_created_files: list[list[Path]] = []
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """Batch multiple repository writes into a single SQLite commit."""
+        """Batch multiple repository writes with SAVEPOINT nesting and orphan file cleanup on rollback."""
         self._tx_depth += 1
+        depth = self._tx_depth
+        sp_name = f"mogu_sp_{depth}"
+        self._tx_created_files.append([])
+        if depth > 1:
+            self.conn.execute(f"SAVEPOINT {sp_name}")
         try:
             yield
-            if self._tx_depth == 1:
+            if depth == 1:
                 self.conn.commit()
+            else:
+                self.conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            if depth > 1:
+                self._tx_created_files[-2].extend(self._tx_created_files[-1])
         except Exception:
-            if self._tx_depth == 1:
+            if depth == 1:
                 self.conn.rollback()
+            else:
+                self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                self.conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            for orphan in self._tx_created_files[-1]:
+                try:
+                    orphan.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise
         finally:
+            self._tx_created_files.pop()
             self._tx_depth -= 1
 
     @contextmanager
@@ -97,7 +116,10 @@ class Repository:
 
     def insert_glyph(self, ir: dict[str, Any], ir_path: Path, *, fit_run_id: str = "") -> str:
         validate_ir(ir)
+        existed_before = ir_path.exists()
         ir_sha = atomic_write_json(ir_path, ir)
+        if not existed_before and self._tx_created_files:
+            self._tx_created_files[-1].append(ir_path)
         prov = ir["provenance"]
         src = ir.get("source", {})
         qual = ir.get("quality", {})

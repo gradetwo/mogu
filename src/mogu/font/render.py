@@ -131,9 +131,11 @@ def render_font_qa_sheets(
     ofnt = ImageFont.truetype(str(ttf_path), size=64)
     overview_paths: list[str] = []
 
+    if max_overview_pages is not None and int(max_overview_pages) < 1:
+        raise ValueError(f"max_overview_pages must be >= 1, got {max_overview_pages}")
     all_pages = [chars[i : i + per_page] for i in range(0, len(chars), per_page)] or [[]]
     total_overview_pages = len(all_pages)
-    pages = all_pages if max_overview_pages is None else all_pages[: max(0, int(max_overview_pages))]
+    pages = all_pages if max_overview_pages is None else all_pages[: int(max_overview_pages)]
     for page_idx, page_chars in enumerate(pages, start=1):
         rows = max(1, (len(page_chars) + cols - 1) // cols)
         ov_img = Image.new("RGB", (cols * cell, rows * cell), (255, 255, 255))
@@ -155,6 +157,8 @@ def render_font_qa_sheets(
         "overview_paths": overview_paths,
         "overview_page_count": len(overview_paths),
         "total_overview_pages": total_overview_pages,
+        "full_overview_coverage": len(overview_paths) >= total_overview_pages,
+        "sampled_glyph_count": sum(len(p) for p in pages),
         "rendered_glyph_count": len(chars),
         "raster_check": raster_check,
     }

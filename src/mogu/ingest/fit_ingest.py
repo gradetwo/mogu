@@ -91,140 +91,152 @@ def ingest_fit_run(
     skipped_duplicates: list[str] = []
     low_confidence: list[str] = []
     instance_counter: dict[str, int] = {}
+    seen_gids_in_run: set[str] = set()
 
-    with repo.transaction():
-        for ir_file in ir_files:
-            raw_doc = json.loads(ir_file.read_text(encoding="utf-8"))
-            glyph_docs = (
-                split_plate_ir_to_glyph_irs(
-                    raw_doc,
-                    default_master_id=master_id,
-                    default_work_id=work_id,
-                    default_provenance_grade=provenance_grade,
+    try:
+        with repo.transaction():
+            for ir_file in ir_files:
+                raw_doc = json.loads(ir_file.read_text(encoding="utf-8"))
+                glyph_docs = (
+                    split_plate_ir_to_glyph_irs(
+                        raw_doc,
+                        default_master_id=master_id,
+                        default_work_id=work_id,
+                        default_provenance_grade=provenance_grade,
+                    )
+                    if is_plate_ir(raw_doc)
+                    else [raw_doc]
                 )
-                if is_plate_ir(raw_doc)
-                else [raw_doc]
-            )
 
-            all_pngs = sorted(ir_file.parent.glob("*.png"))
-            is_multi = len(glyph_docs) > 1
-            for ir in glyph_docs:
-                ir["script"] = canonical_script(ir["script"])
-                prov = ir.setdefault("provenance", {})
-                prov["master_id"] = master_id
-                prov["work_id"] = work_id
-                prov["provenance_grade"] = provenance_grade
-                prov["ingest_run_id"] = rid
-                prov.setdefault("license", cfg.fonts.license)
+                all_pngs = sorted(ir_file.parent.glob("*.png"))
+                is_multi = len(glyph_docs) > 1
+                for ir in glyph_docs:
+                    ir["script"] = canonical_script(ir["script"])
+                    prov = ir.setdefault("provenance", {})
+                    prov["master_id"] = master_id
+                    prov["work_id"] = work_id
+                    prov["provenance_grade"] = provenance_grade
+                    prov["ingest_run_id"] = rid
+                    prov.setdefault("license", cfg.fonts.license)
 
-                ch = ir["char"]
-                idx = instance_counter.get(ch, 0)
-                instance_counter[ch] = idx + 1
-                if target_glyph_id and len(glyph_docs) == 1:
-                    ir["glyph_id"] = target_glyph_id
-                elif not ir.get("glyph_id") or "/" not in str(ir["glyph_id"]):
-                    ir["glyph_id"] = make_glyph_id(master_id, work_id, ch, idx)
+                    ch = ir["char"]
+                    idx = instance_counter.get(ch, 0)
+                    instance_counter[ch] = idx + 1
+                    if target_glyph_id and len(glyph_docs) == 1:
+                        ir["glyph_id"] = target_glyph_id
+                    elif not ir.get("glyph_id") or "/" not in str(ir["glyph_id"]) or str(ir["glyph_id"]) in seen_gids_in_run:
+                        cand_gid = make_glyph_id(master_id, work_id, ch, idx)
+                        while cand_gid in seen_gids_in_run:
+                            idx += 1
+                            instance_counter[ch] = idx + 1
+                            cand_gid = make_glyph_id(master_id, work_id, ch, idx)
+                        ir["glyph_id"] = cand_gid
+                    seen_gids_in_run.add(str(ir["glyph_id"]))
 
-                src = ir.setdefault("source", {})
-                if plate_id_override:
-                    src["plate_id"] = plate_id_override
-                if roi_origin is not None:
-                    ox, oy = int(roi_origin[0]), int(roi_origin[1])
-                    if original_image_sha256:
-                        if src.get("image_sha256") and src["image_sha256"] != original_image_sha256:
-                            src["refine_roi_image_sha256"] = src["image_sha256"]
-                        src["image_sha256"] = original_image_sha256
-                    # Shift 2x3 source_to_em affine from ROI-local to full-plate pixel coordinates:
-                    # x_em = a*(x_plate - ox) + b*(y_plate - oy) + tx = a*x_plate + b*y_plate + (tx - a*ox - b*oy)
-                    affine = ir.get("source_to_em") if ir.get("source_to_em") is not None else src.get("source_to_em")
-                    if isinstance(affine, list) and len(affine) == 2 and all(isinstance(r, list) and len(r) == 3 for r in affine):
-                        a, b, tx = float(affine[0][0]), float(affine[0][1]), float(affine[0][2])
-                        c, d, ty = float(affine[1][0]), float(affine[1][1]), float(affine[1][2])
-                        shifted_affine = [
-                            [round(a, 6), round(b, 6), round(tx - a * ox - b * oy, 4)],
-                            [round(c, 6), round(d, 6), round(ty - c * ox - d * oy, 4)],
-                        ]
-                        if "source_to_em" in ir:
-                            ir["source_to_em"] = shifted_affine
-                        else:
-                            src["source_to_em"] = shifted_affine
-                    sc = src.get("source_crop")
-                    if isinstance(sc, dict):
-                        if all(k in sc for k in ("x", "y", "w", "h")):
-                            sc["x"] = int(round(float(sc["x"]))) + ox
-                            sc["y"] = int(round(float(sc["y"]))) + oy
-                        elif isinstance(sc.get("crop_box"), dict) and all(k in sc["crop_box"] for k in ("x", "y", "w", "h")):
-                            sc["crop_box"]["x"] = int(round(float(sc["crop_box"]["x"]))) + ox
-                            sc["crop_box"]["y"] = int(round(float(sc["crop_box"]["y"]))) + oy
-                        elif isinstance(sc.get("bbox_px"), list) and len(sc["bbox_px"]) == 4:
-                            sc["bbox_px"] = [
-                                int(round(float(sc["bbox_px"][0]))) + ox,
-                                int(round(float(sc["bbox_px"][1]))) + oy,
-                                int(round(float(sc["bbox_px"][2]))),
-                                int(round(float(sc["bbox_px"][3]))),
+                    src = ir.setdefault("source", {})
+                    if plate_id_override:
+                        src["plate_id"] = plate_id_override
+                    if roi_origin is not None:
+                        ox, oy = int(roi_origin[0]), int(roi_origin[1])
+                        if original_image_sha256:
+                            if src.get("image_sha256") and src["image_sha256"] != original_image_sha256:
+                                src["refine_roi_image_sha256"] = src["image_sha256"]
+                            src["image_sha256"] = original_image_sha256
+                        # Shift 2x3 source_to_em affine from ROI-local to full-plate pixel coordinates:
+                        # x_em = a*(x_plate - ox) + b*(y_plate - oy) + tx = a*x_plate + b*y_plate + (tx - a*ox - b*oy)
+                        affine = ir.get("source_to_em") if ir.get("source_to_em") is not None else src.get("source_to_em")
+                        if isinstance(affine, list) and len(affine) == 2 and all(isinstance(r, list) and len(r) == 3 for r in affine):
+                            a, b, tx = float(affine[0][0]), float(affine[0][1]), float(affine[0][2])
+                            c, d, ty = float(affine[1][0]), float(affine[1][1]), float(affine[1][2])
+                            shifted_affine = [
+                                [round(a, 6), round(b, 6), round(tx - a * ox - b * oy, 4)],
+                                [round(c, 6), round(d, 6), round(ty - c * ox - d * oy, 4)],
                             ]
+                            if "source_to_em" in ir:
+                                ir["source_to_em"] = shifted_affine
+                            else:
+                                src["source_to_em"] = shifted_affine
+                        sc = src.get("source_crop")
+                        if isinstance(sc, dict):
+                            if all(k in sc for k in ("x", "y", "w", "h")):
+                                sc["x"] = int(round(float(sc["x"]))) + ox
+                                sc["y"] = int(round(float(sc["y"]))) + oy
+                            elif isinstance(sc.get("crop_box"), dict) and all(k in sc["crop_box"] for k in ("x", "y", "w", "h")):
+                                sc["crop_box"]["x"] = int(round(float(sc["crop_box"]["x"]))) + ox
+                                sc["crop_box"]["y"] = int(round(float(sc["crop_box"]["y"]))) + oy
+                            elif isinstance(sc.get("bbox_px"), list) and len(sc["bbox_px"]) == 4:
+                                sc["bbox_px"] = [
+                                    int(round(float(sc["bbox_px"][0]))) + ox,
+                                    int(round(float(sc["bbox_px"][1]))) + oy,
+                                    int(round(float(sc["bbox_px"][2]))),
+                                    int(round(float(sc["bbox_px"][3]))),
+                                ]
+                            elif original_crop_box is not None:
+                                src["source_crop"] = dict(original_crop_box)
                         elif original_crop_box is not None:
                             src["source_crop"] = dict(original_crop_box)
-                    elif original_crop_box is not None:
+                    elif original_crop_box is not None and not src.get("source_crop"):
                         src["source_crop"] = dict(original_crop_box)
-                elif original_crop_box is not None and not src.get("source_crop"):
-                    src["source_crop"] = dict(original_crop_box)
-                if expected_image_sha256 and src.get("image_sha256") and src["image_sha256"] != expected_image_sha256:
-                    raise ValidationError(
-                        f"Source image sha256 mismatch for {ir['glyph_id']}: {src['image_sha256']} != {expected_image_sha256}"
-                    )
+                    if expected_image_sha256 and src.get("image_sha256") and src["image_sha256"] != expected_image_sha256:
+                        raise ValidationError(
+                            f"Source image sha256 mismatch for {ir['glyph_id']}: {src['image_sha256']} != {expected_image_sha256}"
+                        )
 
-                validate_ir(ir)
+                    validate_ir(ir)
 
-                # Collision-proof deduplication key even when crop_sha256 is empty
-                crop_sha = str(src.get("crop_sha256") or "")
-                if not crop_sha:
-                    crop_sha = sha256_json(
-                        {
-                            "source_crop": src.get("source_crop") or src.get("crop_box") or ir["glyph_id"],
-                            "stroke_count": len(ir.get("strokes", [])),
-                        }
-                    )[:32]
-                    src["crop_sha256"] = crop_sha
+                    # Collision-proof deduplication key even when crop_sha256 is empty
+                    crop_sha = str(src.get("crop_sha256") or "")
+                    if not crop_sha:
+                        crop_sha = sha256_json(
+                            {
+                                "source_crop": src.get("source_crop") or src.get("crop_box") or ir["glyph_id"],
+                                "stroke_count": len(ir.get("strokes", [])),
+                            }
+                        )[:32]
+                        src["crop_sha256"] = crop_sha
 
-                existing = repo.find_duplicate_glyph(master_id, work_id, ch, crop_sha)
-                if existing is not None and not allow_update and not target_glyph_id:
-                    skipped_duplicates.append(existing["glyph_id"])
-                    continue
-
-                # Read metrics from quality.metrics (yanshi PlateIR) or top-level metrics
-                metrics_src = (ir.get("quality") or {}).get("metrics") or ir.get("metrics")
-                conf = compute_ingest_confidence(metrics_src)
-                qual = ir.setdefault("quality", {})
-                qual["confidence"] = conf
-                qual["accepted"] = None  # Pending Vision Fit Critic review (NEVER auto-accepted!)
-                qual.setdefault("agent_review", None)
-                if fit_round is not None:
-                    qual["fit_round"] = int(fit_round)
-
-                ev_blobs: dict[str, str] = {}
-                safe_gid_prefix = ir["glyph_id"].replace("/", "__")
-                for img_p in all_pngs:
-                    if is_multi and not (
-                        safe_gid_prefix in img_p.name
-                        or f"u{ord(ch):04X}" in img_p.name
-                        or img_p.name.startswith(f"{ch}_")
-                        or img_p.name == "compare.png"
-                    ):
+                    existing = repo.find_duplicate_glyph(master_id, work_id, ch, crop_sha)
+                    if existing is not None and not allow_update and not target_glyph_id:
+                        skipped_duplicates.append(existing["glyph_id"])
                         continue
-                    digest, _ = blobs.put_file(img_p)
-                    ev_blobs[img_p.name] = digest
-                if ev_blobs:
-                    ir["evidence_blobs"] = ev_blobs
 
-                safe_name = ir["glyph_id"].replace("/", "__") + ".json"
-                dest_path = cfg.paths.glyphs_dir / master_id / work_id / safe_name
-                repo.insert_glyph(ir, dest_path, fit_run_id=rid)
-                repo.record_event(rid, ir["glyph_id"], "pending_review", {"confidence": conf, "blobs": len(ev_blobs)})
-                ingested.append(ir["glyph_id"])
-                if conf < cfg.gates.ingest_min_confidence:
-                    low_confidence.append(ir["glyph_id"])
+                    # Read metrics from quality.metrics (yanshi PlateIR) or top-level metrics
+                    metrics_src = (ir.get("quality") or {}).get("metrics") or ir.get("metrics")
+                    conf = compute_ingest_confidence(metrics_src)
+                    qual = ir.setdefault("quality", {})
+                    qual["confidence"] = conf
+                    qual["accepted"] = None  # Pending Vision Fit Critic review (NEVER auto-accepted!)
+                    qual.setdefault("agent_review", None)
+                    if fit_round is not None:
+                        qual["fit_round"] = int(fit_round)
 
+                    ev_blobs: dict[str, str] = {}
+                    safe_gid_prefix = ir["glyph_id"].replace("/", "__")
+                    for img_p in all_pngs:
+                        if is_multi and not (
+                            safe_gid_prefix in img_p.name
+                            or f"u{ord(ch):04X}" in img_p.name
+                            or img_p.name.startswith(f"{ch}_")
+                            or img_p.name == "compare.png"
+                        ):
+                            continue
+                        digest, _ = blobs.put_file(img_p)
+                        ev_blobs[img_p.name] = digest
+                    if ev_blobs:
+                        ir["evidence_blobs"] = ev_blobs
+
+                    safe_name = ir["glyph_id"].replace("/", "__") + ".json"
+                    dest_path = cfg.paths.glyphs_dir / master_id / work_id / safe_name
+                    repo.insert_glyph(ir, dest_path, fit_run_id=rid)
+                    repo.record_event(rid, ir["glyph_id"], "pending_review", {"confidence": conf, "blobs": len(ev_blobs)})
+                    ingested.append(ir["glyph_id"])
+                    if conf < cfg.gates.ingest_min_confidence:
+                        low_confidence.append(ir["glyph_id"])
+
+
+    except Exception as exc:
+        repo.finish_run(rid, "failed", error=str(exc))
+        raise
 
     repo.finish_run(rid, "completed")
     return {

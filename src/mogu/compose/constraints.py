@@ -24,15 +24,15 @@ ALLOWED_TOPOLOGY_ACTIONS: frozenset[str] = frozenset(
 
 # Convenience aliases from legacy/LLM synonyms to canonical schema actions
 _ACTION_ALIASES: dict[str, str] = {
-    "widen_stroke": "widen",
-    "widen_body": "widen",
-    "narrow_stroke": "narrow",
-    "narrow_body": "narrow",
-    "thin": "narrow",
-    "shift_stroke": "shift_anchor",
-    "nudge": "shift_anchor",
-    "adjust_corner": "sharpen_corner",
+    "widen_body": "widen_stroke",
+    "widen": "widen_stroke",
+    "narrow_body": "narrow_stroke",
+    "thin": "narrow_stroke",
+    "nudge": "shift_stroke",
     "shorten": "shorten_exit",
+    "set_nib": "rotate_nib",
+    "curve": "adjust_arch",
+    "shift": "shift_stroke",
 }
 
 MAX_DELTA_EM = 250.0
@@ -207,14 +207,39 @@ def build_agent_constraints(
     return constraints_doc, needs_review
 
 
+# Canonical stroke actions accepted by yanshi@next callig_fit_refine.rs
+YANSHI_SUPPORTED_STROKE_ACTIONS: frozenset[str] = frozenset({
+    "extend_entry",
+    "shorten_entry",
+    "extend_exit",
+    "shorten_exit",
+    "shift_stroke",
+    "shift_anchor",
+    "widen_stroke",
+    "narrow_stroke",
+    "narrow",
+    "set_entry_style",
+    "set_exit_style",
+    "set_corner_style",
+    "set_edge_mode",
+    "sharpen_corner",
+    "adjust_corner",
+    "adjust_arch",
+    "rotate_nib",
+    "adjust_nib",
+})
+
 _MOGU_TO_YANSHI_ACTION: dict[str, str] = {
-    "shorten_exit": "shorten",
-    "shorten_entry": "shorten",
-    "narrow": "thin",
-    "shift_anchor": "shift",
-    "sharpen_corner": "set_corner_style",
-    "adjust_arch": "curve",
-    "rotate_nib": "set_nib",
+    "widen": "widen_stroke",
+    "widen_body": "widen_stroke",
+    "narrow": "narrow_stroke",
+    "narrow_body": "narrow_stroke",
+    "thin": "narrow_stroke",
+    "shorten": "shorten_exit",
+    "shift": "shift_stroke",
+    "shift_anchor": "shift_stroke",
+    "curve": "adjust_arch",
+    "set_nib": "rotate_nib",
 }
 
 
@@ -251,13 +276,17 @@ def translate_constraints_for_yanshi(
             "action": y_act,
         }
 
-        if y_act in ("widen", "thin"):
+        if y_act not in YANSHI_SUPPORTED_STROKE_ACTIONS:
+            dropped.append({"kind": "stroke_hint", "stroke_id": sid, "action": raw_act, "reason": "unsupported_yanshi_action"})
+            continue
+
+        if y_act in ("widen_stroke", "narrow_stroke", "narrow"):
             scale_v = item.get("scale", item.get("ratio"))
             if scale_v is not None:
                 hint["ratio"] = round(float(scale_v), 4)
             else:
-                hint["ratio"] = 1.2 if y_act == "widen" else 0.8
-        elif y_act == "set_nib":
+                hint["ratio"] = 1.2 if y_act == "widen_stroke" else 0.8
+        elif y_act in ("rotate_nib", "adjust_nib"):
             base_ang = stroke_by_id.get(sid, {}).get("nib_angle_deg")
             if base_ang is None and isinstance(ir_doc, dict):
                 mat = ir_doc.get("material") or {}
@@ -268,6 +297,7 @@ def translate_constraints_for_yanshi(
                 delta_ang = float(item["angle_delta_deg"])
                 if base_ang is not None:
                     hint["nib_angle_deg"] = round(float(base_ang) + delta_ang, 3)
+                    hint["angle_delta_deg"] = round(delta_ang, 3)
                 else:
                     dropped.append({
                         "kind": "stroke_hint",
@@ -285,14 +315,13 @@ def translate_constraints_for_yanshi(
             if "nib_angle_deg" not in hint and "nib_ar" not in hint:
                 dropped.append({"kind": "stroke_hint", "stroke_id": sid, "action": raw_act, "reason": "missing_nib_params"})
                 continue
-        elif y_act == "set_corner_style":
+        elif y_act in ("set_corner_style", "sharpen_corner", "adjust_corner"):
             val = item.get("value")
             hint["value"] = str(val) if val is not None and str(val).strip() else "sharp"
-        elif y_act == "shorten":
+        elif y_act in ("shorten_entry", "shorten_exit", "extend_entry", "extend_exit"):
             if "delta_em" in item and isinstance(item["delta_em"], list) and len(item["delta_em"]) == 2:
-                # yanshi `shorten` multiplies delta_em by -1; negate desired vector to preserve exact 2D direction
-                dx = -float(item["delta_em"][0])
-                dy = -float(item["delta_em"][1])
+                dx = float(item["delta_em"][0])
+                dy = float(item["delta_em"][1])
                 hint["delta_em"] = [round(0.0 if dx == 0.0 else dx, 3), round(0.0 if dy == 0.0 else dy, 3)]
             elif "value" in item and item["value"] is not None:
                 hint["value"] = item["value"]

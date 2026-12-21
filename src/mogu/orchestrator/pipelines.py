@@ -72,29 +72,79 @@ def _extract_crop_box(ir_doc: dict[str, Any]) -> dict[str, Any] | None:
     return None
 
 
+def _build_yanshi_glyph_dir_map(out_dir: Path) -> dict[str, Path]:
+    """Map glyph_id -> out_dir/glyphs/{idx:03d} for real yanshi --out-dir layout."""
+    g_root = out_dir / "glyphs"
+    if not g_root.exists():
+        return {}
+    mapping: dict[str, Path] = {}
+    for ir_name in ("plate_ir.json", "ir.json"):
+        ir_p = out_dir / ir_name
+        if ir_p.exists():
+            try:
+                doc = json.loads(ir_p.read_text(encoding="utf-8"))
+                for i, g in enumerate(doc.get("glyphs") or []):
+                    gid = str(g.get("glyph_id") or "")
+                    g_dir = g_root / f"{i:03d}"
+                    if gid and g_dir.exists():
+                        mapping[gid] = g_dir
+            except Exception:  # noqa: BLE001
+                pass
+            break
+    return mapping
+
+
 def _find_glyph_images(
-    out_dir: Path, glyph_id: str, char: str, *, glyph_idx: int | None = None
+    out_dir: Path, glyph_id: str, char: str
 ) -> tuple[Path | None, Path | None]:
-    """Locate target and render PNGs for a glyph inside a yanshi-fit output directory."""
+    """Locate target and render PNGs for a glyph by exact glyph_id (never DB enumeration index)."""
     safe_gid = glyph_id.replace("/", "__")
-    candidates: list[tuple[Path, Path]] = []
-    if glyph_idx is not None:
-        candidates.append((out_dir / "crops" / f"glyph_{glyph_idx}_target.png", out_dir / "crops" / f"glyph_{glyph_idx}_render.png"))
-    candidates.extend([
+
+    # 1. Curator-crops index.json keyed by exact glyph_id
+    idx_file = out_dir / "crops" / "index.json"
+    if idx_file.exists():
+        try:
+            idx_map = json.loads(idx_file.read_text(encoding="utf-8"))
+            entry = idx_map.get(glyph_id)
+            if isinstance(entry, dict):
+                tp = Path(entry["target"]) if entry.get("target") else None
+                rp = Path(entry["render"]) if entry.get("render") else None
+                tp = tp if (tp is not None and tp.exists()) else None
+                rp = rp if (rp is not None and rp.exists()) else None
+                if tp is not None or rp is not None:
+                    return tp, rp
+        except Exception:  # noqa: BLE001
+            pass
+
+    # 2. Curator-crops safe_gid files
+    c_t = out_dir / "crops" / f"{safe_gid}_target.png"
+    c_r = out_dir / "crops" / f"{safe_gid}_render.png"
+    if c_t.exists() and c_r.exists():
+        return c_t, c_r
+    if c_t.exists():
+        return c_t, None
+
+    # 3. Real yanshi --out-dir glyphs/NNN/{target,render}.png keyed by plate_ir glyph_id
+    g_map = _build_yanshi_glyph_dir_map(out_dir)
+    if glyph_id in g_map:
+        g_dir = g_map[glyph_id]
+        yt, yr = g_dir / "target.png", g_dir / "render.png"
+        if yt.exists() and yr.exists():
+            return yt, yr
+        if yr.exists():
+            return (yt if yt.exists() else None), yr
+
+    # 4. Flat / single-glyph standard filenames
+    candidates = [
         (out_dir / f"{safe_gid}_target.png", out_dir / f"{safe_gid}_render.png"),
         (out_dir / f"{glyph_id}_target.png", out_dir / f"{glyph_id}_render.png"),
         (out_dir / "target.png", out_dir / "render.png"),
         (out_dir / "target_1024.png", out_dir / "render_1024.png"),
         (out_dir / f"{char}_target.png", out_dir / f"{char}_render.png"),
-    ])
+    ]
     for t_path, r_path in candidates:
         if t_path.exists() and r_path.exists():
             return t_path, r_path
-    # Partial match: curator crops target exists even if render uses IR preview fallback
-    if glyph_idx is not None:
-        crop_t = out_dir / "crops" / f"glyph_{glyph_idx}_target.png"
-        if crop_t.exists():
-            return crop_t, None
     return None, None
 
 
@@ -107,13 +157,17 @@ def _ensure_glyph_evidence_images(
     *,
     plate_img_obj: Image.Image | None = None,
     reuse_target_path: Path | None = None,
-    glyph_idx: int | None = None,
-) -> tuple[Path | None, Path | None]:
-    """Find yanshi-emitted target/render PNGs, or synthesize them deterministically from plate crop + IR."""
+) -> tuple[Path | None, Path | None, str]:
+    """Find yanshi-emitted target/render PNGs, or synthesize fallback from plate crop + IR.
+
+    Returns `(target_path, render_path, render_source)` where `render_source` is
+    `"yanshi"` or `"mogu_polygon_preview"`.
+    """
     ch = str(ir_doc.get("char") or "")
-    t_path, r_path = _find_glyph_images(out_dir, glyph_id, ch, glyph_idx=glyph_idx)
+    t_path, r_path = _find_glyph_images(out_dir, glyph_id, ch)
+    render_source = "yanshi" if r_path is not None else "mogu_polygon_preview"
     if t_path is not None and r_path is not None:
-        return t_path, r_path
+        return t_path, r_path, render_source
 
     evidence_cache_dir.mkdir(parents=True, exist_ok=True)
     if t_path is None and reuse_target_path is not None and reuse_target_path.exists():
@@ -132,10 +186,11 @@ def _ensure_glyph_evidence_images(
 
     if r_path is None and ir_doc.get("strokes"):
         r_path = _render_ir_preview(ir_doc, evidence_cache_dir / "auto_render.png")
+        render_source = "mogu_polygon_preview"
 
     if t_path is not None and r_path is not None:
-        return t_path, r_path
-    return None, None
+        return t_path, r_path, render_source
+    return None, None, render_source
 
 
 def _normalize_residual_report(raw: dict[str, Any]) -> dict[str, Any]:
@@ -185,17 +240,82 @@ def _lookup_residual_summary(
     index_tuple: tuple[dict[str, dict[str, Any]], dict[int, dict[str, Any]], dict[str, Any] | None],
     glyph_id: str,
     idx: int,
+    *,
+    single_glyph: bool = False,
 ) -> dict[str, Any] | None:
     by_gid, by_idx, fallback_single = index_tuple
     if glyph_id in by_gid:
         return by_gid[glyph_id]
-    if idx in by_idx:
+    # Only fall back to numeric index when there are no glyph_id-keyed entries (legacy/single-glyph runs)
+    if not by_gid and idx in by_idx:
         return by_idx[idx]
-    return fallback_single
+    if single_glyph and not by_gid:
+        return fallback_single
+    return None
 
 
 def _discover_unseen_candidates(out_dir: Path, char: str) -> tuple[list[CandidateRecord], list[CandidateRecord]]:
-    """Collect and deduplicate style-fit candidates, excluding request/metadata JSON files."""
+    """Collect and deduplicate style-fit candidates (supports yanshi@next PlateIR, subdirs, and flat cand_*)."""
+    # 1. yanshi@next real output: single ir.json / plate_ir.json with glyphs[] + glyphs/NNN/render.png
+    from mogu.ir.plate_adapter import is_plate_ir, split_plate_ir_to_glyph_irs
+
+    for plate_name in ("ir.json", "plate_ir.json"):
+        plate_p = out_dir / plate_name
+        if plate_p.exists():
+            try:
+                raw_plate = json.loads(plate_p.read_text(encoding="utf-8"))
+                if is_plate_ir(raw_plate) and raw_plate.get("glyphs"):
+                    raw_glyphs = raw_plate.get("glyphs") or []
+                    canonical_glyphs = split_plate_ir_to_glyph_irs(raw_plate)
+                    split_dir = out_dir / "_split_candidates"
+                    split_dir.mkdir(parents=True, exist_ok=True)
+                    plate_records: list[CandidateRecord] = []
+                    for i, (raw_g, can_g) in enumerate(zip(raw_glyphs, canonical_glyphs)):
+                        ir_out = split_dir / f"cand_{i + 1:03d}_ir.json"
+                        ir_out.write_text(json.dumps(can_g, ensure_ascii=False, indent=2), encoding="utf-8")
+                        png_cand = out_dir / "glyphs" / f"{i:03d}" / "render.png"
+                        if not png_cand.exists():
+                            png_cand = split_dir / f"cand_{i + 1:03d}.png"
+                            _render_ir_preview(can_g, png_cand)
+                        sc_meta = raw_g.get("style_candidate") if isinstance(raw_g.get("style_candidate"), dict) else {}
+                        energy_val = float(sc_meta.get("energy", sc_meta.get("total_energy", 0.0)) or 0.0)
+                        breakdown = {
+                            k: float(v)
+                            for k, v in (sc_meta.get("energy_breakdown") or sc_meta.get("breakdown") or {}).items()
+                            if isinstance(v, (int, float))
+                        }
+                        plate_records.append(
+                            CandidateRecord(
+                                candidate_id=f"{char}_c{i + 1}",
+                                ir_path=ir_out,
+                                render_path=png_cand,
+                                energy=energy_val,
+                                dhash=compute_dhash(png_cand),
+                                energy_breakdown=breakdown,
+                            )
+                        )
+                    plate_records.sort(key=lambda r: (r.energy, r.candidate_id))
+                    kept_p: list[CandidateRecord] = []
+                    dups_p: list[CandidateRecord] = []
+                    for rec in plate_records:
+                        dup_of: str | None = None
+                        for existing in kept_p:
+                            if (
+                                dhash_similarity(rec.dhash, existing.dhash) >= 0.98
+                                and pixel_similarity(rec.render_path, existing.render_path) >= 0.98
+                            ):
+                                dup_of = existing.candidate_id
+                                break
+                        if dup_of is not None:
+                            rec.duplicate_of = dup_of
+                            dups_p.append(rec)
+                        else:
+                            kept_p.append(rec)
+                    if kept_p or dups_p:
+                        return kept_p, dups_p
+            except Exception:  # noqa: BLE001
+                pass
+
     kept, dups = collect_and_deduplicate_candidates(out_dir)
     if kept or dups:
         return kept, dups
@@ -360,14 +480,13 @@ def run_plate_pipeline(
                 safe_gid = gid.replace("/", "_")
                 ir_doc = repo.load_ir(row)
                 orig_crop_box = _extract_crop_box(ir_doc)
-                t_path, r_path = _ensure_glyph_evidence_images(
+                t_path, r_path, render_src = _ensure_glyph_evidence_images(
                     fit_res.out_dir,
                     gid,
                     ir_doc,
                     plate_image,
                     run_dir / "evidence_cache" / safe_gid / "r1",
                     plate_img_obj=plate_img_cached,
-                    glyph_idx=g_idx,
                 )
                 prepared_glyphs.append(
                     {
@@ -379,32 +498,55 @@ def run_plate_pipeline(
                         "orig_crop_box": orig_crop_box,
                         "t_path": t_path,
                         "r_path": r_path,
-                        "res_summary": _lookup_residual_summary(initial_res_index, gid, g_idx),
+                        "render_source": render_src,
+                        "res_summary": _lookup_residual_summary(
+                            initial_res_index, gid, g_idx, single_glyph=(len(glyph_rows) == 1)
+                        ),
                     }
                 )
 
-            # Execute Round-1 FitCritic concurrently up to max_vlm_concurrency (pure VLM + isolated dirs)
+            # Escalate any skipped invalid curator crops to human_queue
+            for bad_crop in (fit_res.skipped_invalid_crops or []):
+                bad_id = f"{master_id}/{work_id}/{bad_crop.get('char', '?')}/invalid_crop_{bad_crop.get('index', 0)}"
+                escalated_glyphs.append(bad_id)
+                queue.enqueue(
+                    glyph_id=bad_id,
+                    reason=f"invalid_curator_crop:{bad_crop.get('reason', 'unknown')}",
+                    evidence_paths=[str(plate_image)],
+                    agent_verdict_id=None,
+                    metadata={"item_type": "curator_invalid_crop", "crop_box": bad_crop.get("crop_box"), "run_id": run_id},
+                )
+
+            # Execute Round-1 FitCritic concurrently up to max_vlm_concurrency (isolated per-glyph error handling)
             r1_results: dict[str, tuple[dict[str, Any], Any, dict[str, Any]]] = {}
+            r1_errors: dict[str, str] = {}
             ready_items = [item for item in prepared_glyphs if item["t_path"] is not None and item["r_path"] is not None]
             max_workers = max(1, int(cfg.vision.max_vlm_concurrency))
             if max_workers > 1 and len(ready_items) > 1:
-                def _run_r1(item: dict[str, Any]) -> tuple[str, tuple[dict[str, Any], Any, dict[str, Any]]]:
-                    return item["gid"], run_fit_critic(
-                        critic,
-                        glyph_id=item["gid"],
-                        ir_doc=item["ir_doc"],
-                        target_path=item["t_path"],
-                        render_path=item["r_path"],
-                        out_dir=run_dir / "critic" / item["safe_gid"] / "r1",
-                        gates=cfg.gates,
-                        round_num=1,
-                        residual_summary=item["res_summary"],
-                        prev_overall=None,
-                    )
+                def _run_r1(item: dict[str, Any]) -> tuple[str, tuple[dict[str, Any], Any, dict[str, Any]] | None, str | None]:
+                    try:
+                        res_t = run_fit_critic(
+                            critic,
+                            glyph_id=item["gid"],
+                            ir_doc=item["ir_doc"],
+                            target_path=item["t_path"],
+                            render_path=item["r_path"],
+                            out_dir=run_dir / "critic" / item["safe_gid"] / "r1",
+                            gates=cfg.gates,
+                            round_num=1,
+                            residual_summary=item["res_summary"],
+                            prev_overall=None,
+                        )
+                        return item["gid"], res_t, None
+                    except Exception as exc:  # noqa: BLE001
+                        return item["gid"], None, str(exc)
 
                 with ThreadPoolExecutor(max_workers=min(max_workers, len(ready_items))) as pool:
-                    for gid_done, r1_tuple in pool.map(_run_r1, ready_items):
-                        r1_results[gid_done] = r1_tuple
+                    for gid_done, r1_tuple, err_msg in pool.map(_run_r1, ready_items):
+                        if err_msg is not None or r1_tuple is None:
+                            r1_errors[gid_done] = err_msg or "unknown_critic_error"
+                        else:
+                            r1_results[gid_done] = r1_tuple
 
             for item in prepared_glyphs:
                 g_idx = item["g_idx"]
@@ -426,15 +568,29 @@ def run_plate_pipeline(
                     )
                     continue
 
+                if gid in r1_errors:
+                    escalated_glyphs.append(gid)
+                    queue.enqueue(
+                        glyph_id=gid,
+                        reason=f"fit_critic_error:{r1_errors[gid]}",
+                        evidence_paths=[str(run_dir / "critic" / safe_gid)],
+                        agent_verdict_id=None,
+                        metadata={"item_type": "fit_critic_runtime_error", "run_id": run_id},
+                    )
+                    continue
+
                 current_out = fit_res.out_dir
                 current_res_index = initial_res_index
+                current_render_source = item["render_source"]
                 passed = False
                 prev_overall = None
                 for r_num in range(1, rounds_limit + 1):
                     if r_num == 1 and gid in r1_results:
                         v, decision, _panel_info = r1_results[gid]
                     else:
-                        res_summary = _lookup_residual_summary(current_res_index, gid, g_idx)
+                        res_summary = _lookup_residual_summary(
+                            current_res_index, gid, g_idx, single_glyph=(r_num > 1 or len(glyph_rows) == 1)
+                        )
                         v, decision, _panel_info = run_fit_critic(
                             critic,
                             glyph_id=gid,
@@ -447,6 +603,7 @@ def run_plate_pipeline(
                             residual_summary=res_summary,
                             prev_overall=prev_overall,
                         )
+                    v.setdefault("inputs", {})["render_source"] = current_render_source
                     prev_overall = float((v.get("scores") or {}).get("overall", 0.0))
                     verdicts.append(v)
                     repo.set_verdict(v, evidence_dir=str(run_dir / "critic" / safe_gid / f"r{r_num}"))
@@ -496,7 +653,7 @@ def run_plate_pipeline(
                         if exact_rows:
                             ir_doc = repo.load_ir(exact_rows[0])
                         same_cb = (_extract_crop_box(ir_doc) == orig_crop_box)
-                        new_t, new_r = _ensure_glyph_evidence_images(
+                        new_t, new_r, new_r_src = _ensure_glyph_evidence_images(
                             current_out,
                             gid,
                             ir_doc,
@@ -506,7 +663,7 @@ def run_plate_pipeline(
                             reuse_target_path=t_path if same_cb else None,
                         )
                         if new_t and new_r:
-                            t_path, r_path = new_t, new_r
+                            t_path, r_path, current_render_source = new_t, new_r, new_r_src
                         sm.transition("critic_reviewing", payload={"glyph_id": gid, "round": r_num + 1})
                         continue
                     break
@@ -886,11 +1043,18 @@ def run_font_pipeline(
 
             all_passed = all(v.get("verdict") == "pass" for v in batch_verdicts)
             qa_verdict = batch_verdicts[0] if all_passed else next(v for v in batch_verdicts if v.get("verdict") != "pass")
-            qa_status = "passed" if all_passed else str(qa_verdict.get("verdict", "failed"))
+            full_cov = bool(sheets.get("full_overview_coverage", True))
+            if all_passed:
+                qa_status = "passed" if full_cov else "passed_sampled"
+            else:
+                qa_status = str(qa_verdict.get("verdict", "failed"))
 
             manifest_data["qa_verdict_id"] = qa_verdict["verdict_id"]
             manifest_data["qa_batch_verdict_ids"] = [v["verdict_id"] for v in batch_verdicts]
             manifest_data["qa_status"] = qa_status
+            manifest_data["qa_full_overview_coverage"] = full_cov
+            manifest_data["qa_overview_pages_sampled"] = int(sheets.get("overview_page_count", 0))
+            manifest_data["qa_total_overview_pages"] = int(sheets.get("total_overview_pages", 0))
             manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
             manifest_data["raster_check"] = raster_check
             res.manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")

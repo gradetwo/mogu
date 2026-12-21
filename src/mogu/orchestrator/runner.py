@@ -14,8 +14,55 @@ from PIL import Image
 
 from mogu.compose.constraints import translate_constraints_for_yanshi
 from mogu.config import YanshiConfig
-from mogu.ir.canonical import sha256_file
+import statistics
+
+from mogu.ir.canonical import make_glyph_id, sha256_file
+from mogu.ir.plate_adapter import _affine_to_2x3
 from mogu.ir.validate import validate_ir_or_plate
+
+
+
+
+def _shift_affine_origin(raw_affine: Any, ox: int, oy: int) -> Any:
+    """Shift a 2x3 list OR yanshi 7-param affine dict from crop-local to full-plate pixel coordinates."""
+    if raw_affine is None:
+        return None
+    m = _affine_to_2x3(raw_affine)
+    a, b, tx = m[0][0], m[0][1], m[0][2]
+    c, d, ty = m[1][0], m[1][1], m[1][2]
+    new_tx = round(tx - a * ox - b * oy, 4)
+    new_ty = round(ty - c * ox - d * oy, 4)
+    if isinstance(raw_affine, dict):
+        out = dict(raw_affine)
+        out["tx"] = new_tx
+        out["ty"] = new_ty
+        return out
+    if isinstance(raw_affine, list) and len(raw_affine) == 2 and all(isinstance(r, list) and len(r) == 3 for r in raw_affine):
+        return [
+            [round(a, 6), round(b, 6), new_tx],
+            [round(c, 6), round(d, 6), new_ty],
+        ]
+    return raw_affine
+
+
+def _filter_constraints_for_crop(
+    constraints_doc: dict[str, Any] | None,
+    *,
+    entry_glyph_id: str | None,
+    char: str,
+) -> dict[str, Any] | None:
+    """Return constraints_doc only if it explicitly targets this crop's glyph_id or char (never broadcast)."""
+    if not constraints_doc:
+        return None
+    target_gid = str(constraints_doc.get("glyph_id") or "").strip()
+    target_char = str(constraints_doc.get("char") or "").strip()
+    if target_gid:
+        if entry_glyph_id and entry_glyph_id == target_gid:
+            return constraints_doc
+        return None
+    if target_char:
+        return constraints_doc if target_char == char else None
+    return None
 
 
 @dataclass
@@ -31,6 +78,7 @@ class YanshiRunResult:
     roi_origin: tuple[int, int] | None = None
     original_crop_box: dict[str, Any] | None = None
     dropped_constraints: list[dict[str, Any]] | None = None
+    skipped_invalid_crops: list[dict[str, Any]] | None = None
 
 
 class YanshiFitRunner:
@@ -105,8 +153,16 @@ class YanshiFitRunner:
             self._capabilities = {"fit_plate": True, "fit_single": True, "style_fit": True, "refine": True}
             return dict(self._capabilities)
 
+        _, fp_help = self._run_help(["fit-plate", "--help"])
         _, root_help = self._run_help(["--help"])
-        caps = {"fit_plate": True, "fit_single": False, "style_fit": False, "refine": False}
+        combined_help = fp_help + "\n" + root_help
+        caps = {
+            "fit_plate": True,
+            "fit_single": False,
+            "style_fit": False,
+            "refine": False,
+            "out_dir": ("--out-dir" in combined_help),
+        }
         for key, subcmd in (("fit_single", "fit-single"), ("style_fit", "style-fit"), ("refine", "refine")):
             # If root usage explicitly lists the subcommand (outside an error echo), accept it
             if subcmd in root_help and f"未知参数: {subcmd}" not in root_help and f"未知参数:{subcmd}" not in root_help:
@@ -267,6 +323,8 @@ class YanshiFitRunner:
             cmd.extend(["--layout", layout])
         if constraints_path is not None:
             cmd.extend(["--constraints", str(constraints_path)])
+        if self.probe_capabilities().get("out_dir", False):
+            cmd.extend(["--out-dir", str(out_dir)])
 
         return self._execute(
             cmd,
@@ -322,6 +380,8 @@ class YanshiFitRunner:
             cmd.extend(["--master", master])
         if constraints_path is not None:
             cmd.extend(["--constraints", str(constraints_path)])
+        if self.probe_capabilities().get("out_dir", False):
+            cmd.extend(["--out-dir", str(out_dir)])
 
         return self._execute(
             cmd,
@@ -367,44 +427,67 @@ class YanshiFitRunner:
                 plate_id_val = str(crop_manifest.get("plate_id") or plate_image.stem)
                 use_single_subcmd = self.probe_capabilities().get("fit_single", False)
 
-                shared_constraints_path: Path | None = None
                 all_dropped: list[dict[str, Any]] = []
-                if constraints_doc is not None:
-                    shared_constraints_path = run_dir / "agent_constraints.json"
-                    yanshi_doc, dropped_c = translate_constraints_for_yanshi(constraints_doc)
-                    shared_constraints_path.write_text(json.dumps(yanshi_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-                    all_dropped.extend(dropped_c)
-                    if all_dropped:
-                        (run_dir / "dropped_constraints.json").write_text(
-                            json.dumps(all_dropped, ensure_ascii=False, indent=2), encoding="utf-8"
-                        )
-
+                skipped_invalid_crops: list[dict[str, Any]] = []
                 merged_glyphs: list[dict[str, Any]] = []
+                crops_index: dict[str, dict[str, Any]] = {}
                 base_envelope: dict[str, Any] | None = None
                 last_res: YanshiRunResult | None = None
                 total_elapsed_ms = 0
                 expected_chars: list[str] = []
+                char_counts: dict[str, int] = {}
+                sub_plate_stats: list[dict[str, Any]] = []
+                sub_materials: list[dict[str, Any]] = []
 
                 for c_idx, g in enumerate(kept_entries):
                     ch = str(g.get("text") or g.get("char"))
-                    expected_chars.append(ch)
                     cb = g["crop_box"]
-                    x0 = max(0, int(round(float(cb["x"]))))
-                    y0 = max(0, int(round(float(cb["y"]))))
-                    x1 = min(iw, max(x0 + 4, x0 + int(round(float(cb["w"])))))
-                    y1 = min(ih, max(y0 + 4, y0 + int(round(float(cb["h"])))))
+                    try:
+                        raw_x = float(cb["x"])
+                        raw_y = float(cb["y"])
+                        raw_w = float(cb["w"])
+                        raw_h = float(cb["h"])
+                    except (KeyError, TypeError, ValueError):
+                        skipped_invalid_crops.append({"index": c_idx, "char": ch, "crop_box": cb, "reason": "malformed_crop_box"})
+                        continue
+                    if raw_w < 4 or raw_h < 4 or raw_x >= iw or raw_y >= ih or (raw_x + raw_w) <= 0 or (raw_y + raw_h) <= 0:
+                        skipped_invalid_crops.append({"index": c_idx, "char": ch, "crop_box": cb, "reason": "out_of_bounds_or_too_small"})
+                        continue
+                    x0 = max(0, int(round(raw_x)))
+                    y0 = max(0, int(round(raw_y)))
+                    x1 = min(iw, int(round(raw_x + raw_w)))
+                    y1 = min(ih, int(round(raw_y + raw_h)))
+                    if (x1 - x0) < 4 or (y1 - y0) < 4:
+                        skipped_invalid_crops.append({"index": c_idx, "char": ch, "crop_box": cb, "reason": "clipped_too_small"})
+                        continue
+
+                    expected_chars.append(ch)
                     c_dir = run_dir / f"curator_crop_{c_idx:03d}"
                     c_dir.mkdir(parents=True, exist_ok=True)
                     crop_p = c_dir / f"crop_{c_idx:03d}.png"
                     img.crop((x0, y0, x1, y1)).save(crop_p)
                     crop_sha = sha256_file(crop_p)
+
+                    # P0-4: per-glyph constraint filtering (never broadcast one glyph's constraints to others)
+                    crop_constraints_path: Path | None = None
+                    matched_c = _filter_constraints_for_crop(
+                        constraints_doc,
+                        entry_glyph_id=str(g.get("glyph_id") or "") or None,
+                        char=ch,
+                    )
+                    if matched_c is not None:
+                        crop_constraints_path = c_dir / "agent_constraints.json"
+                        yanshi_doc, dropped_c = translate_constraints_for_yanshi(matched_c)
+                        crop_constraints_path.write_text(json.dumps(yanshi_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+                        all_dropped.extend(dropped_c)
+
                     if use_single_subcmd:
                         last_res = self.fit_single_cli(
                             crop_image=crop_p,
                             char=ch,
                             script=script,
                             run_dir=c_dir,
-                            constraints_path=shared_constraints_path,
+                            constraints_path=crop_constraints_path,
                             master=master,
                         )
                     else:
@@ -413,7 +496,7 @@ class YanshiFitRunner:
                             text=ch,
                             script=script,
                             run_dir=c_dir,
-                            constraints_path=shared_constraints_path,
+                            constraints_path=crop_constraints_path,
                             layout="single_char",
                             master=master,
                         )
@@ -421,61 +504,114 @@ class YanshiFitRunner:
                     sub_ir = json.loads((last_res.out_dir / "plate_ir.json").read_text(encoding="utf-8"))
                     if base_envelope is None:
                         base_envelope = {k: v for k, v in sub_ir.items() if k != "glyphs"}
+                    if isinstance(sub_ir.get("plate_stats"), dict):
+                        sub_plate_stats.append(sub_ir["plate_stats"])
+                    if isinstance(sub_ir.get("material"), dict):
+                        sub_materials.append(sub_ir["material"])
 
                     sub_res_dir = last_res.out_dir / "residuals"
                     sub_res_files = sorted(sub_res_dir.glob("*.json")) if sub_res_dir.exists() else []
                     sub_compare = last_res.out_dir / "compare.png"
-                    sub_renders = sorted(p for p in last_res.out_dir.glob("*render*.png"))
+                    sub_glyphs_dir = last_res.out_dir / "glyphs"
+                    sub_renders_flat = sorted(p for p in last_res.out_dir.glob("*render*.png"))
 
                     for sub_g_idx, g_item in enumerate(sub_ir.get("glyphs") or []):
-                        out_g_idx = len(merged_glyphs)
                         g_item = dict(g_item)
-                        g_item["source_crop"] = {"bbox_px": [x0, y0, x1 - x0, y1 - y0]}
+                        g_ch = str(g_item.get("char") or ch)
+                        # P0-3: guarantee unique glyph_id per (master, plate, char, occurrence)
+                        occ = char_counts.get(g_ch, 0)
+                        char_counts[g_ch] = occ + 1
+                        unique_gid = make_glyph_id(master or "unknown_master", plate_id_val, g_ch, occ)
+                        g_item["glyph_id"] = unique_gid
+                        safe_gid = unique_gid.replace("/", "__")
 
-                        # Shift 2x3 source_to_em from crop-local to full-plate pixel coordinates
-                        for container in (g_item, g_item.get("source") if isinstance(g_item.get("source"), dict) else None):
-                            if container is None:
-                                continue
-                            aff = container.get("source_to_em")
-                            if isinstance(aff, list) and len(aff) == 2 and all(isinstance(r, list) and len(r) == 3 for r in aff):
-                                a, b, tx = float(aff[0][0]), float(aff[0][1]), float(aff[0][2])
-                                c_a, d_a, ty = float(aff[1][0]), float(aff[1][1]), float(aff[1][2])
-                                container["source_to_em"] = [
-                                    [round(a, 6), round(b, 6), round(tx - a * x0 - b * y0, 4)],
-                                    [round(c_a, 6), round(d_a, 6), round(ty - c_a * x0 - d_a * y0, 4)],
-                                ]
+                        # P0-1: preserve real yanshi SourceCropIr {plate_id, x, y, w, h, pad} & translate x/y
+                        raw_sc = g_item.get("source_crop")
+                        if isinstance(raw_sc, dict) and all(k in raw_sc for k in ("x", "y", "w", "h")):
+                            shifted_sc = dict(raw_sc)
+                            shifted_sc["plate_id"] = plate_id_val
+                            shifted_sc["x"] = int(round(float(raw_sc["x"]))) + x0
+                            shifted_sc["y"] = int(round(float(raw_sc["y"]))) + y0
+                            shifted_sc["w"] = max(1, int(round(float(raw_sc["w"]))))
+                            shifted_sc["h"] = max(1, int(round(float(raw_sc["h"]))))
+                            shifted_sc["crop_image_sha256"] = crop_sha
+                            g_item["source_crop"] = shifted_sc
+                        else:
+                            g_item["source_crop"] = {
+                                "plate_id": plate_id_val,
+                                "x": x0,
+                                "y": y0,
+                                "w": x1 - x0,
+                                "h": y1 - y0,
+                                "pad": int(raw_sc.get("pad", 0)) if isinstance(raw_sc, dict) else 0,
+                                "crop_image_sha256": crop_sha,
+                            }
 
+                        # P0-1: shift geometry.source_to_em (real yanshi 7-param dict OR 2x3 list), top-level, and source.source_to_em
+                        if isinstance(g_item.get("geometry"), dict) and g_item["geometry"].get("source_to_em") is not None:
+                            g_geom = dict(g_item["geometry"])
+                            g_geom["source_to_em"] = _shift_affine_origin(g_geom["source_to_em"], x0, y0)
+                            g_item["geometry"] = g_geom
+                        if g_item.get("source_to_em") is not None:
+                            g_item["source_to_em"] = _shift_affine_origin(g_item["source_to_em"], x0, y0)
                         if isinstance(g_item.get("source"), dict):
                             g_src = dict(g_item["source"])
+                            if g_src.get("source_to_em") is not None:
+                                g_src["source_to_em"] = _shift_affine_origin(g_src["source_to_em"], x0, y0)
                             g_src["crop_image_sha256"] = crop_sha
                             g_src["image_sha256"] = plate_sha
                             g_src["plate_id"] = plate_id_val
                             g_item["source"] = g_src
 
-                        # Copy per-glyph evidence (target crop, compare.png, render.png)
-                        shutil.copy2(crop_p, merged_crops / f"glyph_{out_g_idx}_target.png")
-                        if sub_compare.exists():
-                            shutil.copy2(sub_compare, merged_crops / f"glyph_{out_g_idx}_compare.png")
-                        if sub_renders:
-                            shutil.copy2(sub_renders[min(sub_g_idx, len(sub_renders) - 1)], merged_crops / f"glyph_{out_g_idx}_render.png")
+                        # P0-2 & P1-7: save per-glyph evidence keyed by unique glyph_id (NEVER numeric index!)
+                        idx_entry: dict[str, Any] = {"glyph_id": unique_gid, "char": g_ch}
+                        t_dst = merged_crops / f"{safe_gid}_target.png"
+                        # Prefer yanshi's own glyphs/NNN/target.png if emitted, else crop_p
+                        y_target = sub_glyphs_dir / f"{sub_g_idx:03d}" / "target.png"
+                        shutil.copy2(y_target if y_target.exists() else crop_p, t_dst)
+                        idx_entry["target"] = str(t_dst)
 
-                        # Merge per-glyph residual JSON into merged_out/residuals/glyph_{out_g_idx}_residual.json
+                        y_render = sub_glyphs_dir / f"{sub_g_idx:03d}" / "render.png"
+                        r_src: Path | None = None
+                        if y_render.exists():
+                            r_src = y_render
+                        elif sub_renders_flat:
+                            r_src = sub_renders_flat[min(sub_g_idx, len(sub_renders_flat) - 1)]
+                        if r_src is not None and r_src.exists():
+                            r_dst = merged_crops / f"{safe_gid}_render.png"
+                            shutil.copy2(r_src, r_dst)
+                            idx_entry["render"] = str(r_dst)
+
+                        if sub_compare.exists():
+                            cmp_dst = merged_crops / f"{safe_gid}_compare.png"
+                            shutil.copy2(sub_compare, cmp_dst)
+                            idx_entry["compare"] = str(cmp_dst)
+
+                        # Merge residual JSON keyed by safe_gid with updated glyph_id
                         if sub_res_files:
                             src_res = sub_res_files[min(sub_g_idx, len(sub_res_files) - 1)]
+                            res_dst = merged_residuals / f"{safe_gid}_residual.json"
                             try:
                                 res_payload = json.loads(src_res.read_text(encoding="utf-8"))
-                                if g_item.get("glyph_id"):
-                                    res_payload["glyph_id"] = g_item["glyph_id"]
-                                (merged_residuals / f"glyph_{out_g_idx}_residual.json").write_text(
-                                    json.dumps(res_payload, ensure_ascii=False, indent=2), encoding="utf-8"
-                                )
+                                res_payload["glyph_id"] = unique_gid
+                                res_payload["char"] = g_ch
+                                res_dst.write_text(json.dumps(res_payload, ensure_ascii=False, indent=2), encoding="utf-8")
                             except Exception:  # noqa: BLE001
-                                shutil.copy2(src_res, merged_residuals / f"glyph_{out_g_idx}_residual.json")
+                                shutil.copy2(src_res, res_dst)
+                            idx_entry["residual"] = str(res_dst)
 
+                        crops_index[unique_gid] = idx_entry
                         merged_glyphs.append(g_item)
 
+                if all_dropped:
+                    (run_dir / "dropped_constraints.json").write_text(
+                        json.dumps(all_dropped, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                (merged_crops / "index.json").write_text(
+                    json.dumps(crops_index, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+
                 merged_doc = dict(base_envelope or {"ir_version": "callig-ir/2.0", "kind": "plate"})
-                # Rebuild plate-level source metadata from original plate_image (NOT crop_000.png!)
                 merged_source = dict(merged_doc.get("source") or {}) if isinstance(merged_doc.get("source"), dict) else {}
                 merged_source.update(
                     {
@@ -488,19 +624,48 @@ class YanshiFitRunner:
                 )
                 merged_doc["source"] = merged_source
                 merged_doc["glyphs"] = merged_glyphs
+
+                # P1-8: aggregate plate_stats & material across sub-runs instead of dropping them
+                agg_stats: dict[str, Any] = {"glyph_count": len(merged_glyphs)}
+                for mean_key in ("mean_final_loss", "mean_final_iou", "mean_final_l1"):
+                    vals = [float(s[mean_key]) for s in sub_plate_stats if isinstance(s.get(mean_key), (int, float))]
+                    if vals:
+                        agg_stats[mean_key] = round(sum(vals) / len(vals), 5)
+                for sum_key in ("outer_evaluations", "total_inner_iterations", "elapsed_ms"):
+                    vals = [int(s[sum_key]) for s in sub_plate_stats if isinstance(s.get(sum_key), (int, float))]
+                    if vals:
+                        agg_stats[sum_key] = sum(vals)
+                agg_stats.setdefault("elapsed_ms", total_elapsed_ms)
+
+                if sub_materials:
+                    agg_mat: dict[str, Any] = dict(sub_materials[0])
+                    for mk in ("fitted_nib_angle_deg", "fitted_nib_ar"):
+                        mvals = [float(m[mk]) for m in sub_materials if isinstance(m.get(mk), (int, float))]
+                        if mvals:
+                            agg_mat[mk] = round(statistics.median(mvals), 4)
+                    merged_doc["material"] = agg_mat
+
                 actual_chars = [str(g.get("char") or "") for g in merged_glyphs]
-                merged_doc["plate_stats"] = {
-                    "glyph_count": len(merged_glyphs),
-                    "manifest_alignment": {
-                        "expected_count": len(expected_chars),
-                        "actual_count": len(actual_chars),
-                        "expected_chars": expected_chars,
-                        "actual_chars": actual_chars,
-                        "aligned": expected_chars == actual_chars,
-                    },
+                aligned = (expected_chars == actual_chars) and (len(merged_glyphs) == len(expected_chars))
+                agg_stats["manifest_alignment"] = {
+                    "expected_count": len(expected_chars),
+                    "actual_count": len(actual_chars),
+                    "expected_chars": expected_chars,
+                    "actual_chars": actual_chars,
+                    "aligned": aligned,
+                    "skipped_invalid_crops": skipped_invalid_crops,
                 }
+                merged_doc["plate_stats"] = agg_stats
                 (merged_out / "plate_ir.json").write_text(json.dumps(merged_doc, ensure_ascii=False, indent=2), encoding="utf-8")
-                assert last_res is not None
+
+                if not aligned:
+                    raise RuntimeError(
+                        f"Curator crop merge manifest alignment failed: expected={expected_chars} actual={actual_chars}"
+                    )
+                if last_res is None:
+                    raise RuntimeError(
+                        f"No valid curator crops remained after bounds validation (skipped={len(skipped_invalid_crops)})"
+                    )
                 return YanshiRunResult(
                     command=last_res.command,
                     returncode=0,
@@ -511,6 +676,7 @@ class YanshiFitRunner:
                     attempts=1,
                     protocol="yanshi_cli",
                     dropped_constraints=all_dropped,
+                    skipped_invalid_crops=skipped_invalid_crops,
                 )
             text = "".join(str(g.get("text") or g.get("char") or "") for g in kept_entries)
             constraints_path: Path | None = None
@@ -547,8 +713,43 @@ class YanshiFitRunner:
         master: str | None = None,
         crop_box: dict[str, Any] | None = None,
         ir_doc: dict[str, Any] | None = None,
+        fit_state_path: Path | None = None,
     ) -> YanshiRunResult:
         proto = self.detect_protocol()
+        if proto == "yanshi_cli":
+            run_dir.mkdir(parents=True, exist_ok=True)
+            c_path = run_dir / "agent_constraints.json"
+            yanshi_doc, dropped = translate_constraints_for_yanshi(constraints_doc, ir_doc=ir_doc)
+            c_path.write_text(json.dumps(yanshi_doc, ensure_ascii=False, indent=2), encoding="utf-8")
+            if dropped:
+                (run_dir / "dropped_constraints.json").write_text(
+                    json.dumps(dropped, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            if self.probe_capabilities().get("refine", False) and fit_state_path is not None and fit_state_path.exists():
+                out_dir = run_dir / "refine_out"
+                out_dir.mkdir(parents=True, exist_ok=True)
+                cmd = [
+                    self.cfg.fit_bin,
+                    "refine",
+                    "--state",
+                    str(fit_state_path),
+                    "--constraints",
+                    str(c_path),
+                    "--out-dir",
+                    str(out_dir),
+                ]
+                res = self._execute(
+                    cmd,
+                    subcommand="refine",
+                    run_dir=run_dir,
+                    out_dir=out_dir,
+                    protocol="yanshi_cli",
+                    ir_candidates=[out_dir / "ir.json", out_dir / "plate_ir.json"],
+                )
+                res.dropped_constraints = dropped
+                return res
+            if plate_image is None:
+                raise RuntimeError("yanshi_cli refine requires either fit_state_path (with refine subcommand) or plate_image")
         if proto == "yanshi_cli" and plate_image is not None:
             run_dir.mkdir(parents=True, exist_ok=True)
             c_path = run_dir / "agent_constraints.json"

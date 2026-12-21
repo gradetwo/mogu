@@ -61,23 +61,25 @@
           "action": {
             "type": "string",
             "enum": [
-              "extend_exit",
               "extend_entry",
-              "shorten_exit",
               "shorten_entry",
-              "widen",
-              "narrow",
+              "extend_exit",
+              "shorten_exit",
+              "shift_stroke",
               "shift_anchor",
-              "sharpen_corner",
-              "adjust_arch",
-              "rotate_nib",
+              "widen_stroke",
+              "widen",
+              "narrow_stroke",
+              "narrow",
               "set_entry_style",
               "set_exit_style",
               "set_corner_style",
               "set_edge_mode",
-              "set_nib",
-              "reverse_stroke",
-              "fix_stroke"
+              "sharpen_corner",
+              "adjust_corner",
+              "adjust_arch",
+              "rotate_nib",
+              "adjust_nib"
             ]
           },
           "delta_em": {

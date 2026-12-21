@@ -34,6 +34,43 @@ def _load_style_pack(cfg: MoguConfig, master_id: str) -> dict[str, Any] | None:
     return json.loads(sp_path.read_text(encoding="utf-8"))
 
 
+
+
+def convert_mogu_style_pack_to_yanshi_ir(
+    style_pack: dict[str, Any] | None,
+    *,
+    master_id: str,
+    script: str,
+) -> dict[str, Any]:
+    """Convert mogu L2 style_pack.json into yanshi@next StylePackIr (callig-style-pack/2.0)."""
+    sp = style_pack or {}
+    mat = sp.get("material") or {}
+    fitted_material: dict[str, Any] = {}
+    for k, v in mat.items():
+        if isinstance(v, dict) and "median" in v:
+            fitted_material[k] = float(v["median"])
+        elif isinstance(v, (int, float, str)):
+            fitted_material[k] = v
+
+    stroke_kind_distributions: dict[str, Any] = {}
+    raw_tokens = sp.get("style_tokens") or {}
+    if isinstance(raw_tokens, dict):
+        for k, v in raw_tokens.items():
+            if isinstance(v, dict):
+                stroke_kind_distributions[k] = dict(v)
+
+    return {
+        "ir_version": "callig-style-pack/2.0",
+        "master_id": master_id,
+        "script": canonical_script(script),
+        "version": str(sp.get("version", "2.0.0")),
+        "fitted_material": fitted_material,
+        "stroke_kind_distributions": stroke_kind_distributions,
+        "slot_distributions": dict(sp.get("slot_distributions") or {}),
+        "radical_prototypes": list(sp.get("radical_prototypes") or []),
+    }
+
+
 def build_style_fit_request(
     cfg: MoguConfig,
     master_id: str,
@@ -102,11 +139,15 @@ def build_style_fit_request(
                     "max": round(med + 2.0 * mad, 4),
                 }
 
+    yanshi_style_pack = convert_mogu_style_pack_to_yanshi_ir(style_pack, master_id=master_id, script=script)
     payload: dict[str, Any] = {
         "schema_version": "style-fit-request/1.0",
+        "text": char,
+        "master": master_id,
         "master_id": master_id,
         "char": char,
         "script": canonical_script(script),
+        "style_pack": yanshi_style_pack,
         "variant": variant,
         "num_candidates": num_candidates,
         "allow_imitation": allow_imitation,

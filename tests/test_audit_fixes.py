@@ -889,10 +889,13 @@ def test_yanshi_agent_constraints_serde_contract(tmp_path: Path) -> None:
     assert any(d.get("key") == "rebalance_zhonggong" for d in dropped)
     assert y_doc["weight_map"] == str(tmp_path / "wm.png")
     assert len(y_doc["stroke_hints"]) == 4
-    assert y_doc["stroke_hints"][0] == {"stroke_id": 0, "action": "thin", "ratio": 0.85}
-    assert y_doc["stroke_hints"][1] == {"stroke_id": 1, "action": "shorten", "delta_em": [12.0, -4.0]}
-    assert y_doc["stroke_hints"][2] == {"stroke_id": 0, "action": "set_nib", "nib_angle_deg": 48.0}
-    assert y_doc["stroke_hints"][3] == {"stroke_id": 0, "action": "set_corner_style", "value": "sharp"}
+    from mogu.compose.constraints import YANSHI_SUPPORTED_STROKE_ACTIONS
+    for sh in y_doc["stroke_hints"]:
+        assert sh["action"] in YANSHI_SUPPORTED_STROKE_ACTIONS
+    assert y_doc["stroke_hints"][0] == {"stroke_id": 0, "action": "narrow_stroke", "ratio": 0.85}
+    assert y_doc["stroke_hints"][1] == {"stroke_id": 1, "action": "shorten_exit", "delta_em": [-12.0, 4.0]}
+    assert y_doc["stroke_hints"][2] == {"stroke_id": 0, "action": "rotate_nib", "nib_angle_deg": 48.0, "angle_delta_deg": 8.0}
+    assert y_doc["stroke_hints"][3] == {"stroke_id": 0, "action": "sharpen_corner", "value": "sharp"}
     assert y_doc["topology_actions"][0] == {"action": "split_stroke", "stroke_id": 1, "at_s": 0.45}
 
 
@@ -1315,8 +1318,8 @@ out.write_text(json.dumps(plate_ir, ensure_ascii=False), encoding="utf-8")
     res = runner.fit_plate(manifest, tmp_path / "run_crops", plate_image=plate_img, script="kai", master="ouyang_xun", use_curator_crops=True)
     merged = json.loads((res.out_dir / "plate_ir.json").read_text(encoding="utf-8"))
     assert [g["char"] for g in merged["glyphs"]] == ["永", "和"]
-    assert merged["glyphs"][0]["source_crop"]["bbox_px"] == [10, 15, 80, 80]
-    assert merged["glyphs"][1]["source_crop"]["bbox_px"] == [110, 20, 90, 90]
+    assert (merged["glyphs"][0]["source_crop"]["x"], merged["glyphs"][0]["source_crop"]["y"], merged["glyphs"][0]["source_crop"]["w"], merged["glyphs"][0]["source_crop"]["h"]) == (10, 15, 80, 80)
+    assert (merged["glyphs"][1]["source_crop"]["x"], merged["glyphs"][1]["source_crop"]["y"], merged["glyphs"][1]["source_crop"]["w"], merged["glyphs"][1]["source_crop"]["h"]) == (110, 20, 90, 90)
 
 
 def test_nib_ar_parity_and_reciprocal_normalization(tmp_path: Path) -> None:
@@ -1363,8 +1366,8 @@ from pathlib import Path
 from PIL import Image
 
 args = sys.argv[1:]
-if "--help" in args:
-    if args[0] in ("--help", "fit-plate", "fit-single"):
+if "--help" in args or "-h" in args or "--out-ir" not in args:
+    if args[0] in ("--help", "-h", "fit-plate", "fit-single"):
         print("未知参数: --help\n用法: yanshi-fit <fit-plate|fit-single> --image <p> --out-ir <p> --out-compare <p> --out-residual-dir <p> --constraints <p>", file=sys.stderr)
         sys.exit(2)
     print(f"未知参数: {{args[0]}}\n用法: yanshi-fit <fit-plate|fit-single> --image <p>", file=sys.stderr)
@@ -1424,32 +1427,31 @@ out_ir.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
         plate_image=plate_img,
         script="kai",
         master="m",
-        constraints_doc={"stroke_constraints": [{"stroke_id": 0, "action": "widen", "scale": 1.2}]},
+        constraints_doc={"char": "永", "stroke_constraints": [{"stroke_id": 0, "action": "widen", "scale": 1.2}]},
         use_curator_crops=True,
     )
     merged = json.loads((res.out_dir / "plate_ir.json").read_text(encoding="utf-8"))
-    # Plate-level source metadata restored from original plate image
     assert merged["source"]["plate_id"] == "stele_p01"
     assert merged["source"]["image_sha256"] == expected_sha
     assert merged["source"]["width"] == 400
     assert merged["source"]["height"] == 300
-    # Manifest alignment verified (skipped char excluded)
     assert merged["plate_stats"]["manifest_alignment"]["aligned"] is True
     assert merged["plate_stats"]["manifest_alignment"]["actual_chars"] == ["永", "和"]
-    # Per-glyph source_to_em shifted to full-plate coords: tx' = 0 - 10*20 = -200, ty' = 0 - 10*30 = -300
     g0, g1 = merged["glyphs"][0], merged["glyphs"][1]
     assert g0["source_to_em"] == [[10.0, 0.0, -200.0], [0.0, 10.0, -300.0]]
     assert g1["source_to_em"] == [[10.0, 0.0, -2600.0], [0.0, 10.0, -400.0]]
     assert g0["source"]["image_sha256"] == expected_sha
+    # P0-4: constraint targeted char="永" ONLY, never broadcasted to "和"!
     assert g0["strokes"][0]["constraints_seen"] is True
-    # Residuals merged and indexed
-    by_gid, by_idx, _ = _index_residual_reports(res.out_dir)
-    assert 0 in by_idx and 1 in by_idx
-    assert by_gid["m/w/永/0"]["max_hotspot_residual"] == 0.41
-    # Per-glyph crops & compare copied
-    assert (res.out_dir / "crops" / "glyph_0_target.png").exists()
-    assert (res.out_dir / "crops" / "glyph_0_compare.png").exists()
-    assert (res.out_dir / "crops" / "glyph_1_target.png").exists()
+    assert g1["strokes"][0]["constraints_seen"] is False
+    # P0-2: Residuals and crops indexed by exact unique glyph_id
+    by_gid, _, _ = _index_residual_reports(res.out_dir)
+    assert g0["glyph_id"] in by_gid and g1["glyph_id"] in by_gid
+    assert by_gid[g0["glyph_id"]]["max_hotspot_residual"] == 0.41
+    idx_map = json.loads((res.out_dir / "crops" / "index.json").read_text(encoding="utf-8"))
+    assert Path(idx_map[g0["glyph_id"]]["target"]).exists()
+    assert Path(idx_map[g0["glyph_id"]]["compare"]).exists()
+    assert Path(idx_map[g1["glyph_id"]]["target"]).exists()
 
 
 def test_hotspot_overlay_exact_affine_letterbox_mapping(tmp_path: Path) -> None:
@@ -1530,3 +1532,258 @@ def test_p2_cache_gc_cli_flags_and_repo_transaction_rollback(tmp_path: Path) -> 
         assert row is None
     finally:
         repo.close()
+
+
+def test_real_yanshi_next_7param_affine_duplicate_chars_and_db_order_evidence(tmp_path: Path) -> None:
+    """Verify P0-1 (7-param geometry.source_to_em + SourceCropIr pad + shear_x/y),
+    P0-2 (DB ORDER BY glyph_id never swaps target/render across glyphs),
+    P0-3 (duplicate chars 永永和和 get unique glyph_ids without overwrite),
+    P1-7 (yanshi glyphs/000/render.png used with render_source='yanshi'),
+    P1-8 (plate_stats aggregated), and P1-13 (out-of-bounds crop skipped cleanly)."""
+    from PIL import Image, ImageDraw
+    from mogu.ir.plate_adapter import _affine_to_2x3
+    from mogu.orchestrator.pipelines import _ensure_glyph_evidence_images
+
+    # 1. Verify _affine_to_2x3 honors both shear_x and shear_y
+    m = _affine_to_2x3({"scale_x": 4.0, "scale_y": 5.0, "rotation_deg": 0.0, "shear_x": 0.5, "shear_y": -0.25, "tx": 10.0, "ty": 20.0})
+    assert m == [[4.0, 0.5, 10.0], [-0.25, 5.0, 20.0]]
+
+    # 2. Fake yanshi@next binary emitting real 7-param geometry.source_to_em, SourceCropIr {plate_id,x,y,w,h,pad},
+    #    plate_stats, and --out-dir glyphs/000/{target,render}.png with distinct colors per char
+    plate_img = tmp_path / "stele_dups.png"
+    Image.new("RGB", (500, 200), (250, 250, 250)).save(plate_img)
+
+    fake_bin = tmp_path / "fake-yanshi-next"
+    fake_bin.write_text(
+        rf"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+from PIL import Image
+
+args = sys.argv[1:]
+if not args or "--version" in args:
+    print("yanshi-fit 0.1.0-fake")
+    sys.exit(0)
+if "--help" in args or "-h" in args or "--out-ir" not in args:
+    if args[0] in ("--help", "-h", "fit-plate", "fit-single"):
+        print("未知参数: --help\n用法: yanshi-fit <fit-plate|fit-single> --image <p> --out-ir <p> --out-dir <d> --out-compare <p> --out-residual-dir <p>", file=sys.stderr)
+        sys.exit(2)
+    print(f"未知参数: {{args[0]}}\n用法: yanshi-fit <fit-plate|fit-single> --image <p>", file=sys.stderr)
+    sys.exit(2)
+
+def arg_val(flag, default=""):
+    return args[args.index(flag) + 1] if flag in args else default
+
+out_ir = Path(arg_val("--out-ir"))
+out_dir = Path(arg_val("--out-dir")) if "--out-dir" in args else out_ir.parent
+res_dir = Path(arg_val("--out-residual-dir"))
+ch = arg_val("--text", "永")
+out_ir.parent.mkdir(parents=True, exist_ok=True)
+res_dir.mkdir(parents=True, exist_ok=True)
+g0_dir = out_dir / "glyphs" / "000"
+g0_dir.mkdir(parents=True, exist_ok=True)
+
+# Distinct color per character so we can prove FitCritic never swaps targets/renders!
+color = (200, 10, 10) if ch == "永" else (10, 10, 200)
+Image.new("RGB", (64, 64), color).save(g0_dir / "target.png")
+Image.new("RGB", (64, 64), color).save(g0_dir / "render.png")
+(res_dir / "glyph_0_residual.json").write_text(
+    json.dumps({{"char": ch, "soft_iou": 0.91, "hotspots": [{{"bbox_em": [100, 100, 200, 200], "score": 0.12}}]}}),
+    encoding="utf-8",
+)
+doc = {{
+    "ir_version": "callig-ir/2.0",
+    "kind": "plate",
+    "source": {{"plate_id": "crop_tmp", "master_id": "m", "work_id": "w", "script": "kai"}},
+    "material": {{"fitted_nib_angle_deg": 42.0}},
+    "plate_stats": {{"glyph_count": 1, "mean_final_loss": 0.05, "mean_final_iou": 0.91, "outer_evaluations": 12}},
+    "glyphs": [{{
+        "glyph_id": f"m/w/{{ch}}/0",
+        "char": ch,
+        "geometry": {{
+            "em_size": 1000,
+            "source_to_em": {{"scale_x": 10.0, "scale_y": 10.0, "rotation_deg": 0.0, "shear_x": 0.5, "shear_y": 0.0, "tx": 0.0, "ty": 0.0}},
+        }},
+        "source_crop": {{"plate_id": "crop_tmp", "x": 2, "y": 3, "w": 80, "h": 80, "pad": 6}},
+        "strokes": [{{
+            "stroke_index": 0, "kind": "heng",
+            "centerline": {{"knots": [{{"x_em": 200, "y_em": 500}}, {{"x_em": 800, "y_em": 500}}]}},
+            "width_profile": {{"samples_s": [0.0, 1.0], "width_left_em": [20.0, 20.0], "width_right_em": [20.0, 20.0]}},
+        }}],
+    }}],
+}}
+out_ir.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+
+    # Manifest has "永" before "和" (opposite of Unicode sort order!) + duplicate chars + 1 out-of-bounds crop
+    manifest = {
+        "plate_id": "stele_dups",
+        "chars": [
+            {"char": "永", "action": "keep", "crop_box": {"x": 10, "y": 20, "w": 80, "h": 80}},
+            {"char": "永", "action": "keep", "crop_box": {"x": 110, "y": 20, "w": 80, "h": 80}},
+            {"char": "和", "action": "keep", "crop_box": {"x": 210, "y": 20, "w": 80, "h": 80}},
+            {"char": "和", "action": "keep", "crop_box": {"x": 310, "y": 20, "w": 80, "h": 80}},
+            {"char": "越", "action": "keep", "crop_box": {"x": 999, "y": 999, "w": 50, "h": 50}},  # out of bounds!
+        ],
+    }
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="auto"))
+    res = runner.fit_plate(manifest, tmp_path / "run_next", plate_image=plate_img, script="kai", master="m", use_curator_crops=True)
+
+    # Out-of-bounds crop skipped cleanly without crashing PIL
+    assert len(res.skipped_invalid_crops or []) == 1
+    assert res.skipped_invalid_crops[0]["char"] == "越"
+
+    merged = json.loads((res.out_dir / "plate_ir.json").read_text(encoding="utf-8"))
+    # P0-3: all 4 glyphs have unique glyph_ids
+    gids = [g["glyph_id"] for g in merged["glyphs"]]
+    assert len(gids) == 4 and len(set(gids)) == 4
+    # P0-1: 7-param geometry.source_to_em shifted in place (tx' = 0 - 10*10 - 0.5*20 = -110, ty' = 0 - 10*20 = -200)
+    g0 = merged["glyphs"][0]
+    assert g0["geometry"]["source_to_em"]["tx"] == -110.0
+    assert g0["geometry"]["source_to_em"]["ty"] == -200.0
+    assert g0["geometry"]["source_to_em"]["shear_x"] == 0.5
+    # SourceCropIr preserved pad=6 and shifted x/y
+    assert g0["source_crop"]["pad"] == 6
+    assert g0["source_crop"]["x"] == 12 and g0["source_crop"]["y"] == 23
+    assert g0["source_crop"]["plate_id"] == "stele_dups"
+    # P1-8: plate_stats aggregated
+    assert merged["plate_stats"]["outer_evaluations"] == 48
+    assert merged["plate_stats"]["mean_final_iou"] == 0.91
+
+    # Ingest into DB (ORDER BY glyph_id puts "和" before "永"!) and verify evidence pairing by exact glyph_id
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+    blobs = BlobStore(cfg.paths.blobs_dir)
+    try:
+        ing = ingest_fit_run(cfg, repo, blobs, run_dir=res.out_dir, master_id="m", work_id="stele_dups")
+        assert len(ing["ingested"]) == 4
+        rows = repo.query_glyphs(master_id="m")
+        assert len(rows) == 4
+        # "和" sorts before "永" in SQLite ORDER BY glyph_id
+        assert rows[0]["char"] == "和"
+        ir_he = repo.load_ir(rows[0])
+        t_he, r_he, r_src = _ensure_glyph_evidence_images(res.out_dir, rows[0]["glyph_id"], ir_he, plate_img, tmp_path / "ev_he")
+        assert r_src == "yanshi"
+        assert t_he is not None and r_he is not None
+        # Pixel color MUST be blue (和), NOT red (永)!
+        assert Image.open(t_he).getpixel((10, 10)) == (10, 10, 200)
+        assert Image.open(r_he).getpixel((10, 10)) == (10, 10, 200)
+    finally:
+        repo.close()
+
+
+def test_style_fit_request_and_yanshi_next_plate_ir_candidate_discovery(tmp_path: Path) -> None:
+    """Verify P0-5: StyleFitRequest includes text/master/style_pack and _discover_unseen_candidates parses PlateIR."""
+    from PIL import Image
+    from mogu.compose.request_builder import build_style_fit_request
+    from mogu.orchestrator.pipelines import _discover_unseen_candidates
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    req = build_style_fit_request(cfg, master_id="ouyang_xun", char="永", script="kai", num_candidates=2)
+    assert req["text"] == "永"
+    assert req["master"] == "ouyang_xun"
+    assert req["style_pack"]["ir_version"] == "callig-style-pack/2.0"
+
+    # Real yanshi@next style-fit output: single ir.json (PlateIR kind="style_fit") + glyphs/000/render.png
+    sf_out = tmp_path / "sf_out"
+    (sf_out / "glyphs" / "000").mkdir(parents=True)
+    (sf_out / "glyphs" / "001").mkdir(parents=True)
+    Image.new("RGB", (64, 64), (255, 255, 255)).save(sf_out / "glyphs" / "000" / "render.png")
+    img2 = Image.new("RGB", (64, 64), (255, 255, 255))
+    img2.putpixel((32, 32), (0, 0, 0))
+    for x in range(10, 50):
+        for y in range(25, 35):
+            img2.putpixel((x, y), (10, 10, 10))
+    img2.save(sf_out / "glyphs" / "001" / "render.png")
+
+    plate_sf = {
+        "ir_version": "callig-ir/2.0",
+        "kind": "style_fit",
+        "source": {"plate_id": "style_fit", "master_id": "ouyang_xun", "work_id": "unseen", "script": "kai"},
+        "glyphs": [
+            {
+                "glyph_id": "ouyang_xun/unseen/永/c0",
+                "char": "永",
+                "style_candidate": {"energy": 0.42, "energy_breakdown": {"radical": 0.2}},
+                "strokes": [{"stroke_index": 0, "kind": "heng", "centerline": {"knots": [{"x_em": 100, "y_em": 500}, {"x_em": 900, "y_em": 500}]}, "width_profile": {"samples_s": [0.0, 1.0], "width_left_em": [20.0, 20.0], "width_right_em": [20.0, 20.0]}}],
+            },
+            {
+                "glyph_id": "ouyang_xun/unseen/永/c1",
+                "char": "永",
+                "style_candidate": {"energy": 0.18, "energy_breakdown": {"radical": 0.08}},
+                "strokes": [{"stroke_index": 0, "kind": "heng", "centerline": {"knots": [{"x_em": 150, "y_em": 500}, {"x_em": 850, "y_em": 500}]}, "width_profile": {"samples_s": [0.0, 1.0], "width_left_em": [24.0, 24.0], "width_right_em": [24.0, 24.0]}}],
+            },
+        ],
+    }
+    (sf_out / "ir.json").write_text(json.dumps(plate_sf, ensure_ascii=False), encoding="utf-8")
+    kept, dups = _discover_unseen_candidates(sf_out, "永")
+    assert len(kept) == 2
+    assert kept[0].energy == 0.18  # sorted by lowest energy first
+
+
+def test_concurrency_atomic_cache_nested_savepoint_and_sampled_overview_qa(tmp_path: Path) -> None:
+    """Verify P1-11 (concurrent CachedVLMProvider), P1-12 (SAVEPOINT + orphan cleanup + corrupt cache recovery), P1-14 (max_overview_pages)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from PIL import Image
+    from mogu.font.builder import build_ttf_font
+    from mogu.font.render import render_font_qa_sheets
+    from mogu.vision.provider import CachedVLMProvider
+
+    # 1. Concurrent CachedVLMProvider atomic writes
+    img_p = tmp_path / "tile.png"
+    Image.new("RGB", (32, 32), (240, 240, 240)).save(img_p)
+    inner = FixtureVLMProvider({"fit_critic": {"verdict": "pass", "scores": {"overall": 90.0}}})
+    cached = CachedVLMProvider(inner, cache_dir=tmp_path / "vlm_cache", raw_log_dir=tmp_path / "vlm_raw")
+
+    def _call(i: int):
+        return cached.complete_json(role="fit_critic", prompt=f"prompt_{i % 2}", prompt_version="v1", image_paths=[img_p])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_call, range(8)))
+    assert all(r.parsed_json["verdict"] == "pass" for r in results)
+    for f in (tmp_path / "vlm_cache").glob("*.json"):
+        assert json.loads(f.read_text(encoding="utf-8"))["parsed_json"]["verdict"] == "pass"
+
+    # 2. Nested SAVEPOINT rollback + orphan IR file cleanup
+    repo = Repository(tmp_path / "sp.db", tmp_path / "os_v2")
+    try:
+        ir_good = _make_sample_glyph_ir(glyph_id="m/w/永/0", char="永")
+        ir_bad = _make_sample_glyph_ir(glyph_id="m/w/和/0", char="和")
+        p_good = tmp_path / "good.json"
+        p_bad = tmp_path / "bad.json"
+        with repo.transaction():
+            repo.insert_glyph(ir_good, p_good)
+            try:
+                with repo.transaction():
+                    repo.insert_glyph(ir_bad, p_bad)
+                    raise RuntimeError("inner fail")
+            except RuntimeError:
+                pass
+        assert p_good.exists() and not p_bad.exists()
+        assert len(repo.query_glyphs(master_id=ir_good["provenance"]["master_id"])) == 1
+    finally:
+        repo.close()
+
+    # 3. Corrupt outline cache recovery + max_overview_pages validation & full_overview_coverage flag
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    irs = [_make_sample_glyph_ir(glyph_id=f"m/w/{ch}/0", char=ch) for ch in ("永", "和", "大")]
+    cache_dir = tmp_path / "ocache"
+    res1 = build_ttf_font(cfg, master_id="m", glyph_irs=irs, charset="all", build_id="b1", outline_cache_dir=cache_dir)
+    # Corrupt all cache files and rebuild -> must recover cleanly instead of crashing!
+    for cf in cache_dir.glob("*.json"):
+        cf.write_text("{corrupt_json", encoding="utf-8")
+    res2 = build_ttf_font(cfg, master_id="m", glyph_irs=irs, charset="all", build_id="b2", outline_cache_dir=cache_dir)
+    assert res2.compiled_count == 3
+
+    with pytest.raises(ValueError, match="max_overview_pages"):
+        render_font_qa_sheets(res2.ttf_path, tmp_path / "qa_bad", page_size=1, max_overview_pages=0)
+    sheets = render_font_qa_sheets(res2.ttf_path, tmp_path / "qa_cap", page_size=1, max_overview_pages=1)
+    assert sheets["overview_page_count"] == 1
+    assert sheets["total_overview_pages"] == 3
+    assert sheets["full_overview_coverage"] is False

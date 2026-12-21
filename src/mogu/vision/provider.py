@@ -6,6 +6,8 @@ import base64
 import hashlib
 import json
 import os
+import tempfile
+import threading
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -107,6 +109,24 @@ def compute_vlm_cache_key(
     )
 
 
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text via sibling temp file + os.replace (safe under concurrency)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 class VLMProvider(ABC):
     provider_name: str = "abstract"
 
@@ -121,6 +141,7 @@ class VLMProvider(ABC):
         self.timeout_seconds = timeout_seconds
         self.max_retries = max_retries
         self.raw_log_dir = raw_log_dir
+        self._io_lock = threading.Lock()
 
     @abstractmethod
     def _invoke(
@@ -138,7 +159,8 @@ class VLMProvider(ABC):
             return
         self.raw_log_dir.mkdir(parents=True, exist_ok=True)
         out_path = self.raw_log_dir / f"{role}_{cache_key[:16]}.raw.json"
-        out_path.write_text(
+        with self._io_lock:
+            _atomic_write_text(out_path, 
             json.dumps(
                 {
                     "role": role,
@@ -152,8 +174,7 @@ class VLMProvider(ABC):
                 ensure_ascii=False,
                 indent=2,
             ),
-            encoding="utf-8",
-        )
+            )
 
     def complete_json(
         self,
@@ -404,7 +425,14 @@ class CachedVLMProvider(VLMProvider):
         )
         cache_file = self.cache_dir / f"{cache_key}.json"
         if cache_file.exists():
-            cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            try:
+                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+            except (json.JSONDecodeError, OSError):
+                cache_file.unlink(missing_ok=True)
+                cached = None
+        else:
+            cached = None
+        if cached is not None:
             self._record_raw_response(role, cache_key, cached["raw_text"], 0, cache_hit=True)
             return VLMResponse(
                 parsed_json=cached["parsed_json"],
@@ -426,8 +454,10 @@ class CachedVLMProvider(VLMProvider):
             temperature=temperature,
             seed=seed,
         )
-        cache_file.write_text(
-            json.dumps(
+        with self._io_lock:
+            _atomic_write_text(
+                cache_file,
+                json.dumps(
                 {
                     "parsed_json": resp.parsed_json,
                     "raw_text": resp.raw_text,
@@ -439,8 +469,7 @@ class CachedVLMProvider(VLMProvider):
                 ensure_ascii=False,
                 indent=2,
             ),
-            encoding="utf-8",
-        )
+            )
         return resp
 
 

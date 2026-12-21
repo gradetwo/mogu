@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -202,9 +203,14 @@ def build_ttf_font(
         try:
             contours: list[list[tuple[float, float]]] | None = None
             if cache_file.exists():
-                cached_data = json.loads(cache_file.read_text(encoding="utf-8"))
-                contours = [[(float(p[0]), float(p[1])) for p in ring] for ring in cached_data.get("contours", [])]
-                cache_hits += 1
+                try:
+                    cached_data = json.loads(cache_file.read_text(encoding="utf-8"))
+                    contours = [[(float(p[0]), float(p[1])) for p in ring] for ring in cached_data.get("contours", [])]
+                    os.utime(cache_file, None)  # Refresh mtime for true LRU eviction
+                    cache_hits += 1
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
+                    cache_file.unlink(missing_ok=True)
+                    contours = None
             if contours is None:
                 polys = glyph_ir_to_stroke_polygons(ir)
                 contours, _stats = union_and_validate_polygons(

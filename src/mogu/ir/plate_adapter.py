@@ -20,20 +20,28 @@ def is_plate_ir(doc: dict[str, Any]) -> bool:
 
 
 def _affine_to_2x3(raw: Any) -> list[list[float]]:
-    """Convert either 2x3 matrix or yanshi 7-param affine dict into a 2x3 invertible matrix."""
+    """Convert either 2x3 matrix or yanshi 7-param affine dict into a 2x3 invertible matrix.
+
+    Follows R(rotation_deg) @ [[scale_x, shear_x], [shear_y, scale_y]] + [tx, ty].
+    """
     if isinstance(raw, list) and len(raw) == 2 and all(isinstance(r, list) and len(r) == 3 for r in raw):
         return [[float(v) for v in raw[0]], [float(v) for v in raw[1]]]
     if isinstance(raw, dict):
         sx = float(raw.get("scale_x", raw.get("scale", 1.0)) or 1.0)
         sy = float(raw.get("scale_y", raw.get("scale", 1.0)) or 1.0)
         rot = math.radians(float(raw.get("rotation_deg", 0.0) or 0.0))
-        shear = float(raw.get("shear", 0.0) or 0.0)
+        shx = float(raw.get("shear_x", raw.get("shear", 0.0)) or 0.0)
+        shy = float(raw.get("shear_y", 0.0) or 0.0)
         tx = float(raw.get("tx", raw.get("offset_x", 0.0)) or 0.0)
         ty = float(raw.get("ty", raw.get("offset_y", 0.0)) or 0.0)
         c, s = math.cos(rot), math.sin(rot)
+        a = c * sx - s * shy
+        b = c * shx - s * sy
+        c_row = s * sx + c * shy
+        d_row = s * shx + c * sy
         return [
-            [round(sx * c + shear * sy * s, 6), round(-sy * s + shear * sx * c, 6), round(tx, 4)],
-            [round(sx * s, 6), round(sy * c, 6), round(ty, 4)],
+            [round(a, 6), round(b, 6), round(tx, 4)],
+            [round(c_row, 6), round(d_row, 6), round(ty, 4)],
         ]
     return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
 
@@ -313,15 +321,38 @@ def split_plate_ir_to_glyph_irs(
                 elif v:
                     slot_lookup[str(k)] = str(v)
 
+        crop_box_key = (
+            g_source_crop.get("crop_box")
+            or g_source_crop.get("bbox_px")
+            or (
+                [g_source_crop["x"], g_source_crop["y"], g_source_crop["w"], g_source_crop["h"]]
+                if all(k in g_source_crop for k in ("x", "y", "w", "h"))
+                else None
+            )
+        )
         crop_sha = str(g_source_crop.get("crop_sha256") or "")
         if not crop_sha:
-            crop_sha = sha256_json(
-                {
-                    "plate_sha": plate_sha,
-                    "glyph_id": glyph_id,
-                    "crop_box": g_source_crop.get("crop_box") or g_source_crop.get("bbox_px") or idx,
-                }
-            )[:32]
+            raw_img_sha = str(g_source_crop.get("crop_image_sha256") or "")
+            if raw_img_sha and crop_box_key is not None:
+                # Bind image hash with spatial crop_box so distinct positions on the same plate
+                # never falsely deduplicate even if two crops have identical pixels, while
+                # re-ingesting the same crop at the same position still deduplicates.
+                crop_sha = sha256_json(
+                    {
+                        "crop_image_sha256": raw_img_sha,
+                        "crop_box": crop_box_key,
+                    }
+                )[:32]
+            elif raw_img_sha:
+                crop_sha = raw_img_sha
+            else:
+                crop_sha = sha256_json(
+                    {
+                        "plate_sha": plate_sha,
+                        "glyph_id": glyph_id,
+                        "crop_box": crop_box_key if crop_box_key is not None else idx,
+                    }
+                )[:32]
 
         strokes = [_extract_stroke(st, s_i, slot_lookup) for s_i, st in enumerate(g.get("strokes") or [])]
 

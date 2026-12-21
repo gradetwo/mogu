@@ -76,9 +76,25 @@ def _em_bbox_to_panel_px(
     otherwise maps through the render image's letterbox transform.
     """
     x0, y0, x1, y1 = [float(v) for v in bbox_em]
+    from mogu.ir.plate_adapter import _affine_to_2x3
+
     src = ir_doc.get("source") if isinstance(ir_doc.get("source"), dict) else {}
-    affine = ir_doc.get("source_to_em") if ir_doc.get("source_to_em") is not None else src.get("source_to_em")
-    sc = src.get("source_crop") if isinstance(src.get("source_crop"), dict) else None
+    geom = ir_doc.get("geometry") if isinstance(ir_doc.get("geometry"), dict) else {}
+    raw_affine = (
+        ir_doc.get("source_to_em")
+        if ir_doc.get("source_to_em") is not None
+        else (geom.get("source_to_em") if geom.get("source_to_em") is not None else src.get("source_to_em"))
+    )
+    affine = _affine_to_2x3(raw_affine) if raw_affine is not None else None
+    sc = (
+        src.get("source_crop")
+        if isinstance(src.get("source_crop"), dict)
+        else (
+            ir_doc.get("source_crop")
+            if isinstance(ir_doc.get("source_crop"), dict)
+            else (geom.get("source_crop") if isinstance(geom.get("source_crop"), dict) else None)
+        )
+    )
     crop_rect: tuple[float, float, float, float] | None = None
     if sc is not None:
         if all(k in sc for k in ("x", "y", "w", "h")):

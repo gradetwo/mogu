@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -44,9 +46,22 @@ class IdempotencyCache:
             return None
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def put(self, key: str, result: dict[str, Any]) -> Path:
+    def put(self, key: str, result: dict[str, Any], *, max_entries: int = 10000) -> Path:
         path = self.cache_dir / f"{key}.json"
-        path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(self.cache_dir))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(result, ensure_ascii=False, indent=2))
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        self._writes = getattr(self, "_writes", 0) + 1
+        if self._writes % 100 == 0:
+            self.gc(max_entries=max_entries)
         return path
 
     def gc(self, *, max_entries: int = 10000, max_age_days: float = 30.0) -> dict[str, int]:
