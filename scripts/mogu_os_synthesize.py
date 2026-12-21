@@ -481,7 +481,9 @@ def apply_bone_reconstruction(raw_strokes, classes, roles, synth_profile, ch=Non
             cy_n = (float(np.mean([p[1] for p in pts])) - gy0) / gh
 
             # 1) Left-tight / right-open calligraphic balance (e.g. Ouyang Xun 左收右放)
-            if abs(lr_bal) > 1e-4 and gw > 300.0:
+            #    Apply ONLY to horizontal structures (⿰ / ⿲); never shift symmetric vertical stacks (春) or enclosures (丙) off-axis!
+            _struct_op = (chassis_rec or {}).get("structure_op", "")
+            if abs(lr_bal) > 1e-4 and gw > 300.0 and _struct_op in ("⿰", "⿲"):
                 for p in pts:
                     u = (p[0] - gx0) / gw
                     # Smooth quadratic warp pinning 0 and 1, shifting interior by lr_bal
@@ -557,6 +559,45 @@ def apply_bone_reconstruction(raw_strokes, classes, roles, synth_profile, ch=Non
         if cls == "heng":
             heng_rank += 1
         out.append([(p[0], p[1]) for p in pts])
+
+    # 7) Geometric symmetry & enclosure centering guards (prevents 春's bottom 日 left-drift and 丙's inner 人 wall-crowding)
+    _op_post = (chassis_rec or {}).get("structure_op", "")
+    _comps_post = (chassis_rec or {}).get("components", [])
+    if _op_post == "⿱" and len(_comps_post) == 2 and _comps_post[1].get("radical") == "日" and len(out) >= 7:
+        # Bottom 日 is the last 4 strokes in canonical stroke order; align its horizontal center under the upper core
+        day_sts = out[-4:]
+        top_sts = out[:-4]
+        dxs = [p[0] for st in day_sts for p in st]
+        txs = [p[0] for st in top_sts for p in st]
+        if dxs and txs:
+            day_cx = 0.5 * (min(dxs) + max(dxs))
+            top_cx = 0.5 * (min(txs) + max(txs))
+            # Gently center 日 toward top_cx (capped at ±48u) so 春/昌/昏/昔 stay balanced on vertical axis
+            shift_x = max(-48.0, min(48.0, (top_cx - day_cx) * 0.65))
+            if abs(shift_x) > 4.0:
+                for k in range(len(out) - 4, len(out)):
+                    out[k] = [(max(48.0, min(952.0, x + shift_x)), y) for x, y in out[k]]
+    elif ch in ("丙", "内", "肉") and len(out) >= 5:
+        # Center inner 人 strokes horizontally between the left wall (st[1]) and right wall (st[2]) of 冂
+        w_left_x = float(np.mean([p[0] for p in out[1]]))
+        # Right wall x is the lower-right leg of st[2] (after its top horizontal bar)
+        st2_pts = out[2]
+        w_right_x = max(p[0] for p in st2_pts)
+        inner_idxs = list(range(3, len(out)))
+        ixs = [p[0] for k in inner_idxs for p in out[k]]
+        if ixs and (w_right_x - w_left_x) > 260.0:
+            enc_cx = 0.5 * (w_left_x + w_right_x)
+            inn_cx = 0.5 * (min(ixs) + max(ixs))
+            # Also check right-wall clearance so right leg of 人 never crowds 冂's inward-leaning right wall
+            right_gap = w_right_x - max(ixs)
+            left_gap = min(ixs) - w_left_x
+            shift_x = max(-42.0, min(42.0, (enc_cx - inn_cx) * 0.55))
+            if right_gap < left_gap - 30.0:
+                shift_x = min(shift_x, -min(36.0, 0.40 * (left_gap - right_gap)))
+            if abs(shift_x) > 4.0:
+                for k in inner_idxs:
+                    out[k] = [(max(48.0, min(952.0, x + shift_x)), y) for x, y in out[k]]
+
     return out, applied_variants
 
 

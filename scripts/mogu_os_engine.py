@@ -648,17 +648,19 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
             mig = g_cand.get("migrated_from_slot")
             is_running = effective_dna.get("script_family") in ("running", "cursive")
             geom_err = _radical_stroke_geom_max_err(g_cand, r_ch, mmh)
-            if mig and (is_running or (mig in _H_SLOTS and slot in _V_SLOTS) or (mig in _V_SLOTS and slot in _H_SLOTS)):
+            exp_rn = len(mmh[r_ch].get("strokes", [])) if (mmh and r_ch in mmh) else 0
+            if mig and ((mig in _H_SLOTS and slot in _V_SLOTS) or (mig in _V_SLOTS and slot in _H_SLOTS) or (is_running and (exp_rn <= 4 or geom_err > 0.24))):
                 g_cand = None
             # Reject harvested radicals whose stroke count diverges from canonical reference
-            # (allow authentic 1-2 stroke merging / 连笔 in running script, never extra strokes)
+            # (small radicals <=4 strokes require exact count even in running script so 口/日/冫 never collapse)
             elif mmh and r_ch in mmh and (
-                (not is_running and len(g_cand.get("strokes", [])) != len(mmh[r_ch].get("strokes", [])))
-                or (is_running and not (max(2, len(mmh[r_ch].get("strokes", [])) - 2) <= len(g_cand.get("strokes", [])) <= len(mmh[r_ch].get("strokes", []))))
+                (not is_running and len(g_cand.get("strokes", [])) != exp_rn)
+                or (is_running and exp_rn <= 4 and len(g_cand.get("strokes", [])) != exp_rn)
+                or (is_running and exp_rn > 4 and not (exp_rn - 1 <= len(g_cand.get("strokes", [])) <= exp_rn))
             ):
                 g_cand = None
             # Reject distorted stroke geometry vs canonical reference (style-aware tolerance)
-            elif (used_single_fb and geom_err > 0.32) or (is_running and geom_err > 0.34) or (geom_err > 0.35):
+            elif (used_single_fb and geom_err > 0.32) or (is_running and geom_err > 0.26) or (geom_err > 0.35):
                 g_cand = None
         else:
             g_cand = None
@@ -683,7 +685,9 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
             ys_r = [float(pt[1]) for pt in pts_all]
             rad_aspect = max(max(xs_r) - min(xs_r), 0.05) / max(max(ys_r) - min(ys_r), 0.05)
         ratio = max(rad_aspect / max(box_aspect, 0.05), box_aspect / max(rad_aspect, 0.05))
-        if ratio > 1.85:
+        _fam_ar = effective_dna.get("script_family", "kai")
+        _ar_lim = 2.15 if _fam_ar == "clerical" else (2.00 if _fam_ar in ("kai", "running") else 1.85)
+        if ratio > _ar_lim:
             matched[k] = None
 
     n_matched = sum(1 for m in matched if m is not None)
@@ -839,8 +843,12 @@ def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=
                     _bw96 = max(12.0, w * sc_x * _sc96)
                     _bh96 = max(12.0, h * sc_y * _sc96)
                     _bbox_fill = float((np.array(_im) > 127).sum()) / (_bw96 * _bh96)
-                    if _bbox_fill > 0.25:
-                        r_sc *= max(0.78, min(1.0, math.sqrt(0.24 / _bbox_fill)))
+                    if _bbox_fill > 0.23:
+                        _att = max(0.64, min(1.0, math.sqrt(0.215 / _bbox_fill)))
+                        r_sc *= _att
+                        # Gently widen overly compressed narrow dense exemplars (e.g. Su Shi 春) to open inner counters
+                        if (w * sc_x) < 675.0 and n_st >= 8:
+                            sc_x *= min(1.10, 680.0 / max(w * sc_x, 1.0))
 
         for st in sts:
             for p in st["profile"]:
@@ -849,10 +857,9 @@ def apply_homogenization(glyph, is_exemplar, exemplar_taming=0.45, synth_rhythm=
                 if abs(r_sc - 1.0) > 0.01:
                     nr = max(3.2, min(40.0, float(p["r"]) * r_sc))
                     p["r"] = round(nr, 3)
-                    if "left_r" in p:
-                        p["left_r"] = round(max(2.8, min(42.0, float(p["left_r"]) * r_sc)), 3)
-                    if "right_r" in p:
-                        p["right_r"] = round(max(2.8, min(42.0, float(p["right_r"]) * r_sc)), 3)
+                    for _rk in ("left_r", "right_r", "r_left", "r_right"):
+                        if _rk in p:
+                            p[_rk] = round(max(2.8, min(42.0, float(p[_rk]) * r_sc)), 3)
         glyph["homogenization"] = {"mode": "exemplar_tamed", "taming": exemplar_taming, "r_scale": round(r_sc, 3), "sc_y": round(sc_y, 3)}
     elif (not is_exemplar) and synth_rhythm > 0.0:
         # Deterministic hash-seeded micro-rhythm so synthesized glyphs feel hand-written alongside exemplars

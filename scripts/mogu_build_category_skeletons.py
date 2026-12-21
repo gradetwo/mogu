@@ -269,8 +269,12 @@ def _passes_category_radical_gate(r_ch, obj, mmh, family):
     if mmh and r_ch in mmh:
         exp_n = len(mmh[r_ch].get("strokes", []))
         if family == "running":
-            # Authentic running script allows 1-2 merged strokes (连笔), never extra strokes
-            if not (max(2, exp_n - 2) <= len(sts) <= exp_n):
+            # Small radicals (<=4 strokes, e.g. 口/日/冫/亻) must keep exact stroke count so they stay legible;
+            # larger radicals (>=5 strokes) may allow at most 1 merged stroke (连笔)
+            if exp_n <= 4:
+                if len(sts) != exp_n:
+                    return False
+            elif not (exp_n - 1 <= len(sts) <= exp_n):
                 return False
         elif family == "seal":
             if not (max(2, exp_n - 1) <= len(sts) <= exp_n):
@@ -284,7 +288,7 @@ def _passes_category_radical_gate(r_ch, obj, mmh, family):
                 "shoujin": 0.24,
                 "kai": 0.30,
                 "clerical": 0.34,
-                "running": 0.34,
+                "running": 0.26,
                 "seal": 0.36,
             }.get(family, 0.28)
             if err > max_err:
@@ -365,10 +369,10 @@ def pool_category_radicals(family, glyphs, mmh, chassis_map=None, heng_ang=-4.5)
     # 3. Same-axis homologous slot migration (single <-> left/right for vertical-compatible,
     #    single <-> top/bottom for horizontal-compatible) across all labeled script families
     if family != "cursive":
-        left_cands = set("木氵扌亻口日月火土王女言金糸禾米石竹足车贝马鸟山示衣心讠钅纟目田虫耳舟鱼门尸广厂")
-        right_cands = set("木口日月火土王女言金糸禾米石竹足贝马鸟山心目田力寸斤欠攵页见戈立文方子戈")
-        top_cands = set("艹竹雨宀广厂穴立日木禾山石人八大士工干夭白田四西")
-        bot_cands = set("心口日月木土火水皿贝女儿子寸力工大土石米禾言金糸车马鸟虫")
+        left_cands = set("木氵扌亻人口日月火土王女言金糸禾米石竹足车贝马鸟山示衣心讠钅纟目田虫耳舟鱼门尸广厂又寸力刀十白立文方子弓巾牛犬歹止革骨食")
+        right_cands = set("木口日月火土王女言金糸禾米石竹足车贝马鸟山心目田力寸斤欠攵页见戈立文方子又刀刂卩阝人大小中十白石生正止古可司包主平半本令合同名各吉周青非")
+        top_cands = set("艹竹雨宀广厂穴立日木禾山石人八大士工干夭白田四西十土口王文方心目又力刀止正古可合云元公分")
+        bot_cands = set("心口日月木土火水皿贝女儿子寸力工大土石米禾言金糸车马鸟虫又十人八小山立文方白田目止正生主平")
         rad_slots = defaultdict(list)
         for k in list(merged.keys()):
             r_ch, sl = k.split("@", 1)
