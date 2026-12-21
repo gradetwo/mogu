@@ -8,7 +8,7 @@ import os
 import tempfile
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -256,6 +256,37 @@ def _build_vertical_gsub_features(
     return ["vert", "vrt2"]
 
 
+
+def _compile_outline_worker(
+    args: tuple[dict[str, Any], str, str, str, float, float],
+) -> tuple[list[list[tuple[float, float]]] | None, str | None]:
+    """Top-level picklable worker for multi-process cold glyph outline compilation."""
+    ir_doc, gid_val, ir_hash_val, cfile_str, eff_min_area, max_area = args
+    cfile = Path(cfile_str)
+    try:
+        polys = glyph_ir_to_stroke_polygons(ir_doc)
+        ctrs, _stats = union_and_validate_polygons(
+            polys,
+            min_area_ratio=eff_min_area,
+            max_area_ratio=max_area,
+        )
+        payload = json.dumps({"glyph_id": gid_val, "ir_sha256": ir_hash_val, "contours": ctrs})
+        fd, tmp_name = tempfile.mkstemp(dir=str(cfile.parent), prefix=".tmp_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, cfile)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return ctrs, None
+    except OutlineValidationError as exc:
+        return None, str(exc)
+
+
 def build_ttf_font(
     cfg: MoguConfig,
     *,
@@ -389,18 +420,23 @@ def build_ttf_font(
                 cfile.unlink(missing_ok=True)
         cold_entries.append(entry)
 
-    if len(cold_entries) >= 4:
-        workers = min(8, os.cpu_count() or 4, len(cold_entries))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = list(
-                pool.map(
-                    lambda e: _compile_outline(e["ir"], e["char"], e["gid"], e["ir_hash"], e["cache_file"]),
-                    cold_entries,
-                )
-            )
-        for entry, (ctrs, err) in zip(cold_entries, results):
-            entry["contours"] = ctrs
-            entry["error"] = err
+    if len(cold_entries) >= 32:
+        workers = min(4, os.cpu_count() or 2, max(1, len(cold_entries) // 16))
+        worker_args = [
+            (e["ir"], e["gid"], e["ir_hash"], str(e["cache_file"]), _effective_min_area(e["char"]), max_area_ratio)
+            for e in cold_entries
+        ]
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(_compile_outline_worker, worker_args, chunksize=8))
+            for entry, (ctrs, err) in zip(cold_entries, results):
+                entry["contours"] = ctrs
+                entry["error"] = err
+        except (OSError, PermissionError, RuntimeError):
+            for entry in cold_entries:
+                ctrs, err = _compile_outline(entry["ir"], entry["char"], entry["gid"], entry["ir_hash"], entry["cache_file"])
+                entry["contours"] = ctrs
+                entry["error"] = err
     else:
         for entry in cold_entries:
             ctrs, err = _compile_outline(entry["ir"], entry["char"], entry["gid"], entry["ir_hash"], entry["cache_file"])

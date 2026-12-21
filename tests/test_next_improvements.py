@@ -643,7 +643,7 @@ def test_parallel_cold_font_build_is_deterministic(tmp_path: Path) -> None:
 
     cfg = load_config(root_override=tmp_path)
     cfg.ensure_dirs()
-    chars = list("永山水口田國龍靜松鶴泉清福壽安寧")
+    chars = list("永山水口田國龍靜松鶴泉清福壽安寧天地玄黃宇宙洪荒日月盈昃辰宿列張寒來暑往")
     irs = [make_sample_ir(char=ch, glyph_id=f"p/w/{ch}/0", master="p") for ch in chars]
 
     cache_a = tmp_path / "cache_a"
