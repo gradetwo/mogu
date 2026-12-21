@@ -393,9 +393,9 @@ def build_stage2_true_diff():
         dr.text((24, y0 + 76), f"mean_disp = {mean_disp:.2f} u", fill=(180, 60, 25), font=f_sm)
         dr.text((24, y0 + 96), f"IoU = {iou:.3f}", fill=(60, 80, 120), font=f_sm)
         dr.text((24, y0 + 116), f"rem={rem}px  add={add}px", fill=(90, 90, 90), font=f_sm)
-        dr.text((24, y0 + 138), f"revFix={meta.get('reversed_fixed',0)} hv={meta.get('hv_stabilized',0)}", fill=(70, 70, 70), font=f_sm)
-        dr.text((24, y0 + 158), f"hp={meta.get('hairpins_fixed',0)} sub={meta.get('subseg_fixed',0)}", fill=(70, 70, 70), font=f_sm)
-        dr.text((24, y0 + 178), f"wob: {meta.get('wobble_before',0):.1f}->{meta.get('wobble_after',0):.1f}", fill=(30, 120, 60), font=f_sm)
+        dr.text((24, y0 + 138), f"revFix={meta.get('reversed_strokes_fixed',0)} hv={meta.get('hv_stabilized_strokes',0)}", fill=(70, 70, 70), font=f_sm)
+        dr.text((24, y0 + 158), f"prune={meta.get('micro_fragments_pruned',0)} sub={meta.get('corner_subseg_stabilized',0)}", fill=(70, 70, 70), font=f_sm)
+        dr.text((24, y0 + 178), f"wob: {meta.get('wobble_rms_before',0):.1f}->{meta.get('wobble_rms_after',0):.1f}", fill=(30, 120, 60), font=f_sm)
 
         for ci, tim in enumerate([im_b, im_a, im_d, im_s]):
             sheet.paste(tim, (240 + ci * (SZ + 10), y0 + 10))

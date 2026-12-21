@@ -709,7 +709,8 @@ def render_stage1_2_visual_pack(showcase_items, stage2_pairs, report_totals):
         op_map = {"⿰": "L-R", "⿲": "L-M-R", "⿱": "T-B", "⿳": "T-M-B", "single": "Core"}
         op_txt = op_map.get(sk["ids_operator"], "ENC")
         draw.text((x, y + tile + 6), f"{item['label']} 「{fp['char']}」 [{op_txt}]", fill=(24, 24, 28), font=f_sm)
-        draw.text((x, y + tile + 23), f"中宫={sk['zhonggong_ratio']:.2f} 扛肩={st['kangjian_deg']:+.1f}°", fill=(52, 82, 130), font=f_sm)
+        kj_txt = "无横画" if (st.get("has_horizontal_stroke") is False or (st.get("kangjian_deg_raw") is None and st.get("kangjian_deg", 0.0) == 0.0)) else f"{st['kangjian_deg']:+.1f}°"
+        draw.text((x, y + tile + 23), f"中宫={sk['zhonggong_ratio']:.2f} 扛肩={kj_txt}", fill=(52, 82, 130), font=f_sm)
         draw.text((x, y + tile + 40), f"粗细={st['thick_thin_ratio']:.2f} 连笔={st['ligature_rate']:.2f} 顿挫={st['corner_pause_index']:.2f}", fill=(82, 82, 88), font=f_sm)
         draw.text((x, y + tile + 57), f"strokes={len(fp['stroke_keypoints'])} turns={sum(len(s['turn_pts']) for s in fp['stroke_keypoints'])} rev={st['reversed_strokes_count']}", fill=(24, 118, 66) if st["reversed_strokes_count"] == 0 else (186, 42, 42), font=f_sm)
 

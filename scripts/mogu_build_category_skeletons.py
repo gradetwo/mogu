@@ -154,6 +154,14 @@ def _reconstruct_compact_glyph(gi, c, quant_digits=1):
     return {"char": ch, "strokes": strokes, "_gi": gi}
 
 
+STAGE1_REF_ONLY_GLYPHS = {
+    ("wangxizhi_kuaixue", "羲"),  # broken right-side sliver (TT=3.38, delta=-7)
+    ("zhaomengfu_chibi", "望"),   # fragmented rubbing extraction
+    ("zhaomengfu_chibi", "馮"),   # loose scattered strokes (ZG=0.29)
+    ("zhaomengfu_chibi", "於"),   # broken fragment extreme tilt (KJ=-20.9)
+}
+
+
 def load_work_glyphs(work_list, allow_unlabeled_cursive=False):
     """Load Stage-2-cleaned glyphs grouped by work_id (uses Stage 2 binary cache when available)."""
     c = _get_stage2_cache()
@@ -161,7 +169,7 @@ def load_work_glyphs(work_list, allow_unlabeled_cursive=False):
     for work_id, fn in work_list:
         if c is not None and fn in c["by_fname"]:
             gis = c["by_fname"][fn]
-            glyphs = [_reconstruct_compact_glyph(gi, c, quant_digits=1) for gi in gis]
+            glyphs = [g for g in (_reconstruct_compact_glyph(gi, c, quant_digits=1) for gi in gis) if (work_id, g.get("char", "")) not in STAGE1_REF_ONLY_GLYPHS]
             if glyphs:
                 by_work[work_id] = glyphs
             continue
@@ -184,6 +192,8 @@ def load_work_glyphs(work_list, allow_unlabeled_cursive=False):
                     if meta.get("source_type") == "copy_A" and grade == "B":
                         continue
                 cat_g = meta.get("script_category", "kai") if meta else "kai"
+                if (work_id, g.get("char", "")) in STAGE1_REF_ONLY_GLYPHS:
+                    continue
                 g_opt, _ = mfp.apply_stage2_script_prior(g, cat_g)
                 glyphs.append(g_opt)
         if glyphs:

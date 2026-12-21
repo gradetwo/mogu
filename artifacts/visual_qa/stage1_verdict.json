@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "stage": 1,
   "stage_name": "Stage 1: Skeleton Extraction & 3-Layer Feature-Point Modeling",
-  "timestamp_utc": "2026-12-21T06:47:54.009950+00:00",
+  "timestamp_utc": "2026-12-21T06:55:30.950471+00:00",
   "decision": "PASS",
   "veto_active": false,
   "overall_visual_score": 95.8,

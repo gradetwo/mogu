@@ -208,7 +208,7 @@ def run_stage4_pairwise_and_blind_eval(chassis_map, mmh):
         x0 = 28 + col_i * 452
         y0 = 108 + row_i * 310
         bdraw.rectangle([x0, y0, x0 + 432, y0 + 292], fill=(255, 254, 250), outline=(188, 182, 172), width=1)
-        bdraw.text((x0 + 12, y0 + 10), f"{bp['pair_id']} · {bp['label'][:20]}", fill=(30, 30, 36), font=f_sec)
+        bdraw.text((x0 + 12, y0 + 12), f"{bp['pair_id']} · {bp['label']}", fill=(30, 30, 36), font=f_sub)
         tl = syn.render_glyph_tile(bp["left_glyph"], size=176, bg=(255, 253, 248), ink=(20, 18, 16))
         tr = syn.render_glyph_tile(bp["right_glyph"], size=176, bg=(255, 253, 248), ink=(20, 18, 16))
         bimg.paste(tl, (x0 + 20, y0 + 42))
