@@ -362,7 +362,89 @@ def _apply_optical_height_alignment(strokes, target_h, tol=0.09):
     return round(sc, 3)
 
 
-def _build_harvested_component_strokes(g_rad, box, target_r, start_idx=0):
+
+def _smooth_harvested_stroke_arms(prof, script_family="kai"):
+    """Suppress rubbing-induced S-wave wobble on harvested Tier-B H/V arms while keeping single-mode arch."""
+    if len(prof) < 5:
+        return
+    if script_family in ("cursive",):
+        return
+    alpha_map = {
+        "shoujin": 0.84,
+        "kai": 0.82,
+        "clerical": 0.78,
+        "seal": 0.65,
+        "running": 0.45,
+    }
+    alpha = alpha_map.get(script_family, 0.78)
+
+    # Split at sharp calligraphic corners (>= 42 deg)
+    n = len(prof)
+    corners = [0]
+    for i in range(1, n - 1):
+        p0 = prof[max(0, i - 2)]
+        p1 = prof[i]
+        p2 = prof[min(n - 1, i + 2)]
+        v1 = (p1["x"] - p0["x"], p1["y"] - p0["y"])
+        v2 = (p2["x"] - p1["x"], p2["y"] - p1["y"])
+        n1, n2 = math.hypot(*v1), math.hypot(*v2)
+        if n1 < 1e-6 or n2 < 1e-6:
+            continue
+        cos_a = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (n1 * n2)))
+        if math.degrees(math.acos(cos_a)) >= 42.0 and (i - corners[-1] >= 3):
+            corners.append(i)
+    corners.append(n - 1)
+
+    for k in range(len(corners) - 1):
+        i0, i1 = corners[k], corners[k + 1]
+        if i1 - i0 < 3:
+            continue
+        p0, p1 = prof[i0], prof[i1]
+        dx, dy = p1["x"] - p0["x"], p1["y"] - p0["y"]
+        chord = math.hypot(dx, dy)
+        if chord < 36.0:
+            continue
+        ang = abs(math.degrees(math.atan2(dy, dx)))
+        is_h = (ang <= 20.0 or ang >= 160.0)
+        is_v = (70.0 <= ang <= 110.0)
+        if not (is_h or is_v):
+            continue
+        ux, uy = dx / chord, dy / chord
+        nx, ny = -uy, ux
+        ts, ds = [], []
+        for idx in range(i0, i1 + 1):
+            vx, vy = prof[idx]["x"] - p0["x"], prof[idx]["y"] - p0["y"]
+            ts.append((vx * ux + vy * uy) / chord)
+            ds.append(vx * nx + vy * ny)
+        denom = sum((4.0 * t * (1.0 - t)) ** 2 for t in ts)
+        if denom < 1e-6:
+            continue
+        a = sum((4.0 * t * (1.0 - t)) * d for t, d in zip(ts, ds)) / denom
+        max_arch = (0.032 if is_v else 0.042) * chord
+        a = max(-max_arch, min(max_arch, a))
+        for local_i, idx in enumerate(range(i0 + 1, i1), start=1):
+            t = max(0.0, min(1.0, ts[local_i]))
+            d_tgt = 4.0 * a * t * (1.0 - t)
+            tx = p0["x"] + t * chord * ux + d_tgt * nx
+            ty = p0["y"] + t * chord * uy + d_tgt * ny
+            prof[idx]["x"] = round(prof[idx]["x"] * (1.0 - alpha) + tx * alpha, 2)
+            prof[idx]["y"] = round(prof[idx]["y"] * (1.0 - alpha) + ty * alpha, 2)
+
+    # Light single-point radius spike damping (preserves entry/exit dunbi)
+    rs = [p["r"] for p in prof]
+    for i in range(1, n - 1):
+        med = 0.5 * (rs[i - 1] + rs[i + 1])
+        if med > 1.0 and abs(rs[i] - med) / med > 0.30 and abs(rs[i] - med) > 2.5:
+            new_r = round(0.30 * rs[i] + 0.70 * med, 3)
+            sc = new_r / max(0.5, rs[i])
+            prof[i]["r"] = new_r
+            if "left_r" in prof[i]:
+                prof[i]["left_r"] = round(prof[i]["left_r"] * sc, 3)
+            if "right_r" in prof[i]:
+                prof[i]["right_r"] = round(prof[i]["right_r"] * sc, 3)
+
+
+def _build_harvested_component_strokes(g_rad, box, target_r, start_idx=0, script_family="kai"):
     bx, by, bw, bh = box
     rad_rs = [p[2] for st in g_rad["strokes"] for p in st["pts"] if len(p) >= 3 and p[2] > 1e-4]
     rad_med = float(np.median(rad_rs)) if rad_rs else 0.016
@@ -386,6 +468,7 @@ def _build_harvested_component_strokes(g_rad, box, target_r, start_idx=0):
                 "right_r": round(r_px * 0.97, 3),
                 "pressure": round(min(1.0, r_px / 34.0), 3),
             })
+        _smooth_harvested_stroke_arms(prof, script_family=script_family)
         strokes.append({
             "stroke_index": idx,
             "stroke_type": st.get("type", "heng"),
@@ -626,7 +709,7 @@ def assemble_from_radical_bank(ch, chassis_rec, rad_bank, effective_dna, chassis
     source_labels = []
     for c, g_rad, box in zip(comps, matched, boxes):
         if g_rad is not None:
-            sts_c, idx = _build_harvested_component_strokes(g_rad, box, target_r, start_idx=idx)
+            sts_c, idx = _build_harvested_component_strokes(g_rad, box, target_r, start_idx=idx, script_family=effective_dna.get("script_family", "kai"))
             source_labels.append(f"{c['radical']}@{c.get('slot','single')}<-{g_rad.get('source_char','?')}")
         else:
             sts_c, idx = _build_synth_component_strokes(c["radical"], box, mmh, effective_dna, base, atom_bank, synth_profile, start_idx=idx)
