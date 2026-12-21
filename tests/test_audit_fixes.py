@@ -499,7 +499,7 @@ def test_font_plane_asymmetric_outlines_charset_pagination_and_cli(tmp_path: Pat
     res1 = build_ttf_font(cfg, master_id="ouyang_xun", glyph_irs=irs, charset="永和", build_id="b_filter")
     assert res1.compiled_count == 2
     manifest1 = json.loads(res1.manifest_path.read_text(encoding="utf-8"))
-    assert manifest1["capabilities"]["vertical_gsub_supported"] is False
+    assert manifest1["capabilities"]["vertical_gsub_supported"] is True
     assert manifest1["skipped_by_charset"] == 1
 
     # Rebuild hits contour cache

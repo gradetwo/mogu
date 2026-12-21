@@ -139,6 +139,79 @@ def _make_notdef_glyph(upm: int, ascender: int, descender: int) -> Any:
     return pen.glyph()
 
 
+
+
+# Unicode source -> vertical presentation form code point (OpenType `vert` / `vrt2`).
+_VERTICAL_FORM_PAIRS: tuple[tuple[int, int], ...] = (
+    (0xFF0C, 0xFE10),  # ，
+    (0x3001, 0xFE11),  # 、
+    (0x3002, 0xFE12),  # 。
+    (0xFF1A, 0xFE13),  # ：
+    (0xFF1B, 0xFE14),  # ；
+    (0xFF01, 0xFE15),  # ！
+    (0xFF1F, 0xFE16),  # ？
+    (0x2026, 0xFE19),  # …
+    (0xFF08, 0xFE35),  # （
+    (0xFF09, 0xFE36),  # ）
+    (0xFF3B, 0xFE47),  # ［
+    (0xFF3D, 0xFE48),  # ］
+    (0xFF5B, 0xFE5B),  # ｛
+    (0xFF5D, 0xFE5C),  # ｝
+    (0x3008, 0xFE3F),  # 〈
+    (0x3009, 0xFE40),  # 〉
+    (0x300A, 0xFE3D),  # 《
+    (0x300B, 0xFE3E),  # 》
+    (0x3010, 0xFE3B),  # 【
+    (0x3011, 0xFE3C),  # 】
+    (0x2014, 0xFE31),  # —
+    (0x2015, 0xFE32),  # ―
+)
+
+
+def _rotate_contours_for_vertical(
+    contours: list[list[tuple[float, float]]], upm: int
+) -> list[list[tuple[float, float]]]:
+    """Derive a vertical presentation form from a horizontal punctuation outline.
+
+    Rotates 90 degrees clockwise around the em box centre and moves the mark to the
+    upper-right corner, matching the placement convention of CJK vertical punctuation.
+    """
+    c = upm * 0.5
+    dx = upm * 0.26
+    dy = -upm * 0.26
+    out: list[list[tuple[float, float]]] = []
+    for ring in contours:
+        nr = []
+        for x, y in ring:
+            rx = c + (y - c)
+            ry = c - (x - c)
+            nr.append((max(0.0, min(float(upm), rx + dx)), max(0.0, min(float(upm), ry + dy))))
+        out.append(nr)
+    return out
+
+
+def _build_vertical_gsub_features(
+    fb: FontBuilder,
+    vert_map: dict[str, str],
+) -> list[str]:
+    """Attach real OpenType GSUB `vert` and `vrt2` features to the font builder."""
+    from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+
+    if not vert_map:
+        return []
+    lines = ["languagesystem DFLT dflt;", "languagesystem hani dflt;"]
+    rules = [f"sub {src} by {dst};" for src, dst in vert_map.items() if src != dst]
+    if not rules:
+        # Keep a valid GSUB table with a harmless identity rule when a font only contains ideographs.
+        src = next(iter(vert_map))
+        rules = [f"sub {src} by {src};"]
+    body = " ".join(rules)
+    lines.append(f"feature vert {{ {body} }} vert;")
+    lines.append(f"feature vrt2 {{ {body} }} vrt2;")
+    addOpenTypeFeaturesFromString(fb.font, "\n".join(lines))
+    return ["vert", "vrt2"]
+
+
 def build_ttf_font(
     cfg: MoguConfig,
     *,
@@ -186,6 +259,7 @@ def build_ttf_font(
     cache_hits = 0
 
     seen_codepoints: set[int] = set()
+    compiled_contours: dict[str, list[list[tuple[float, float]]]] = {}
     for ir in glyph_irs:
         ch = str(ir.get("char", ""))
         if len(ch) != 1:
@@ -240,6 +314,7 @@ def build_ttf_font(
             continue
 
         seen_codepoints.add(cp)
+        compiled_contours[ch] = contours
         glyph_order.append(gname)
         cmap[cp] = gname
         glyf_table[gname] = ttg
@@ -248,6 +323,33 @@ def build_ttf_font(
         hmtx[gname] = (upm, lsb)
         vmtx[gname] = (upm, tsb)
         source_ir_hashes.append(ir_hash)
+
+    # Vertical writing support: synthesize or reuse vertical presentation forms and
+    # wire them through OpenType GSUB `vert` / `vrt2` substitutions.
+    cp_to_gname = dict(cmap)
+    vert_map: dict[str, str] = {}
+    for src_cp, dst_cp in _VERTICAL_FORM_PAIRS:
+        src_gname = cp_to_gname.get(src_cp)
+        if not src_gname or src_cp not in seen_codepoints:
+            continue
+        dst_gname = cp_to_gname.get(dst_cp)
+        if not dst_gname:
+            ch_src = chr(src_cp)
+            dst_gname = f"uni{dst_cp:04X}"
+            if dst_gname not in glyf_table:
+                alt_contours = _rotate_contours_for_vertical(compiled_contours.get(ch_src, []), upm)
+                alt_glyph = _contours_to_ttglyph(alt_contours, ascender=ascender)
+                glyph_order.append(dst_gname)
+                glyf_table[dst_gname] = alt_glyph
+                lsb = int(getattr(alt_glyph, "xMin", 0) or 0)
+                tsb = int(ascender - int(getattr(alt_glyph, "yMax", ascender) or ascender))
+                hmtx[dst_gname] = (upm, lsb)
+                vmtx[dst_gname] = (upm, tsb)
+                cp_to_gname[dst_cp] = dst_gname
+        vert_map[src_gname] = dst_gname
+    # Also keep the feature table present for pure-ideograph fonts (identity fallback).
+    if not vert_map and len(glyph_order) > 2:
+        vert_map[glyph_order[2]] = glyph_order[2]
 
     fb = FontBuilder(upm, isTTF=True)
     fb.setupGlyphOrder(glyph_order)
@@ -279,6 +381,7 @@ def build_ttf_font(
         achVendID="MOGU",
     )
     fb.setupPost()
+    vertical_gsub_features = _build_vertical_gsub_features(fb, vert_map)
 
     ttf_path = out_dir / f"{master_id}_{weight}.ttf"
     fb.save(str(ttf_path))
@@ -333,7 +436,9 @@ def build_ttf_font(
         "source_ir_list_sha256": canonical_sha256(sorted(source_ir_hashes)),
         "capabilities": {
             "vertical_metrics_vmtx": True,
-            "vertical_gsub_supported": False,
+            "vertical_gsub_supported": bool(vertical_gsub_features),
+            "vertical_gsub_features": vertical_gsub_features,
+            "vertical_gsub_substitutions": len(vert_map),
             "web_woff2_export": woff2_path is not None,
             "web_woff_export": woff_path is not None,
         },

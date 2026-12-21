@@ -46,7 +46,10 @@ def test_ttf_compile_render_and_failed_glyph_tracking(tmp_cfg: MoguConfig) -> No
     assert tt["hhea"].ascent == 880
     assert tt["hhea"].descent == -120
     assert "vhea" in tt and "vmtx" in tt
-    assert "GSUB" not in tt  # No fake calt variants
+    # Only real vertical-writing GSUB features are allowed (no fake calt/multi-weight variants).
+    gsub_tags = {fr.FeatureTag for fr in tt["GSUB"].table.FeatureList.FeatureRecord}
+    assert gsub_tags <= {"vert", "vrt2"}
+    assert "calt" not in gsub_tags
     tt.close()
 
     manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))

@@ -860,8 +860,15 @@ def run_unseen_pipeline(
     style_auditor_provider: VLMProvider | None = None,
     reference_paths: list[Path] | None = None,
     allow_unverified_style_audit: bool = False,
+    max_style_retry_rounds: int = 2,
 ) -> dict[str, Any]:
-    """Full unseen character pipeline: StyleFitRequest -> style-fit -> Dedup -> BlindRank -> Persist -> StyleAuditor."""
+    """Full unseen character pipeline: StyleFitRequest -> style-fit -> Dedup -> BlindRank -> Persist -> StyleAuditor.
+
+    When StyleAuditor rejects a batch (or localized defect glyphs), offending characters are
+    automatically regenerated with a fresh seed / perturbed style_strength and re-audited for up to
+    ``max_style_retry_rounds`` extra rounds. Only characters that still fail after the retry budget
+    are escalated to the human review queue.
+    """
     cfg.ensure_dirs()
     run_id = f"unseen_{master_id}_{uuid.uuid4().hex[:8]}"
     run_dir = cfg.paths.runs / run_id
@@ -869,6 +876,8 @@ def run_unseen_pipeline(
     sm = JobStateMachine(repo, kind="unseen", run_id=run_id)
     queue = HumanReviewQueue(cfg.paths.review_queue_path)
     fit_runner = runner or YanshiFitRunner(cfg.yanshi)
+    retry_budget = max(0, min(int(max_style_retry_rounds), 5))
+    strength_cycle = [1.0, 1.35, 0.80, 1.50, 0.65, 1.20]
 
     # Resolve authentic reference images (never self-compare against newly generated candidates!)
     refs = list(reference_paths or [])
@@ -886,12 +895,16 @@ def run_unseen_pipeline(
                 if ref_count >= 4:
                     break
 
-    results: list[dict[str, Any]] = []
-    accepted_renders: list[Path] = []
+    results_by_char: dict[str, dict[str, Any]] = {}
     persisted_glyph_ids: list[str] = []
     accepted_glyph_ids: list[str] = []
     escalated: list[str] = []
     gid_to_char: dict[str, str] = {}
+    char_to_gid: dict[str, str] = {}
+    attempt_count_by_char: dict[str, int] = {ch: 0 for ch in chars}
+    last_verdict_by_char: dict[str, str | None] = {}
+    audit_verdict: dict[str, Any] | None = None
+    audit_blocked = False
 
     try:
         sm.transition("composed", payload={"master_id": master_id, "char_count": len(chars)})
@@ -902,7 +915,11 @@ def run_unseen_pipeline(
         idem_cache = IdempotencyCache(cfg.paths.runs / "_idempotency_cache" / "style_fit")
         cache_data_root = cfg.paths.runs / "_idempotency_cache" / "style_fit_data"
 
-        def _prepare_unseen_char(ch: str) -> tuple[str, dict[str, Any], Path, list[CandidateRecord], int]:
+        def _prepare_unseen_char(
+            ch: str, attempt_idx: int
+        ) -> tuple[str, dict[str, Any], Path, list[CandidateRecord], int]:
+            retry_seed = 2026 + attempt_idx * 104729
+            retry_strength = strength_cycle[attempt_idx % len(strength_cycle)]
             req = build_style_fit_request(
                 cfg,
                 master_id=master_id,
@@ -913,13 +930,16 @@ def run_unseen_pipeline(
                 skeleton_index=skeleton_index,
                 skeleton_version_override=skeleton_ver,
                 style_pack_doc=style_pack_doc,
+                seed=retry_seed,
+                style_strength=retry_strength,
             )
-            char_dir = run_dir / f"u{ord(ch):04X}"
+            char_dir = run_dir / f"attempt{attempt_idx}" / f"u{ord(ch):04X}"
             cache_key = canonical_sha256({
                 "stage": "unseen_style_fit",
                 "request": req,
                 "fit_bin": cfg.yanshi.fit_bin,
                 "jobs": cfg.yanshi.jobs,
+                "attempt": attempt_idx,
             })
             cached = idem_cache.get(cache_key)
             cached_out = Path(str(cached.get("out_dir", ""))) if isinstance(cached, dict) else None
@@ -939,97 +959,129 @@ def run_unseen_pipeline(
                     "out_dir": str(dest_out),
                     "request_sha256": req.get("request_sha256") if isinstance(req, dict) else None,
                     "char": ch,
+                    "attempt": attempt_idx,
                 })
                 sf_out = dest_out
             kept_cands, dup_cands = _discover_unseen_candidates(sf_out, ch)
             return (ch, req, char_dir, kept_cands, len(dup_cands))
 
-        def _safe_prepare_unseen_char(ch: str) -> tuple[str, dict[str, Any] | None, Path, list[CandidateRecord], int, str | None]:
+        def _safe_prepare_unseen_char(
+            ch: str, attempt_idx: int
+        ) -> tuple[str, dict[str, Any] | None, Path, list[CandidateRecord], int, str | None]:
             try:
-                ch_, req_, cdir_, kept_, dup_ = _prepare_unseen_char(ch)
+                ch_, req_, cdir_, kept_, dup_ = _prepare_unseen_char(ch, attempt_idx)
                 return ch_, req_, cdir_, kept_, dup_, None
             except Exception as exc:  # noqa: BLE001
-                logger.warning("style fit failed for unseen char %s: %s", ch, exc)
-                return ch, None, run_dir / f"u{ord(ch):04X}", [], 0, str(exc)
+                logger.warning("style fit failed for unseen char %s (attempt %s): %s", ch, attempt_idx, exc)
+                return ch, None, run_dir / f"attempt{attempt_idx}" / f"u{ord(ch):04X}", [], 0, str(exc)
 
-        max_unseen_workers = min(max(1, int(cfg.yanshi.jobs)), max(1, len(chars)))
-        if max_unseen_workers > 1 and len(chars) > 1:
-            with ThreadPoolExecutor(max_workers=max_unseen_workers) as pool:
-                per_char_cands = list(pool.map(_safe_prepare_unseen_char, chars))
-        else:
-            per_char_cands = [_safe_prepare_unseen_char(ch) for ch in chars]
-
-        sm.transition("candidates_ready", payload={"total_chars": len(per_char_cands)})
-        sm.transition("blind_ranking", payload={"master_id": master_id})
-
-        for ch, req, char_dir, cand_records, dup_count, prep_error in per_char_cands:
-            winner_id: str | None = None
-            verdict_id: str | None = None
-            persisted_gid: str | None = None
-
-            if req is None:
+        def _enqueue_escalation(
+            ch: str, reason: str, char_dir: Path, verdict_id: str | None, item_type: str, extra: dict[str, Any] | None = None
+        ) -> None:
+            if ch not in escalated:
                 escalated.append(ch)
-                queue.enqueue(
-                    glyph_id=f"unseen:{master_id}:{ch}",
-                    reason=f"style_fit_failed:{prep_error or 'unknown'}",
-                    evidence_paths=[str(char_dir)],
-                    agent_verdict_id=None,
-                    metadata={"item_type": "style_fit_runtime_error", "run_id": run_id, "error": prep_error},
-                )
-            elif not cand_records:
-                escalated.append(ch)
-                queue.enqueue(
-                    glyph_id=f"unseen:{master_id}:{ch}",
-                    reason="no_valid_style_fit_candidates",
-                    evidence_paths=[str(char_dir)],
-                    agent_verdict_id=None,
-                    metadata={"item_type": "blind_rank_no_candidates", "run_id": run_id},
-                )
-            elif blind_rank_provider is None and not cfg.vision.model_blind_rank:
-                escalated.append(ch)
-                queue.enqueue(
-                    glyph_id=f"unseen:{master_id}:{ch}",
-                    reason="blind_rank_provider_not_configured",
-                    evidence_paths=[str(char_dir)],
-                    agent_verdict_id=None,
-                    metadata={"item_type": "blind_rank_missing_provider", "run_id": run_id},
-                )
+            meta = {"item_type": item_type, "run_id": run_id, "char": ch, "retry_rounds": attempt_count_by_char.get(ch, 0)}
+            if extra:
+                meta.update(extra)
+            queue.enqueue(
+                glyph_id=f"unseen:{master_id}:{ch}",
+                reason=reason,
+                evidence_paths=[str(char_dir)],
+                agent_verdict_id=verdict_id,
+                metadata=meta,
+            )
+
+        pending_chars: list[str] = [ch for ch in dict.fromkeys(chars)]
+        final_accepted_chars: set[str] = set()
+
+        for attempt_idx in range(retry_budget + 1):
+            if not pending_chars:
+                break
+            if attempt_idx > 0:
+                sm.transition("style_fit_queued", payload={"attempt": attempt_idx, "chars": "".join(pending_chars)})
+            sm.transition("candidates_ready", payload={"attempt": attempt_idx, "chars": len(pending_chars)})
+            sm.transition("blind_ranking", payload={"attempt": attempt_idx, "master_id": master_id})
+
+            for ch in pending_chars:
+                attempt_count_by_char[ch] = attempt_count_by_char.get(ch, 0) + 1
+
+            max_unseen_workers = min(max(1, int(cfg.yanshi.jobs)), max(1, len(pending_chars)))
+            if max_unseen_workers > 1 and len(pending_chars) > 1:
+                with ThreadPoolExecutor(max_workers=max_unseen_workers) as pool:
+                    per_char_cands = list(
+                        pool.map(lambda c: _safe_prepare_unseen_char(c, attempt_idx), pending_chars)
+                    )
             else:
-                br_prov = blind_rank_provider or create_vlm_provider(
-                    cfg.vision, role="blind_rank", cache_dir=cfg.vision.cache_dir, raw_log_dir=run_dir / "vlm_raw"
-                )
-                v, winner_id, _ = run_blind_rank(
-                    br_prov,
-                    char=ch,
-                    script=script,
-                    master_id=master_id,
-                    candidates=cand_records,
-                    reference_paths=refs,
-                    out_dir=char_dir / "blind_rank",
-                )
-                verdict_id = v["verdict_id"]
-                repo.set_verdict(v, evidence_dir=str(char_dir / "blind_rank"))
-                if winner_id:
-                    win_rec = next((c for c in cand_records if c.candidate_id == winner_id), None)
+                per_char_cands = [_safe_prepare_unseen_char(ch, attempt_idx) for ch in pending_chars]
+
+            retry_next: list[str] = []
+            retry_reasons: dict[str, tuple[str, Path, str | None, str, dict[str, Any] | None]] = {}
+            attempt_accepted: list[dict[str, Any]] = []
+            attempt_gids: list[str] = []
+            attempt_gid_to_char: dict[str, str] = {}
+            attempt_renders: list[Path] = []
+            attempt_chars: list[str] = []
+            batch_error_escalation: tuple[str, Path, str | None] | None = None
+
+            for ch, req, char_dir, cand_records, dup_count, prep_error in per_char_cands:
+                winner_id: str | None = None
+                verdict_id: str | None = None
+                persisted_gid: str | None = None
+
+                if req is None:
+                    retry_next.append(ch)
+                    retry_reasons[ch] = (
+                        f"style_fit_failed:{prep_error or 'unknown'}", char_dir, None,
+                        "style_fit_runtime_error", {"error": prep_error},
+                    )
+                elif not cand_records:
+                    retry_next.append(ch)
+                    retry_reasons[ch] = (
+                        "no_valid_style_fit_candidates", char_dir, None, "blind_rank_no_candidates", None
+                    )
+                elif blind_rank_provider is None and not cfg.vision.model_blind_rank:
+                    retry_next.append(ch)
+                    retry_reasons[ch] = (
+                        "blind_rank_provider_not_configured", char_dir, None, "blind_rank_missing_provider", None
+                    )
+                else:
+                    br_prov = blind_rank_provider or create_vlm_provider(
+                        cfg.vision, role="blind_rank", cache_dir=cfg.vision.cache_dir, raw_log_dir=run_dir / "vlm_raw"
+                    )
+                    v, winner_id, _ = run_blind_rank(
+                        br_prov,
+                        char=ch,
+                        script=script,
+                        master_id=master_id,
+                        candidates=cand_records,
+                        reference_paths=refs,
+                        out_dir=char_dir / "blind_rank",
+                    )
+                    verdict_id = v["verdict_id"]
+                    repo.set_verdict(v, evidence_dir=str(char_dir / "blind_rank"))
+                    win_rec = next((c for c in cand_records if c.candidate_id == winner_id), None) if winner_id else None
                     if win_rec:
-                        accepted_renders.append(win_rec.render_path)
-                        # Persist winning unseen IR into Repository & mark_accepted so font pipeline can use it!
                         try:
                             win_ir = json.loads(win_rec.ir_path.read_text(encoding="utf-8"))
                             win_ir["char"] = ch
                             win_ir["script"] = canonical_script(win_ir.get("script") or script)
-                            existing_unseen = [
-                                r
-                                for r in repo.query_glyphs(master_id=master_id, char=ch)
-                                if r.get("work_id") == "unseen_synth"
-                            ]
-                            persisted_gid = make_glyph_id(master_id, "unseen_synth", ch, len(existing_unseen))
+                            if ch in char_to_gid:
+                                persisted_gid = char_to_gid[ch]
+                            else:
+                                existing_unseen = [
+                                    r
+                                    for r in repo.query_glyphs(master_id=master_id, char=ch)
+                                    if r.get("work_id") == "unseen_synth"
+                                ]
+                                persisted_gid = make_glyph_id(master_id, "unseen_synth", ch, len(existing_unseen))
+                                char_to_gid[ch] = persisted_gid
                             win_ir["glyph_id"] = persisted_gid
                             prov = win_ir.setdefault("provenance", {})
                             prov["master_id"] = master_id
                             prov["work_id"] = "unseen_synth"
                             prov["provenance_grade"] = "synthetic"
                             prov.setdefault("license", cfg.fonts.license)
+                            prov["style_audit_retry_round"] = attempt_idx
                             qual = win_ir.setdefault("quality", {})
                             qual["accepted"] = True
                             qual["agent_review"] = v
@@ -1038,119 +1090,189 @@ def run_unseen_pipeline(
                             dest_path = cfg.paths.glyphs_dir / master_id / "unseen_synth" / safe_name
                             repo.insert_glyph(win_ir, dest_path, fit_run_id=run_id)
                             repo.mark_accepted(persisted_gid, True, agent_review=v)
-                            persisted_glyph_ids.append(persisted_gid)
-                            accepted_glyph_ids.append(persisted_gid)
+                            if persisted_gid not in persisted_glyph_ids:
+                                persisted_glyph_ids.append(persisted_gid)
                             gid_to_char[persisted_gid] = ch
+                            attempt_accepted.append({
+                                "char": ch, "gid": persisted_gid, "render": win_rec.render_path,
+                                "verdict_id": verdict_id, "char_dir": char_dir, "candidates": len(cand_records), "dup": dup_count,
+                            })
+                            attempt_gids.append(persisted_gid)
+                            attempt_gid_to_char[persisted_gid] = ch
+                            attempt_renders.append(win_rec.render_path)
+                            attempt_chars.append(ch)
                         except Exception as persist_exc:  # noqa: BLE001
                             persisted_gid = None
-                            escalated.append(ch)
-                            queue.enqueue(
-                                glyph_id=f"unseen:{master_id}:{ch}",
-                                reason=f"candidate_persist_failed:{persist_exc}",
-                                evidence_paths=[str(char_dir)],
-                                agent_verdict_id=verdict_id,
-                                metadata={"item_type": "unseen_persist_failure", "run_id": run_id, "error": str(persist_exc)},
+                            retry_next.append(ch)
+                            retry_reasons[ch] = (
+                                f"candidate_persist_failed:{persist_exc}", char_dir, verdict_id,
+                                "unseen_persist_failure", {"error": str(persist_exc)},
                             )
-                else:
-                    escalated.append(ch)
-                    queue.enqueue(
-                        glyph_id=f"unseen:{master_id}:{ch}",
-                        reason="BlindRank did not select a passing candidate",
-                        evidence_paths=[str(char_dir / "blind_rank")],
-                        agent_verdict_id=verdict_id,
-                        metadata={"item_type": "blind_rank_escalation", "run_id": run_id},
-                    )
-            results.append(
-                {
-                    "char": ch,
-                    "request_sha256": req.get("request_sha256") if isinstance(req, dict) else None,
-                    "candidate_count": len(cand_records),
-                    "deduplicated_count": dup_count,
-                    "winner_id": winner_id,
-                    "persisted_glyph_id": persisted_gid,
-                    "verdict_id": verdict_id,
-                }
-            )
-
-        audit_verdict: dict[str, Any] | None = None
-        audit_blocked = False
-        if accepted_renders:
-            if style_auditor_provider is None and not cfg.vision.model_style_auditor:
-                if not allow_unverified_style_audit:
-                    audit_blocked = True
-                    for gid in accepted_glyph_ids:
-                        repo.mark_accepted(gid, False, agent_review=None)
-                        repo.record_event(run_id, gid, "style_audit_missing_provider", {"reason": "style_auditor_not_configured"})
-                    accepted_glyph_ids = []
-                    queue.enqueue(
-                        glyph_id=f"style_audit:{master_id}:{run_id}",
-                        reason="style_auditor_not_configured",
-                        evidence_paths=[str(run_dir)],
-                        agent_verdict_id=None,
-                        metadata={"item_type": "style_audit_missing_provider", "run_id": run_id},
-                    )
-            elif not refs:
-                audit_blocked = True
-                for gid in accepted_glyph_ids:
-                    repo.mark_accepted(gid, False, agent_review=None)
-                    repo.record_event(run_id, gid, "style_audit_missing_refs", {"reason": "no_authentic_references_for_style_audit"})
-                accepted_glyph_ids = []
-                queue.enqueue(
-                    glyph_id=f"style_audit:{master_id}:{run_id}",
-                    reason="no_authentic_references_for_style_audit",
-                    evidence_paths=[str(run_dir)],
-                    agent_verdict_id=None,
-                    metadata={"item_type": "style_audit_missing_refs", "run_id": run_id},
-                )
-            else:
-                sa_prov = style_auditor_provider or create_vlm_provider(
-                    cfg.vision, role="style_auditor", cache_dir=cfg.vision.cache_dir, raw_log_dir=run_dir / "vlm_raw"
-                )
-                audit_verdict = run_style_auditor(
-                    sa_prov,
-                    master_id=master_id,
-                    script=script,
-                    sample_paths=accepted_renders,
-                    reference_paths=refs,
-                    factual_stats={"accepted_count": len(accepted_renders), "total_requested": len(chars)},
-                    out_dir=run_dir / "style_audit",
-                )
-                repo.set_verdict(audit_verdict, evidence_dir=str(run_dir / "style_audit"))
-                if str(audit_verdict.get("verdict", "")).lower() != "pass":
-                    audit_blocked = True
-                    # Localize audit rejection when the visual verdict names affected chars/glyph IDs.
-                    localized_rejected = _localize_style_audit_offenders(
-                        audit_verdict, accepted_glyph_ids, gid_to_char
-                    )
-                    if localized_rejected and len(localized_rejected) < len(accepted_glyph_ids):
-                        kept_accepted = [gid for gid in accepted_glyph_ids if gid not in offenders]
-                        for gid in localized_rejected:
-                            repo.mark_accepted(gid, False, agent_review=audit_verdict)
-                            repo.record_event(run_id, gid, "style_audit_localized_reject", {"verdict_id": audit_verdict.get("verdict_id")})
-                            ch_bad = gid_to_char.get(gid, gid)
-                            if ch_bad not in escalated:
-                                escalated.append(ch_bad)
-                            queue.enqueue(
-                                glyph_id=gid,
-                                reason=f"StyleAuditor localized rejection: verdict={audit_verdict.get('verdict')}",
-                                evidence_paths=[str(run_dir / "style_audit")],
-                                agent_verdict_id=audit_verdict.get("verdict_id"),
-                                metadata={"item_type": "style_audit_localized_rejection", "run_id": run_id, "char": ch_bad},
-                            )
-                        accepted_glyph_ids = kept_accepted
                     else:
-                        # Roll back acceptance of synthetic batch when StyleAuditor rejects style consistency
-                        for gid in accepted_glyph_ids:
-                            repo.mark_accepted(gid, False, agent_review=audit_verdict)
-                        accepted_glyph_ids = []
-                        queue.enqueue(
-                            glyph_id=f"style_audit:{master_id}:{run_id}",
-                            reason=f"StyleAuditor blocked batch: verdict={audit_verdict.get('verdict')}",
-                            evidence_paths=[str(run_dir / "style_audit")],
-                            agent_verdict_id=audit_verdict.get("verdict_id"),
-                            metadata={"item_type": "style_audit_rejection", "run_id": run_id},
+                        retry_next.append(ch)
+                        retry_reasons[ch] = (
+                            "BlindRank did not select a passing candidate",
+                            char_dir / "blind_rank", verdict_id, "blind_rank_escalation", None,
                         )
 
+                last_verdict_by_char[ch] = verdict_id
+                if persisted_gid is not None:
+                    results_by_char[ch] = {
+                        "char": ch,
+                        "request_sha256": req.get("request_sha256") if isinstance(req, dict) else None,
+                        "candidate_count": len(cand_records),
+                        "deduplicated_count": dup_count,
+                        "winner_id": winner_id,
+                        "persisted_glyph_id": persisted_gid,
+                        "verdict_id": verdict_id,
+                        "retry_round": attempt_idx,
+                    }
+
+            # --- StyleAuditor gate for accepted candidates in this attempt ---
+            audit_pass_chars: list[str] = []
+            if attempt_accepted:
+                sa_missing = style_auditor_provider is None and not cfg.vision.model_style_auditor
+                if sa_missing and not allow_unverified_style_audit:
+                    audit_blocked = True
+                    for gid in attempt_gids:
+                        repo.mark_accepted(gid, False, agent_review=None)
+                        repo.record_event(run_id, gid, "style_audit_missing_provider", {"reason": "style_auditor_not_configured"})
+                        retry_reasons[gid_to_char.get(gid, gid)] = (
+                            "style_auditor_not_configured", run_dir, None, "style_audit_missing_provider", None
+                        )
+                    batch_error_escalation = ("style_auditor_not_configured", run_dir, None)
+                elif not refs:
+                    audit_blocked = True
+                    for gid in attempt_gids:
+                        repo.mark_accepted(gid, False, agent_review=None)
+                        repo.record_event(run_id, gid, "style_audit_missing_refs", {"reason": "no_authentic_references_for_style_audit"})
+                        retry_reasons[gid_to_char.get(gid, gid)] = (
+                            "no_authentic_references_for_style_audit", run_dir, None, "style_audit_missing_refs", None
+                        )
+                    batch_error_escalation = ("no_authentic_references_for_style_audit", run_dir, None)
+                else:
+                    sa_prov = style_auditor_provider or create_vlm_provider(
+                        cfg.vision, role="style_auditor", cache_dir=cfg.vision.cache_dir, raw_log_dir=run_dir / "vlm_raw"
+                    )
+                    audit_out_dir = run_dir / f"style_audit_attempt{attempt_idx}"
+                    audit_verdict = run_style_auditor(
+                        sa_prov,
+                        master_id=master_id,
+                        script=script,
+                        sample_paths=attempt_renders,
+                        reference_paths=refs,
+                        factual_stats={"accepted_count": len(attempt_renders), "total_requested": len(chars), "attempt": attempt_idx},
+                        out_dir=audit_out_dir,
+                    )
+                    repo.set_verdict(audit_verdict, evidence_dir=str(audit_out_dir))
+                    verdict_ok = str(audit_verdict.get("verdict", "")).lower() == "pass"
+                    if verdict_ok:
+                        audit_blocked = False
+                        for item in attempt_accepted:
+                            ch = item["char"]
+                            final_accepted_chars.add(ch)
+                            if item["gid"] not in accepted_glyph_ids:
+                                accepted_glyph_ids.append(item["gid"])
+                            audit_pass_chars.append(ch)
+                    else:
+                        audit_blocked = True
+                        localized = _localize_style_audit_offenders(
+                            audit_verdict, attempt_gids, attempt_gid_to_char
+                        )
+                        if localized and len(localized) < len(attempt_gids):
+                            kept_gids = [gid for gid in attempt_gids if gid not in localized]
+                            for item in attempt_accepted:
+                                if item["gid"] in kept_gids:
+                                    final_accepted_chars.add(item["char"])
+                                    if item["gid"] not in accepted_glyph_ids:
+                                        accepted_glyph_ids.append(item["gid"])
+                                    audit_pass_chars.append(item["char"])
+                            for gid in localized:
+                                ch_bad = attempt_gid_to_char.get(gid, gid)
+                                repo.mark_accepted(gid, False, agent_review=audit_verdict)
+                                repo.record_event(run_id, gid, "style_audit_localized_reject", {"verdict_id": audit_verdict.get("verdict_id"), "attempt": attempt_idx})
+                                retry_reasons[ch_bad] = (
+                                    f"StyleAuditor localized rejection: verdict={audit_verdict.get('verdict')}",
+                                    audit_out_dir, audit_verdict.get("verdict_id"), "style_audit_localized_rejection", None,
+                                )
+                                if ch_bad not in retry_next:
+                                    retry_next.append(ch_bad)
+                        else:
+                            # Batch rejection: roll back all synthetic candidates from this attempt and retry them.
+                            for gid in attempt_gids:
+                                ch_bad = attempt_gid_to_char.get(gid, gid)
+                                repo.mark_accepted(gid, False, agent_review=audit_verdict)
+                                retry_reasons[ch_bad] = (
+                                    f"StyleAuditor blocked batch: verdict={audit_verdict.get('verdict')}",
+                                    audit_out_dir, audit_verdict.get("verdict_id"), "style_audit_rejection", None,
+                                )
+                                if ch_bad not in retry_next:
+                                    retry_next.append(ch_bad)
+                        # Update result records with audit outcome for this attempt.
+                        for item in attempt_accepted:
+                            rec = results_by_char.get(item["char"])
+                            if rec is not None:
+                                rec["style_audit_verdict_id"] = audit_verdict.get("verdict_id")
+                                rec["accepted_after_audit"] = item["char"] in audit_pass_chars
+
+            # Characters that failed before audit also join the next regeneration round.
+            for ch in per_char_cands:
+                ch_name = ch[0]
+                if ch_name in retry_next or ch_name in audit_pass_chars:
+                    continue
+                if ch_name in results_by_char and ch_name in attempt_chars and ch_name not in audit_pass_chars:
+                    # Was accepted but audit rejected without explicit list (should be in retry_next already)
+                    retry_next.append(ch_name)
+                elif ch_name not in results_by_char and ch_name not in retry_next:
+                    # Failed before persistence (prep/blindrank) but no reason recorded: retry generically.
+                    retry_reasons.setdefault(ch_name, ("unseen_attempt_failed", run_dir, last_verdict_by_char.get(ch_name), "unseen_attempt_failed", None))
+                    retry_next.append(ch_name)
+
+            if batch_error_escalation is not None:
+                # Missing provider/reference config cannot be fixed by retrying generation.
+                reason, ev_dir, vid = batch_error_escalation
+                for ch in pending_chars:
+                    _enqueue_escalation(ch, reason, ev_dir, vid, "style_audit_missing_provider" if "provider" in reason else "style_audit_missing_refs")
+                    if ch in char_to_gid:
+                        repo.mark_accepted(char_to_gid[ch], False, agent_review=None)
+                pending_chars = []
+                break
+
+            # Deduplicate while preserving order and excluding chars already finally accepted.
+            retry_next = [c for c in dict.fromkeys(retry_next) if c not in final_accepted_chars]
+            if not retry_next:
+                pending_chars = []
+                break
+            if attempt_idx >= retry_budget:
+                # Retry budget exhausted: enqueue each character with its last failure reason.
+                for ch in retry_next:
+                    reason, ev_dir, vid, item_type, extra = retry_reasons.get(
+                        ch, ("unseen_retry_budget_exhausted", run_dir, None, "unseen_retry_exhausted", None)
+                    )
+                    _enqueue_escalation(ch, reason, ev_dir, vid, item_type, extra)
+                    if ch in char_to_gid:
+                        repo.mark_accepted(char_to_gid[ch], False, agent_review=audit_verdict)
+                pending_chars = []
+                break
+            sm.transition("retry_with_constraints", payload={"retry_round": attempt_idx + 1, "chars": "".join(retry_next)})
+            pending_chars = retry_next
+
+        results = [
+            results_by_char.get(
+                ch,
+                {
+                    "char": ch,
+                    "request_sha256": None,
+                    "candidate_count": 0,
+                    "deduplicated_count": 0,
+                    "winner_id": None,
+                    "persisted_glyph_id": char_to_gid.get(ch),
+                    "verdict_id": last_verdict_by_char.get(ch),
+                    "retry_round": max(0, attempt_count_by_char.get(ch, 1) - 1),
+                },
+            )
+            for ch in dict.fromkeys(chars)
+        ]
         final_state = "human_queue" if (escalated or audit_blocked) else "accepted"
         sm.transition(
             final_state,
@@ -1159,6 +1281,7 @@ def run_unseen_pipeline(
                 "persisted": len(persisted_glyph_ids),
                 "accepted": len(accepted_glyph_ids),
                 "audit_blocked": audit_blocked,
+                "retry_rounds": attempt_count_by_char,
             },
         )
         return {
@@ -1172,12 +1295,12 @@ def run_unseen_pipeline(
             "escalated_chars": escalated,
             "style_audit": audit_verdict,
             "audit_blocked": audit_blocked,
+            "retry_rounds": dict(attempt_count_by_char),
         }
     except Exception as exc:  # noqa: BLE001
         if sm.state not in ("accepted", "human_queue"):
             sm.transition("human_queue", payload={"error": str(exc)})
         raise
-
 
 def run_font_pipeline(
     cfg: MoguConfig,

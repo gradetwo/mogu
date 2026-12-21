@@ -105,3 +105,114 @@ def test_style_audit_offender_localization() -> None:
     partial = {"defects": [{"affected_chars": ["和"]}]}
     assert _localize_style_audit_offenders(partial, gids, mapping) == ["m/u/和/1"]
     assert _localize_style_audit_offenders({"defects": []}, gids, mapping) == []
+
+
+def test_font_build_emits_vertical_gsub_and_synthesizes_alternate(tmp_cfg: MoguConfig) -> None:
+    irs = [
+        make_sample_ir(char="永", glyph_id="v/w/永/0", master="v"),
+        make_sample_ir(char="，", glyph_id="v/w/，/1", master="v"),
+    ]
+    res = build_ttf_font(tmp_cfg, master_id="v", glyph_irs=irs, charset="永，", build_id="b_vert")
+    manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+    caps = manifest["capabilities"]
+    assert caps["vertical_gsub_supported"] is True
+    assert caps["vertical_gsub_features"] == ["vert", "vrt2"]
+    assert caps["vertical_gsub_substitutions"] >= 1
+    tt = TTFont(str(res.ttf_path))
+    order = tt.getGlyphOrder()
+    assert "uniFE10" in order and "uniFF0C" in order
+    tags = {fr.FeatureTag for fr in tt["GSUB"].table.FeatureList.FeatureRecord}
+    assert tags == {"vert", "vrt2"}
+    # Verify a single-substitution lookup maps U+FF0C glyph to its vertical alternate.
+    subst = {}
+    for lookup in tt["GSUB"].table.LookupList.Lookup:
+        for st in lookup.SubTable:
+            if hasattr(st, "mapping"):
+                subst.update(st.mapping)
+    assert subst.get("uniFF0C") == "uniFE10"
+
+
+def test_style_fit_request_carries_seed_and_style_strength(tmp_cfg: MoguConfig) -> None:
+    req = build_style_fit_request(
+        tmp_cfg, master_id="m", char="永", script="kai", seed=104755, style_strength=1.35
+    )
+    assert req["seed"] == 104755
+    assert req["style_strength"] == 1.35
+    assert "request_sha256" in req
+
+
+def test_unseen_pipeline_regenerates_until_style_auditor_passes(tmp_path: Path) -> None:
+    import stat
+    import sys
+
+    from mogu.orchestrator.runner import YanshiFitRunner
+    from mogu.orchestrator.pipelines import run_unseen_pipeline
+    from mogu.store.blobs import BlobStore
+    from mogu.vision.provider import FixtureVLMProvider
+    from mogu.config import YanshiConfig
+
+    from .conftest import make_sample_ir
+
+    cfg = MoguConfig(paths=type("P", (), {})()) if False else None
+    from mogu.config import load_config
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+    blobs = BlobStore(cfg.paths.blobs_dir)
+    ir = make_sample_ir(char="永", glyph_id="m/w/永/0", master="m")
+    fake_bin = tmp_path / "fake-yanshi"
+    fake_bin.write_text(
+        f"""#!{sys.executable}
+import argparse, json, pathlib
+from PIL import Image, ImageDraw
+p = argparse.ArgumentParser()
+p.add_argument("subcmd")
+p.add_argument("--request", required=True)
+p.add_argument("--out-dir", required=True)
+p.add_argument("--jobs", default="1")
+args = p.parse_args()
+out = pathlib.Path(args.out_dir); out.mkdir(parents=True, exist_ok=True)
+ir = json.loads({json.dumps(json.dumps(ir, ensure_ascii=False))})
+def make_png(path):
+    img = Image.new("RGB", (128, 128), (255, 255, 255))
+    ImageDraw.Draw(img).rectangle([32, 32, 96, 96], fill=(15, 15, 15)); img.save(path)
+if args.subcmd == "style-fit":
+    for idx in (1, 2):
+        (out / f"cand_{{idx}}_ir.json").write_text(json.dumps(ir, ensure_ascii=False), encoding="utf-8")
+        make_png(out / f"cand_{{idx}}.png")
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="v2_request"))
+    ref = tmp_path / "ref.png"
+    from PIL import Image
+    Image.new("RGB", (64, 64), (255, 255, 255)).save(ref)
+    br_prov = FixtureVLMProvider({"blind_rank": {
+        "verdict": "pass", "winner": "A",
+        "scores": {"overall": 90.0, "structure": 90.0, "style_likeness": 90.0},
+        "checklist": {"missing_stroke": False}, "defects": [], "needs_human": False,
+        "rationale": "A", "hard_veto": [], "confidence": 0.9,
+    }})
+    sa_prov = FixtureVLMProvider({"style_auditor": [
+        {"verdict": "reject", "scores": {"overall": 60.0, "structure": 65.0, "style_likeness": 55.0},
+         "checklist": {"severe_style_mismatch": True}, "hard_veto": ["severe_style_mismatch"],
+         "defects": [{"type": "style_mismatch", "severity": "major", "description": "drifting", "affected_chars": ["永"]}],
+         "needs_human": False, "rationale": "retry needed", "confidence": 0.9},
+        {"verdict": "pass", "scores": {"overall": 92.0, "structure": 91.0, "style_likeness": 93.0},
+         "checklist": {"style_drift": False}, "defects": [], "needs_human": False,
+         "rationale": "now consistent", "hard_veto": [], "confidence": 0.92},
+    ]})
+    res = run_unseen_pipeline(
+        cfg, repo, blobs, master_id="m", chars=["永"], script="kai",
+        runner=runner, blind_rank_provider=br_prov, style_auditor_provider=sa_prov,
+        reference_paths=[ref], max_style_retry_rounds=2,
+    )
+    assert res["state"] == "accepted"
+    assert res["audit_blocked"] is False
+    assert res["retry_rounds"]["永"] == 2
+    assert len(res["accepted_glyph_ids"]) == 1
+    rows = repo.query_glyphs(master_id="m", char="永")
+    assert len(rows) == 1 and rows[0]["accepted"] == 1
+    repo.close()

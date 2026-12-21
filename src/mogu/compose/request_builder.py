@@ -307,6 +307,8 @@ def build_style_fit_request(
     skeleton_index: dict[str, dict[str, Any]] | None = None,
     skeleton_version_override: str | None = None,
     style_pack_doc: dict[str, Any] | None = None,
+    seed: int | None = None,
+    style_strength: float | None = None,
 ) -> dict[str, Any]:
     """Construct a deterministic style_fit_request.json payload."""
     if skeleton_index is not None:
@@ -395,5 +397,9 @@ def build_style_fit_request(
         "material_bounds": material_bounds,
         "retrieval": retrieval,
     }
+    if seed is not None:
+        payload["seed"] = int(seed)
+    if style_strength is not None:
+        payload["style_strength"] = round(float(style_strength), 3)
     payload["request_sha256"] = canonical_sha256(payload)
     return payload
