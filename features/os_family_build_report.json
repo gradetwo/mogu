@@ -1,25 +1,26 @@
 {
-  "calligrapher": "zhaozhiqian_clerical_pilot8",
+  "calligrapher": "sushi_hanshi",
   "charset": "gb2312",
-  "requested_chars": 6763,
+  "requested_chars": 500,
   "weights_built": [
     {
-      "calligrapher": "zhaozhiqian_clerical_pilot8",
+      "calligrapher": "sushi_hanshi",
       "weight": "Regular",
       "usWeightClass": 400,
       "optical_size": 24,
-      "glyph_count": 6898,
-      "cjk_count": 6763,
+      "glyph_count": 617,
+      "cjk_count": 500,
       "tier_counts": {
-        "tier_c_lineage_residual_atom": 6760,
-        "tier_a_verbatim_exemplar": 3
+        "tier_c_category_spine": 498,
+        "tier_b_partial_graft": 1,
+        "tier_a_verbatim_exemplar": 1
       },
-      "calt_alternates": 20,
+      "calt_alternates": 2,
       "vert_alternates": 15,
-      "ttf_path": "fonts/os_full_gb2312/MoguOS-zhaozhiqianclericalpilot8-Regular.ttf",
-      "ttf_kb": 4388.5,
-      "woff2_kb": 2334.6,
-      "elapsed_sec": 42.19
+      "ttf_path": "fonts/os_family/MoguOS-sushihanshi-Regular.ttf",
+      "ttf_kb": 331.9,
+      "woff2_kb": 190.0,
+      "elapsed_sec": 3.93
     }
   ]
 }

@@ -928,8 +928,110 @@ def apply_semantic_delta_override(glyph, override_rec):
     return glyph, applied
 
 
+_CAT_MASTER_CACHE = {}
+
+def load_category_master_skeleton(script_family):
+    """Load self-made script-category master skeleton bank (os/layer0_categories/<family>.master_skeleton.json)."""
+    if not script_family:
+        return None
+    if script_family in _CAT_MASTER_CACHE:
+        return _CAT_MASTER_CACHE[script_family]
+    cp = ROOT / "os" / "layer0_categories" / f"{script_family}.master_skeleton.json"
+    if not cp.exists():
+        _CAT_MASTER_CACHE[script_family] = None
+        return None
+    data = json.loads(cp.read_text(encoding="utf-8"))
+    _CAT_MASTER_CACHE[script_family] = data
+    return data
+
+
+def apply_category_stroke_spine(g, cat_master, dna, blend=0.68):
+    """Reshape synthesized/grafted strokes with the script category's authentic rubbing-derived spine & pressure envelope."""
+    if not g or not cat_master:
+        return g
+    atoms = cat_master.get("master_stroke_atoms", {})
+    fam = cat_master.get("script_family", "")
+    fam_blend = {"clerical": 0.72, "shoujin": 0.76, "kai": 0.68, "running": 0.60, "seal": 0.80, "cursive": 0.55}.get(fam, blend)
+
+    for st in g.get("strokes", []):
+        pr = st.get("profile", [])
+        if len(pr) < 4:
+            continue
+        dx = pr[-1]["x"] - pr[0]["x"]
+        dy = pr[-1]["y"] - pr[0]["y"]
+        chord = math.hypot(dx, dy)
+        if chord < 30.0:
+            continue
+        arc = sum(math.hypot(pr[i]["x"] - pr[i - 1]["x"], pr[i]["y"] - pr[i - 1]["y"]) for i in range(1, len(pr)))
+        if arc / max(chord, 1e-6) > 1.30:
+            continue
+        ang = math.degrees(math.atan2(dy, dx))
+        st_key = None
+        if chord < 110.0 and 15.0 <= ang <= 75.0:
+            st_key = "dian"
+        elif -24.0 <= ang <= 24.0 and chord >= 70.0:
+            st_key = "heng"
+        elif 66.0 <= ang <= 114.0 and chord >= 70.0:
+            st_key = "shu"
+        elif 114.0 < ang <= 165.0 and chord >= 65.0:
+            st_key = "pie"
+        elif 24.0 < ang < 66.0 and chord >= 100.0:
+            st_key = "na"
+        elif -65.0 <= ang < -24.0 and chord >= 45.0:
+            st_key = "ti"
+        if not st_key or st_key not in atoms:
+            continue
+        atom = atoms[st_key]
+        if atom.get("sample_count", 0) < 3:
+            continue
+        dp_ref = atom["d_perp_norm"]
+        re_ref = atom["r_env_norm"]
+        m_len = len(dp_ref)
+        ux, uy = dx / chord, dy / chord
+        nx, ny = -uy, ux
+        x0, y0 = pr[0]["x"], pr[0]["y"]
+        r_mean = sum(float(pt.get("r", 15.0)) for pt in pr) / len(pr)
+
+        tilt_shift_rad = 0.0
+        if st_key == "heng":
+            target_ang = float(atom.get("median_angle_deg", ang))
+            delta_deg = max(-6.0, min(6.0, (target_ang - ang) * 0.52))
+            tilt_shift_rad = math.radians(delta_deg)
+        ca, sa = math.cos(tilt_shift_rad), math.sin(tilt_shift_rad)
+        mx = 0.5 * (pr[0]["x"] + pr[-1]["x"])
+        my = 0.5 * (pr[0]["y"] + pr[-1]["y"])
+
+        n = len(pr)
+        for i, pt in enumerate(pr):
+            t = i / max(1, n - 1)
+            idx_f = t * (m_len - 1)
+            i0 = int(math.floor(idx_f))
+            i1 = min(m_len - 1, i0 + 1)
+            w = idx_f - i0
+            d_ref = (dp_ref[i0] * (1.0 - w) + dp_ref[i1] * w) * chord
+            r_ref = (re_ref[i0] * (1.0 - w) + re_ref[i1] * w) * r_mean
+
+            tx = x0 + t * chord * ux + d_ref * nx
+            ty = y0 + t * chord * uy + d_ref * ny
+            nx_pt = pt["x"] * (1.0 - fam_blend) + tx * fam_blend
+            ny_pt = pt["y"] * (1.0 - fam_blend) + ty * fam_blend
+            if abs(tilt_shift_rad) > 1e-4:
+                rx, ry = nx_pt - mx, ny_pt - my
+                nx_pt = mx + rx * ca - ry * sa
+                ny_pt = my + rx * sa + ry * ca
+            pt["x"] = round(nx_pt, 2)
+            pt["y"] = round(ny_pt, 2)
+            new_r = max(4.0, min(46.0, float(pt.get("r", r_mean)) * (1.0 - 0.55 * fam_blend) + r_ref * (0.55 * fam_blend)))
+            pt["r"] = round(new_r, 3)
+            if "r_left" in pt:
+                pt["r_left"] = round(new_r * 1.03, 3)
+            if "r_right" in pt:
+                pt["r_right"] = round(new_r * 0.97, 3)
+    return g
+
+
 def solve_character(ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_map, rad_bank, overrides_map,
-                    exemplar_taming=0.45, synth_rhythm=0.35, use_overrides=True):
+                    exemplar_taming=0.45, synth_rhythm=0.35, use_overrides=True, use_category_master=True):
     # Tier A: Verbatim Real Exemplar
     if ch in verbatim_map:
         g = copy.deepcopy(verbatim_map[ch])
@@ -940,11 +1042,23 @@ def solve_character(ch, cid, chassis_map, mmh, dna, base, atom_bank, verbatim_ma
         crec = chassis_map.get(ch)
         tps_layout = get_tps_layout(cid, verbatim_map, chassis_map)
         g = assemble_from_radical_bank(ch, crec, rad_bank, dna, chassis_map=chassis_map, mmh=mmh, atom_bank=atom_bank, base=base, tps_layout=tps_layout) if crec else None
+        cat_master = load_category_master_skeleton(dna.get("script_family")) if use_category_master else None
+        if g is None and cat_master and cat_master.get("master_radicals"):
+            # Tier B-CAT: Transfer from corresponding script category's self-made master skeleton bank!
+            cat_rb = {"radicals": cat_master["master_radicals"]}
+            g_cat = assemble_from_radical_bank(ch, crec, cat_rb, dna, chassis_map=chassis_map, mmh=mmh, atom_bank=atom_bank, base=base, tps_layout=tps_layout) if crec else None
+            if g_cat is not None:
+                g = apply_category_stroke_spine(g_cat, cat_master, dna, blend=0.30)
+                g["provenance_tier"] = "tier_b_category_master"
         if g is None:
-            # Tier C: Lineage Base + Residual DNA + Stroke-Organ Atom Synthesis (zero print-Kai fallback!)
+            # Tier C-CAT: Deform with self-made category stroke-spine & pressure atoms + calligrapher DNA residual
             g = syn.synthesize_glyph(ch, mmh, dna, base, atom_bank, verbatim_map={}, chassis_rec=crec)
             if g is not None:
-                g["provenance_tier"] = "tier_c_lineage_residual_atom"
+                if cat_master:
+                    g = apply_category_stroke_spine(g, cat_master, dna)
+                    g["provenance_tier"] = "tier_c_category_spine"
+                else:
+                    g["provenance_tier"] = "tier_c_lineage_residual_atom"
         if g is not None:
             apply_homogenization(g, is_exemplar=False, exemplar_taming=0.0, synth_rhythm=synth_rhythm)
 

@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""
+Mogu Stage 1 & 2 Builder — Category-Level Self-Made Master Skeletons
+Builds 6 authentic script-category master skeleton libraries (`os/layer0_categories/<family>.master_skeleton.json`)
+directly from public-domain calligraphy rubbings/exemplars, replacing Arphic (文鼎 PL Kaiti) printed medians
+as the primary structural & stroke-spine source.
+
+Emits MANDATORY visual inspection images:
+  - artifacts/visual_qa/stage1_category_master_radicals.jpg
+  - artifacts/visual_qa/stage2_category_stroke_atoms.jpg
+"""
+
+import json, math, sys
+from pathlib import Path
+from collections import defaultdict
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+ROOT = Path(__file__).resolve().parent.parent
+CORPUS_DIR = ROOT / "corpus"
+OUT_CAT_DIR = ROOT / "os" / "layer0_categories"
+RAD_DIR = ROOT / "os" / "layer2" / "radical_banks"
+VIS_DIR = ROOT / "artifacts" / "visual_qa"
+OUT_CAT_DIR.mkdir(parents=True, exist_ok=True)
+VIS_DIR.mkdir(parents=True, exist_ok=True)
+
+sys.path.insert(0, str(ROOT / "scripts"))
+import mogu_os_synthesize as syn
+
+# Public-domain exemplar pools per script category
+CATEGORY_CORPORA = {
+    "shoujin": [
+        "mogu_shoujin_qianziwen_1000.jsonl",
+        "mogu_shoujin_nongfang_40.jsonl",
+        "mogu_shoujin_ids_32.jsonl",
+    ],
+    "kai": [
+        "mogu_kai_jiuchenggong_54.jsonl",
+    ],
+    "clerical": [
+        "mogu_clerical_caoquan_48.jsonl",
+        "mogu_clerical_yiying_40.jsonl",
+        "zhaozhiqian_clerical8_pilot.jsonl",
+    ],
+    "running": [
+        "mogu_running_chibi_zhaomengfu.jsonl",
+        "mogu_running_hanshi_46.jsonl",
+        "mogu_running_kuaixue_wangxizhi.jsonl",
+    ],
+    "seal": [
+        "mogu_seal_lezhilun_72.jsonl",
+        "mogu_seal_shiguwen_50.jsonl",
+    ],
+    "cursive": [
+        "mogu_cursive_shupu_40.jsonl",
+    ],
+}
+
+# Pool existing harvested radical banks into their script category
+CATEGORY_RAD_BANKS = {
+    "shoujin":  ["huizong_shoujin_full.radicals.json", "huizong_nongfang_scarce40.radicals.json"],
+    "kai":      ["ouyangxun_jiuchenggong.radicals.json"],
+    "clerical": ["caoquan_clerical.radicals.json", "zhaozhiqian_clerical_pilot8.radicals.json"],
+    "running":  ["sushi_hanshi.radicals.json"],
+    "seal":     [],
+    "cursive":  [],
+}
+
+STROKE_TYPES = ["heng", "shu", "pie", "na", "dian", "ti"]
+CAT_LABELS = {
+    "shoujin":  "Shoujin (瘦金大类)",
+    "kai":      "Kai (楷书大类)",
+    "clerical": "Clerical (隶书大类)",
+    "running":  "Running (行书大类)",
+    "seal":     "Seal (篆书大类)",
+    "cursive":  "Cursive (草书大类)",
+}
+
+
+def load_glyphs(family):
+    glyphs = []
+    for fn in CATEGORY_CORPORA[family]:
+        p = CORPUS_DIR / fn
+        if not p.exists():
+            continue
+        with open(p, encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                g = json.loads(line)
+                if g.get("strokes"):
+                    glyphs.append(g)
+    return glyphs
+
+
+def classify_stroke_geom(pr):
+    if len(pr) < 3:
+        return None
+    dx = pr[-1]["x"] - pr[0]["x"]
+    dy = pr[-1]["y"] - pr[0]["y"]
+    chord = math.hypot(dx, dy)
+    arc = sum(math.hypot(pr[i]["x"] - pr[i - 1]["x"], pr[i]["y"] - pr[i - 1]["y"]) for i in range(1, len(pr)))
+    if chord < 18.0:
+        return None
+    # Skip compound hooked/bent strokes when extracting pure primitive atoms
+    if arc / max(chord, 1e-6) > 1.32:
+        return None
+    ang = math.degrees(math.atan2(dy, dx))
+    if chord < 115.0 and 15.0 <= ang <= 75.0:
+        return "dian"
+    if -22.0 <= ang <= 22.0 and chord >= 90.0:
+        return "heng"
+    if 68.0 <= ang <= 112.0 and chord >= 90.0:
+        return "shu"
+    if 112.0 < ang <= 165.0 and chord >= 85.0:
+        return "pie"
+    if 22.0 < ang < 68.0 and chord >= 115.0:
+        return "na"
+    if -65.0 <= ang < -22.0 and chord >= 55.0:
+        return "ti"
+    return None
+
+
+def resample_profile(pr, k=20):
+    xs = np.array([p["x"] for p in pr], dtype=float)
+    ys = np.array([p["y"] for p in pr], dtype=float)
+    rs = np.array([float(p.get("r", 15.0)) for p in pr], dtype=float)
+    lens = np.hypot(np.diff(xs), np.diff(ys))
+    cum = np.concatenate([[0.0], np.cumsum(lens)])
+    tot = cum[-1]
+    if tot < 1e-6:
+        return None
+    ts = np.linspace(0.0, tot, k)
+    return np.interp(ts, cum, xs), np.interp(ts, cum, ys), np.interp(ts, cum, rs)
+
+
+def extract_category_atoms(glyphs, family):
+    buckets = defaultdict(list)
+    angles = defaultdict(list)
+    for g in glyphs:
+        for st in g.get("strokes", []):
+            pr = st.get("profile", [])
+            st_type = classify_stroke_geom(pr)
+            if not st_type:
+                continue
+            res = resample_profile(pr, k=24)
+            if res is None:
+                continue
+            xs, ys, rs = res
+            dx, dy = xs[-1] - xs[0], ys[-1] - ys[0]
+            chord = math.hypot(dx, dy)
+            if chord < 1e-6:
+                continue
+            ux, uy = dx / chord, dy / chord
+            nx, ny = -uy, ux
+            # Normalized perpendicular deviation relative to chord length
+            d_perp = ((xs - xs[0]) * nx + (ys - ys[0]) * ny) / chord
+            # Normalized thickness envelope relative to mean stroke radius
+            r_mean = float(np.mean(rs))
+            if r_mean < 1.0:
+                continue
+            r_env = rs / r_mean
+            # Filter wild outliers so the category master spine stays graceful & clean
+            if np.max(np.abs(d_perp)) > 0.22:
+                continue
+            buckets[st_type].append((d_perp, r_env, chord, r_mean))
+            angles[st_type].append(math.degrees(math.atan2(dy, dx)))
+
+    atoms = {}
+    for st_type in STROKE_TYPES:
+        items = buckets.get(st_type, [])
+        if not items:
+            # Graceful fallback for missing primitive in cursive/seal
+            t = np.linspace(0.0, 1.0, 24)
+            atoms[st_type] = {
+                "sample_count": 0,
+                "median_angle_deg": 0.0,
+                "median_chord": 300.0,
+                "median_r": 18.0,
+                "d_perp_norm": [0.0] * 24,
+                "r_env_norm": [round(float(0.85 + 0.25 * math.sin(math.pi * ti)), 4) for ti in t],
+            }
+            continue
+        dp_mat = np.array([x[0] for x in items], dtype=float)
+        re_mat = np.array([x[1] for x in items], dtype=float)
+        # Use robust median across real authentic strokes (immune to stone-rubbing outliers!)
+        med_dp = np.median(dp_mat, axis=0)
+        med_dp[0] = 0.0
+        med_dp[-1] = 0.0
+        med_re = np.median(re_mat, axis=0)
+        # One light smoothing pass for silky-clean category master curve
+        sm_dp = med_dp.copy()
+        sm_re = med_re.copy()
+        for i in range(1, len(med_dp) - 1):
+            sm_dp[i] = 0.25 * med_dp[i - 1] + 0.50 * med_dp[i] + 0.25 * med_dp[i + 1]
+            sm_re[i] = 0.25 * med_re[i - 1] + 0.50 * med_re[i] + 0.25 * med_re[i + 1]
+
+        atoms[st_type] = {
+            "sample_count": len(items),
+            "median_angle_deg": round(float(np.median(angles[st_type])), 2),
+            "median_chord": round(float(np.median([x[2] for x in items])), 1),
+            "median_r": round(float(np.median([x[3] for x in items])), 2),
+            "d_perp_norm": [round(float(v), 5) for v in sm_dp],
+            "r_env_norm": [round(float(v), 4) for v in sm_re],
+        }
+    return atoms
+
+
+def compute_category_stance(glyphs):
+    ars, ws, hs, rs = [], [], [], []
+    for g in glyphs:
+        pts = [p for st in g.get("strokes", []) for p in st.get("profile", [])]
+        if len(pts) < 4:
+            continue
+        xs = [p["x"] for p in pts]
+        ys = [p["y"] for p in pts]
+        w = max(xs) - min(xs)
+        h = max(ys) - min(ys)
+        if w < 100 or h < 100:
+            continue
+        ars.append(w / h)
+        ws.append(w)
+        hs.append(h)
+        rs.append(float(np.median([p.get("r", 15.0) for p in pts])))
+    return {
+        "exemplar_count": len(glyphs),
+        "median_aspect": round(float(np.median(ars)), 3) if ars else 1.0,
+        "median_bbox_w": round(float(np.median(ws)), 1) if ws else 720.0,
+        "median_bbox_h": round(float(np.median(hs)), 1) if hs else 720.0,
+        "median_r": round(float(np.median(rs)), 2) if rs else 18.0,
+    }
+
+
+def _radical_quality_score(rad_obj, mmh):
+    sts = rad_obj.get("strokes", [])
+    if len(sts) < 2:
+        return -10.0
+    score = 0.0
+    # Prefer native (non-migrated) slot harvests
+    if not rad_obj.get("migrated_from_slot"):
+        score += 3.0
+    # Prefer matching canonical stroke count
+    r_ch = rad_obj.get("radical") or ""
+    if r_ch in mmh and len(sts) == len(mmh[r_ch].get("strokes", [])):
+        score += 2.5
+    # Check stroke cleanliness (reasonable aspect, no tiny fragments)
+    ar = float(rad_obj.get("aspect", 1.0))
+    if 0.32 <= ar <= 2.8:
+        score += 1.0
+    else:
+        score -= 2.0
+    # Prefer smooth radii without spikes
+    all_rs = [float(pt[2]) for st in sts for pt in st.get("pts", []) if len(pt) >= 3]
+    if all_rs and max(all_rs) <= 0.085:
+        score += 1.0
+    return score
+
+
+def pool_category_radicals(family, glyphs, mmh):
+    merged = {}
+    scores = {}
+    for fn in CATEGORY_RAD_BANKS.get(family, []):
+        p = RAD_DIR / fn
+        if not p.exists():
+            continue
+        d = json.loads(p.read_text(encoding="utf-8"))
+        for key, obj in d.get("radicals", {}).items():
+            if len(obj.get("strokes", [])) < 2:
+                continue
+            sc = _radical_quality_score(obj, mmh)
+            if key not in merged or sc > scores[key]:
+                merged[key] = obj
+                scores[key] = sc
+    # Also harvest whole-char @single entries directly from authentic family exemplars
+    # (gives Clerical/Running/Seal/Cursive massive rich self-made @single coverage!)
+    for g in glyphs:
+        ch = g.get("char", "")
+        if not ch or len(ch) != 1 or ord(ch) < 0x4E00:
+            continue
+        sts = g.get("strokes", [])
+        if len(sts) < 2:
+            continue
+        key = f"{ch}@single"
+        if key in merged:
+            continue
+        pts = [p for st in sts for p in st.get("profile", [])]
+        if not pts:
+            continue
+        xs = [p["x"] for p in pts]; ys = [p["y"] for p in pts]
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        w, h = max(x1 - x0, 1.0), max(y1 - y0, 1.0)
+        norm_sts = []
+        for st in sts:
+            npts = []
+            for p in st.get("profile", []):
+                npts.append([
+                    round((p["x"] - x0) / w, 4),
+                    round((p["y"] - y0) / h, 4),
+                    round(float(p.get("r", 15.0)) / max(w, h), 4),
+                ])
+            norm_sts.append({"type": st.get("stroke_type", "heng"), "pts": npts})
+        merged[key] = {
+            "aspect": round(w / h, 3),
+            "stroke_count": len(norm_sts),
+            "strokes": norm_sts,
+            "source_char": ch,
+            "provenance": f"category_master:{family}",
+        }
+    return merged
+
+
+def render_stage1_radicals(cat_banks):
+    """Render Stage 1 mandatory visual inspection sheet: harvested authentic master radicals per category."""
+    families = ["shoujin", "kai", "clerical", "running", "seal", "cursive"]
+    COLS, SZ = 10, 108
+    LEFT_W, TOP_H = 210, 56
+    W = LEFT_W + COLS * SZ + 16
+    H = TOP_H + len(families) * (SZ + 10) + 16
+    im = Image.new("RGB", (W, H), (247, 243, 234))
+    dr = ImageDraw.Draw(im)
+    f_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 18)
+    f_lbl = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 14)
+    f_sm = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 12)
+
+    dr.text((18, 16), "STAGE 1 VISUAL QA — Self-Made Category Master Radicals (100% Authentic Rubbings, 0% Arphic)", fill=(28, 26, 24), font=f_title)
+
+    for r, fam in enumerate(families):
+        y0 = TOP_H + r * (SZ + 10)
+        bank = cat_banks[fam]
+        rads = bank["master_radicals"]
+        dr.text((16, y0 + 26), fam.upper(), fill=(140, 48, 28), font=f_lbl)
+        dr.text((16, y0 + 48), f"{len(rads)} radicals", fill=(90, 82, 74), font=f_sm)
+        dr.text((16, y0 + 66), f"{bank['stance']['exemplar_count']} exemplars", fill=(110, 102, 92), font=f_sm)
+
+        # Pick 10 diverse, representative radicals (prefer non-@single sub-components first!)
+        sub_keys = [k for k in rads.keys() if "@single" not in k]
+        single_keys = [k for k in rads.keys() if "@single" in k]
+        picked = (sub_keys[:10] + single_keys[:max(0, 10 - len(sub_keys))])[:10]
+
+        for c, key in enumerate(picked):
+            x0 = LEFT_W + c * SZ
+            dr.rectangle([x0, y0, x0 + SZ - 6, y0 + SZ - 6], fill=(255, 253, 248), outline=(220, 212, 198))
+            obj = rads[key]
+            # Draw radical strokes cleanly inside cell
+            pad = 14
+            inner = SZ - 6 - 2 * pad
+            ar = max(0.35, min(2.4, float(obj.get("aspect", 1.0))))
+            if ar >= 1.0:
+                gw, gh = inner, inner / ar
+            else:
+                gh, gw = inner, inner * ar
+            ox = x0 + pad + 0.5 * (inner - gw)
+            oy = y0 + pad + 0.5 * (inner - gh)
+            for st in obj["strokes"]:
+                pts = st.get("pts", [])
+                if len(pts) < 2:
+                    continue
+                for i in range(1, len(pts)):
+                    p0, p1 = pts[i - 1], pts[i]
+                    ax, ay = ox + p0[0] * gw, oy + p0[1] * gh
+                    bx, by = ox + p1[0] * gw, oy + p1[1] * gh
+                    r0 = p0[2] if len(p0) >= 3 else 0.03
+                    w_px = max(2, int(round(max(r0, 0.022) * max(gw, gh) * 1.45)))
+                    dr.line([(ax, ay), (bx, by)], fill=(22, 20, 18), width=w_px)
+                    rad = w_px // 2
+                    dr.ellipse([bx - rad, by - rad, bx + rad, by + rad], fill=(22, 20, 18))
+            dr.text((x0 + 4, y0 + 2), key.split("@")[1][:4], fill=(130, 50, 30), font=f_sm)
+
+    out_p = VIS_DIR / "stage1_category_master_radicals.jpg"
+    im.save(out_p, quality=93)
+    return out_p
+
+
+def render_stage2_stroke_atoms(cat_banks):
+    """Render Stage 2 mandatory visual inspection sheet: Arphic flat line (red) vs Category Master Spine (black)."""
+    families = ["shoujin", "kai", "clerical", "running", "seal", "cursive"]
+    COLS, SZ = len(STROKE_TYPES), 146
+    LEFT_W, TOP_H = 190, 62
+    W = LEFT_W + COLS * SZ + 18
+    H = TOP_H + len(families) * (SZ + 10) + 16
+    im = Image.new("RGB", (W, H), (247, 243, 234))
+    dr = ImageDraw.Draw(im)
+    f_title = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 18)
+    f_lbl = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 14)
+    f_sm = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 12)
+
+    dr.text((18, 16), "STAGE 2 VISUAL QA — Authentic Category Stroke Spines (Black) vs Flat Straight Baseline (Red)", fill=(28, 26, 24), font=f_title)
+    for c, st_t in enumerate(STROKE_TYPES):
+        dr.text((LEFT_W + c * SZ + 46, 40), st_t.upper(), fill=(140, 48, 28), font=f_lbl)
+
+    for r, fam in enumerate(families):
+        y0 = TOP_H + r * (SZ + 10)
+        atoms = cat_banks[fam]["master_stroke_atoms"]
+        dr.text((16, y0 + 50), fam.upper(), fill=(28, 26, 24), font=f_lbl)
+        dr.text((16, y0 + 70), f"ar={cat_banks[fam]['stance']['median_aspect']:.2f} r={cat_banks[fam]['stance']['median_r']:.1f}", fill=(95, 88, 78), font=f_sm)
+
+        for c, st_t in enumerate(STROKE_TYPES):
+            x0 = LEFT_W + c * SZ
+            dr.rectangle([x0, y0, x0 + SZ - 8, y0 + SZ - 8], fill=(255, 253, 248), outline=(220, 212, 198))
+            a = atoms[st_t]
+            ang = math.radians(a["median_angle_deg"])
+            # Idealized chord inside cell
+            cx, cy = x0 + (SZ - 8) * 0.5, y0 + (SZ - 8) * 0.5
+            L = (SZ - 8) * 0.68
+            ux, uy = math.cos(ang), math.sin(ang)
+            nx, ny = -uy, ux
+            p_start = (cx - 0.5 * L * ux, cy - 0.5 * L * uy)
+            p_end   = (cx + 0.5 * L * ux, cy + 0.5 * L * uy)
+
+            # Draw red flat reference chord (what sterile geometric/printed baseline looks like)
+            dr.line([p_start, p_end], fill=(210, 75, 65), width=2)
+
+            # Draw authentic category master stroke spine + thickness envelope
+            dp = a["d_perp_norm"]
+            re = a["r_env_norm"]
+            base_w = max(5.0, min(11.0, a["median_r"] * 0.36))
+            pts = []
+            for i in range(len(dp)):
+                t = i / max(1, len(dp) - 1)
+                px = p_start[0] + t * L * ux + dp[i] * L * nx
+                py = p_start[1] + t * L * uy + dp[i] * L * ny
+                pts.append((px, py, max(1.5, base_w * re[i] * 0.5)))
+            for i in range(1, len(pts)):
+                w_px = max(2, int(round(pts[i][2] + pts[i - 1][2])))
+                dr.line([(pts[i - 1][0], pts[i - 1][1]), (pts[i][0], pts[i][1])], fill=(20, 18, 16), width=w_px)
+                rr = w_px * 0.5
+                dr.ellipse([pts[i][0] - rr, pts[i][1] - rr, pts[i][0] + rr, pts[i][1] + rr], fill=(20, 18, 16))
+            dr.text((x0 + 5, y0 + 3), f"n={a['sample_count']} {a['median_angle_deg']:+.0f}°", fill=(100, 92, 82), font=f_sm)
+
+    out_p = VIS_DIR / "stage2_category_stroke_atoms.jpg"
+    im.save(out_p, quality=93)
+    return out_p
+
+
+def main():
+    mmh = syn.load_mmh_medians()
+    cat_banks = {}
+    for fam in ["shoujin", "kai", "clerical", "running", "seal", "cursive"]:
+        glyphs = load_glyphs(fam)
+        stance = compute_category_stance(glyphs)
+        atoms = extract_category_atoms(glyphs, fam)
+        radicals = pool_category_radicals(fam, glyphs, mmh)
+        bank = {
+            "schema_version": "1.0.0",
+            "script_family": fam,
+            "source_corpora": CATEGORY_CORPORA[fam],
+            "stance": stance,
+            "master_stroke_atoms": atoms,
+            "master_radicals": radicals,
+        }
+        cat_banks[fam] = bank
+        out_json = OUT_CAT_DIR / f"{fam}.master_skeleton.json"
+        out_json.write_text(json.dumps(bank, ensure_ascii=False), encoding="utf-8")
+        print(f"  [category] {fam:10s} exemplars={stance['exemplar_count']:4d} ar={stance['median_aspect']:.2f} r={stance['median_r']:4.1f} radicals={len(radicals):4d} heng_ang={atoms['heng']['median_angle_deg']:+5.1f}° (n={atoms['heng']['sample_count']})")
+
+    s1 = render_stage1_radicals(cat_banks)
+    s2 = render_stage2_stroke_atoms(cat_banks)
+    print("Saved visual QA images:")
+    print(" ", s1)
+    print(" ", s2)
+
+
+if __name__ == "__main__":
+    main()
