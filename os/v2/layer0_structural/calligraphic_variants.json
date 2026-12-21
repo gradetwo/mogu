@@ -1,0 +1,248 @@
+{
+  "schema_version": "mogu-os/layer0/1.1",
+  "ids_source": "BabelStone Unicode 16.0 IDS + Make Me a Hanzi canonical stroke graphs",
+  "calligraphic_variants": {
+    "辶": {
+      "modern_strokes": 3,
+      "variant_id": "var_chuo_song_3dot",
+      "desc": "帖学三点水势或连波之绕，平捺一波三折伸展承托"
+    },
+    "艹": {
+      "modern_strokes": 3,
+      "variant_id": "var_cao_4stroke_open",
+      "desc": "古帖四笔分断草头（十十势）或行楷连笔呼应"
+    },
+    "雨": {
+      "modern_strokes": 8,
+      "variant_id": "var_yu_wide_canopy",
+      "desc": "古帖雨字头横钩宽覆，内四点多作连挑或对称聚势"
+    },
+    "貝": {
+      "modern_strokes": 7,
+      "variant_id": "var_bei_open_foot",
+      "desc": "帖学贝部框内两横左连右断，底八字撇点外张"
+    },
+    "鳥": {
+      "modern_strokes": 11,
+      "variant_id": "var_niao_four_dot_wave",
+      "desc": "帖学鸟部四点底常化连波，横折钩微斜取险"
+    },
+    "馬": {
+      "modern_strokes": 10,
+      "variant_id": "var_ma_four_dot_connect",
+      "desc": "帖学马部上紧凑下四点呼应成势"
+    },
+    "門": {
+      "modern_strokes": 8,
+      "variant_id": "var_men_asymmetric_gate",
+      "desc": "古帖门字左轻右重、右竖钩高起微挺"
+    },
+    "心": {
+      "modern_strokes": 4,
+      "variant_id": "var_xin_scattered_rhythm",
+      "desc": "卧钩低平舒展，三点高低错落呼应"
+    },
+    "示": {
+      "modern_strokes": 5,
+      "variant_id": "var_shi_radical_left",
+      "desc": "古帖示字旁常与衣字旁笔势互通，首点高悬"
+    },
+    "衣": {
+      "modern_strokes": 6,
+      "variant_id": "var_yi_bottom_wrap",
+      "desc": "竖提收紧、右撇短促、长捺舒展托底"
+    },
+    "月": {
+      "modern_strokes": 4,
+      "variant_id": "var_yue_slender_hook",
+      "desc": "瘦长微弓，内两横上紧下松左连右虚"
+    },
+    "走": {
+      "modern_strokes": 7,
+      "variant_id": "var_zou_long_na",
+      "desc": "上部紧凑、底捺远伸承托右上部件"
+    }
+  },
+  "trad_to_simp_radicals": [
+    {
+      "trad": "言",
+      "simp": "讠",
+      "slot": "left",
+      "transfer": "inherit_top_dot_and_slant_into_hengzheti"
+    },
+    {
+      "trad": "金",
+      "simp": "钅",
+      "slot": "left",
+      "transfer": "inherit_pie_angle_and_three_heng_kangjian"
+    },
+    {
+      "trad": "糸",
+      "simp": "纟",
+      "slot": "left",
+      "transfer": "inherit_zhe_tension_and_bottom_ti_angle"
+    },
+    {
+      "trad": "門",
+      "simp": "门",
+      "slot": "outer",
+      "transfer": "inherit_gate_aspect_left_shu_right_hook"
+    },
+    {
+      "trad": "馬",
+      "simp": "马",
+      "slot": "any",
+      "transfer": "inherit_upper_box_and_bottom_heng_extension"
+    },
+    {
+      "trad": "鳥",
+      "simp": "鸟",
+      "slot": "any",
+      "transfer": "inherit_top_pie_and_outer_hook_curve"
+    },
+    {
+      "trad": "食",
+      "simp": "饣",
+      "slot": "left",
+      "transfer": "inherit_pie_curvature_and_shuti_backbone"
+    },
+    {
+      "trad": "貝",
+      "simp": "贝",
+      "slot": "any",
+      "transfer": "inherit_box_ratio_and_bottom_pie_dian"
+    },
+    {
+      "trad": "車",
+      "simp": "车",
+      "slot": "any",
+      "transfer": "inherit_heng_kangjian_and_central_shu"
+    },
+    {
+      "trad": "見",
+      "simp": "见",
+      "slot": "any",
+      "transfer": "inherit_frame_and_shuwangou_sweep"
+    },
+    {
+      "trad": "頁",
+      "simp": "页",
+      "slot": "right",
+      "transfer": "inherit_top_heng_and_bottom_dian_spread"
+    },
+    {
+      "trad": "風",
+      "simp": "风",
+      "slot": "outer",
+      "transfer": "inherit_ji_frame_and_inner_cross_rhythm"
+    },
+    {
+      "trad": "韋",
+      "simp": "韦",
+      "slot": "any",
+      "transfer": "inherit_parallel_heng_and_shu_straightness"
+    },
+    {
+      "trad": "魚",
+      "simp": "鱼",
+      "slot": "any",
+      "transfer": "inherit_upper_field_and_base_long_heng"
+    },
+    {
+      "trad": "長",
+      "simp": "长",
+      "slot": "any",
+      "transfer": "inherit_main_heng_kangjian_and_na_sweep"
+    },
+    {
+      "trad": "東",
+      "simp": "东",
+      "slot": "any",
+      "transfer": "inherit_central_shu_hook_and_side_dots"
+    },
+    {
+      "trad": "專",
+      "simp": "专",
+      "slot": "any",
+      "transfer": "inherit_double_heng_kangjian_and_bottom_dian"
+    },
+    {
+      "trad": "喬",
+      "simp": "乔",
+      "slot": "any",
+      "transfer": "inherit_top_pie_and_lower_left_right_legs"
+    },
+    {
+      "trad": "倉",
+      "simp": "仓",
+      "slot": "any",
+      "transfer": "inherit_ren_roof_and_lower_zhegou"
+    },
+    {
+      "trad": "單",
+      "simp": "单",
+      "slot": "any",
+      "transfer": "inherit_top_dots_and_central_shu_spine"
+    },
+    {
+      "trad": "幾",
+      "simp": "几",
+      "slot": "any",
+      "transfer": "inherit_left_pie_and_right_hengzhewangou"
+    },
+    {
+      "trad": "壽",
+      "simp": "寿",
+      "slot": "any",
+      "transfer": "inherit_three_heng_spacing_and_cun_hook"
+    },
+    {
+      "trad": "學",
+      "simp": "学",
+      "slot": "any",
+      "transfer": "inherit_top_three_dots_and_zi_base"
+    },
+    {
+      "trad": "書",
+      "simp": "书",
+      "slot": "any",
+      "transfer": "inherit_hengzhe_steps_and_vertical_spine"
+    },
+    {
+      "trad": "龍",
+      "simp": "龙",
+      "slot": "any",
+      "transfer": "inherit_heng_pie_and_shuwangou_tension"
+    },
+    {
+      "trad": "齊",
+      "simp": "齐",
+      "slot": "any",
+      "transfer": "inherit_wen_top_and_two_bottom_legs"
+    },
+    {
+      "trad": "齒",
+      "simp": "齿",
+      "slot": "any",
+      "transfer": "inherit_zhi_top_and_lower_open_frame"
+    },
+    {
+      "trad": "麥",
+      "simp": "麦",
+      "slot": "any",
+      "transfer": "inherit_three_heng_and_lower_pie_na"
+    },
+    {
+      "trad": "黃",
+      "simp": "黄",
+      "slot": "any",
+      "transfer": "inherit_cao_top_and_you_middle_box"
+    },
+    {
+      "trad": "龜",
+      "simp": "龟",
+      "slot": "any",
+      "transfer": "inherit_top_dao_and_lower_shuwangou"
+    }
+  ]
+}

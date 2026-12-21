@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://mogu.local/schemas/agent_constraints_v1.schema.json",
+  "title": "Agent Refine Constraints 1.0",
+  "type": "object",
+  "required": ["schema_version", "glyph_id", "source_verdict_id", "stroke_constraints"],
+  "properties": {
+    "schema_version": { "const": "agent-constraints/1.0" },
+    "glyph_id": { "type": "string", "minLength": 1 },
+    "source_verdict_id": { "type": "string", "minLength": 1 },
+    "weight_map_path": { "type": ["string", "null"] },
+    "stroke_constraints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stroke_id", "action"],
+        "properties": {
+          "stroke_id": { "type": "integer", "minimum": 0 },
+          "action": {
+            "type": "string",
+            "enum": [
+              "extend_exit",
+              "extend_entry",
+              "shorten_exit",
+              "shorten_entry",
+              "widen",
+              "narrow",
+              "shift_anchor",
+              "sharpen_corner",
+              "adjust_arch",
+              "rotate_nib"
+            ]
+          },
+          "delta_em": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": { "type": "number", "minimum": -300.0, "maximum": 300.0 }
+          },
+          "scale": { "type": "number", "minimum": 0.5, "maximum": 2.0 },
+          "angle_delta_deg": { "type": "number", "minimum": -45.0, "maximum": 45.0 },
+          "clamped": { "type": "boolean" }
+        }
+      }
+    },
+    "dropped_hints": {
+      "type": "array",
+      "items": { "type": "object" }
+    }
+  }
+}

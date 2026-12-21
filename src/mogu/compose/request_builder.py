@@ -1,0 +1,127 @@
+"""Build yanshi-fit style_fit_request.json from L1 skeleton, L2 style pack, and retrieval."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from mogu.config import MoguConfig
+from mogu.ir.canonical import canonical_sha256
+from mogu.retrieve.index import retrieve_for_char
+from mogu.ir.canonical import canonical_script
+
+
+def _find_skeleton_entry(cfg: MoguConfig, script: str, char: str) -> tuple[dict[str, Any] | None, str]:
+    cat = canonical_script(script)
+    jsonl = cfg.paths.layer1_dir / cat / "skeleton.jsonl"
+    if not jsonl.exists():
+        return None, "missing"
+    with jsonl.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            if row.get("char") == char:
+                return row, str(row.get("version", "2.0.0"))
+    return None, "2.0.0"
+
+
+def _load_style_pack(cfg: MoguConfig, master_id: str) -> dict[str, Any] | None:
+    sp_path = cfg.paths.layer2_dir / master_id / "style_pack.json"
+    if not sp_path.exists():
+        return None
+    return json.loads(sp_path.read_text(encoding="utf-8"))
+
+
+def build_style_fit_request(
+    cfg: MoguConfig,
+    master_id: str,
+    char: str,
+    script: str,
+    *,
+    variant: str = "traditional",
+    num_candidates: int = 3,
+    allow_imitation: bool = False,
+) -> dict[str, Any]:
+    """Construct a deterministic style_fit_request.json payload."""
+    skeleton_entry, skeleton_version = _find_skeleton_entry(cfg, script, char)
+    style_pack = _load_style_pack(cfg, master_id)
+
+    chassis_rec = skeleton_entry or {
+        "char": char,
+        "ids_operator": "single",
+        "components": [{"slot": "single", "radical": char}],
+        "stroke_order_priors": [],
+    }
+    retrieval = retrieve_for_char(
+        cfg,
+        master_id=master_id,
+        chassis_rec=chassis_rec,
+        top_k=5,
+        allow_imitation=allow_imitation,
+    )
+
+    sample_count = 0
+    style_pack_version = "none"
+    if style_pack:
+        sample_count = int(style_pack.get("created_from", {}).get("glyph_count", 0))
+        style_pack_version = str(style_pack.get("version", "unknown"))
+
+    has_direct_radical = bool(retrieval.get("radical_available", False))
+    small_sample = sample_count < cfg.gates.shrinkage_prior_strength
+
+    weights = {
+        "radical": 0.45 if has_direct_radical else 0.20,
+        "stroke": 0.40 if small_sample else 0.30,
+        "struct": 0.15 if small_sample else 0.30,
+        "material": 0.15,
+    }
+    total_w = sum(weights.values())
+    weights = {k: round(v / total_w, 4) for k, v in weights.items()}
+
+    # Downweight tokens with low identified_rate
+    token_priors: dict[str, Any] = {}
+    if style_pack:
+        for k, v in style_pack.get("style_tokens", {}).items():
+            if isinstance(v, dict):
+                id_rate = float(v.get("identified_rate", 1.0))
+                effective_weight = round(max(0.1, min(1.0, id_rate)), 4)
+                token_priors[k] = {**v, "constraint_weight": effective_weight}
+
+    # Material bounds (median ± 2 * MAD, never locked)
+    material_bounds: dict[str, Any] = {}
+    if style_pack:
+        for k, v in style_pack.get("material", {}).items():
+            if isinstance(v, dict) and "median" in v:
+                med = float(v["median"])
+                mad = max(0.05, float(v.get("mad", 0.1)))
+                material_bounds[k] = {
+                    "median": med,
+                    "min": round(max(0.0, med - 2.0 * mad), 4),
+                    "max": round(med + 2.0 * mad, 4),
+                }
+
+    payload: dict[str, Any] = {
+        "schema_version": "style-fit-request/1.0",
+        "master_id": master_id,
+        "char": char,
+        "script": canonical_script(script),
+        "variant": variant,
+        "num_candidates": num_candidates,
+        "allow_imitation": allow_imitation,
+        "provenance_versions": {
+            "skeleton_version": skeleton_version,
+            "skeleton_sha256": canonical_sha256(skeleton_entry or {}),
+            "style_pack_version": style_pack_version,
+            "style_pack_sha256": canonical_sha256(style_pack or {}),
+            "yanshi_version": cfg.yanshi.version,
+        },
+        "weights": weights,
+        "skeleton_prior": skeleton_entry or {},
+        "token_priors": token_priors,
+        "material_bounds": material_bounds,
+        "retrieval": retrieval,
+    }
+    payload["request_sha256"] = canonical_sha256(payload)
+    return payload

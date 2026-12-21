@@ -1,0 +1,83 @@
+"""Fit Critic role: per-glyph visual adjudication with hard-veto and metric-flag re-review."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from pathlib import Path
+from typing import Any
+
+from mogu.config import GatesConfig
+from mogu.vision.panels import generate_fit_critic_panel
+from mogu.vision.provider import VLMProvider
+from mogu.vision.verdicts import GateDecision, evaluate_fit_verdict
+
+RUBRIC_PATH = Path(__file__).resolve().parent.parent / "rubrics" / "fit_critic_1.0.md"
+PROMPT_VERSION = "fit_critic_1.0"
+
+
+def run_fit_critic(
+    provider: VLMProvider,
+    *,
+    glyph_id: str,
+    ir_doc: dict[str, Any],
+    target_path: Path,
+    render_path: Path,
+    out_dir: Path,
+    gates: GatesConfig,
+    round_num: int = 1,
+    residual_summary: dict[str, Any] | None = None,
+    prev_overall: float | None = None,
+) -> tuple[dict[str, Any], GateDecision, dict[str, Any]]:
+    """Generate 4-up evidence panel, invoke Fit Critic VLM, and apply gating rules."""
+    rubric_text = RUBRIC_PATH.read_text(encoding="utf-8")
+    rubric_hash = hashlib.sha256(rubric_text.encode("utf-8")).hexdigest()[:16]
+
+    panel_info = generate_fit_critic_panel(target_path, render_path, ir_doc, out_dir)
+    image_paths = [Path(panel_info["panel_path"])] + [Path(z["path"]) for z in panel_info["zooms"]]
+
+    context = {
+        "glyph_id": glyph_id,
+        "text": ir_doc.get("char", ""),
+        "script": ir_doc.get("script", ""),
+        "master": ir_doc.get("master", ""),
+        "round": round_num,
+        "stroke_count": len(ir_doc.get("strokes", [])),
+        "residual_hint_only": residual_summary or {},
+    }
+    prompt = f"{rubric_text}\n\n## Task Context\n```json\n{json.dumps(context, ensure_ascii=False)}\n```\n"
+
+    resp = provider.complete_json(
+        role="fit_critic",
+        prompt=prompt,
+        prompt_version=PROMPT_VERSION,
+        image_paths=image_paths,
+        extra_context={"glyph_id": glyph_id, "round": round_num, "rubric_hash": rubric_hash},
+    )
+    verdict = dict(resp.parsed_json)
+    verdict.setdefault("schema_version", "agent-verdict/1.0")
+    verdict.setdefault("verdict_id", f"va_{uuid.uuid4().hex[:12]}")
+    verdict["role"] = "fit_critic"
+    verdict.setdefault("task", {"glyph_id": glyph_id, "round": round_num, "script": ir_doc.get("script", ""), "text": ir_doc.get("char", "")})
+    verdict["inputs"] = {
+        "panel_sha256": panel_info["panel_sha256"],
+        "prompt_version": PROMPT_VERSION,
+        "rubric_hash": rubric_hash,
+        "model": resp.model,
+        "provider": resp.provider,
+        "cache_hit": resp.cache_hit,
+        "elapsed_ms": resp.elapsed_ms,
+    }
+
+    max_hotspot = max(
+        float(panel_info.get("max_hotspot_residual", 0.0)),
+        float((residual_summary or {}).get("max_hotspot_residual", 0.0)),
+    )
+    decision = evaluate_fit_verdict(
+        verdict,
+        gates,
+        max_hotspot_residual=max_hotspot,
+        prev_overall=prev_overall,
+    )
+    return verdict, decision, panel_info

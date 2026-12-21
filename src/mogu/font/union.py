@@ -1,0 +1,123 @@
+"""Boolean union via skia-pathops (OpBuilder) and strict contour validation."""
+
+from __future__ import annotations
+
+import math
+from typing import Any
+
+import pathops
+from shapely.geometry import Polygon
+
+
+class OutlineValidationError(ValueError):
+    """Raised when a glyph outline fails boolean union or geometric sanity checks."""
+
+
+def _polygon_area(contour: list[tuple[float, float]]) -> float:
+    if len(contour) < 3:
+        return 0.0
+    area = 0.0
+    n = len(contour)
+    for i in range(n):
+        x0, y0 = contour[i]
+        x1, y1 = contour[(i + 1) % n]
+        area += x0 * y1 - x1 * y0
+    return 0.5 * area
+
+
+def _simplify_contour(pts: list[tuple[float, float]], tol: float = 0.4) -> list[tuple[float, float]]:
+    if len(pts) < 4:
+        return pts
+    try:
+        poly = Polygon(pts)
+        if poly.is_empty:
+            return pts
+        simp = poly.simplify(tol, preserve_topology=True)
+        if isinstance(simp, Polygon) and not simp.is_empty:
+            coords = list(simp.exterior.coords)[:-1]
+            if len(coords) >= 3:
+                return [(round(float(x), 2), round(float(y), 2)) for x, y in coords]
+    except Exception:  # noqa: BLE001
+        pass
+    return pts
+
+
+def union_and_validate_polygons(
+    polygons: list[list[tuple[float, float]]],
+    *,
+    min_area_ratio: float = 0.01,
+    max_area_ratio: float = 0.95,
+    margin_em: float = 250.0,
+    simplify_tol: float = 0.4,
+) -> tuple[list[list[tuple[float, float]]], dict[str, Any]]:
+    """Union stroke polygons via skia-pathops OpBuilder (non-zero winding) and validate geometry."""
+    if not polygons:
+        raise OutlineValidationError("No stroke polygons provided")
+
+    builder = pathops.OpBuilder()
+    added = 0
+    for poly in polygons:
+        if len(poly) < 3:
+            continue
+        sp = pathops.Path()
+        sp.fillType = pathops.FillType.WINDING
+        sp.moveTo(poly[0][0], poly[0][1])
+        for x, y in poly[1:]:
+            sp.lineTo(x, y)
+        sp.close()
+        builder.add(sp, pathops.PathOp.UNION)
+        added += 1
+
+    if added == 0:
+        raise OutlineValidationError("No valid stroke polygons (>= 3 points) provided")
+
+    combined = builder.resolve()
+    combined.simplify(fix_winding=True)
+
+    contours: list[list[tuple[float, float]]] = []
+    for sub in combined.contours:
+        pts: list[tuple[float, float]] = []
+        for verb, coords in sub:
+            if verb == pathops.PathVerb.MOVE:
+                pts.append((float(coords[0][0]), float(coords[0][1])))
+            elif verb == pathops.PathVerb.LINE:
+                pts.append((float(coords[0][0]), float(coords[0][1])))
+            elif verb in (pathops.PathVerb.QUAD, pathops.PathVerb.CUBIC):
+                pts.append((float(coords[-1][0]), float(coords[-1][1])))
+        dedup: list[tuple[float, float]] = []
+        for p in pts:
+            if not dedup or math.hypot(p[0] - dedup[-1][0], p[1] - dedup[-1][1]) > 0.15:
+                dedup.append((round(p[0], 2), round(p[1], 2)))
+        if len(dedup) >= 3 and abs(_polygon_area(dedup)) > 1.0:
+            contours.append(_simplify_contour(dedup, tol=simplify_tol))
+
+    if not contours:
+        raise OutlineValidationError("Boolean union produced zero non-degenerate contours")
+
+    lo, hi = -margin_em, 1000.0 + margin_em
+    for contour in contours:
+        for x, y in contour:
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise OutlineValidationError("Non-finite coordinate in unioned outline")
+            if x < lo or x > hi or y < lo or y > hi:
+                raise OutlineValidationError(f"Outline coordinate out of bounds [{lo}, {hi}]: ({x}, {y})")
+
+    signed_areas = [_polygon_area(c) for c in contours]
+    net_area = abs(sum(signed_areas))
+    area_ratio = net_area / 1_000_000.0
+    if area_ratio < min_area_ratio or area_ratio > max_area_ratio:
+        raise OutlineValidationError(
+            f"Glyph ink area ratio {area_ratio:.4f} outside allowed [{min_area_ratio}, {max_area_ratio}]"
+        )
+
+    for idx, contour in enumerate(contours):
+        poly = Polygon(contour)
+        if not poly.is_valid:
+            raise OutlineValidationError(f"Contour {idx} failed Shapely validity / self-intersection check")
+
+    stats = {
+        "contour_count": len(contours),
+        "area_ratio": round(area_ratio, 5),
+        "point_count": sum(len(c) for c in contours),
+    }
+    return contours, stats
