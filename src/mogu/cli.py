@@ -504,13 +504,39 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 charset=args.charset,
                 render_only=bool(args.render_only),
                 authentic_only=bool(args.authentic_only),
-                max_overview_pages=args.max_overview_pages,
+                max_overview_pages=(
+            args.max_overview_pages
+            if args.max_overview_pages is None or args.max_overview_pages >= 1
+            else (_ for _ in ()).throw(ValueError("--max-overview-pages must be >= 1"))
+        ),
             )
             _print_json(res)
             return 0 if (res["qa_status"] == "passed" or (args.render_only and res["qa_status"] == "pending_qa")) else 2
         return 1
     finally:
         repo.close()
+
+
+def _cmd_cache(args: argparse.Namespace) -> int:
+    from mogu.font.builder import gc_outline_cache
+    from mogu.orchestrator.cache import IdempotencyCache
+
+    cfg = load_config(args.config)
+    cfg.ensure_dirs()
+    if args.cache_cmd == "gc":
+        outline_res = gc_outline_cache(
+            cfg.vision.cache_dir.parent / "outline_cache",
+            max_entries=args.max_outline_files,
+            max_age_days=args.max_outline_days,
+        )
+        idem_cache = IdempotencyCache(cfg.paths.runs / "_idempotency_cache")
+        idem_res = idem_cache.gc(
+            max_entries=args.max_idempotency_entries,
+            max_age_days=args.max_idempotency_days,
+        )
+        print(json.dumps({"outline_cache": outline_res, "idempotency_cache": idem_res}, ensure_ascii=False, indent=2))
+        return 0
+    return 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -674,6 +700,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_pf.add_argument("--authentic-only", action="store_true", help="Exclude synthetic/imitation glyphs from font build")
     p_pf.add_argument("--max-overview-pages", type=int, default=None, help="Cap overview specimen pages rendered")
     p_pf.set_defaults(func=_cmd_pipeline)
+
+    p_cache = sub.add_parser("cache", help="Cache maintenance utilities")
+    cache_sub = p_cache.add_subparsers(dest="cache_cmd", required=True)
+    p_cgc = cache_sub.add_parser("gc", help="Garbage-collect outline and idempotency caches")
+    p_cgc.add_argument("--max-outline-files", type=int, default=10000)
+    p_cgc.add_argument("--max-outline-days", type=float, default=30.0)
+    p_cgc.add_argument("--max-idempotency-entries", type=int, default=5000)
+    p_cgc.add_argument("--max-idempotency-days", type=float, default=30.0)
+    p_cgc.set_defaults(func=_cmd_cache)
 
     return parser
 

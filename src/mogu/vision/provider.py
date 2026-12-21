@@ -8,7 +8,6 @@ import json
 import os
 import tempfile
 import threading
-import threading
 import time
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
@@ -423,12 +422,15 @@ class CachedVLMProvider(VLMProvider):
             temperature=temperature,
             seed=seed,
         )
-        cache_file = self.cache_dir / f"{cache_key}.json"
-        if cache_file.exists():
+        shard_dir = self.cache_dir / cache_key[:2]
+        cache_file = shard_dir / f"{cache_key}.json"
+        legacy_file = self.cache_dir / f"{cache_key}.json"
+        read_path = cache_file if cache_file.exists() else (legacy_file if legacy_file.exists() else None)
+        if read_path is not None:
             try:
-                cached = json.loads(cache_file.read_text(encoding="utf-8"))
+                cached = json.loads(read_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
-                cache_file.unlink(missing_ok=True)
+                read_path.unlink(missing_ok=True)
                 cached = None
         else:
             cached = None

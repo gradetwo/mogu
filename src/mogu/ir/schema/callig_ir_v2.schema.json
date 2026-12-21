@@ -83,7 +83,7 @@
           "corner_style": { "type": "string" },
           "edge_mode": { "type": "string" },
           "nib_angle_deg": { "type": "number" },
-          "nib_ar": { "type": "number", "exclusiveMinimum": 0.0 },
+          "nib_ar": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
           "tilt_roll": { "type": "number" },
           "identified": {
             "type": "object",

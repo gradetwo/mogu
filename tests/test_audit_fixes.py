@@ -68,7 +68,7 @@ def _make_sample_glyph_ir(
     }
     if not omit_nib_on_first:
         s1["nib_angle_deg"] = 42.0
-        s1["nib_ar"] = 2.1
+        s1["nib_ar"] = 0.48
     s2: dict[str, Any] = {
         "stroke_index": 1,
         "kind": "shu",
@@ -81,7 +81,7 @@ def _make_sample_glyph_ir(
         "entry_style": "exposed_tip",
         "exit_style": "tapered",
         "nib_angle_deg": 45.0,
-        "nib_ar": 1.9,
+        "nib_ar": 0.53,
     }
     strokes = [s2, s1] if reorder else [s1, s2]
     for i, st in enumerate(strokes):
@@ -816,7 +816,7 @@ def test_real_yanshi_d8e8e932_plate_ir_adapter() -> None:
                         "confidence": {"geometry": 0.91, "width": 0.85, "kinematics": 0.72},
                         "centerline": {
                             "knots": [
-                                {"x_em": 210.0, "y_em": 320.0, "nib_angle_deg": 42.0, "nib_ar": 2.1, "tilt_angle_deg": 18.0, "roll_deg": 5.0},
+                                {"x_em": 210.0, "y_em": 320.0, "nib_angle_deg": 42.0, "nib_ar": 0.48, "tilt_angle_deg": 18.0, "roll_deg": 5.0},
                                 {"x_em": 510.0, "y_em": 300.0, "nib_angle_deg": 44.0, "nib_ar": 2.3, "tilt_angle_deg": 20.0, "roll_deg": 6.0},
                                 {"x_em": 790.0, "y_em": 285.0, "nib_angle_deg": 43.0, "nib_ar": 2.2, "tilt_angle_deg": 19.0, "roll_deg": 4.0},
                             ]
@@ -851,7 +851,7 @@ def test_real_yanshi_d8e8e932_plate_ir_adapter() -> None:
     assert st["widths_em"] == [48.0, 40.0, 52.0]
     assert st["confidence"] == 0.91
     assert st["nib_angle_deg"] == 43.0
-    assert st["nib_ar"] == 2.2
+    assert abs(st["nib_ar"] - 0.4545) < 1e-3
     assert st["component_id"] == "水"
     assert st["component_slot"] == "0"
 
@@ -1787,3 +1787,272 @@ def test_concurrency_atomic_cache_nested_savepoint_and_sampled_overview_qa(tmp_p
     assert sheets["overview_page_count"] == 1
     assert sheets["total_overview_pages"] == 3
     assert sheets["full_overview_coverage"] is False
+
+
+def test_state_refine_fit_state_weight_map_and_concurrent_plate_pipeline(tmp_path: Path) -> None:
+    """Verify P1-8 (timing sum + residual source_crop), P1-10 (fit_state + weight_map refine), P1-11/15 (concurrent plate pipeline), P1-13 (unknown action), P2 (parallel crops)."""
+    from PIL import Image, ImageDraw
+    from dataclasses import replace
+    from mogu.vision.provider import VLMProvider, VLMResponse
+
+    cfg = load_config(root_override=tmp_path)
+    cfg = replace(cfg, vision=replace(cfg.vision, max_vlm_concurrency=2))
+    cfg.ensure_dirs()
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+    blobs = BlobStore(cfg.paths.blobs_dir)
+
+    plate_img = tmp_path / "stele_parallel.png"
+    im = Image.new("RGB", (300, 140), (245, 245, 245))
+    d = ImageDraw.Draw(im)
+    d.rectangle([20, 20, 100, 100], fill=(20, 20, 20))
+    d.rectangle([140, 20, 220, 100], fill=(20, 20, 20))
+    im.save(plate_img)
+
+    fake_bin = tmp_path / "fake-yanshi-state-refine"
+    fake_bin.write_text(
+        rf"""#!{sys.executable}
+import json, sys
+from pathlib import Path
+from PIL import Image
+
+args = sys.argv[1:]
+if not args or "--version" in args:
+    print("yanshi-fit 0.2.0-fake")
+    sys.exit(0)
+if "--help" in args or "-h" in args or (args[0] not in ("fit-plate", "fit-single", "refine")):
+    print("usage: yanshi-fit <fit-plate|fit-single|refine> --image <p> --out-ir <p> --out-dir <d> --out-compare <p> --out-residual-dir <p> --state <p> --constraints <p> --weight-map <p>", file=sys.stderr)
+    sys.exit(2)
+
+def arg_val(flag, default=""):
+    return args[args.index(flag) + 1] if flag in args else default
+
+sub = args[0]
+if sub == "refine":
+    out_dir = Path(arg_val("--out-dir"))
+    state_p = Path(arg_val("--state"))
+    wm_p = arg_val("--weight-map")
+    assert state_p.exists(), f"missing state: {{state_p}}"
+    assert wm_p and Path(wm_p).exists(), f"missing weight_map: {{wm_p}}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    g0 = out_dir / "glyphs" / "000"
+    g0.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (30, 30, 30)).save(g0 / "target.png")
+    Image.new("RGB", (64, 64), (30, 30, 30)).save(g0 / "render.png")
+    (g0 / "fit_state.bin").write_bytes(b"REFINED_STATE")
+    doc = {{
+        "ir_version": "callig-ir/2.0",
+        "kind": "plate",
+        "source": {{"plate_id": "p_par", "master_id": "m", "work_id": "w", "script": "kai"}},
+        "glyphs": [{{
+            "glyph_id": "m/p_par/永/0",
+            "char": "永",
+            "geometry": {{"em_size": 1000, "source_to_em": {{"scale_x": 10.0, "scale_y": 10.0, "rotation_deg": 0.0, "shear_x": 0.0, "shear_y": 0.0, "tx": 0.0, "ty": 0.0}}}},
+            "source_crop": {{"plate_id": "p_par", "x": 20, "y": 20, "w": 80, "h": 80, "pad": 4}},
+            "strokes": [{{
+                "stroke_index": 0, "kind": "heng",
+                "centerline": {{"knots": [{{"x_em": 200, "y_em": 500, "nib_ar": 0.5}}, {{"x_em": 820, "y_em": 500, "nib_ar": 0.5}}]}},
+                "width_profile": {{"samples_s": [0.0, 1.0], "width_left_em": [25.0, 25.0], "width_right_em": [25.0, 25.0]}},
+            }}],
+            "quality": {{"metrics": {{"soft_iou": 0.94, "edge_chamfer_em": 1.2, "skeleton_dist_em": 1.0, "width_rel_err": 0.03, "kinematics_stability": 0.96}}}},
+        }}],
+    }}
+    (out_dir / "ir.json").write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    sys.exit(0)
+
+out_ir = Path(arg_val("--out-ir"))
+out_dir = Path(arg_val("--out-dir")) if "--out-dir" in args else out_ir.parent
+res_dir = Path(arg_val("--out-residual-dir"))
+ch = arg_val("--text", "永")
+out_ir.parent.mkdir(parents=True, exist_ok=True)
+res_dir.mkdir(parents=True, exist_ok=True)
+g0 = out_dir / "glyphs" / "000"
+g0.mkdir(parents=True, exist_ok=True)
+Image.new("RGB", (64, 64), (20, 20, 20)).save(g0 / "target.png")
+Image.new("RGB", (64, 64), (20, 20, 20)).save(g0 / "render.png")
+(g0 / "fit_state.bin").write_bytes(b"INITIAL_STATE_" + ch.encode("utf-8"))
+(res_dir / "glyph_0_residual.json").write_text(
+    json.dumps({{"char": ch, "soft_iou": 0.88, "hotspots": [{{"bbox_em": [100, 100, 200, 200], "score": 0.15}}]}}),
+    encoding="utf-8",
+)
+doc = {{
+    "ir_version": "callig-ir/2.0",
+    "kind": "plate",
+    "source": {{"plate_id": "crop", "master_id": "m", "work_id": "w", "script": "kai"}},
+    "timing": {{"fit_ms": 12.5}},
+    "plate_stats": {{"glyph_count": 1, "mean_final_iou": 0.88, "outer_evaluations": 10}},
+    "glyphs": [{{
+        "glyph_id": f"m/w/{{ch}}/0",
+        "char": ch,
+        "geometry": {{"em_size": 1000, "source_to_em": {{"scale_x": 10.0, "scale_y": 10.0, "rotation_deg": 0.0, "shear_x": 0.0, "shear_y": 0.0, "tx": 0.0, "ty": 0.0}}}},
+        "source_crop": {{"plate_id": "crop", "x": 1, "y": 2, "w": 80, "h": 80, "pad": 4}},
+        "strokes": [{{
+            "stroke_index": 0, "kind": "heng",
+            "centerline": {{"knots": [{{"x_em": 200, "y_em": 500, "nib_ar": 0.5}}, {{"x_em": 800, "y_em": 500, "nib_ar": 0.5}}]}},
+            "width_profile": {{"samples_s": [0.0, 1.0], "width_left_em": [20.0, 20.0], "width_right_em": [20.0, 20.0]}},
+        }}],
+        "quality": {{"metrics": {{"soft_iou": 0.88, "edge_chamfer_em": 2.0, "skeleton_dist_em": 1.5, "width_rel_err": 0.05, "kinematics_stability": 0.94}}}},
+    }}],
+}}
+out_ir.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+
+    # Use jobs=2 to exercise parallel Curator crops
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="auto", jobs=2))
+    cur_prov = FixtureVLMProvider(
+        {
+            "curator": {
+                "schema_version": "crop-manifest/1.0",
+                "plate_id": "p_par",
+                "plate_usable": True,
+                "reading_order": ["永", "和"],
+                "chars": [
+                    {"order": 1, "text": "永", "action": "keep", "script": "kai", "quality": "A", "confidence": 0.95, "crop_box": {"x": 20, "y": 20, "w": 80, "h": 80}},
+                    {"order": 2, "text": "和", "action": "bogus_action", "script": "kai", "quality": "A", "confidence": 0.95, "crop_box": {"x": 140, "y": 20, "w": 80, "h": 80}},
+                ],
+            }
+        }
+    )
+
+    class OrderIndependentCritic(VLMProvider):
+        def __init__(self) -> None:
+            super().__init__(model="mock")
+            self._seen: dict[str, int] = {}
+        def _invoke(self, *args, **kwargs):
+            return "{}"
+        def complete_json(self, *, role, prompt, prompt_version, image_paths, extra_context=None, temperature=0.0, seed=None):
+            with self._io_lock:
+                ch = "永" if "永" in prompt else "和"
+                cnt = self._seen.get(ch, 0) + 1
+                self._seen[ch] = cnt
+            if ch == "永" and cnt == 1:
+                payload = {
+                    "verdict": "revise",
+                    "scores": {"overall": 75.0, "structure": 78.0, "brushwork": 72.0, "style": 75.0},
+                    "checklist": {}, "hard_veto": [],
+                    "defects": [{"stroke_id": 0, "type": "stroke_width", "description": "thin", "severity": "major", "param_hint": {"action": "widen", "scale": 1.15}}],
+                    "needs_human": False, "rationale": "needs widen", "confidence": 0.88,
+                }
+            else:
+                payload = {
+                    "verdict": "pass",
+                    "scores": {"overall": 93.0, "structure": 93.0, "brushwork": 92.0, "style": 94.0},
+                    "checklist": {}, "hard_veto": [], "defects": [],
+                    "needs_human": False, "rationale": "looks great", "confidence": 0.95,
+                }
+            return VLMResponse(parsed_json=payload, raw_text=json.dumps(payload), model="mock", provider="mock", elapsed_ms=1, cache_hit=False, cache_key=f"{ch}_{cnt}", input_image_sha256=["a"])
+
+    try:
+        res = run_plate_pipeline(
+            cfg,
+            repo,
+            blobs,
+            plate_id="p_par",
+            plate_image=plate_img,
+            master_id="m",
+            work_id="w",
+            runner=runner,
+            curator_provider=cur_prov,
+            critic_provider=OrderIndependentCritic(),
+            max_refine_rounds=2,
+            use_curator_crops=True,
+        )
+        assert res["state"] == "accepted" and len(res["ingest"]["ingested"]) == 2 and res["escalated_glyphs"] == []
+        run_dir = cfg.paths.runs / res["run_id"]
+        merged_ir = json.loads((run_dir / "round_1" / "fit-plate_out" / "plate_ir.json").read_text(encoding="utf-8"))
+        # P1-8: timing summed across both crops & unknown_actions recorded
+        assert merged_ir["timing"]["fit_ms"] == 25.0
+        assert len(merged_ir["plate_stats"]["manifest_alignment"]["unknown_actions"]) == 1
+        # Residual JSON carries shifted source_crop
+        res_files = list((run_dir / "round_1" / "fit-plate_out" / "residuals").glob("*.json"))
+        assert res_files
+        res_doc = json.loads(res_files[0].read_text(encoding="utf-8"))
+        assert "source_crop" in res_doc and res_doc["source_crop"]["plate_id"] == "p_par"
+        # P1-10: fit_state.bin wired into state_refine mode with weight_map
+        refine_metas = list(run_dir.glob("refine_*/refine_meta.json"))
+        assert len(refine_metas) == 1
+        rmeta = json.loads(refine_metas[0].read_text(encoding="utf-8"))
+        assert rmeta["mode"] == "state_refine"
+        assert rmeta["fit_state_path"] is not None and rmeta["fit_state_path"].endswith("fit_state.bin")
+        assert rmeta["weight_map_path"] is not None
+    finally:
+        repo.close()
+
+
+def test_fit_ingest_per_glyph_savepoint_isolation_sharded_vlm_cache_and_cli_gc(tmp_path: Path) -> None:
+    """Verify P1-12 (per-glyph savepoint isolation + CLI cache gc), P1-13 (missing crop_box fallback_reason), P2 (sharded VLM cache + load_skeleton_index)."""
+    import io
+    from contextlib import redirect_stdout
+    from PIL import Image
+    from mogu.cli import main as cli_main
+    from mogu.compose.request_builder import build_style_fit_request, load_skeleton_index
+    from mogu.vision.provider import CachedVLMProvider
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+    blobs = BlobStore(cfg.paths.blobs_dir)
+
+    # 1. Per-glyph savepoint isolation: 1 valid glyph + 1 invalid glyph (empty strokes) in same PlateIR
+    run_dir = tmp_path / "mixed_plate"
+    run_dir.mkdir()
+    plate_doc = {
+        "ir_version": "callig-ir/2.0",
+        "kind": "plate",
+        "source": {"plate_id": "p_mix", "master_id": "m", "work_id": "w", "script": "kai"},
+        "glyphs": [
+            {
+                "glyph_id": "m/w/永/0",
+                "char": "永",
+                "strokes": [
+                    {
+                        "stroke_index": 0,
+                        "kind": "heng",
+                        "centerline": {"knots": [{"x_em": 200, "y_em": 500}, {"x_em": 800, "y_em": 500}]},
+                        "width_profile": {"samples_s": [0.0, 1.0], "width_left_em": [20.0, 20.0], "width_right_em": [20.0, 20.0]},
+                    }
+                ],
+            },
+            {
+                "glyph_id": "m/w/坏/0",
+                "char": "坏",
+                "strokes": [],  # invalid! schema requires minItems: 1
+            },
+        ],
+    }
+    (run_dir / "plate_ir.json").write_text(json.dumps(plate_doc, ensure_ascii=False), encoding="utf-8")
+    try:
+        ing = ingest_fit_run(cfg, repo, blobs, run_dir=run_dir, master_id="m", work_id="w")
+        assert ing["ingested"] == ["m/w/永/0"]
+        assert len(ing["failed_glyphs"]) == 1
+        assert ing["failed_glyphs"][0]["char"] == "坏"
+        assert len(repo.query_glyphs(master_id="m")) == 1
+    finally:
+        repo.close()
+
+    # 2. Sharded CachedVLMProvider layout
+    img_p = tmp_path / "shard.png"
+    Image.new("RGB", (16, 16), (255, 255, 255)).save(img_p)
+    c_prov = CachedVLMProvider(
+        FixtureVLMProvider({"fit_critic": {"verdict": "pass", "scores": {"overall": 90.0}}}),
+        cache_dir=tmp_path / "sharded_cache",
+    )
+    r1 = c_prov.complete_json(role="fit_critic", prompt="p", prompt_version="v1", image_paths=[img_p])
+    r2 = c_prov.complete_json(role="fit_critic", prompt="p", prompt_version="v1", image_paths=[img_p])
+    assert r1.cache_hit is False and r2.cache_hit is True
+    assert (tmp_path / "sharded_cache" / r1.cache_key[:2] / f"{r1.cache_key}.json").exists()
+
+    # 3. CLI `cache gc` subcommand
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = cli_main(["cache", "gc"])
+    assert rc == 0
+    gc_out = json.loads(buf.getvalue())
+    assert "outline_cache" in gc_out and "idempotency_cache" in gc_out
+
+    # 4. Preloaded skeleton_index matches single-char build_style_fit_request
+    sk_idx, sk_ver = load_skeleton_index(cfg, "kai")
+    req_pre = build_style_fit_request(cfg, master_id="m", char="永", script="kai", skeleton_index=sk_idx, skeleton_version_override=sk_ver, style_pack_doc={})
+    assert req_pre["text"] == "永" and req_pre["style_pack"]["ir_version"] == "callig-style-pack/2.0"

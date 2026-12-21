@@ -11,6 +11,28 @@ from mogu.retrieve.index import retrieve_for_char
 from mogu.ir.canonical import canonical_script
 
 
+def load_skeleton_index(cfg: MoguConfig, script: str) -> tuple[dict[str, dict[str, Any]], str]:
+    """Load the full L1 skeleton.jsonl into a char->row dict once for batch reuse."""
+    cat = canonical_script(script)
+    jsonl = cfg.paths.layer1_dir / cat / "skeleton.jsonl"
+    if not jsonl.exists():
+        return {}, "missing"
+    index: dict[str, dict[str, Any]] = {}
+    version = "2.0.0"
+    with jsonl.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            row = json.loads(line)
+            ch = row.get("char")
+            if ch:
+                index[str(ch)] = row
+                if row.get("version"):
+                    version = str(row["version"])
+    return index, version
+
+
 def _find_skeleton_entry(cfg: MoguConfig, script: str, char: str) -> tuple[dict[str, Any] | None, str]:
     cat = canonical_script(script)
     jsonl = cfg.paths.layer1_dir / cat / "skeleton.jsonl"
@@ -80,10 +102,19 @@ def build_style_fit_request(
     variant: str = "traditional",
     num_candidates: int = 3,
     allow_imitation: bool = False,
+    skeleton_index: dict[str, dict[str, Any]] | None = None,
+    skeleton_version_override: str | None = None,
+    style_pack_doc: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Construct a deterministic style_fit_request.json payload."""
-    skeleton_entry, skeleton_version = _find_skeleton_entry(cfg, script, char)
-    style_pack = _load_style_pack(cfg, master_id)
+    if skeleton_index is not None:
+        skeleton_entry = skeleton_index.get(char)
+        skeleton_version = str(
+            (skeleton_entry or {}).get("version") or skeleton_version_override or "2.0.0"
+        )
+    else:
+        skeleton_entry, skeleton_version = _find_skeleton_entry(cfg, script, char)
+    style_pack = style_pack_doc if style_pack_doc is not None else _load_style_pack(cfg, master_id)
 
     chassis_rec = skeleton_entry or {
         "char": char,

@@ -19,7 +19,7 @@ from mogu.compose.candidates import (
     pixel_similarity,
 )
 from mogu.compose.constraints import build_agent_constraints
-from mogu.compose.request_builder import build_style_fit_request
+from mogu.compose.request_builder import _load_style_pack, build_style_fit_request, load_skeleton_index
 from mogu.config import MoguConfig
 from mogu.font.builder import build_ttf_font
 from mogu.font.coverage import analyze_ttf_coverage
@@ -146,6 +146,40 @@ def _find_glyph_images(
         if t_path.exists() and r_path.exists():
             return t_path, r_path
     return None, None
+
+
+def _find_fit_state(run_dir: Path, glyph_id: str) -> Path | None:
+    """Locate a per-glyph fit_state.bin emitted by yanshi@next or Curator merge."""
+    safe_gid = glyph_id.replace("/", "__")
+    crops_dir = run_dir / "crops"
+    idx_file = crops_dir / "index.json"
+    if idx_file.exists():
+        try:
+            idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
+            entry = idx_data.get(glyph_id) if isinstance(idx_data, dict) else None
+            if isinstance(entry, dict) and entry.get("fit_state"):
+                p = Path(entry["fit_state"])
+                if p.exists():
+                    return p
+        except Exception:  # noqa: BLE001
+            pass
+    direct = crops_dir / f"{safe_gid}_fit_state.bin"
+    if direct.exists():
+        return direct
+    for ir_name in ("plate_ir.json", "ir.json"):
+        ir_p = run_dir / ir_name
+        if not ir_p.exists():
+            continue
+        try:
+            doc = json.loads(ir_p.read_text(encoding="utf-8"))
+            for i, g in enumerate(doc.get("glyphs") or []):
+                if str(g.get("glyph_id") or "") == glyph_id:
+                    cand = run_dir / "glyphs" / f"{i:03d}" / "fit_state.bin"
+                    if cand.exists():
+                        return cand
+        except Exception:  # noqa: BLE001
+            pass
+    return None
 
 
 def _ensure_glyph_evidence_images(
@@ -614,12 +648,14 @@ def run_plate_pipeline(
                     if decision.action in ("revise", "re_review") and r_num < rounds_limit:
                         sm.transition("revise", payload={"glyph_id": gid, "round": r_num})
                         sm.transition("refining", payload={"glyph_id": gid, "round": r_num + 1})
+                        wm_path = run_dir / f"refine_{safe_gid}_r{r_num + 1}" / "weight_map.png"
                         constraints, _needs_rev = build_agent_constraints(
                             v,
                             ir_doc,
-                            run_dir / f"refine_{safe_gid}_r{r_num + 1}" / "weight_map.png",
+                            wm_path,
                         )
                         ref_cb = _extract_crop_box(ir_doc) or orig_crop_box
+                        fs_path = _find_fit_state(current_out, gid)
                         ref_res = fit_runner.refine(
                             constraints,
                             run_dir / f"refine_{safe_gid}_r{r_num + 1}",
@@ -629,6 +665,8 @@ def run_plate_pipeline(
                             master=master_id,
                             crop_box=ref_cb,
                             ir_doc=ir_doc,
+                            fit_state_path=fs_path,
+                            weight_map_path=wm_path if wm_path.exists() else None,
                         )
                         current_out = ref_res.out_dir
                         current_res_index = _index_residual_reports(current_out)
@@ -746,8 +784,10 @@ def run_unseen_pipeline(
         sm.transition("composed", payload={"master_id": master_id, "char_count": len(chars)})
         sm.transition("style_fit_queued", payload={"chars": "".join(chars)})
 
-        per_char_cands: list[tuple[str, dict[str, Any], Path, list[CandidateRecord], int]] = []
-        for ch in chars:
+        skeleton_index, skeleton_ver = load_skeleton_index(cfg, script)
+        style_pack_doc = _load_style_pack(cfg, master_id)
+
+        def _prepare_unseen_char(ch: str) -> tuple[str, dict[str, Any], Path, list[CandidateRecord], int]:
             req = build_style_fit_request(
                 cfg,
                 master_id=master_id,
@@ -755,11 +795,21 @@ def run_unseen_pipeline(
                 script=script,
                 num_candidates=num_candidates,
                 allow_imitation=allow_imitation,
+                skeleton_index=skeleton_index,
+                skeleton_version_override=skeleton_ver,
+                style_pack_doc=style_pack_doc,
             )
             char_dir = run_dir / f"u{ord(ch):04X}"
             fit_res = fit_runner.style_fit(req, char_dir)
             kept_cands, dup_cands = _discover_unseen_candidates(fit_res.out_dir, ch)
-            per_char_cands.append((ch, req, char_dir, kept_cands, len(dup_cands)))
+            return (ch, req, char_dir, kept_cands, len(dup_cands))
+
+        max_unseen_workers = min(max(1, int(cfg.yanshi.jobs)), max(1, len(chars)))
+        if max_unseen_workers > 1 and len(chars) > 1:
+            with ThreadPoolExecutor(max_workers=max_unseen_workers) as pool:
+                per_char_cands = list(pool.map(_prepare_unseen_char, chars))
+        else:
+            per_char_cands = [_prepare_unseen_char(ch) for ch in chars]
 
         sm.transition("candidates_ready", payload={"total_chars": len(per_char_cands)})
         sm.transition("blind_ranking", payload={"master_id": master_id})

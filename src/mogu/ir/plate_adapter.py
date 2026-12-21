@@ -247,7 +247,8 @@ def _extract_stroke(
     if nib_ar is None and knot_nib_ars:
         nib_ar = float(np.median(knot_nib_ars))
     if isinstance(nib_ar, (int, float)):
-        out["nib_ar"] = round(float(nib_ar), 4)
+        from mogu.compose.constraints import normalize_nib_ar
+        out["nib_ar"] = normalize_nib_ar(float(nib_ar))[0]
 
     if knot_tilts:
         out["tilt_angle_deg"] = round(float(np.median(knot_tilts)), 3)

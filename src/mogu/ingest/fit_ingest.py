@@ -90,8 +90,11 @@ def ingest_fit_run(
     ingested: list[str] = []
     skipped_duplicates: list[str] = []
     low_confidence: list[str] = []
+    failed_glyphs: list[dict[str, Any]] = []
     instance_counter: dict[str, int] = {}
     seen_gids_in_run: set[str] = set()
+    first_glyph_err: Exception | None = None
+    total_seen = 0
 
     try:
         with repo.transaction():
@@ -182,57 +185,68 @@ def ingest_fit_run(
                             f"Source image sha256 mismatch for {ir['glyph_id']}: {src['image_sha256']} != {expected_image_sha256}"
                         )
 
-                    validate_ir(ir)
+                    total_seen += 1
+                    try:
+                        with repo.transaction():
+                            validate_ir(ir)
 
-                    # Collision-proof deduplication key even when crop_sha256 is empty
-                    crop_sha = str(src.get("crop_sha256") or "")
-                    if not crop_sha:
-                        crop_sha = sha256_json(
-                            {
-                                "source_crop": src.get("source_crop") or src.get("crop_box") or ir["glyph_id"],
-                                "stroke_count": len(ir.get("strokes", [])),
-                            }
-                        )[:32]
-                        src["crop_sha256"] = crop_sha
+                            # Collision-proof deduplication key even when crop_sha256 is empty
+                            crop_sha = str(src.get("crop_sha256") or "")
+                            if not crop_sha:
+                                crop_sha = sha256_json(
+                                    {
+                                        "source_crop": src.get("source_crop") or src.get("crop_box") or ir["glyph_id"],
+                                        "stroke_count": len(ir.get("strokes", [])),
+                                    }
+                                )[:32]
+                                src["crop_sha256"] = crop_sha
 
-                    existing = repo.find_duplicate_glyph(master_id, work_id, ch, crop_sha)
-                    if existing is not None and not allow_update and not target_glyph_id:
-                        skipped_duplicates.append(existing["glyph_id"])
-                        continue
+                            existing = repo.find_duplicate_glyph(master_id, work_id, ch, crop_sha)
+                            if existing is not None and not allow_update and not target_glyph_id:
+                                skipped_duplicates.append(existing["glyph_id"])
+                                continue
 
-                    # Read metrics from quality.metrics (yanshi PlateIR) or top-level metrics
-                    metrics_src = (ir.get("quality") or {}).get("metrics") or ir.get("metrics")
-                    conf = compute_ingest_confidence(metrics_src)
-                    qual = ir.setdefault("quality", {})
-                    qual["confidence"] = conf
-                    qual["accepted"] = None  # Pending Vision Fit Critic review (NEVER auto-accepted!)
-                    qual.setdefault("agent_review", None)
-                    if fit_round is not None:
-                        qual["fit_round"] = int(fit_round)
+                            # Read metrics from quality.metrics (yanshi PlateIR) or top-level metrics
+                            metrics_src = (ir.get("quality") or {}).get("metrics") or ir.get("metrics")
+                            conf = compute_ingest_confidence(metrics_src)
+                            qual = ir.setdefault("quality", {})
+                            qual["confidence"] = conf
+                            qual["accepted"] = None  # Pending Vision Fit Critic review (NEVER auto-accepted!)
+                            qual.setdefault("agent_review", None)
+                            if fit_round is not None:
+                                qual["fit_round"] = int(fit_round)
 
-                    ev_blobs: dict[str, str] = {}
-                    safe_gid_prefix = ir["glyph_id"].replace("/", "__")
-                    for img_p in all_pngs:
-                        if is_multi and not (
-                            safe_gid_prefix in img_p.name
-                            or f"u{ord(ch):04X}" in img_p.name
-                            or img_p.name.startswith(f"{ch}_")
-                            or img_p.name == "compare.png"
-                        ):
-                            continue
-                        digest, _ = blobs.put_file(img_p)
-                        ev_blobs[img_p.name] = digest
-                    if ev_blobs:
-                        ir["evidence_blobs"] = ev_blobs
+                            ev_blobs: dict[str, str] = {}
+                            safe_gid_prefix = ir["glyph_id"].replace("/", "__")
+                            for img_p in all_pngs:
+                                if is_multi and not (
+                                    safe_gid_prefix in img_p.name
+                                    or f"u{ord(ch):04X}" in img_p.name
+                                    or img_p.name.startswith(f"{ch}_")
+                                    or img_p.name == "compare.png"
+                                ):
+                                    continue
+                                digest, _ = blobs.put_file(img_p)
+                                ev_blobs[img_p.name] = digest
+                            if ev_blobs:
+                                ir["evidence_blobs"] = ev_blobs
 
-                    safe_name = ir["glyph_id"].replace("/", "__") + ".json"
-                    dest_path = cfg.paths.glyphs_dir / master_id / work_id / safe_name
-                    repo.insert_glyph(ir, dest_path, fit_run_id=rid)
-                    repo.record_event(rid, ir["glyph_id"], "pending_review", {"confidence": conf, "blobs": len(ev_blobs)})
-                    ingested.append(ir["glyph_id"])
-                    if conf < cfg.gates.ingest_min_confidence:
-                        low_confidence.append(ir["glyph_id"])
+                            safe_name = ir["glyph_id"].replace("/", "__") + ".json"
+                            dest_path = cfg.paths.glyphs_dir / master_id / work_id / safe_name
+                            repo.insert_glyph(ir, dest_path, fit_run_id=rid)
+                            repo.record_event(rid, ir["glyph_id"], "pending_review", {"confidence": conf, "blobs": len(ev_blobs)})
+                            ingested.append(ir["glyph_id"])
+                            if conf < cfg.gates.ingest_min_confidence:
+                                low_confidence.append(ir["glyph_id"])
+                    except ValidationError as verr:
+                        if not is_multi and len(ir_files) == 1:
+                            raise
+                        if first_glyph_err is None:
+                            first_glyph_err = verr
+                        failed_glyphs.append({"glyph_id": ir.get("glyph_id"), "char": ch, "error": str(verr)})
 
+        if total_seen > 0 and not ingested and not skipped_duplicates and first_glyph_err is not None:
+            raise first_glyph_err
 
     except Exception as exc:
         repo.finish_run(rid, "failed", error=str(exc))
@@ -244,4 +258,5 @@ def ingest_fit_run(
         "ingested": ingested,
         "skipped_duplicates": skipped_duplicates,
         "low_confidence": low_confidence,
+        "failed_glyphs": failed_glyphs,
     }
