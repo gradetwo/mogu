@@ -504,3 +504,73 @@ for idx in (1, 2):
         rows = repo.query_glyphs(master_id="m", char=ch)
         assert len(rows) == 1 and rows[0]["accepted"] == 1
     repo.close()
+
+
+def test_raster_qa_detects_counter_collapse_without_ir_metadata(tmp_path: Path) -> None:
+    from mogu.config import load_config
+    from mogu.font.render import verify_ttf_raster_ink
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    blob_ir = make_sample_ir(char="口", glyph_id="v/w/口/0", master="v")
+    # Build a 2D solid ink block (stacked overlapping thick bars filling 200..800 x 200..800) with zero internal holes.
+    blob_ir["strokes"] = [
+        {
+            "stroke_id": idx + 1,
+            "kind": "heng",
+            "component_slot": 0,
+            "centerline_em": [[200.0, y], [500.0, y], [800.0, y]],
+            "width_profile": {
+                "samples_s": [0.0, 0.5, 1.0],
+                "width_left_em": [85.0, 85.0, 85.0],
+                "width_right_em": [85.0, 85.0, 85.0],
+                "mean_width_em": 170.0,
+                "thick_thin_ratio": 1.0,
+            },
+        }
+        for idx, y in enumerate([260.0, 320.0, 380.0, 440.0, 500.0, 560.0, 620.0, 680.0])
+    ]
+    res = build_ttf_font(cfg, master_id="v", glyph_irs=[blob_ir], charset="口", build_id="b_blob")
+    # Pure visual check with glyph_irs=None must detect counter collapse & extreme density via bbox_ink_ratio.
+    check = verify_ttf_raster_ink(res.ttf_path, chars=["口"], glyph_irs=None)
+    assert check["passed"] is False
+    assert check["mean_bbox_ink_ratio"] > 0.72
+    issues = check["structural_issues"].get("口", [])
+    assert "counter_collapse_suspected" in issues
+    assert "ink_density_extreme" in issues
+
+
+def test_fit_ingest_enqueues_topology_failure_to_human_review_queue(
+    tmp_cfg: MoguConfig, tmp_repo: Repository, tmp_blobs: BlobStore
+) -> None:
+    from mogu.ingest.fit_ingest import ingest_fit_run
+    from mogu.vision.queue import HumanReviewQueue
+
+    glyph = make_sample_ir(char="絕", glyph_id="m/w/絕/0", master="m", work="w")
+    glyph["quality"] = {
+        "metrics": {
+            "soft_iou": 0.74,
+            "topology_ok": False,
+            "topology_count_ok": False,
+            "expected_strokes": 12,
+            "actual_strokes": 9,
+        }
+    }
+    run_dir = tmp_cfg.paths.runs / "bad_topo_queue"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "ir.json").write_text(json.dumps(glyph, ensure_ascii=False), encoding="utf-8")
+
+    summary = ingest_fit_run(tmp_cfg, tmp_repo, tmp_blobs, run_dir=run_dir, master_id="m", work_id="w")
+    assert summary["ingested"] == []
+    assert len(summary["failed_glyphs"]) == 1
+    assert summary["failed_glyphs"][0]["reason_code"] == "topology_validation_failed"
+    assert summary["failed_glyphs"][0]["needs_refit"] is True
+
+    items = HumanReviewQueue(tmp_cfg.paths.review_queue_path).list_items(status="pending")
+    assert any(
+        it["glyph_id"] == "m/w/絕/0"
+        and it["metadata"].get("item_type") == "topology_validation_failed"
+        and it["metadata"].get("needs_refit") is True
+        and it["metadata"].get("expected_strokes") == 12
+        for it in items
+    )

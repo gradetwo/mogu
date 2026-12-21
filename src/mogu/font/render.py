@@ -68,6 +68,7 @@ def verify_ttf_raster_ink(
     fnt = ImageFont.truetype(str(ttf_path), size=size)
     blank_chars: list[str] = []
     ink_ratios: list[float] = []
+    bbox_ink_ratios: list[float] = []
     structural_issues: dict[str, list[str]] = {}
     ir_by_char: dict[str, dict[str, Any]] = {}
     for _ir in glyph_irs or []:
@@ -103,20 +104,34 @@ def verify_ttf_raster_ink(
                 issues.append("blank")
             else:
                 ink_comps, holes = _cell_topology(sub)
+                ys, xs = np.nonzero(sub < 200)
+                bbox_h = int(ys.max() - ys.min() + 1) if ys.size else 1
+                bbox_w = int(xs.max() - xs.min() + 1) if xs.size else 1
+                bbox_area = max(1, bbox_h * bbox_w)
+                bbox_ink_ratio = ink_px / float(bbox_area)
+                em_ink_ratio = ink_px / float(max(1, size * size))
+                bbox_ink_ratios.append(bbox_ink_ratio)
+
                 ir_doc = ir_by_char.get(ch) or {}
                 n_strokes = len(ir_doc.get("strokes") or [])
                 m = (ir_doc.get("quality") or {}).get("metrics") or ir_doc.get("metrics") or {}
                 exp_n = m.get("expected_strokes")
                 act_n = m.get("actual_strokes", n_strokes)
+                ir_iwr = m.get("internal_white_ratio")
                 if m.get("topology_count_ok") is False or (
                     isinstance(exp_n, (int, float)) and int(exp_n) > 0 and int(exp_n) != int(act_n)
                 ):
                     issues.append("topology_count_mismatch")
-                if ink_ratio > 0.82:
+                is_2d_body = bbox_h >= int(size * 0.35) and bbox_w >= int(size * 0.35)
+                if em_ink_ratio > 0.72 or (is_2d_body and bbox_ink_ratio > 0.85):
                     issues.append("ink_density_extreme")
                 if ink_comps > 18:
                     issues.append("fragmented_ink")
-                if n_strokes >= 8 and ink_ratio > 0.52 and holes == 0:
+                if holes == 0 and is_2d_body and (
+                    (n_strokes >= 8 and bbox_ink_ratio > 0.65)
+                    or (bbox_area >= int(size * size * 0.20) and bbox_ink_ratio > 0.72 and (n_strokes == 0 or n_strokes >= 6))
+                    or (isinstance(ir_iwr, (int, float)) and n_strokes >= 8 and float(ir_iwr) < 0.01 and bbox_ink_ratio > 0.58)
+                ):
                     issues.append("counter_collapse_suspected")
                 if issues:
                     structural_issues[str(ch)] = issues
@@ -127,6 +142,7 @@ def verify_ttf_raster_ink(
         "blank_chars": blank_chars,
         "blank_count": len(blank_chars),
         "mean_ink_ratio": round(float(np.mean(ink_ratios)), 5) if ink_ratios else 0.0,
+        "mean_bbox_ink_ratio": round(float(np.mean(bbox_ink_ratios)), 5) if bbox_ink_ratios else 0.0,
         "structural_issues": structural_issues,
         "structural_failed_chars": structural_failed_chars,
         "structural_failed_count": len(structural_failed_chars),

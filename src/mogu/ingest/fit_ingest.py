@@ -68,6 +68,7 @@ def ingest_fit_run(
     plate_id_override: str | None = None,
     original_image_sha256: str | None = None,
     fit_round: int | None = None,
+    enqueue_topology_failures: bool = True,
 ) -> dict[str, Any]:
     """Validate and ingest single-glyph or PlateIR JSON files from a yanshi-fit run directory."""
     rdir = Path(run_dir)
@@ -234,13 +235,44 @@ def ingest_fit_run(
                             f"topology_validation_failed: expected_strokes={exp_n} actual_strokes={act_n} "
                             f"topology_count_ok={_early_metrics.get('topology_count_ok')} topology_ok={_early_metrics.get('topology_ok')}"
                         )
-                        failed_glyphs.append({"glyph_id": ir.get("glyph_id"), "char": ch, "error": _topo_err})
+                        failed_entry = {
+                            "glyph_id": ir.get("glyph_id"),
+                            "char": ch,
+                            "reason_code": "topology_validation_failed",
+                            "expected_strokes": exp_n,
+                            "actual_strokes": act_n,
+                            "ir_path": str(ir_file),
+                            "needs_refit": True,
+                            "error": _topo_err,
+                        }
+                        failed_glyphs.append(failed_entry)
                         try:
                             repo.record_event(rid, str(ir.get("glyph_id") or ch), "topology_validation_failed", {
                                 "expected_strokes": exp_n, "actual_strokes": act_n, "run_dir": str(rdir)
                             })
                         except Exception:  # noqa: BLE001
                             pass
+                        if enqueue_topology_failures:
+                            try:
+                                from mogu.vision.queue import HumanReviewQueue
+
+                                HumanReviewQueue(cfg.paths.review_queue_path).enqueue(
+                                    glyph_id=str(ir.get("glyph_id") or f"{master_id}/{work_id}/{ch}/topology_failed"),
+                                    reason=_topo_err,
+                                    evidence_paths=[str(ir_file)],
+                                    agent_verdict_id=None,
+                                    metadata={
+                                        "item_type": "topology_validation_failed",
+                                        "char": ch,
+                                        "expected_strokes": exp_n,
+                                        "actual_strokes": act_n,
+                                        "needs_refit": True,
+                                        "ingest_run_id": rid,
+                                        "run_dir": str(rdir),
+                                    },
+                                )
+                            except Exception:  # noqa: BLE001
+                                pass
                         continue
                     try:
                         with repo.transaction():

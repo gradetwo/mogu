@@ -540,6 +540,7 @@ def run_plate_pipeline(
             master_id=master_id,
             work_id=work_id,
             provenance_grade=provenance_grade,
+            enqueue_topology_failures=False,
         )
 
         # 3b. Escalate any glyphs that failed validation/ingest instead of silently dropping them.
@@ -549,12 +550,23 @@ def run_plate_pipeline(
             fgid = str(failed.get("glyph_id") or f"{master_id}/{work_id}/{failed.get('char', '?')}/ingest_failed")
             if fgid not in escalated_glyphs:
                 escalated_glyphs.append(fgid)
+            item_type = str(failed.get("reason_code") or "fit_ingest_failure")
+            meta = {
+                "item_type": item_type,
+                "run_id": run_id,
+                "error": failed.get("error"),
+                "needs_refit": bool(failed.get("needs_refit", item_type == "topology_validation_failed")),
+            }
+            if failed.get("expected_strokes") is not None:
+                meta["expected_strokes"] = failed.get("expected_strokes")
+            if failed.get("actual_strokes") is not None:
+                meta["actual_strokes"] = failed.get("actual_strokes")
             queue.enqueue(
                 glyph_id=fgid,
                 reason=f"fit_ingest_failed:{failed.get('error', 'unknown')}",
                 evidence_paths=[str(fit_res.out_dir)],
                 agent_verdict_id=None,
-                metadata={"item_type": "fit_ingest_failure", "run_id": run_id, "error": failed.get("error")},
+                metadata=meta,
             )
 
         # 4. FitCritic <-> Refine loop on ingested glyphs (NEVER auto-accept if critic/evidence is missing!)
