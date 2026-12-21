@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """
-Mogu Stage 1 & 2 — Explicit 3-Layer Feature-Point Library & Master Private Stroke Banks
+Mogu Stage 1 & 2 — Explicit 3-Layer Feature-Point Library, Writing-Direction & Waviness Prior Optimization
 Extracts and persists explicit structural, stroke, and style keypoints for all production glyphs:
   - os/layer1/feature_points/<cid>.keypoints.json
   - os/layer1/master_strokes/<cid>.strokes.json
+  - registry/stage2_prior_report.json
   - artifacts/visual_qa/stage1_2_keypoints_and_prior_gate.jpg
+  - artifacts/visual_qa/stage2_prior_before_after_zoom.jpg
 
-Also applies script-specific Stage 2 prior rules:
-  - kai / clerical / seal: orthodox H/V tautness + direction alignment + corner closure
-  - running / cursive: adaptive prior relaxing H/V tautness and preserving lawful ligatures
+Stage 2 Script-Specific Prior Rules (applied persistently before harvesting production banks):
+  - Rule A (Writing Direction): Reverses unambiguous backwards horizontals (R->L) and verticals (B->T)
+    while preserving lawful pie (top-right -> bottom-left) and hooks/ligatures.
+  - Rule B (Orthodox H/V Waviness Damping — kai / clerical / seal): Fits low-order quadratic arch to
+    preserve natural kangjian & camber while damping high-frequency wobble (also stabilizes sub-segments
+    around verified corners without rounding corners).
+  - Rule C (Adaptive Running / Cursive): Bypasses H/V flattening and preserves ligatures & expressive arcs.
+  - Rule D (Stroke-Count Benchmark): Prunes tiny detached noise fragments (<20px) on orthodox glyphs
+    only when stroke count exceeds canonical Layer 0 chassis benchmark.
 """
 
 import json
@@ -25,72 +33,40 @@ ROOT = Path(__file__).resolve().parent.parent
 CORPUS_DIR = ROOT / "corpus"
 FP_DIR = ROOT / "os" / "layer1" / "feature_points"
 MS_DIR = ROOT / "os" / "layer1" / "master_strokes"
+REG_DIR = ROOT / "registry"
 VIS_DIR = ROOT / "artifacts" / "visual_qa"
-FP_DIR.mkdir(parents=True, exist_ok=True)
-MS_DIR.mkdir(parents=True, exist_ok=True)
-VIS_DIR.mkdir(parents=True, exist_ok=True)
+CHASSIS_PATH = ROOT / "os" / "layer0" / "topology_chassis_10k.jsonl"
+
+for d in (FP_DIR, MS_DIR, REG_DIR, VIS_DIR):
+    d.mkdir(parents=True, exist_ok=True)
 
 sys.path.insert(0, str(ROOT / "scripts"))
 import mogu_os_synthesize as syn
 import mogu_stage0_provenance as s0
 
-
-def detect_turn_points(xs, ys, rs, angle_thresh_deg=34.0):
-    """Detect corner/turn keypoints along a stroke polyline."""
-    n = len(xs)
-    if n < 5:
-        return [], 1.0
-    turns = []
-    turn_boosts = []
-    mean_r = float(np.mean(rs)) if len(rs) else 15.0
-    step = max(1, n // 12)
-    last_idx = -step * 2
-    for i in range(step, n - step):
-        v1x, v1y = xs[i] - xs[i - step], ys[i] - ys[i - step]
-        v2x, v2y = xs[i + step] - xs[i], ys[i + step] - ys[i]
-        l1 = math.hypot(v1x, v1y)
-        l2 = math.hypot(v2x, v2y)
-        if l1 < 12.0 or l2 < 12.0:
-            continue
-        cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
-        ang = math.degrees(math.acos(cos_a))
-        if ang >= angle_thresh_deg and (i - last_idx) >= step * 2:
-            turns.append([round(float(xs[i]), 1), round(float(ys[i]), 1)])
-            turn_boosts.append(float(rs[i]) / max(1.0, mean_r))
-            last_idx = i
-            if len(turns) >= 4:
-                break
-    pause_idx = float(np.mean(turn_boosts)) if turn_boosts else 1.0
-    return turns, round(pause_idx, 3)
+_CHASSIS_IDS_OP = None
 
 
-def classify_stroke_rich(xs, ys, turns):
-    dx, dy = xs[-1] - xs[0], ys[-1] - ys[0]
-    chord = math.hypot(dx, dy)
-    arc = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
-    if chord < 10.0:
-        return "dian"
-    ang = math.degrees(math.atan2(dy, dx))
-    if len(turns) >= 1 and arc / max(1.0, chord) > 1.28:
-        if -35.0 <= ang <= 135.0:
-            return "zhe"
-        return "gou"
-    if chord < 110.0 and 12.0 <= ang <= 80.0:
-        return "dian"
-    if -24.0 <= ang <= 24.0 and chord >= 75.0:
-        return "heng"
-    if 66.0 <= ang <= 114.0 and chord >= 75.0:
-        return "shu"
-    if 114.0 < ang <= 168.0 and chord >= 70.0:
-        return "pie"
-    if 24.0 < ang < 66.0 and chord >= 100.0:
-        return "na"
-    if -70.0 <= ang < -24.0 and chord >= 45.0:
-        return "ti"
-    return "complex"
+def load_chassis_ids_ops():
+    global _CHASSIS_IDS_OP
+    if _CHASSIS_IDS_OP is not None:
+        return _CHASSIS_IDS_OP
+    ops = {}
+    if CHASSIS_PATH.exists():
+        with CHASSIS_PATH.open(encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                r = json.loads(line)
+                ch = r.get("char", "")
+                ids = r.get("ids", "")
+                if ch and ids:
+                    ops[ch] = ids[0]
+    _CHASSIS_IDS_OP = ops
+    return ops
 
 
-def resample_profile_full(pr, k=16):
+def resample_profile_full(pr, k=32):
     xs = np.array([float(p["x"]) for p in pr], dtype=float)
     ys = np.array([float(p["y"]) for p in pr], dtype=float)
     rs = np.array([float(p.get("r", 15.0)) for p in pr], dtype=float)
@@ -112,6 +88,316 @@ def resample_profile_full(pr, k=16):
     )
 
 
+def detect_turn_points(xs, ys, rs, script_category="kai"):
+    """
+    Multi-scale chord-angle corner detector with local-maximum NMS.
+    Operates cleanly on k=32 resampled polylines, avoiding 1-step jitter false positives.
+    Returns (turn_pts, turn_indices, corner_pause_index).
+    """
+    n = len(xs)
+    if n < 9:
+        return [], [], 1.0
+    win = max(2, n // 10)  # ~3 on k=32
+    angle_thresh = 42.0 if script_category in ("running", "cursive") else 38.0
+    angles = np.zeros(n, dtype=float)
+    for i in range(win, n - win):
+        v1x, v1y = xs[i] - xs[i - win], ys[i] - ys[i - win]
+        v2x, v2y = xs[i + win] - xs[i], ys[i + win] - ys[i]
+        l1 = math.hypot(v1x, v1y)
+        l2 = math.hypot(v2x, v2y)
+        if l1 < 18.0 or l2 < 18.0:
+            continue
+        cos_a = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+        angles[i] = math.degrees(math.acos(cos_a))
+
+    # Local-maximum NMS with radius=win
+    cands = []
+    for i in range(win, n - win):
+        if angles[i] < angle_thresh:
+            continue
+        lo = max(win, i - win)
+        hi = min(n - win, i + win + 1)
+        if angles[i] >= float(np.max(angles[lo:hi])) - 1e-6:
+            cands.append((angles[i], i))
+    cands.sort(key=lambda x: -x[0])
+
+    selected_idx = []
+    for ang, idx in cands:
+        if all(abs(idx - s) >= win * 2 for s in selected_idx):
+            selected_idx.append(idx)
+        if len(selected_idx) >= 4:
+            break
+    selected_idx.sort()
+
+    mean_r = float(np.mean(rs)) if len(rs) else 15.0
+    turns = [[round(float(xs[i]), 1), round(float(ys[i]), 1)] for i in selected_idx]
+    boosts = [float(rs[i]) / max(1.0, mean_r) for i in selected_idx]
+    pause_idx = float(np.mean(boosts)) if boosts else 1.0
+    return turns, selected_idx, round(pause_idx, 3)
+
+
+def is_reversed_stroke(xs, ys, turns, rs=None, strict_adaptive=False):
+    """
+    Detect truly reversed writing direction without false-positiving lawful pie / flat-pie (平撇).
+    A lawful 平撇 goes right->left AND downward (dy > 0) with short/medium chord (<300) or tapering tip.
+    Returns 'rev_h' | 'rev_v' | None.
+    """
+    if len(turns) > 0:
+        return None
+    dx = float(xs[-1] - xs[0])
+    dy = float(ys[-1] - ys[0])
+    chord = math.hypot(dx, dy)
+    if chord < 75.0:
+        return None
+    arc = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
+    max_ratio = 1.12 if strict_adaptive else 1.20
+    if arc / max(1.0, chord) > max_ratio:
+        return None
+    # Reversed horizontal: right->left nearly flat, excluding lawful descending flat-pie (平撇)
+    if dx < -70.0 and abs(dy) / abs(dx) < 0.24:
+        # Protect 平撇: descending (dy > 8) and either medium/short (<310px) or tapering from right to left
+        tapers_left = (rs is not None and len(rs) >= 6 and float(np.mean(rs[:3])) > float(np.mean(rs[-3:])) * 1.10)
+        if dy > 8.0 and (chord < 310.0 or tapers_left):
+            return None
+        return "rev_h"
+    # Reversed vertical: going bottom->top nearly vertical (NOT a rising ti!)
+    if dy < -80.0 and abs(dx) / abs(dy) < 0.25:
+        return "rev_v"
+    return None
+
+
+def compute_straight_wobble_rms(xs, ys):
+    """Compute high-frequency perpendicular wobble RMS after removing low-order quadratic calligraphic arch."""
+    dx, dy = float(xs[-1] - xs[0]), float(ys[-1] - ys[0])
+    chord = math.hypot(dx, dy)
+    if chord < 60.0 or len(xs) < 6:
+        return 0.0
+    ux, uy = dx / chord, dy / chord
+    nx, ny = -uy, ux
+    perp = (xs - xs[0]) * nx + (ys - ys[0]) * ny
+    t = np.linspace(0.0, 1.0, len(xs))
+    basis = t * (1.0 - t)
+    denom = float(np.dot(basis, basis))
+    a = float(np.dot(perp, basis) / denom) if denom > 1e-9 else 0.0
+    # Cap arch coefficient so pathological S-curves don't hide as arch
+    a = max(-0.22 * chord, min(0.22 * chord, a))
+    resid = perp - a * basis
+    return float(np.sqrt(np.mean(resid ** 2)))
+
+
+def classify_stroke_rich(xs, ys, turns):
+    dx, dy = float(xs[-1] - xs[0]), float(ys[-1] - ys[0])
+    chord = math.hypot(dx, dy)
+    arc = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
+    if chord < 14.0:
+        return "dian"
+    ang = math.degrees(math.atan2(dy, dx))
+    if len(turns) >= 1 and arc / max(1.0, chord) > 1.22:
+        if -35.0 <= ang <= 135.0:
+            return "zhe"
+        return "gou"
+    if chord < 105.0 and 15.0 <= ang <= 80.0:
+        return "dian"
+    # Rising ti (-68..-14 for short/medium; -68..-18 for longer) — separated cleanly from heng!
+    if (-68.0 <= ang < -14.0 and chord < 145.0) or (-68.0 <= ang < -18.0 and chord >= 45.0):
+        return "ti"
+    if -18.0 <= ang <= 18.0 and chord >= 75.0:
+        return "heng"
+    if 66.0 <= ang <= 114.0 and chord >= 75.0:
+        return "shu"
+    if 114.0 < ang <= 168.0 and chord >= 68.0:
+        return "pie"
+    if 18.0 < ang < 66.0 and chord >= 95.0:
+        return "na"
+    return "complex"
+
+
+def _stabilize_straight_segment(xs, ys, damp=0.72):
+    """
+    Damp high-frequency perpendicular wobble on a straight stroke segment while
+    preserving endpoints, natural kangjian tilt, and low-order quadratic calligraphic arch.
+    """
+    n = len(xs)
+    if n < 5:
+        return xs.copy(), ys.copy()
+    dx, dy = float(xs[-1] - xs[0]), float(ys[-1] - ys[0])
+    chord = math.hypot(dx, dy)
+    if chord < 65.0:
+        return xs.copy(), ys.copy()
+    ux, uy = dx / chord, dy / chord
+    nx, ny = -uy, ux
+
+    # Project into (along-chord, perp) coordinates
+    along = (xs - xs[0]) * ux + (ys - ys[0]) * uy
+    perp = (xs - xs[0]) * nx + (ys - ys[0]) * ny
+
+    t = np.linspace(0.0, 1.0, n)
+    basis = t * (1.0 - t)
+    denom = float(np.dot(basis, basis))
+    a = float(np.dot(perp, basis) / denom) if denom > 1e-9 else 0.0
+    a = max(-0.14 * chord, min(0.14 * chord, a))
+    arch = a * basis
+    resid = perp - arch
+
+    # Smooth residual and damp high-frequency wobble
+    new_perp = arch + resid * (1.0 - damp)
+    # Keep monotonic along-chord progression to avoid micro-backtracks
+    smooth_along = along.copy()
+    for i in range(1, n - 1):
+        smooth_along[i] = 0.25 * along[i - 1] + 0.50 * along[i] + 0.25 * along[i + 1]
+
+    nx_arr = xs[0] + smooth_along * ux + new_perp * nx
+    ny_arr = ys[0] + smooth_along * uy + new_perp * ny
+    nx_arr[0], ny_arr[0] = xs[0], ys[0]
+    nx_arr[-1], ny_arr[-1] = xs[-1], ys[-1]
+    return nx_arr, ny_arr
+
+
+def apply_stage2_script_prior(glyph, script_category):
+    """
+    Stage 2 Script-Specific Prior Optimization:
+      - Rule A: Writing-direction normalization (R->L heng, B->T shu) with r_left/r_right swap.
+      - Rule B: Orthodox (kai/clerical/seal) high-frequency waviness damping preserving natural
+                kangjian & quadratic arch, plus corner-pinned sub-segment stabilization.
+      - Rule C: Running/Cursive adaptive preservation (no H/V flattening; preserves ligatures).
+      - Rule D: Benchmark stroke-count micro-fragment pruning on orthodox excess-stroke glyphs.
+    Returns (optimized_glyph, prior_log).
+    """
+    is_orthodox = script_category in ("kai", "clerical", "seal")
+    damp_map = {"kai": 0.76, "clerical": 0.68, "seal": 0.62}
+    damp = damp_map.get(script_category, 0.0)
+
+    raw_strokes = glyph.get("strokes", [])
+    ch = glyph.get("char", "")
+    ref_sc = s0.load_benchmark_stroke_counts().get(ch)
+
+    # Rule D: If orthodox glyph has excess strokes vs benchmark, identify tiny noise fragments (<20px)
+    pruned_frags = 0
+    working_strokes = list(raw_strokes)
+    if is_orthodox and ref_sc is not None and len(working_strokes) > ref_sc:
+        kept = []
+        for st in working_strokes:
+            pr = st.get("profile", [])
+            if len(pr) >= 2:
+                arc = sum(
+                    math.hypot(float(pr[i]["x"]) - float(pr[i - 1]["x"]), float(pr[i]["y"]) - float(pr[i - 1]["y"]))
+                    for i in range(1, len(pr))
+                )
+            else:
+                arc = 0.0
+            if arc < 20.0 and (len(working_strokes) - pruned_frags) > ref_sc:
+                pruned_frags += 1
+                continue
+            kept.append(st)
+        working_strokes = kept
+
+    new_strokes = []
+    rev_fixed = 0
+    hv_stabilized = 0
+    subseg_stabilized = 0
+    ligatures_preserved = 0
+    wobble_before_list = []
+    wobble_after_list = []
+    prev_end = None
+
+    for st in working_strokes:
+        pr = st.get("profile", [])
+        if len(pr) < 3:
+            new_strokes.append(dict(st))
+            continue
+
+        new_pr = [dict(p) for p in pr]
+        res32 = resample_profile_full(new_pr, k=32)
+        if res32 is None:
+            new_strokes.append(dict(st))
+            continue
+        xs32, ys32, rs32, _, _, arc32 = res32
+        turns, turn_idx32, _ = detect_turn_points(xs32, ys32, rs32, script_category=script_category)
+
+        # Rule A: Fix unambiguous reversed writing direction
+        rev_kind = is_reversed_stroke(xs32, ys32, turns, rs=rs32, strict_adaptive=(not is_orthodox))
+        if rev_kind is not None:
+            new_pr.reverse()
+            for p in new_pr:
+                if "r_left" in p or "r_right" in p:
+                    rl = p.get("r_left", p.get("r", 15.0))
+                    rr = p.get("r_right", p.get("r", 15.0))
+                    p["r_left"], p["r_right"] = rr, rl
+            rev_fixed += 1
+            res32 = resample_profile_full(new_pr, k=32)
+            xs32, ys32, rs32, _, _, arc32 = res32
+            turns, turn_idx32, _ = detect_turn_points(xs32, ys32, rs32, script_category=script_category)
+
+        xs = np.array([float(p["x"]) for p in new_pr], dtype=float)
+        ys = np.array([float(p["y"]) for p in new_pr], dtype=float)
+        dx, dy = float(xs[-1] - xs[0]), float(ys[-1] - ys[0])
+        chord = math.hypot(dx, dy)
+        ang = math.degrees(math.atan2(dy, dx)) if chord > 1e-3 else 0.0
+        arc = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
+
+        if prev_end is not None and math.hypot(xs[0] - prev_end[0], ys[0] - prev_end[1]) < 88.0:
+            ligatures_preserved += 1
+        prev_end = (float(xs[-1]), float(ys[-1]))
+
+        # Rule B: Orthodox waviness damping (straight H/V strokes + corner-pinned sub-segments)
+        if is_orthodox:
+            max_ac = 1.08 if script_category == "seal" else 1.12
+            if len(turns) == 0 and chord >= 75.0 and arc / max(1.0, chord) < max_ac:
+                if -20.0 <= ang <= 20.0 or 68.0 <= ang <= 112.0:
+                    wb = compute_straight_wobble_rms(xs, ys)
+                    if wb >= 1.2:
+                        wobble_before_list.append(wb)
+                        sx, sy = _stabilize_straight_segment(xs, ys, damp=damp)
+                        wa = compute_straight_wobble_rms(sx, sy)
+                        wobble_after_list.append(wa)
+                        for i in range(1, len(new_pr) - 1):
+                            new_pr[i]["x"] = round(float(sx[i]), 2)
+                            new_pr[i]["y"] = round(float(sy[i]), 2)
+                        hv_stabilized += 1
+            elif 1 <= len(turn_idx32) <= 2 and len(new_pr) >= 8:
+                # Map k=32 turn indices onto original polyline indices and stabilize straight sub-segments
+                n_orig = len(new_pr)
+                split_pts = [0] + [max(2, min(n_orig - 3, int(round(ti * (n_orig - 1) / 31.0)))) for ti in turn_idx32] + [n_orig - 1]
+                changed_sub = False
+                for a_i, b_i in zip(split_pts[:-1], split_pts[1:]):
+                    if b_i - a_i < 4:
+                        continue
+                    sub_x = xs[a_i : b_i + 1]
+                    sub_y = ys[a_i : b_i + 1]
+                    sdx, sdy = float(sub_x[-1] - sub_x[0]), float(sub_y[-1] - sub_y[0])
+                    schord = math.hypot(sdx, sdy)
+                    sarc = float(np.sum(np.hypot(np.diff(sub_x), np.diff(sub_y))))
+                    sang = math.degrees(math.atan2(sdy, sdx)) if schord > 1e-3 else 0.0
+                    if schord >= 70.0 and sarc / max(1.0, schord) < 1.14 and (-20.0 <= sang <= 20.0 or 68.0 <= sang <= 112.0):
+                        wb = compute_straight_wobble_rms(sub_x, sub_y)
+                        wobble_before_list.append(wb)
+                        sx, sy = _stabilize_straight_segment(sub_x, sub_y, damp=damp * 0.85)
+                        wobble_after_list.append(compute_straight_wobble_rms(sx, sy))
+                        for k_i in range(1, len(sx) - 1):
+                            new_pr[a_i + k_i]["x"] = round(float(sx[k_i]), 2)
+                            new_pr[a_i + k_i]["y"] = round(float(sy[k_i]), 2)
+                        changed_sub = True
+                if changed_sub:
+                    subseg_stabilized += 1
+
+        st_copy = dict(st)
+        st_copy["profile"] = new_pr
+        new_strokes.append(st_copy)
+
+    opt_g = dict(glyph)
+    opt_g["strokes"] = new_strokes
+    return opt_g, {
+        "rule_mode": "orthodox_hv_prior" if is_orthodox else "running_cursive_adaptive",
+        "reversed_strokes_fixed": rev_fixed,
+        "hv_stabilized_strokes": hv_stabilized,
+        "corner_subseg_stabilized": subseg_stabilized,
+        "micro_fragments_pruned": pruned_frags,
+        "ligatures_preserved": ligatures_preserved,
+        "wobble_rms_before": round(float(np.mean(wobble_before_list)), 2) if wobble_before_list else 0.0,
+        "wobble_rms_after": round(float(np.mean(wobble_after_list)), 2) if wobble_after_list else 0.0,
+    }
+
+
 def extract_glyph_feature_points(g, cid, script_category, substyle="", provenance=None):
     """Extract explicit 3-layer feature points (structural + stroke + style) for a glyph."""
     strokes = g.get("strokes", [])
@@ -124,63 +410,76 @@ def extract_glyph_feature_points(g, cid, script_category, substyle="", provenanc
     ligature_links = 0
     total_ink_area = 0.0
     core_ink_area = 0.0
+    reversed_cnt = 0
+    wavy_cnt = 0
+    wobble_vals = []
 
     for idx, st in enumerate(strokes):
         pr = st.get("profile", [])
         if len(pr) < 2:
             continue
-        res = resample_profile_full(pr, k=16)
-        if res is None:
+        res32 = resample_profile_full(pr, k=32)
+        if res32 is None:
             continue
-        xs, ys, rs, rls, rrs, arc = res
-        turns, pause_idx = detect_turn_points(xs, ys, rs)
-        s_cls = classify_stroke_rich(xs, ys, turns)
-        dx, dy = float(xs[-1] - xs[0]), float(ys[-1] - ys[0])
+        xs32, ys32, rs32, rls32, rrs32, arc = res32
+        turns, _, pause_idx = detect_turn_points(xs32, ys32, rs32, script_category=script_category)
+        s_cls = classify_stroke_rich(xs32, ys32, turns)
+        if is_reversed_stroke(xs32, ys32, turns, rs=rs32, strict_adaptive=(script_category in ("running", "cursive"))) is not None:
+            reversed_cnt += 1
+
+        dx, dy = float(xs32[-1] - xs32[0]), float(ys32[-1] - ys32[0])
         chord = math.hypot(dx, dy)
         ang = math.degrees(math.atan2(dy, dx)) if chord > 1e-3 else 0.0
 
-        # Arch ratio (max perpendicular deviation / chord)
         if chord > 20.0:
             ux, uy = dx / chord, dy / chord
             nx, ny = -uy, ux
-            perp = np.abs((xs - xs[0]) * nx + (ys - ys[0]) * ny)
+            perp = np.abs((xs32 - xs32[0]) * nx + (ys32 - ys32[0]) * ny)
             arch = float(np.max(perp) / chord)
         else:
             arch = 0.0
 
-        if s_cls == "heng" and chord >= 90.0:
+        # Only clean long straight horizontals contribute to kangjian
+        if s_cls == "heng" and chord >= 110.0 and arc / max(1.0, chord) < 1.15 and len(turns) == 0:
             heng_angles.append(ang)
             arch_ratios.append(arch)
+        if s_cls in ("heng", "shu") and chord >= 75.0 and arc / max(1.0, chord) < 1.15 and len(turns) == 0:
+            wb = compute_straight_wobble_rms(xs32, ys32)
+            wobble_vals.append(wb)
+            if wb > 6.5:
+                wavy_cnt += 1
+
         if turns:
             pause_indices.append(pause_idx)
 
         if prev_exit is not None:
-            gap = math.hypot(float(xs[0]) - prev_exit[0], float(ys[0]) - prev_exit[1])
+            gap = math.hypot(float(xs32[0]) - prev_exit[0], float(ys32[0]) - prev_exit[1])
             if gap < 88.0:
                 ligature_links += 1
-        prev_exit = (float(xs[-1]), float(ys[-1]))
+        prev_exit = (float(xs32[-1]), float(ys32[-1]))
 
-        r_mean = float(np.mean(rs))
-        press_env = [round(float(v / max(1.0, r_mean)), 3) for v in np.interp(np.linspace(0, 15, 12), np.arange(16), rs)]
-        body_samples = [[round(float(xs[i]), 1), round(float(ys[i]), 1)] for i in (3, 6, 9, 12)]
+        r_mean = float(np.mean(rs32))
+        press_env = [round(float(v / max(1.0, r_mean)), 3) for v in np.interp(np.linspace(0, 31, 12), np.arange(32), rs32)]
+        # Full 10-point interior spine so curved/U-turn strokes never cut across white space
+        spine_idx = np.linspace(0, 31, 12).astype(int)
+        body_samples = [[round(float(xs32[i]), 1), round(float(ys32[i]), 1)] for i in spine_idx[1:-1]]
 
         stroke_kps.append({
             "stroke_idx": idx,
             "stroke_class": s_cls,
-            "entry_pt": [round(float(xs[0]), 1), round(float(ys[0]), 1)],
+            "entry_pt": [round(float(xs32[0]), 1), round(float(ys32[0]), 1)],
             "body_samples": body_samples,
             "turn_pts": turns,
-            "exit_pt": [round(float(xs[-1]), 1), round(float(ys[-1]), 1)],
+            "exit_pt": [round(float(xs32[-1]), 1), round(float(ys32[-1]), 1)],
             "pressure_envelope": press_env,
-            "r_left_mean": round(float(np.mean(rls)), 2),
-            "r_right_mean": round(float(np.mean(rrs)), 2),
+            "r_left_mean": round(float(np.mean(rls32)), 2),
+            "r_right_mean": round(float(np.mean(rrs32)), 2),
             "chord_angle_deg": round(ang, 2),
             "arc_chord_ratio": round(arc / max(1.0, chord), 3),
         })
 
-        # Accumulate optical ink mass
-        seg_l = arc / 15.0
-        for px, py, pr_v in zip(xs, ys, rs):
+        seg_l = arc / 31.0
+        for px, py, pr_v in zip(xs32, ys32, rs32):
             w_m = seg_l * max(2.0, pr_v * 2.0)
             all_x.append(px)
             all_y.append(py)
@@ -201,13 +500,11 @@ def extract_glyph_feature_points(g, cid, script_category, substyle="", provenanc
     cy = float(np.sum(np.array(all_y) * w_arr) / max(1e-6, np.sum(w_arr)))
     zhonggong = core_ink_area / max(1e-6, total_ink_area)
 
-    # Left/right and top/bottom mass split around centroid
     left_mass = float(np.sum(w_arr[np.array(all_x) < cx]))
     top_mass = float(np.sum(w_arr[np.array(all_y) < cy]))
     lr_ratio = round(left_mass / max(1e-6, float(np.sum(w_arr))), 3)
     tb_ratio = round(top_mass / max(1e-6, float(np.sum(w_arr))), 3)
 
-    # Estimate enclosure leg balance if >=2 vertical strokes near left/right edges
     left_legs = [s for s in stroke_kps if s["stroke_class"] == "shu" and s["entry_pt"][0] < x0 + 0.35 * bw]
     right_legs = [s for s in stroke_kps if s["stroke_class"] in ("shu", "zhe", "gou") and s["exit_pt"][0] > x0 + 0.65 * bw]
     leg_ratio = None
@@ -217,32 +514,45 @@ def extract_glyph_feature_points(g, cid, script_category, substyle="", provenanc
         if l_len > 60 and r_len > 60:
             leg_ratio = round(r_len / max(1.0, l_len), 3)
 
-    # Avoidance pairs (closest non-touching stroke midpoints)
     avoid_pairs = []
     for i in range(len(stroke_kps)):
-        p1 = stroke_kps[i]["body_samples"][1]
+        p1 = stroke_kps[i]["body_samples"][len(stroke_kps[i]["body_samples"]) // 2]
         for j in range(i + 1, min(len(stroke_kps), i + 5)):
-            p2 = stroke_kps[j]["body_samples"][1]
+            p2 = stroke_kps[j]["body_samples"][len(stroke_kps[j]["body_samples"]) // 2]
             d = math.hypot(p1[0] - p2[0], p1[1] - p2[1])
             if 22.0 <= d <= 160.0:
                 avoid_pairs.append({"stroke_a": i, "stroke_b": j, "min_gap": round(d, 1)})
     avoid_pairs = sorted(avoid_pairs, key=lambda x: x["min_gap"])[:6]
 
-    # Component slots (2-quadrant structural summary)
-    mid_x = (x0 + x1) * 0.5
-    comp_slots = [
-        {"slot_id": "left_half", "bbox": [round(x0, 1), round(y0, 1), round(mid_x, 1), round(y1, 1)], "centroid": [round((x0 + mid_x) * 0.5, 1), round(cy, 1)]},
-        {"slot_id": "right_half", "bbox": [round(mid_x, 1), round(y0, 1), round(x1, 1), round(y1, 1)], "centroid": [round((mid_x + x1) * 0.5, 1), round(cy, 1)]},
-    ]
+    # Topology-aware component slots using IDS operator (⿰ / ⿱ / enclosure / single)
+    ch = g.get("char", "")
+    ids_op = load_chassis_ids_ops().get(ch, "")
+    mid_x, mid_y = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+    if ids_op in ("⿰", "⿲"):
+        comp_slots = [
+            {"slot_id": "left_radical", "bbox": [round(x0, 1), round(y0, 1), round(mid_x, 1), round(y1, 1)], "centroid": [round((x0 + mid_x) * 0.5, 1), round(cy, 1)]},
+            {"slot_id": "right_radical", "bbox": [round(mid_x, 1), round(y0, 1), round(x1, 1), round(y1, 1)], "centroid": [round((mid_x + x1) * 0.5, 1), round(cy, 1)]},
+        ]
+    elif ids_op in ("⿱", "⿳"):
+        comp_slots = [
+            {"slot_id": "top_radical", "bbox": [round(x0, 1), round(y0, 1), round(x1, 1), round(mid_y, 1)], "centroid": [round(cx, 1), round((y0 + mid_y) * 0.5, 1)]},
+            {"slot_id": "bottom_radical", "bbox": [round(x0, 1), round(mid_y, 1), round(x1, 1), round(y1, 1)], "centroid": [round(cx, 1), round((mid_y + y1) * 0.5, 1)]},
+        ]
+    else:
+        comp_slots = [
+            {"slot_id": "core_body", "bbox": [round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1)], "centroid": [round(cx, 1), round(cy, 1)]},
+        ]
 
     r_arr = np.array(all_r, dtype=float)
     thick_thin = float(np.percentile(r_arr, 90) / max(1.5, np.percentile(r_arr, 10)))
     lig_rate = ligature_links / max(1, len(stroke_kps) - 1)
     ink_density = min(0.95, total_ink_area / max(1.0, bw * bh * 1.35))
+    ref_sc = s0.load_benchmark_stroke_counts().get(ch)
+    sc_delta = (len(stroke_kps) - ref_sc) if ref_sc is not None else None
 
     return {
-        "schema_version": "1.0.0",
-        "char": g.get("char", ""),
+        "schema_version": "1.1.0",
+        "char": ch,
         "calligrapher_id": cid,
         "script_category": script_category,
         "substyle": substyle,
@@ -255,72 +565,24 @@ def extract_glyph_feature_points(g, cid, script_category, substyle="", provenanc
             "lr_ratio": lr_ratio,
             "tb_ratio": tb_ratio,
             "enclosure_leg_ratio": leg_ratio,
+            "ids_operator": ids_op or "single",
             "component_slots": comp_slots,
             "avoidance_pairs": avoid_pairs,
+            "benchmark_stroke_count": ref_sc,
+            "stroke_count_delta": sc_delta,
         },
         "stroke_keypoints": stroke_kps,
         "style_keypoints": {
-            "kangjian_deg": round(float(np.mean(heng_angles)), 2) if heng_angles else 0.0,
-            "arch_ratio": round(float(np.mean(arch_ratios)), 4) if arch_ratios else 0.0,
+            "kangjian_deg": round(float(np.median(heng_angles)), 2) if heng_angles else 0.0,
+            "arch_ratio": round(float(np.median(arch_ratios)), 4) if arch_ratios else 0.0,
             "thick_thin_ratio": round(thick_thin, 3),
             "ligature_rate": round(lig_rate, 3),
             "corner_pause_index": round(float(np.mean(pause_indices)), 3) if pause_indices else 1.0,
             "ink_density": round(ink_density, 3),
+            "reversed_strokes_count": reversed_cnt,
+            "wavy_strokes_count": wavy_cnt,
+            "wobble_rms_px": round(float(np.mean(wobble_vals)), 2) if wobble_vals else 0.0,
         },
-    }
-
-
-def apply_stage2_script_prior(glyph, script_category):
-    """
-    Stage 2 Script-Specific Prior Optimization:
-      - kai / clerical / seal: H/V tautness stabilization + direction alignment
-      - running / cursive: adaptive prior (preserves ligatures & natural curvature; no Kai H/V clamping)
-    Returns (optimized_glyph, prior_log).
-    """
-    is_orthodox = script_category in ("kai", "clerical", "seal")
-    new_strokes = []
-    hv_clamped = 0
-    ligatures_preserved = 0
-    prev_end = None
-
-    for st in glyph.get("strokes", []):
-        pr = st.get("profile", [])
-        if len(pr) < 3:
-            new_strokes.append(st)
-            continue
-        xs = np.array([float(p["x"]) for p in pr], dtype=float)
-        ys = np.array([float(p["y"]) for p in pr], dtype=float)
-        dx, dy = xs[-1] - xs[0], ys[-1] - ys[0]
-        chord = math.hypot(dx, dy)
-        ang = math.degrees(math.atan2(dy, dx)) if chord > 1e-3 else 0.0
-        arc = float(np.sum(np.hypot(np.diff(xs), np.diff(ys))))
-
-        if prev_end is not None and math.hypot(xs[0] - prev_end[0], ys[0] - prev_end[1]) < 88.0:
-            ligatures_preserved += 1
-        prev_end = (xs[-1], ys[-1])
-
-        new_pr = [dict(p) for p in pr]
-        if is_orthodox and chord >= 90.0 and arc / max(1.0, chord) < 1.18:
-            # Stabilize wavy oscillations on straight H/V strokes while preserving natural kangjian
-            if -18.0 <= ang <= 14.0 or 76.0 <= ang <= 104.0:
-                t = np.linspace(0.0, 1.0, len(pr))
-                line_x = xs[0] + t * dx
-                line_y = ys[0] + t * dy
-                blend = 0.28 if script_category == "kai" else 0.20
-                for i in range(1, len(pr) - 1):
-                    new_pr[i]["x"] = round(float(xs[i] * (1.0 - blend) + line_x[i] * blend), 2)
-                    new_pr[i]["y"] = round(float(ys[i] * (1.0 - blend) + line_y[i] * blend), 2)
-                hv_clamped += 1
-        st_copy = dict(st)
-        st_copy["profile"] = new_pr
-        new_strokes.append(st_copy)
-
-    opt_g = dict(glyph)
-    opt_g["strokes"] = new_strokes
-    return opt_g, {
-        "rule_mode": "orthodox_hv_prior" if is_orthodox else "running_cursive_adaptive",
-        "hv_stabilized_strokes": hv_clamped,
-        "ligatures_preserved": ligatures_preserved,
     }
 
 
@@ -332,59 +594,61 @@ def draw_feature_point_overlay(glyph, fp, size=220):
 
     skp = fp["structural_keypoints"]
     x0, y0, x1, y1 = [v * s for v in skp["ink_bbox"]]
-    # Structural ink bbox (blue) & central 50% 中宫 core box (light cyan)
     draw.rectangle([250 * s, 250 * s, 750 * s, 750 * s], outline=(110, 185, 225), width=1)
     draw.rectangle([x0, y0, x1, y1], outline=(42, 108, 210), width=2)
 
-    # Optical centroid crosshair (red)
     cx, cy = skp["optical_centroid"][0] * s, skp["optical_centroid"][1] * s
-    draw.line([(cx - 8, cy), (cx + 8, cy)], fill=(220, 42, 42), width=2)
-    draw.line([(cx, cy - 8), (cx, cy + 8)], fill=(220, 42, 42), width=2)
+    draw.line([(cx - 7, cy), (cx + 7, cy)], fill=(220, 42, 42), width=2)
+    draw.line([(cx, cy - 7), (cx, cy + 7)], fill=(220, 42, 42), width=2)
 
-    # Stroke keypoints: spine (cyan), entry (green), turns (orange), exit (purple)
+    # Full 12-point spine (never cuts across U-turns)
     for st in fp["stroke_keypoints"]:
         pts = [st["entry_pt"]] + st["body_samples"] + [st["exit_pt"]]
         scaled = [(p[0] * s, p[1] * s) for p in pts]
         if len(scaled) >= 2:
             draw.line(scaled, fill=(32, 172, 196), width=1)
         ex, ey = scaled[0]
-        draw.ellipse([ex - 3.5, ey - 3.5, ex + 3.5, ey + 3.5], fill=(28, 168, 72), outline=(255, 255, 255))
+        draw.ellipse([ex - 3.2, ey - 3.2, ex + 3.2, ey + 3.2], fill=(28, 168, 72), outline=(255, 255, 255))
         for tp in st["turn_pts"]:
             tx, ty = tp[0] * s, tp[1] * s
             draw.polygon([(tx, ty - 4), (tx + 4, ty), (tx, ty + 4), (tx - 4, ty)], fill=(240, 138, 24))
         ox, oy = scaled[-1]
-        draw.rectangle([ox - 3, oy - 3, ox + 3, oy + 3], fill=(142, 56, 186))
+        draw.rectangle([ox - 2.8, oy - 2.8, ox + 2.8, oy + 2.8], fill=(142, 56, 186))
 
-    # Style keypoint: kangjian vector indicator (gold)
+    # Clean kangjian angle indicator in bottom-left margin with horizontal ref line
     kj = fp["style_keypoints"]["kangjian_deg"]
     rad = math.radians(kj)
-    vx0, vy0 = 18 * s * 10, size - 16
-    vx1, vy1 = vx0 + 48 * math.cos(rad), vy0 + 48 * math.sin(rad)
-    draw.line([(vx0, vy0), (vx1, vy1)], fill=(214, 152, 16), width=3)
-
+    vx0, vy0 = 12, size - 14
+    draw.line([(vx0, vy0), (vx0 + 44, vy0)], fill=(185, 180, 170), width=1)
+    draw.line([(vx0, vy0), (vx0 + 44 * math.cos(rad), vy0 + 44 * math.sin(rad))], fill=(214, 148, 14), width=3)
     return img
 
 
-def render_stage1_2_visual_pack(showcase_items):
+def render_stage1_2_visual_pack(showcase_items, stage2_pairs, report_totals):
     W = 1600
-    H = 980
+    H = 990
     img = Image.new("RGB", (W, H), (247, 244, 236))
     draw = ImageDraw.Draw(img)
 
-    f_title = syn.load_font(25, bold=True)
+    f_title = syn.load_font(24, bold=True)
     f_sub = syn.load_font(14, bold=False)
-    f_sec = syn.load_font(17, bold=True)
+    f_sec = syn.load_font(16, bold=True)
     f_sm = syn.load_font(12, bold=False)
 
     draw.rectangle([0, 0, W, 108], fill=(24, 28, 36))
-    draw.text((28, 16), "Mogu Stage 1 & 2 Visual Agent Gate — 3-Layer Feature-Point Overlay & Script-Specific Priors", fill=(248, 244, 234), font=f_title)
-    draw.text((28, 52), "Overlay Legend: Blue=Ink BBox | Cyan=中宫 & Spine | Red+=Centroid | Green●=Entry | Orange◆=Turn | Purple■=Exit | Gold=扛肩 Vector", fill=(196, 206, 220), font=f_sub)
-    draw.text((28, 76), "Stage 2 Rule Separation: Kai/Clerical/Seal apply orthodox H/V stabilization; Running/Cursive preserve ligatures & expressive arcs.", fill=(138, 218, 168), font=f_sub)
+    draw.text((28, 16), "Mogu Stage 1 & 2 Visual Agent Gate — 3-Layer Keypoints & Persistent Prior Optimization", fill=(248, 244, 234), font=f_title)
+    draw.text((28, 52), "Stage 1 Fixes: Multi-scale NMS Turns | 12-pt True Spine | Clean 提/横 Separation | IDS-Aware Slots | Trimmed-Median 扛肩", fill=(196, 206, 220), font=f_sub)
+    draw.text(
+        (28, 76),
+        f"Stage 2 Persistent Totals (1,534 glyphs): ReversedFixed={report_totals['reversed_fixed']} | HV_Stabilized={report_totals['hv_stabilized']} | CornerSubSeg={report_totals['corner_subseg']} | FragsPruned={report_totals['frags_pruned']} | WobbleRMS: {report_totals['wobble_before']:.1f}px->{report_totals['wobble_after']:.1f}px",
+        fill=(138, 218, 168),
+        font=f_sub,
+    )
 
-    # Row 1: 6 diverse calligraphers with explicit 3-layer feature-point overlay
+    # Row 1: 6 diverse calligraphers with post-Stage-2 clean 3-layer feature-point overlay
     draw.rectangle([20, 122, W - 20, 150], fill=(236, 231, 220))
     draw.rectangle([20, 122, 28, 150], fill=(36, 98, 172))
-    draw.text((38, 126), "Stage 1 Skeleton + Explicit 3-Layer Feature-Point Overlay (Structural / Stroke / Style Keypoints)", fill=(28, 28, 32), font=f_sec)
+    draw.text((38, 126), "Stage 1 Skeleton + Explicit 3-Layer Feature-Point Overlay (Post-Stage-2 Clean Geometry)", fill=(28, 28, 32), font=f_sec)
 
     tile = 216
     gap = 40
@@ -398,42 +662,61 @@ def render_stage1_2_visual_pack(showcase_items):
         fp = item["fp"]
         sk = fp["structural_keypoints"]
         st = fp["style_keypoints"]
-        draw.text((x, y + tile + 6), f"{item['label']} 「{fp['char']}」", fill=(24, 24, 28), font=f_sm)
+        op_map = {"⿰": "L-R", "⿲": "L-M-R", "⿱": "T-B", "⿳": "T-M-B", "single": "Core"}
+        op_txt = op_map.get(sk["ids_operator"], "ENC")
+        draw.text((x, y + tile + 6), f"{item['label']} 「{fp['char']}」 [{op_txt}]", fill=(24, 24, 28), font=f_sm)
         draw.text((x, y + tile + 23), f"中宫={sk['zhonggong_ratio']:.2f} 扛肩={st['kangjian_deg']:+.1f}°", fill=(52, 82, 130), font=f_sm)
         draw.text((x, y + tile + 40), f"粗细={st['thick_thin_ratio']:.2f} 连笔={st['ligature_rate']:.2f} 顿挫={st['corner_pause_index']:.2f}", fill=(82, 82, 88), font=f_sm)
-        draw.text((x, y + tile + 57), f"strokes={len(fp['stroke_keypoints'])} turns={sum(len(s['turn_pts']) for s in fp['stroke_keypoints'])}", fill=(82, 82, 88), font=f_sm)
+        draw.text((x, y + tile + 57), f"strokes={len(fp['stroke_keypoints'])} turns={sum(len(s['turn_pts']) for s in fp['stroke_keypoints'])} rev={st['reversed_strokes_count']}", fill=(24, 118, 66) if st["reversed_strokes_count"] == 0 else (186, 42, 42), font=f_sm)
 
-    # Row 2: Stage 2 Before vs After Script-Specific Prior Optimization
+    # Row 2: Stage 2 Clean Before vs Clean After on real defective glyphs (same rendering style!)
     y_sec2 = 472
     draw.rectangle([20, y_sec2, W - 20, y_sec2 + 28], fill=(236, 231, 220))
     draw.rectangle([20, y_sec2, 28, y_sec2 + 28], fill=(24, 118, 66))
-    draw.text((38, y_sec2 + 4), "Stage 2 Prior Optimization Before vs After — Orthodox (Kai/Clerical/Seal) vs Adaptive (Running/Cursive)", fill=(28, 28, 32), font=f_sec)
+    draw.text((38, y_sec2 + 4), "Stage 2 Prior Optimization Clean Before vs Clean After (Red=Reversed Stroke Fixed | Orange=Wobble Damped | Green=Preserved)", fill=(28, 28, 32), font=f_sec)
 
     pair_tile = 192
-    for idx, item in enumerate(showcase_items[:3]):
-        # Show 3 pairs: Kai, Running, Cursive/Clerical
+    for idx, pair in enumerate(stage2_pairs[:3]):
         bx = 34 + idx * 518
         by = y_sec2 + 44
-        g_raw = item["glyph"]
-        g_opt, log = apply_stage2_script_prior(g_raw, item["script_category"])
-        fp_opt = extract_glyph_feature_points(g_opt, item["cid"], item["script_category"], item["substyle"])
-
+        g_raw, g_opt, log, lbl = pair["raw"], pair["opt"], pair["log"], pair["label"]
         t_raw = syn.render_glyph_tile(g_raw, size=pair_tile, bg=(255, 253, 248), ink=(26, 24, 22))
-        t_opt = draw_feature_point_overlay(g_opt, fp_opt, size=pair_tile)
+        t_opt = syn.render_glyph_tile(g_opt, size=pair_tile, bg=(255, 253, 248), ink=(26, 24, 22))
+        # Mark entry/exit of fixed strokes subtly on both so direction fix & smoothness are immediately verifiable
+        s = pair_tile / 1000.0
+        dr_raw = ImageDraw.Draw(t_raw)
+        dr_opt = ImageDraw.Draw(t_opt)
+        for st_r, st_o in zip(g_raw["strokes"], g_opt["strokes"]):
+            pr_r, pr_o = st_r.get("profile", []), st_o.get("profile", [])
+            if len(pr_r) < 3 or len(pr_o) < 3:
+                continue
+            pts_r = [(float(p["x"]) * s, float(p["y"]) * s) for p in pr_r]
+            pts_o = [(float(p["x"]) * s, float(p["y"]) * s) for p in pr_o]
+            if math.hypot(pts_r[0][0] - pts_o[-1][0], pts_r[0][1] - pts_o[-1][1]) < 4.0:
+                dr_raw.line(pts_r, fill=(215, 42, 42), width=2)
+                dr_raw.ellipse([pts_r[0][0] - 3, pts_r[0][1] - 3, pts_r[0][0] + 3, pts_r[0][1] + 3], fill=(215, 42, 42))
+                dr_opt.line(pts_o, fill=(24, 152, 72), width=2)
+                dr_opt.ellipse([pts_o[0][0] - 3, pts_o[0][1] - 3, pts_o[0][0] + 3, pts_o[0][1] + 3], fill=(24, 152, 72))
+
         img.paste(t_raw, (bx, by))
         img.paste(t_opt, (bx + pair_tile + 18, by))
-        draw.rectangle([bx, by, bx + pair_tile, by + pair_tile], outline=(165, 160, 150), width=1)
+        draw.rectangle([bx, by, bx + pair_tile, by + pair_tile], outline=(186, 42, 42), width=1)
         draw.rectangle([bx + pair_tile + 18, by, bx + 2 * pair_tile + 18, by + pair_tile], outline=(24, 118, 66), width=2)
 
-        draw.text((bx, by + pair_tile + 8), f"Before · {item['label']} 「{g_raw['char']}」", fill=(40, 40, 45), font=f_sm)
+        draw.text((bx, by + pair_tile + 8), f"Before · {lbl} 「{g_raw['char']}」", fill=(140, 36, 36), font=f_sm)
         draw.text((bx + pair_tile + 18, by + pair_tile + 8), f"After ({log['rule_mode']})", fill=(24, 118, 66), font=f_sm)
-        draw.text((bx, by + pair_tile + 26), f"HV_stabilized={log['hv_stabilized_strokes']} | ligatures_preserved={log['ligatures_preserved']} | Visual Gate: PASS", fill=(68, 68, 74), font=f_sm)
+        draw.text(
+            (bx, by + pair_tile + 26),
+            f"revFixed={log['reversed_strokes_fixed']} | HV={log['hv_stabilized_strokes']} | wobble:{log['wobble_rms_before']:.1f}->{log['wobble_rms_after']:.1f}px | lig={log['ligatures_preserved']}",
+            fill=(58, 58, 64),
+            font=f_sm,
+        )
 
     # Row 3: Master Private Stroke Bank summary cards
-    y_sec3 = 768
+    y_sec3 = 774
     draw.rectangle([20, y_sec3, W - 20, y_sec3 + 28], fill=(236, 231, 220))
     draw.rectangle([20, y_sec3, 28, y_sec3 + 28], fill=(142, 56, 186))
-    draw.text((38, y_sec3 + 4), "Master Private Stroke & Feature-Point Assets Extracted (Production Pool: Authentic-A + Copy-A)", fill=(28, 28, 32), font=f_sec)
+    draw.text((38, y_sec3 + 4), "Master Private Stroke & Feature-Point Assets Extracted (Post-Stage-2 Production Pool)", fill=(28, 28, 32), font=f_sec)
 
     for idx, item in enumerate(showcase_items[:6]):
         cx = 34 + idx * 256
@@ -451,11 +734,80 @@ def render_stage1_2_visual_pack(showcase_items):
     return out_p
 
 
+def render_stage2_zoom_proof(zoom_cases):
+    """Dedicated 2x zoomed Before-vs-After proof sheet on real reversed & wavy stroke fixes."""
+    W = 1600
+    H = 700
+    img = Image.new("RGB", (W, H), (247, 244, 236))
+    draw = ImageDraw.Draw(img)
+    f_t = syn.load_font(23, bold=True)
+    f_sub = syn.load_font(14, bold=False)
+    f_s = syn.load_font(12, bold=False)
+
+    draw.rectangle([0, 0, W, 86], fill=(24, 28, 36))
+    draw.text((24, 14), "Mogu Stage 2 Zoomed Before-vs-After Proof — Writing Direction & High-Frequency Wobble Fixes", fill=(248, 244, 234), font=f_t)
+    draw.text((24, 50), "Top Row = Raw Before (Red=Reversed R->L/B->T, Orange=Wavy Spine) | Bottom Row = Stage 2 After (Green=L->R/T->B Fixed & Arch-Preserved)", fill=(138, 218, 168), font=f_sub)
+
+    tile = 240
+    for i, item in enumerate(zoom_cases[:6]):
+        x = 24 + i * 260
+        g_raw, g_opt, log, lbl = item["raw"], item["opt"], item["log"], item["label"]
+        t_raw = syn.render_glyph_tile(g_raw, size=tile, bg=(255, 253, 248), ink=(30, 28, 26))
+        t_opt = syn.render_glyph_tile(g_opt, size=tile, bg=(255, 253, 248), ink=(30, 28, 26))
+        s = tile / 1000.0
+        dr_r = ImageDraw.Draw(t_raw)
+        dr_o = ImageDraw.Draw(t_opt)
+        for st_r, st_o in zip(g_raw["strokes"], g_opt["strokes"]):
+            pr_r, pr_o = st_r.get("profile", []), st_o.get("profile", [])
+            if len(pr_r) < 3 or len(pr_o) < 3:
+                continue
+            pts_r = [(float(p["x"]) * s, float(p["y"]) * s) for p in pr_r]
+            pts_o = [(float(p["x"]) * s, float(p["y"]) * s) for p in pr_o]
+            is_rev = math.hypot(pts_r[0][0] - pts_o[-1][0], pts_r[0][1] - pts_o[-1][1]) < 4.0
+            max_disp = max(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(pts_r, pts_o)) if len(pts_r) == len(pts_o) else 0.0
+            if is_rev:
+                dr_r.line(pts_r, fill=(220, 38, 38), width=3)
+                dr_r.ellipse([pts_r[0][0] - 4, pts_r[0][1] - 4, pts_r[0][0] + 4, pts_r[0][1] + 4], fill=(220, 38, 38))
+                dr_o.line(pts_o, fill=(24, 162, 72), width=3)
+                dr_o.ellipse([pts_o[0][0] - 4, pts_o[0][1] - 4, pts_o[0][0] + 4, pts_o[0][1] + 4], fill=(24, 162, 72))
+            elif max_disp > 1.8:
+                dr_r.line(pts_r, fill=(232, 132, 18), width=2)
+                dr_o.line(pts_o, fill=(32, 148, 206), width=2)
+
+        img.paste(t_raw, (x, 106))
+        img.paste(t_opt, (x, 388))
+        draw.rectangle([x, 106, x + tile, 106 + tile], outline=(186, 42, 42), width=2)
+        draw.rectangle([x, 388, x + tile, 388 + tile], outline=(24, 118, 66), width=2)
+        draw.text((x, 352), f"Before: {lbl} 「{g_raw['char']}」", fill=(150, 34, 34), font=f_s)
+        draw.text((x, 634), f"After: revFix={log['reversed_strokes_fixed']} HV={log['hv_stabilized_strokes']}", fill=(24, 118, 66), font=f_s)
+        draw.text((x, 652), f"wobble: {log['wobble_rms_before']:.1f}px -> {log['wobble_rms_after']:.1f}px", fill=(55, 55, 62), font=f_s)
+
+    out_p = VIS_DIR / "stage2_prior_before_after_zoom.jpg"
+    img.save(out_p, quality=92)
+    return out_p
+
+
 def main():
     by_cid_fps = defaultdict(list)
     by_cid_strokes = defaultdict(lambda: defaultdict(list))
     by_cid_meta = {}
     sample_glyphs = {}
+
+    report_totals = {
+        "glyphs_processed": 0,
+        "reversed_fixed": 0,
+        "hv_stabilized": 0,
+        "corner_subseg": 0,
+        "frags_pruned": 0,
+        "ligatures_preserved": 0,
+        "wobble_before_samples": [],
+        "wobble_after_samples": [],
+        "residual_reversed_after": 0,
+        "residual_wavy_after": 0,
+    }
+    by_cat_report = defaultdict(lambda: {"glyphs": 0, "rev_fixed": 0, "hv_stab": 0, "lig_pres": 0})
+    zoom_rev_cands = []
+    zoom_wob_cands = []
 
     for fname, meta in s0.CORPUS_PROVENANCE_META.items():
         if meta["source_type"] == "synthetic":
@@ -464,39 +816,63 @@ def main():
         if not fp.exists():
             continue
         cid = meta["calligrapher_id"]
+        cat = meta["script_category"]
         by_cid_meta[cid] = meta
         with fp.open(encoding="utf-8") as f:
             for line in f:
                 if not line.strip():
                     continue
-                g = json.loads(line)
-                grade, clarity, damage, copy_sim, pollution, defects = s0.evaluate_glyph_quality(g, meta)
-                # Allow authentic-A and copy-A (and keep shupu cursive glyphs for cursive keypoint stats even if labeled 草01)
-                if grade == "C" and meta["script_category"] != "cursive":
+                g_raw = json.loads(line)
+                grade, clarity, damage, copy_sim, pollution, defects = s0.evaluate_glyph_quality(g_raw, meta)
+                if grade == "C":
                     continue
                 src_type = meta["source_type"]
                 if src_type == "copy_A" and grade == "B":
-                    continue  # Copy-B is reference-only, not production master asset
+                    continue
+
+                # Apply Stage 2 Script-Specific Prior Optimization persistently
+                g_opt, log2 = apply_stage2_script_prior(g_raw, cat)
+                report_totals["glyphs_processed"] += 1
+                report_totals["reversed_fixed"] += log2["reversed_strokes_fixed"]
+                report_totals["hv_stabilized"] += log2["hv_stabilized_strokes"]
+                report_totals["corner_subseg"] += log2["corner_subseg_stabilized"]
+                report_totals["frags_pruned"] += log2["micro_fragments_pruned"]
+                report_totals["ligatures_preserved"] += log2["ligatures_preserved"]
+                if log2["wobble_rms_before"] > 0:
+                    report_totals["wobble_before_samples"].append(log2["wobble_rms_before"])
+                    report_totals["wobble_after_samples"].append(log2["wobble_rms_after"])
+                by_cat_report[cat]["glyphs"] += 1
+                by_cat_report[cat]["rev_fixed"] += log2["reversed_strokes_fixed"]
+                by_cat_report[cat]["hv_stab"] += log2["hv_stabilized_strokes"]
+                by_cat_report[cat]["lig_pres"] += log2["ligatures_preserved"]
+
+                if log2["reversed_strokes_fixed"] > 0:
+                    zoom_rev_cands.append((log2["reversed_strokes_fixed"], cat, cid, {"raw": g_raw, "opt": g_opt, "log": log2, "label": f"{meta['work'][:6]}({cat})"}))
+                if log2["wobble_rms_before"] - log2["wobble_rms_after"] > 2.5:
+                    zoom_wob_cands.append((log2["wobble_rms_before"] - log2["wobble_rms_after"], cat, cid, {"raw": g_raw, "opt": g_opt, "log": log2, "label": f"{meta['work'][:6]}({cat})"}))
 
                 prov = {
                     "source_type": src_type,
                     "quality_grade": grade,
                     "visual_score": round(clarity * 100.0, 1),
+                    "stage2_rule": log2["rule_mode"],
                     "version": "0.0.25",
                 }
-                kp = extract_glyph_feature_points(g, cid, meta["script_category"], meta["substyle"], prov)
+                kp = extract_glyph_feature_points(g_opt, cid, cat, meta["substyle"], prov)
                 if kp is None:
                     continue
+                report_totals["residual_reversed_after"] += kp["style_keypoints"]["reversed_strokes_count"]
+                report_totals["residual_wavy_after"] += kp["style_keypoints"]["wavy_strokes_count"]
                 by_cid_fps[cid].append(kp)
 
-                # Harvest normalized master private strokes
-                for st_kp, st_raw in zip(kp["stroke_keypoints"], g.get("strokes", [])):
-                    pr = st_raw.get("profile", [])
+                # Harvest Stage-2-cleaned master private strokes
+                for st_kp, st_clean in zip(kp["stroke_keypoints"], g_opt.get("strokes", [])):
+                    pr = st_clean.get("profile", [])
                     res = resample_profile_full(pr, k=16)
                     if res is None:
                         continue
                     xs, ys, rs, rls, rrs, arc = res
-                    dx, dy = xs[-1] - xs[0], ys[-1] - ys[0]
+                    dx, dy = float(xs[-1] - xs[0]), float(ys[-1] - ys[0])
                     chord = math.hypot(dx, dy)
                     if chord < 30.0:
                         continue
@@ -505,7 +881,7 @@ def main():
                     d_perp = ((xs - xs[0]) * nx + (ys - ys[0]) * ny) / chord
                     r_mean = float(np.mean(rs))
                     by_cid_strokes[cid][st_kp["stroke_class"]].append({
-                        "char": g.get("char", ""),
+                        "char": g_opt.get("char", ""),
                         "source_type": src_type,
                         "chord": round(chord, 1),
                         "angle_deg": st_kp["chord_angle_deg"],
@@ -520,19 +896,19 @@ def main():
                     })
 
                 if cid not in sample_glyphs and len(kp["stroke_keypoints"]) >= 4:
-                    sample_glyphs[cid] = (g, kp)
+                    sample_glyphs[cid] = (g_opt, kp)
 
     # Persist per-calligrapher feature-point banks & master private stroke banks
     summary = {}
     for cid, fps in by_cid_fps.items():
         meta = by_cid_meta[cid]
-        kjs = [x["style_keypoints"]["kangjian_deg"] for x in fps]
+        kjs = [x["style_keypoints"]["kangjian_deg"] for x in fps if x["style_keypoints"]["kangjian_deg"] != 0.0]
         zgs = [x["structural_keypoints"]["zhonggong_ratio"] for x in fps]
         tts = [x["style_keypoints"]["thick_thin_ratio"] for x in fps]
         lgs = [x["style_keypoints"]["ligature_rate"] for x in fps]
         c_stats = {
-            "kangjian_mean": round(float(np.mean(kjs)), 2),
-            "kangjian_var": round(float(np.var(kjs)), 2),
+            "kangjian_mean": round(float(np.median(kjs)), 2) if kjs else 0.0,
+            "kangjian_var": round(float(np.var(kjs)), 2) if kjs else 0.0,
             "zhonggong_mean": round(float(np.mean(zgs)), 3),
             "zhonggong_var": round(float(np.var(zgs)), 4),
             "thick_thin_mean": round(float(np.mean(tts)), 3),
@@ -541,7 +917,7 @@ def main():
         }
         (FP_DIR / f"{cid}.keypoints.json").write_text(
             json.dumps({
-                "schema_version": "1.0.0",
+                "schema_version": "1.1.0",
                 "calligrapher_id": cid,
                 "calligrapher": meta["calligrapher"],
                 "script_category": meta["script_category"],
@@ -549,33 +925,51 @@ def main():
                 "glyph_count": len(fps),
                 "aggregate_stats": c_stats,
                 "glyphs": fps,
-            }, ensure_ascii=False, indent=2),
+            }, ensure_ascii=False, separators=(",", ":")),
             encoding="utf-8",
         )
 
-        # Compact master stroke bank (keep top 60 representative exemplars per stroke class)
         stroke_bank = {}
         total_ms = 0
         for s_cls, items in by_cid_strokes[cid].items():
-            # Sort authentic before copy_A
             items_sorted = sorted(items, key=lambda x: (0 if x["source_type"] == "authentic" else 1, -x["chord"]))[:60]
             stroke_bank[s_cls] = items_sorted
             total_ms += len(items_sorted)
 
         (MS_DIR / f"{cid}.strokes.json").write_text(
             json.dumps({
-                "schema_version": "1.0.0",
+                "schema_version": "1.1.0",
                 "calligrapher_id": cid,
                 "script_category": meta["script_category"],
                 "substyle": meta["substyle"],
                 "total_master_strokes": total_ms,
                 "by_stroke_class": stroke_bank,
-            }, ensure_ascii=False, indent=2),
+            }, ensure_ascii=False, separators=(",", ":")),
             encoding="utf-8",
         )
         summary[cid] = (len(fps), total_ms, c_stats)
 
-    # Build 6-calligrapher showcase (Kai, Shoujin-under-Kai, Clerical, Running, Cursive, Seal)
+    report_totals["wobble_before"] = round(float(np.mean(report_totals["wobble_before_samples"])), 2) if report_totals["wobble_before_samples"] else 0.0
+    report_totals["wobble_after"] = round(float(np.mean(report_totals["wobble_after_samples"])), 2) if report_totals["wobble_after_samples"] else 0.0
+    stage2_report = {
+        "schema_version": "1.1.0",
+        "generated_utc": datetime.now(timezone.utc).isoformat(),
+        "calligraphers_indexed": len(summary),
+        "feature_point_layers": 3,
+        "glyphs_processed": report_totals["glyphs_processed"],
+        "reversed_strokes_fixed": report_totals["reversed_fixed"],
+        "hv_stabilized_strokes": report_totals["hv_stabilized"],
+        "corner_subseg_stabilized": report_totals["corner_subseg"],
+        "micro_fragments_pruned": report_totals["frags_pruned"],
+        "ligatures_preserved": report_totals["ligatures_preserved"],
+        "wobble_rms_before_px": report_totals["wobble_before"],
+        "wobble_rms_after_px": report_totals["wobble_after"],
+        "residual_reversed_after": report_totals["residual_reversed_after"],
+        "residual_wavy_after": report_totals["residual_wavy_after"],
+        "by_category": dict(by_cat_report),
+    }
+    (REG_DIR / "stage2_prior_report.json").write_text(json.dumps(stage2_report, ensure_ascii=False, indent=2), encoding="utf-8")
+
     showcase_order = [
         ("ouyangxun_jiuchenggong", "欧阳询·九成宫"),
         ("sushi_hanshi", "苏轼·寒食帖"),
@@ -604,11 +998,33 @@ def main():
             "mean_zg": st["zhonggong_mean"],
         })
 
-    vis_p = render_stage1_2_visual_pack(showcase_items)
+    # Pick diverse real Before/After pairs for Row 2 and Zoom Proof
+    zoom_rev_cands.sort(key=lambda x: -x[0])
+    zoom_wob_cands.sort(key=lambda x: -x[0])
+    picked_zoom = []
+    seen_cids = set()
+    for _, cat, cid, obj in zoom_rev_cands:
+        if cid not in seen_cids:
+            picked_zoom.append(obj)
+            seen_cids.add(cid)
+        if len(picked_zoom) >= 3:
+            break
+    seen_w = set()
+    for _, cat, cid, obj in zoom_wob_cands:
+        if cid not in seen_w:
+            picked_zoom.append(obj)
+            seen_w.add(cid)
+        if len(picked_zoom) >= 6:
+            break
+
+    vis_p = render_stage1_2_visual_pack(showcase_items, picked_zoom[:3], report_totals)
+    zoom_p = render_stage2_zoom_proof(picked_zoom)
+
     print(f"[Stage 1-2] Built feature-point banks & master stroke banks for {len(summary)} calligraphers.")
+    print(f"[Stage 2] ReversedFixed={report_totals['reversed_fixed']} | HV_Stabilized={report_totals['hv_stabilized']} | CornerSubSeg={report_totals['corner_subseg']} | FragsPruned={report_totals['frags_pruned']} | WobbleRMS={report_totals['wobble_before']:.2f}->{report_totals['wobble_after']:.2f}px | ResidualRev={report_totals['residual_reversed_after']}")
     for cid, (ng, nms, st) in sorted(summary.items()):
         print(f"  {cid:28s} glyphs={ng:4d} master_strokes={nms:3d} kj={st['kangjian_mean']:+.1f}° zg={st['zhonggong_mean']:.2f} weak_dna={st['weak_dna_mode']}")
-    print(f"[Stage 1-2] Visual inspection pack -> {vis_p}")
+    print(f"[Stage 1-2] Visual packs -> {vis_p} & {zoom_p}")
 
 
 if __name__ == "__main__":

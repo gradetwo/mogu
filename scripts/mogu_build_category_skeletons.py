@@ -37,6 +37,7 @@ for d in (OUT_CAT_DIR, SUBSTYLE_DIR, FULL_CHARSET_DIR, VIS_DIR):
 sys.path.insert(0, str(ROOT / "scripts"))
 import mogu_os_synthesize as syn
 import mogu_stage0_provenance as s0
+import mogu_feature_points as mfp
 
 # Strictly 5 canonical top-level script categories (Shoujin is NOT a top-level category!)
 CANONICAL_5_CATEGORIES = ["kai", "running", "cursive", "clerical", "seal"]
@@ -122,7 +123,9 @@ def load_work_glyphs(work_list, allow_unlabeled_cursive=False):
                         continue
                     if meta.get("source_type") == "copy_A" and grade == "B":
                         continue  # Copy-B excluded from production category priors
-                glyphs.append(g)
+                cat_g = meta.get("script_category", "kai") if meta else "kai"
+                g_opt, _ = mfp.apply_stage2_script_prior(g, cat_g)
+                glyphs.append(g_opt)
         if glyphs:
             by_work[work_id] = glyphs
     return by_work
@@ -505,20 +508,44 @@ def render_atom_curve(draw, x, y, w, h, atom, st_type, accent):
     n = len(d_perp)
     if n < 2:
         return
-    # Draw synthetic stroke curve with thickness envelope
-    pts_top, pts_bot = [], []
+    # Render each canonical stroke atom along its true calligraphic angle & length
+    ang_defaults = {"heng": -4.0, "shu": 90.0, "pie": 132.0, "na": 42.0, "dian": 54.0, "ti": -30.0}
+    len_scales = {"heng": 0.72, "shu": 0.62, "pie": 0.66, "na": 0.70, "dian": 0.34, "ti": 0.56}
+    ang_deg = float(atom.get("angle_mean_deg", ang_defaults[st_type])) if atom.get("sample_count", 0) > 0 else ang_defaults[st_type]
+    # Clamp angle inside canonical quadrant so visualization is always faithful
+    if st_type == "heng":
+        ang_deg = max(-16.0, min(12.0, ang_deg))
+    elif st_type == "shu":
+        ang_deg = max(80.0, min(100.0, ang_deg))
+    elif st_type == "pie":
+        ang_deg = max(118.0, min(155.0, ang_deg))
+    elif st_type == "na":
+        ang_deg = max(28.0, min(58.0, ang_deg))
+    elif st_type == "dian":
+        ang_deg = max(32.0, min(70.0, ang_deg))
+    elif st_type == "ti":
+        ang_deg = max(-52.0, min(-18.0, ang_deg))
+
+    rad_a = math.radians(ang_deg)
+    ux, uy = math.cos(rad_a), math.sin(rad_a)
+    nx, ny = -uy, ux
+    chord_px = min(w, h) * len_scales[st_type]
+    cx, cy = x + w * 0.50, y + h * 0.52
+    sx, sy = cx - 0.5 * chord_px * ux, cy - 0.5 * chord_px * uy
+
+    pts_l, pts_r = [], []
     for i in range(n):
         t = i / (n - 1)
-        px = x + 16 + t * (w - 32)
-        py = y + h * 0.48 - d_perp[i] * (h * 0.45)
-        rad = max(1.5, min(11.0, r_norm[i] * 5.2))
-        pts_top.append((px, py - rad))
-        pts_bot.append((px, py + rad))
-    poly = pts_top + list(reversed(pts_bot))
-    draw.polygon(poly, fill=(28, 26, 24))
+        off = float(d_perp[i]) * chord_px * 0.55
+        px = sx + t * chord_px * ux + off * nx
+        py = sy + t * chord_px * uy + off * ny
+        rad = max(1.6, min(8.5, float(r_norm[i]) * (4.6 if st_type != "dian" else 5.8)))
+        pts_l.append((px + rad * nx, py + rad * ny))
+        pts_r.append((px - rad * nx, py - rad * ny))
+    draw.polygon(pts_l + list(reversed(pts_r)), fill=(28, 26, 24))
     f_xs = syn.load_font(11, bold=False)
     draw.text((x + 5, y + 3), f"{st_type} (n={atom['sample_count']})", fill=accent, font=f_xs)
-    draw.text((x + 5, y + h - 16), f"conf={atom['confidence']:.2f}", fill=(95, 95, 102), font=f_xs)
+    draw.text((x + 5, y + h - 16), f"ang={ang_deg:+.0f}° c={atom['confidence']:.2f}", fill=(95, 95, 102), font=f_xs)
 
 
 def render_stage3_visual_pack(cat_masters, substyle_masters, full_stats):
@@ -569,9 +596,16 @@ def render_stage3_visual_pack(cat_masters, substyle_masters, full_stats):
             ax = ax0 + s_idx * (aw + 8)
             render_atom_curve(draw, ax, y0 + 13, aw, ah, data["stroke_atoms"][st_type], st_type, accent)
 
-        # 3 sample master radicals/glyphs on the right
+        # 3 sample master radicals/glyphs on the right (fallback to cursive authentic specimens if radicals empty)
         rx0 = ax0 + 6 * (aw + 8) + 12
         rad_items = list(data["radicals"].items())[:3]
+        if not rad_items and key == "cursive":
+            sp_p = CORPUS_DIR / "mogu_cursive_shupu_40.jsonl"
+            if sp_p.exists():
+                for line in sp_p.read_text(encoding="utf-8").splitlines()[:3]:
+                    if line.strip():
+                        sg = json.loads(line)
+                        rad_items.append((sg.get("char", "草"), {"strokes": sg.get("strokes", [])}))
         for j, (rch, rdata) in enumerate(rad_items):
             rx = rx0 + j * 114
             tile = syn.render_glyph_tile({"char": rch, "strokes": rdata.get("strokes", [])}, size=102, bg=(255, 253, 248), ink=(24, 22, 20))
@@ -608,7 +642,7 @@ def main():
             "radicals": rads,
         }
         (OUT_CAT_DIR / f"{cat}.master_skeleton.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
         )
         cat_masters[cat] = payload
 
@@ -631,7 +665,7 @@ def main():
             "radicals": rads,
         }
         (SUBSTYLE_DIR / f"{sub_id}.master_skeleton.json").write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")), encoding="utf-8"
         )
         substyle_masters[sub_id] = payload
 

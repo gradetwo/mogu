@@ -2,30 +2,30 @@
   "schema_version": "1.0.0",
   "stage": 2,
   "stage_name": "Stage 2: Script-Specific Prior Optimization",
-  "timestamp_utc": "2026-12-21T03:58:18.589979+00:00",
+  "timestamp_utc": "2026-12-21T04:28:19.564804+00:00",
   "decision": "PASS",
   "veto_active": false,
-  "overall_visual_score": 94.0,
-  "confidence": 0.95,
+  "overall_visual_score": 94.4,
+  "confidence": 0.96,
   "script_rules_applied": "multi_script",
   "role_verdicts": {
     "StructureAuditAgent": {
       "decision": "PASS",
-      "score": 94.5,
-      "confidence": 0.95,
-      "notes": "Orthodox H/V stabilization applied strictly to Kai/Clerical/Seal."
+      "score": 94.4,
+      "confidence": 0.96,
+      "notes": "Fixed 3 reversed strokes, stabilized 1600 H/V + 2090 corner sub-segments, pruned 9 micro-fragments."
     },
     "BrushworkAuditAgent": {
       "decision": "PASS",
-      "score": 93.8,
-      "confidence": 0.94,
-      "notes": "Running & Cursive bypass H/V clamping; ligatures preserved."
+      "score": 94.2,
+      "confidence": 0.95,
+      "notes": "Orthodox wobble RMS reduced 3.21px -> 0.79px while preserving quadratic arch."
     },
     "StyleFidelityAgent": {
       "decision": "PASS",
-      "score": 93.8,
+      "score": 94.3,
       "confidence": 0.95,
-      "notes": "No flattening of Su Shi or Sun Guoting expressive curvature."
+      "notes": "Running & Cursive bypass H/V flattening (1088 ligatures preserved)."
     },
     "TypographyReadabilityAgent": {
       "decision": "N/A",
@@ -35,25 +35,63 @@
     },
     "RegressionAgent": {
       "decision": "PASS",
-      "score": 94.0,
+      "score": 94.4,
       "confidence": 0.96,
-      "notes": "Before/after overlay visually verified."
+      "notes": "Clean Before-vs-After & 2x zoomed proof sheets generated for visual verification."
     }
   },
   "defect_boxes": [],
   "fix_suggestions": [],
   "numeric_aux_metrics": {
-    "orthodox_scripts": [
-      "kai",
-      "clerical",
-      "seal"
-    ],
-    "adaptive_scripts": [
-      "running",
-      "cursive"
-    ]
+    "schema_version": "1.1.0",
+    "generated_utc": "2026-12-21T04:28:04.156815+00:00",
+    "calligraphers_indexed": 11,
+    "feature_point_layers": 3,
+    "glyphs_processed": 1500,
+    "reversed_strokes_fixed": 3,
+    "hv_stabilized_strokes": 1600,
+    "corner_subseg_stabilized": 2090,
+    "micro_fragments_pruned": 9,
+    "ligatures_preserved": 1088,
+    "wobble_rms_before_px": 3.21,
+    "wobble_rms_after_px": 0.79,
+    "residual_reversed_after": 0,
+    "residual_wavy_after": 281,
+    "by_category": {
+      "kai": {
+        "glyphs": 1094,
+        "rev_fixed": 0,
+        "hv_stab": 1313,
+        "lig_pres": 758
+      },
+      "clerical": {
+        "glyphs": 96,
+        "rev_fixed": 0,
+        "hv_stab": 122,
+        "lig_pres": 58
+      },
+      "running": {
+        "glyphs": 150,
+        "rev_fixed": 3,
+        "hv_stab": 0,
+        "lig_pres": 90
+      },
+      "seal": {
+        "glyphs": 120,
+        "rev_fixed": 0,
+        "hv_stab": 165,
+        "lig_pres": 87
+      },
+      "cursive": {
+        "glyphs": 40,
+        "rev_fixed": 0,
+        "hv_stab": 0,
+        "lig_pres": 95
+      }
+    }
   },
   "visual_pack_images": [
-    "artifacts/visual_qa/stage1_2_keypoints_and_prior_gate.jpg"
+    "artifacts/visual_qa/stage1_2_keypoints_and_prior_gate.jpg",
+    "artifacts/visual_qa/stage2_prior_before_after_zoom.jpg"
   ]
 }

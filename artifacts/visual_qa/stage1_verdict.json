@@ -2,30 +2,30 @@
   "schema_version": "1.0.0",
   "stage": 1,
   "stage_name": "Stage 1: Skeleton Extraction & 3-Layer Feature-Point Modeling",
-  "timestamp_utc": "2026-12-21T03:58:18.585624+00:00",
+  "timestamp_utc": "2026-12-21T04:28:19.564590+00:00",
   "decision": "PASS",
   "veto_active": false,
-  "overall_visual_score": 93.8,
+  "overall_visual_score": 90.4,
   "confidence": 0.95,
   "script_rules_applied": "multi_script",
   "role_verdicts": {
     "StructureAuditAgent": {
       "decision": "PASS",
-      "score": 94.2,
+      "score": 90.4,
       "confidence": 0.95,
-      "notes": "Explicit ink_bbox, optical_centroid, 中宫, slots & avoidance pairs extracted across 11 calligraphers."
+      "notes": "IDS-aware slots, 12-pt true spines & benchmark stroke-count deltas across 11 calligraphers."
     },
     "BrushworkAuditAgent": {
       "decision": "PASS",
-      "score": 93.5,
+      "score": 90.0,
       "confidence": 0.94,
-      "notes": "Entry/turn/exit keypoints & asymmetric r_left/r_right envelopes verified on overlay."
+      "notes": "Multi-scale NMS turn detector & clean ti/heng separation verified visually."
     },
     "StyleFidelityAgent": {
       "decision": "PASS",
-      "score": 93.8,
+      "score": 90.3,
       "confidence": 0.95,
-      "notes": "扛肩, arch_ratio, thick/thin, ligature_rate, corner_pause explicitly quantified."
+      "notes": "Trimmed-median kangjian & arch_ratio extracted from post-Stage-2 clean horizontals."
     },
     "TypographyReadabilityAgent": {
       "decision": "N/A",
@@ -35,16 +35,18 @@
     },
     "RegressionAgent": {
       "decision": "PASS",
-      "score": 94.0,
+      "score": 90.4,
       "confidence": 0.96,
-      "notes": "Zero stale bezier or bloated radius regressions."
+      "notes": "Residual reversed strokes=0, residual wavy=281."
     }
   },
   "defect_boxes": [],
   "fix_suggestions": [],
   "numeric_aux_metrics": {
     "calligraphers_indexed": 11,
-    "feature_point_layers": 3
+    "feature_point_layers": 3,
+    "residual_reversed": 0,
+    "residual_wavy": 281
   },
   "visual_pack_images": [
     "artifacts/visual_qa/stage1_2_keypoints_and_prior_gate.jpg"

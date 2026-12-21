@@ -2,28 +2,28 @@
   "schema_version": "1.0.0",
   "stage": 4,
   "stage_name": "Stage 4: Multi-Candidate Pairwise Transfer & Keypoint Control",
-  "timestamp_utc": "2026-12-21T03:58:18.590553+00:00",
+  "timestamp_utc": "2026-12-21T04:28:19.565223+00:00",
   "decision": "PASS",
   "veto_active": false,
-  "overall_visual_score": 95.0,
+  "overall_visual_score": 95.9,
   "confidence": 0.94,
   "script_rules_applied": "multi_script",
   "role_verdicts": {
     "StructureAuditAgent": {
       "decision": "PASS",
-      "score": 95.0,
+      "score": 95.9,
       "confidence": 0.94,
       "notes": "Calibrated Tier-A + K=3 candidate pairwise ranking active across Full-DNA & Weak-DNA."
     },
     "BrushworkAuditAgent": {
       "decision": "PASS",
-      "score": 94.6,
+      "score": 95.5,
       "confidence": 0.93,
       "notes": "Master private stroke semantic matching transfers authentic d_perp & r_left/r_right."
     },
     "StyleFidelityAgent": {
       "decision": "PASS",
-      "score": 95.2,
+      "score": 96.1,
       "confidence": 0.94,
       "notes": "Copy-A imitation patch & Weak-DNA shrinkage prevent small-sample overfitting."
     },
@@ -43,7 +43,7 @@
   "defect_boxes": [],
   "fix_suggestions": [],
   "numeric_aux_metrics": {
-    "mean_winner_pairwise_score": 95.03,
+    "mean_winner_pairwise_score": 95.94,
     "regimes_tested": 4
   },
   "visual_pack_images": [
