@@ -124,15 +124,29 @@ class Repository:
         ).fetchone()
         return dict(row) if row else None
 
-    def insert_glyph(self, ir: dict[str, Any], ir_path: Path, *, fit_run_id: str = "") -> str:
-        validate_ir(ir)
+    def insert_glyph(
+        self,
+        ir: dict[str, Any],
+        ir_path: Path,
+        *,
+        fit_run_id: str = "",
+        validate: bool = True,
+        compact: bool = False,
+    ) -> str:
+        """Persist a GlyphIR JSON file and upsert its glyphs-table row.
+
+        ``validate=False`` / ``compact=True`` are intended for bulk corpus bridges that
+        have already validated the IR and prefer compact files (millions of characters).
+        """
+        if validate:
+            validate_ir(ir)
         existed_before = ir_path.exists()
         if existed_before and self._tx_backups:
             try:
                 self._tx_backups[-1].append((ir_path, ir_path.read_bytes()))
             except OSError:
                 pass
-        ir_sha = atomic_write_json(ir_path, ir)
+        ir_sha = atomic_write_json(ir_path, ir, indent=None if compact else 2)
         if not existed_before and self._tx_created_files:
             self._tx_created_files[-1].append(ir_path)
         prov = ir["provenance"]

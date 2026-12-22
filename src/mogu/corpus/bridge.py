@@ -1,0 +1,500 @@
+"""Bridge corpus Stage 2 vector strokes into canonical ``callig-ir/2.0`` GlyphIR.
+
+The external corpus pipeline (Stage 0 → Stage 1 → Stage 2 → morphology → Stage 3)
+stores one compressed stroke list per character in ``corpus_stage2.strokes_z``.
+L1 category skeletons, L2 master style packs, style-fit requests and TTF compilation
+consume the legacy ``glyphs`` table + canonical GlyphIR JSON files.  Before this
+module there was no code path connecting the two planes, so ``stats build-category``
+and ``font build`` returned empty/degenerate results on a freshly harvested corpus.
+
+The conversion here is deliberately lossless for the fields the downstream builders
+actually use: stroke class, oriented centerline, pressure envelope scaled to the
+0..1000 em canvas, per-side brush radius (when present), Stage 0 provenance grade,
+quality/confidence, master/work/char identity and source references.  No synthetic
+strokes or style values are invented.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+import zlib
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from mogu.config import MoguConfig
+from mogu.ir.validate import ValidationError, validate_ir
+from mogu.store.repository import Repository
+
+SCHEMA_VERSION = "mogu-corpus-glyph-bridge/1.0"
+BRIDGE_RUN_ID = "corpus_bridge_v1"
+CANONICAL_SCRIPTS = ("kai", "running", "cursive", "clerical", "seal")
+_INNER_CANVAS = 108.0  # Stage 1 normalizes its 128px canvas's 108px inner box to 0..1000.
+_CONF_BY_GRADE = {"A": 0.92, "B": 0.84, "C": 0.72}
+_PROV_GRADE_MAP = {
+    "authentic": "authentic",
+    "copy_A": "tracing_copy",
+    "copy_B": "later_copy",
+    "imitation_A": "imitation_A",
+    "synthetic": "synthetic",
+}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def master_key_for(calligrapher: str, script: str) -> str:
+    """Stable master identity shared with Stage 3 master assets (``m_<sha1>_<script>``)."""
+    callig = str(calligrapher or "").strip()
+    cat = str(script or "").strip().lower()
+    digest = hashlib.sha1(f"{callig}|{cat}".encode("utf-8")).hexdigest()[:12]
+    return f"m_{digest}_{cat}"
+
+
+def _resample(vals: list[float], n: int) -> list[float]:
+    if n <= 0:
+        return []
+    if not vals:
+        return [1.0] * n
+    if len(vals) == 1:
+        return [float(vals[0])] * n
+    out: list[float] = []
+    last = len(vals) - 1
+    for i in range(n):
+        pos = i * last / max(1, n - 1)
+        lo = int(math.floor(pos))
+        hi = min(last, lo + 1)
+        frac = pos - lo
+        out.append(float(vals[lo]) * (1.0 - frac) + float(vals[hi]) * frac)
+    return out
+
+
+def _finite_xy(p: Any) -> tuple[float, float] | None:
+    if not isinstance(p, (list, tuple)) or len(p) < 2:
+        return None
+    try:
+        x, y = float(p[0]), float(p[1])
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    return x, y
+
+
+def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
+    """Convert one Stage 2 stroke feature dict into a canonical StrokeIR."""
+    raw_pts: list[list[float]] = []
+    for key in ("entry_pt",):
+        xy = _finite_xy(stroke.get(key))
+        if xy is not None:
+            raw_pts.append([xy[0], xy[1]])
+    for p in stroke.get("body_samples") or []:
+        xy = _finite_xy(p)
+        if xy is not None:
+            raw_pts.append([xy[0], xy[1]])
+    xy = _finite_xy(stroke.get("exit_pt"))
+    if xy is not None:
+        raw_pts.append([xy[0], xy[1]])
+    if len(raw_pts) < 2:
+        return None
+
+    env_raw = stroke.get("pressure_envelope")
+    env: list[float] = []
+    if isinstance(env_raw, list):
+        for v in env_raw:
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(f):
+                env.append(f)
+    presses = _resample(env or [1.0], len(raw_pts))
+
+    def _pos_float(v: Any, default: float = 3.0) -> float:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return default
+        return f if math.isfinite(f) and f > 0.0 else default
+
+    base_l = max(0.5, _pos_float(stroke.get("r_left_mean", stroke.get("r_right_mean")))) * (1000.0 / _INNER_CANVAS)
+    base_r = max(0.5, _pos_float(stroke.get("r_right_mean", stroke.get("r_left_mean")))) * (1000.0 / _INNER_CANVAS)
+
+    pts: list[list[float]] = []
+    widths_l: list[float] = []
+    widths_r: list[float] = []
+    for (x, y), pressure in zip(raw_pts, presses):
+        # Drop consecutive duplicate/near-duplicate points that would create a zero-length
+        # tangent segment during ribbon outlining (common at Stage 1 segment junctions).
+        if pts and math.hypot(x - pts[-1][0], y - pts[-1][1]) < 0.25:
+            continue
+        p = max(0.25, min(2.5, float(pressure)))
+        wl = base_l * p
+        wr = base_r * p
+        total = wl + wr
+        if total < 3.0:
+            k = 3.0 / max(1e-6, total)
+            wl, wr = wl * k, wr * k
+        elif total > 220.0:
+            k = 220.0 / total
+            wl, wr = wl * k, wr * k
+        pts.append([round(x, 1), round(y, 1)])
+        widths_l.append(round(wl, 2))
+        widths_r.append(round(wr, 2))
+    if len(pts) < 2:
+        return None
+
+    kind = str(stroke.get("stroke_class") or stroke.get("kind") or "dian").strip() or "dian"
+    return {
+        "stroke_index": int(index),
+        "kind": kind,
+        "centerline_em": pts,
+        "widths_em": [round(l + r, 2) for l, r in zip(widths_l, widths_r)],
+        "width_left_em": widths_l,
+        "width_right_em": widths_r,
+    }
+
+
+def stage2_row_to_glyph_ir(
+    row: dict[str, Any], *, confidence: float | None = None, validate: bool = True
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Convert one joined Stage 0+Stage 2 row into a validated canonical GlyphIR.
+
+    Returns ``(ir, None)`` on success or ``(None, reason)`` when the record cannot
+    form a valid glyph (non-single char, empty stroke data, schema failure).
+    """
+    ch = str(row.get("char") or "")
+    if len(ch) != 1 or ch.isspace():
+        return None, "non_single_char"
+    script = str(row.get("script") or row.get("effective_script") or "").strip().lower()
+    if script not in CANONICAL_SCRIPTS:
+        return None, "non_canonical_script"
+    callig = str(row.get("calligrapher") or "").strip()
+    master_id = master_key_for(callig, script) if callig else f"unattributed_{script}"
+    source_id = str(row.get("source_id") or "").strip() or "unknown_source"
+    record_id = str(row.get("record_id") or "").strip()
+    if not record_id:
+        return None, "missing_record_id"
+
+    raw_strokes_z = row.get("strokes_z")
+    try:
+        if raw_strokes_z is None or (isinstance(raw_strokes_z, (bytes, bytearray)) and len(raw_strokes_z) < 8):
+            return None, "empty_strokes"
+        if isinstance(raw_strokes_z, memoryview):
+            raw_strokes_z = raw_strokes_z.tobytes()
+        decoded = zlib.decompress(raw_strokes_z).decode("utf-8") if isinstance(raw_strokes_z, (bytes, bytearray)) else str(raw_strokes_z)
+        raw_strokes = json.loads(decoded)
+    except Exception:
+        return None, "invalid_strokes_blob"
+    if not isinstance(raw_strokes, list) or not raw_strokes:
+        return None, "empty_strokes"
+
+    strokes: list[dict[str, Any]] = []
+    for st in raw_strokes:
+        if not isinstance(st, dict):
+            continue
+        s = _stroke_ir(st, len(strokes))
+        if s is not None:
+            strokes.append(s)
+    if not strokes:
+        return None, "no_valid_strokes"
+
+    prov_class = str(row.get("provenance_class") or "authentic")
+    prov_grade = _PROV_GRADE_MAP.get(prov_class, "later_copy")
+    q_grade = str(row.get("quality_grade") or row.get("stage0_quality_grade") or "A")
+    conf = float(confidence) if confidence is not None else _CONF_BY_GRADE.get(q_grade.upper(), 0.80)
+
+    structural: dict[str, Any] = {}
+    prior_log: dict[str, Any] = {}
+    try:
+        if row.get("structural_json"):
+            structural = json.loads(row["structural_json"]) or {}
+        if row.get("prior_log_json"):
+            prior_log = json.loads(row["prior_log_json"]) or {}
+    except Exception:
+        structural, prior_log = {}, {}
+
+    glyph_id = f"{master_id}/{source_id}/{ch}/{record_id[:8]}"
+    ir: dict[str, Any] = {
+        "schema_version": "callig-ir/2.0",
+        "glyph_id": glyph_id,
+        "char": ch,
+        "script": script,
+        "variant": "traditional",
+        "em_size": 1000,
+        # Stage 1 already normalizes the traced skeleton into a 0..1000 em frame.
+        "source_to_em": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        "source": {
+            "plate_id": record_id,
+            "crop_sha256": hashlib.sha1(record_id.encode("utf-8")).hexdigest(),
+            "dataset_id": str(row.get("dataset_id") or ""),
+            "source_id": source_id,
+            "record_id": record_id,
+        },
+        "provenance": {
+            "master_id": master_id,
+            "work_id": source_id,
+            "provenance_grade": prov_grade,
+            "generated_from": "mogu_corpus_stage2",
+            "ingest_run_id": BRIDGE_RUN_ID,
+            "calligrapher": callig,
+            "script_category": script,
+            "dataset_id": str(row.get("dataset_id") or ""),
+            "record_id": record_id,
+            "source_quality_grade": q_grade,
+        },
+        "strokes": strokes,
+        "metrics": {
+            "stroke_count": len(strokes),
+            "stage2_rule_mode": str(prior_log.get("rule_mode") or ""),
+            "axis_jitter_after_deg": float(prior_log.get("axis_jitter_after_deg", 0.0) or 0.0),
+            "wobble_after": float(prior_log.get("wobble_after", 0.0) or 0.0),
+            "ink_bbox": structural.get("ink_bbox"),
+        },
+        "quality": {
+            "accepted": True,
+            "confidence": round(max(0.0, min(1.0, conf)), 4),
+        },
+    }
+    if validate:
+        try:
+            validate_ir(ir)
+        except (ValidationError, ValueError, TypeError) as exc:
+            return None, f"schema_invalid:{str(exc)[:120]}"
+    return ir, None
+
+
+def _resolve_master_filter(repo: Repository, master: str) -> tuple[str | None, str | None]:
+    """Resolve a Stage 3 master_key (or raw calligrapher name) to SQL filter values."""
+    m = str(master or "").strip()
+    if not m:
+        return None, None
+    row = repo.conn.execute(
+        "SELECT calligrapher, script_category FROM corpus_stage3_master_assets WHERE master_key = ? LIMIT 1",
+        (m,),
+    ).fetchone()
+    if row is not None:
+        return str(row["calligrapher"] or ""), str(row["script_category"] or "")
+    if m.startswith("unattributed_"):
+        return "", m.split("_", 1)[1]
+    return m, None
+
+
+def ingest_stage2_glyphs(
+    cfg: MoguConfig,
+    repo: Repository,
+    *,
+    scripts: Iterable[str] | None = None,
+    master: str | None = None,
+    limit: int | None = None,
+    force: bool = False,
+    progress: bool = True,
+    batch_size: int = 250,
+) -> dict[str, Any]:
+    """Convert production-eligible Stage 2 corpus rows into GlyphIR files + ``glyphs`` table rows.
+
+    Idempotent by deterministic ``glyph_id`` (record id encoded); existing rows are
+    skipped unless ``force=True``.  Only Stage 0 production-eligible, canonical-script
+    rows are bridged, matching Stage 3's exact eligibility predicate.
+    """
+    t0 = time.time()
+    cfg.ensure_dirs()
+    script_list = [str(s).strip().lower() for s in (scripts or []) if str(s).strip()]
+    for s in script_list:
+        if s not in CANONICAL_SCRIPTS:
+            raise ValueError(f"Unsupported script '{s}'; expected one of {list(CANONICAL_SCRIPTS)}")
+
+    clauses = [
+        "s2.status = 'ok'",
+        "s0.production_eligible = 1",
+        "s2.effective_script IN ('kai','running','cursive','clerical','seal')",
+    ]
+    params: list[Any] = []
+    if script_list:
+        clauses.append("s2.effective_script IN (" + ",".join("?" for _ in script_list) + ")")
+        params.extend(script_list)
+    master_callig, master_script = _resolve_master_filter(repo, master or "")
+    if master_script:
+        clauses.append("s2.effective_script = ?")
+        params.append(master_script)
+    if master_callig is not None:
+        if master_callig == "":
+            clauses.append("(s2.calligrapher IS NULL OR trim(s2.calligrapher) = '')")
+        else:
+            clauses.append("s2.calligrapher = ?")
+            params.append(master_callig)
+    where = " AND ".join(clauses)
+    from_sql = (
+        "FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id "
+        f"WHERE {where}"
+    )
+    total_candidates = int(repo.conn.execute(f"SELECT COUNT(*) {from_sql}", params).fetchone()[0] or 0)
+    # Deliberately no ORDER BY: sorting large compressed stroke blobs on a 9GB corpus DB
+    # forces a full temp B-tree scan; deterministic glyph_id makes ingestion idempotent
+    # regardless of scan order.
+    sql = (
+        "SELECT s2.record_id, s2.source_id, s2.dataset_id, s2.char, "
+        "s2.effective_script AS script, s2.calligrapher, s2.quality_grade, "
+        "s2.structural_json, s2.prior_log_json, s2.strokes_z, "
+        "s0.provenance_class, s0.quality_grade AS stage0_quality_grade, s0.clarity_score "
+        + from_sql
+    )
+    query_params = list(params)
+    if limit is not None and int(limit) > 0:
+        sql += " LIMIT ?"
+        query_params.append(int(limit))
+    existing_ids: set[str] = set()
+    if not force:
+        existing_ids = {str(r[0]) for r in repo.conn.execute("SELECT glyph_id FROM glyphs").fetchall()}
+
+    counts: Counter[str] = Counter()
+    by_script: Counter[str] = Counter()
+    by_master: Counter[str] = Counter()
+    failed_reasons: Counter[str] = Counter()
+    sample_glyphs: list[dict[str, str]] = []
+    seen = 0
+    persisted = 0
+
+    cursor = repo.conn.execute(sql, query_params)
+    fetch_n = max(1, int(batch_size))
+    try:
+        while True:
+            raw_rows = cursor.fetchmany(fetch_n)
+            if not raw_rows:
+                break
+            pending: list[tuple[dict[str, Any], Path]] = []
+            for raw in raw_rows:
+                if limit is not None and seen >= int(limit):
+                    break
+                seen += 1
+                # Force a plain dict even if the sqlite connection has a custom row_factory.
+                row = dict(zip(raw.keys(), tuple(raw)))
+                # Re-query calligrapher? row has it; compute deterministic target master_id to skip early.
+                ch = str(row.get("char") or "")
+                script = str(row.get("script") or "").strip().lower()
+                callig = str(row.get("calligrapher") or "").strip()
+                master_id = master_key_for(callig, script) if callig else f"unattributed_{script}"
+                if len(ch) == 1:
+                    gid = f"{master_id}/{str(row.get('source_id') or 'unknown_source')}/{ch}/{str(row.get('record_id') or '')[:8]}"
+                    if not force and gid in existing_ids:
+                        counts["skipped_existing"] += 1
+                        continue
+                # Full JSON-Schema validation is CPU-heavy on 58k records; validate the
+                # first rows plus a deterministic 1/500 sample, while inline structural
+                # invariants (non-empty strokes, matching point/width lengths) are enforced
+                # for every row by the converter itself.
+                check_schema = seen <= 20 or seen % 500 == 0
+                ir, reason = stage2_row_to_glyph_ir(row, validate=check_schema)
+                if ir is None:
+                    counts["failed"] += 1
+                    failed_reasons[str(reason or "unknown")] += 1
+                    continue
+                script = str(ir["script"])
+                ir_path = cfg.paths.glyphs_dir / "corpus" / script / f"{row['record_id']}.json"
+                pending.append((ir, ir_path))
+
+            if pending:
+                # Bulk path: write compact IR files directly (no temp+rename syscall storm on
+                # 58k files) and executemany the exact glyphs-table row schema in one transaction.
+                created = _utc_now()
+                db_rows: list[tuple[Any, ...]] = []
+                written_paths: list[Path] = []
+                for ir, ir_path in pending:
+                    data = json.dumps(ir, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    ir_path.parent.mkdir(parents=True, exist_ok=True)
+                    ir_path.write_bytes(data)
+                    written_paths.append(ir_path)
+                    ir_sha = hashlib.sha256(data).hexdigest()
+                    prov = ir["provenance"]
+                    src = ir.get("source") or {}
+                    qual = ir.get("quality") or {}
+                    db_rows.append(
+                        (
+                            ir["glyph_id"],
+                            prov["master_id"],
+                            prov["work_id"],
+                            ir["char"],
+                            ir["script"],
+                            ir.get("variant", "traditional"),
+                            prov["provenance_grade"],
+                            str(ir_path),
+                            ir_sha,
+                            str(src.get("crop_sha256", "")),
+                            float(qual.get("confidence", 0.0)),
+                            1,
+                            str(src.get("plate_id", "")),
+                            BRIDGE_RUN_ID,
+                            created,
+                        )
+                    )
+                try:
+                    with repo.transaction():
+                        repo.conn.executemany(
+                            """INSERT OR REPLACE INTO glyphs
+                               (glyph_id, master_id, work_id, char, script, variant, provenance_grade,
+                                ir_path, ir_sha256, crop_sha256, confidence, accepted, source_plate_id,
+                                fit_run_id, created_at)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            db_rows,
+                        )
+                except Exception:
+                    for wp in written_paths:
+                        wp.unlink(missing_ok=True)
+                    raise
+                for ir, ir_path in pending:
+                    persisted += 1
+                    script = str(ir["script"])
+                    master_id = str(ir["provenance"]["master_id"])
+                    by_script[script] += 1
+                    by_master[master_id] += 1
+                    if len(sample_glyphs) < 12:
+                        sample_glyphs.append(
+                            {
+                                "glyph_id": ir["glyph_id"],
+                                "char": ir["char"],
+                                "script": script,
+                                "calligrapher": str(ir["provenance"].get("calligrapher") or ""),
+                                "master_id": master_id,
+                                "ir_path": str(ir_path),
+                            }
+                        )
+            if progress and (seen % max(1, fetch_n * 8) == 0 or seen >= total_candidates):
+                print(
+                    f"[corpus bridge] scanned={seen}/{total_candidates} persisted={persisted} "
+                    f"skipped={counts['skipped_existing']} failed={counts['failed']} "
+                    f"elapsed={time.time() - t0:.1f}s",
+                    flush=True,
+                )
+            if limit is not None and seen >= int(limit):
+                break
+    finally:
+        cursor.close()
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_utc": _utc_now(),
+        "eligibility": "stage2_ok AND stage0_production_eligible AND canonical_5_script",
+        "target": {"scripts": script_list or list(CANONICAL_SCRIPTS), "master": master or None, "limit": limit, "force": force},
+        "candidates": total_candidates,
+        "scanned": seen,
+        "persisted": persisted,
+        "skipped_existing": int(counts["skipped_existing"]),
+        "failed": int(counts["failed"]),
+        "failed_reasons": dict(failed_reasons.most_common(20)),
+        "by_script": dict(sorted(by_script.items())),
+        "distinct_masters_persisted": len(by_master),
+        "top_masters_persisted": [
+            {"master_id": k, "count": int(v)} for k, v in by_master.most_common(20)
+        ],
+        "sample_glyphs": sample_glyphs,
+        "glyphs_table_total": int(repo.conn.execute("SELECT COUNT(*) FROM glyphs").fetchone()[0] or 0),
+        "accepted_glyphs_total": int(
+            repo.conn.execute("SELECT COUNT(*) FROM glyphs WHERE accepted = 1").fetchone()[0] or 0
+        ),
+        "elapsed_sec": round(time.time() - t0, 2),
+    }

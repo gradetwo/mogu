@@ -17,3 +17,6 @@ os/v2/layer1_categories/
 os/v2/layer2_masters/
 os/v2/fonts/
 os/v2/review_queue.jsonl
+os/v2/glyphs/
+os/v2/outline_cache/
+os/v2/.review_queue.jsonl.lock

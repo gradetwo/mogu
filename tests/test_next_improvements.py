@@ -736,3 +736,18 @@ def test_yanshi_real_cap_and_corner_style_enums_affect_outline() -> None:
     square_bent = _bent("square_chisel")
     assert round_bent == zhuan_bent
     assert square_bent != round_bent
+
+
+def test_sparse_two_stroke_hanzi_not_dropped(tmp_path: Path) -> None:
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    ba = make_sample_ir(char="八", glyph_id="p/w/ba/0", master="p")
+    ba["strokes"] = [
+        {"stroke_id": 0, "type": "pie", "centerline": [[420.0, 280.0], [300.0, 560.0], [180.0, 820.0]], "widths": [22.0, 20.0, 16.0]},
+        {"stroke_id": 1, "type": "na", "centerline": [[560.0, 300.0], [680.0, 560.0], [800.0, 800.0]], "widths": [20.0, 22.0, 26.0]},
+    ]
+    res = build_ttf_font(cfg, master_id="p", glyph_irs=[ba], build_id="b_sparse_ba", charset="八")
+    assert res.compiled_count == 1 and not res.failed_glyphs

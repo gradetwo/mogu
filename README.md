@@ -28,9 +28,15 @@ pytest -v
 # Migrate L0 structural chassis
 python -m mogu.cli migrate l0
 
-# Build and audit L1 Kai skeleton
-python -m mogu.cli stats build-category --script kai --full-charset
+# Bridge harvested Stage 2 corpus strokes into canonical GlyphIR (gitignored IR files)
+python -m mogu.cli corpus ingest-glyphs --out corpus/harvested/corpus_bridge_summary.json
+
+# Build and audit L1 five-script skeletons
+python -m mogu.cli stats build-category --all-scripts --full-charset
 python -m mogu.cli stats audit --script kai
+
+# Build L2 style packs for all Stage 3 master assets
+python -m mogu.cli stats build-style --all-corpus
 
 # Run golden calibration benchmark
 python -m mogu.cli benchmark run --suite golden

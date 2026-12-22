@@ -337,7 +337,9 @@ def build_ttf_font(
     build_id: str | None = None,
     weight: str = "Regular",
     charset: str | None = "all",
-    min_area_ratio: float = 0.01,
+    # 0.005 keeps degenerate/dot noise out while allowing genuinely sparse 1-2 stroke
+    # calligraphic glyphs (e.g. 八/人/一) whose brush ink can be ~0.6% of the em square.
+    min_area_ratio: float = 0.005,
     max_area_ratio: float = 0.95,
     outline_cache_dir: Path | None = None,
     script: str | None = None,

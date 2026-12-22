@@ -306,6 +306,55 @@ Stage 3 全量（59.22s）：
   `layer2_masters/corpus_stage3` 7.2MB（均 gitignore，不入补丁）；
 - 全量回归：`121 passed, 2 skipped`。
 
+### 8.2 采集语料到骨架/字体的桥接：`corpus ingest-glyphs`
+
+Stage 3 的 `corpus_stage3*` 是统计/资产层，不会直接生成 `glyphs` 表；在跑 L1/L2/TTF 前需要先桥接 Stage 2 笔画为规范 `callig-ir/2.0`：
+
+```bash
+PYTHONPATH=src python -m mogu.cli corpus ingest-glyphs \
+  --out corpus/harvested/corpus_bridge_summary.json
+
+# 之后可运行完整下游
+PYTHONPATH=src python -m mogu.cli stats build-category --all-scripts --full-charset
+PYTHONPATH=src python -m mogu.cli stats build-style --all-corpus \
+  --out corpus/harvested/master_style_summary.json
+PYTHONPATH=src python -m mogu.cli pipeline font --master <master_key> \
+  --charset gb2312 --render-only --max-overview-pages 2
+```
+
+桥接只读 `corpus_stage2.status='ok'` + `corpus_stage0.production_eligible=1` + 五大书体显式标注的行；把 `strokes_z` 解压为中心线/压力宽度，并把 `copy_A` 映射为 `tracing_copy`。IR 文件写入 gitignored 的 `os/v2/glyphs/corpus/<script>/<record_id>.json`，不进入任何补丁；图片二进制始终只在外部缓存。
+
+### 8.3 全量 Stage2→GlyphIR→L1→L2→字体运行结果（2026-12-22）
+
+- **桥接**：`corpus ingest-glyphs` 扫描全量 58,314 条合格记录，写入 `glyphs` 表 58,314 条、`accepted=1` 58,314 条（此前为 0），失败 0；按书体 kai 10,033 / running 24,237 / cursive 16,394 / clerical 4,719 / seal 2,931；共 611 个 master_id（606 个有书家名家 + 5 个 `unattributed_<script>`）。IR 文件 433MB 位于已 gitignore 的 `os/v2/glyphs/corpus/`。
+- **L1 五书体全字集骨架**：`stats build-category --all-scripts --full-charset` 生成 5×10,200 行，`stats audit` 五书体全部 `passed=true`：
+
+| 书体 | 总字 | observed | mixed | assembled | audit |
+|---|---:|---:|---:|---:|---|
+| kai | 10,200 | 1,399 | 1,054 | 7,747 | passed |
+| running | 10,200 | 2,188 | 1,090 | 6,922 | passed |
+| cursive | 10,200 | 1,749 | 1,040 | 7,411 | passed |
+| clerical | 10,200 | 797 | 777 | 8,626 | passed |
+| seal | 10,200 | 565 | 644 | 8,991 | passed |
+
+- **L2 名家风格包**：`stats build-style --all-corpus --shard-count 2` 为全部 606 个 Stage 3 名家资产生成 `os/v2/layer2_masters/<master_key>/style_pack.json`，0 失败。
+- **字体编译与栅格 QA**（代表名家，`--render-only --max-overview-pages 2`）：
+
+| 书体 | 名家 | master_key | 编译字/GB2312 覆盖 | 栅格 QA | 备注 |
+|---|---|---|---:|---|---|
+| kai | 陈荆鸿 | `m_b08e31bc2a41_kai` | 607 / 607 | pass | 隔离 1 个碎片字「烛」后重建通过 |
+| running | 启功 | `m_15217f3402f4_running` | 554 / 554 | pass | 修复稀疏字面积下限后失败字形 0 |
+| cursive | 于右任 | `m_5ca99953101c_cursive` | 678 / 678 | pass | 0 failed |
+| clerical | 胡汉民 | `m_3ed9d9dc9e4a_clerical` | 235 / 235 | pass | 0 failed |
+| seal | 孙晓云 | `m_b467b6c0a606_seal` | 108 / 108 | pass | 0 failed |
+
+- **未见字链路**：用新生成的 kai L1/L2 资产执行 `compose unseen --master m_b08e31bc2a41_kai --chars 龘鑫` 成功生成 `style-fit-request/1.0`（每个请求含骨架先验、morphology 36 维、名家画像），`yanshi-fit style-fit` 0.86s 产出 3 个候选（`accepted=null`，符合未验收门禁）。
+- **发现问题并修复**：① corpus 平面与 `glyphs`/字体平面无桥接；② 字体 pipeline 默认写死 `kai` 且不把推断书体传入轮廓/形态先验；③ 单个 Hough 碎片化源字（「烛」）导致整个字体发布 failed，现改为小比例结构缺陷自动隔离重建并记录 `quarantined_glyphs`；④ 稀疏合法汉字（如「八」）面积 0.63% 被 1% 下限误拒，下限调整为 0.5%（标点仍 0.2%）。
+
+---
+
+---
+
 ## 9. Stage 2B 专家维度形态层（`corpus_morphology` 与 Stage 3 扩展）
 
 针对专家意见补齐旧 Stage 2/3 缺失的动作/章法/墨色维度。新增 `corpus_morphology`

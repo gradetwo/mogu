@@ -134,6 +134,21 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     if args.stats_cmd == "build-category":
         repo = _open_repo(cfg)
         try:
+            if getattr(args, "all_scripts", False):
+                results = {}
+                for sc in ("kai", "running", "cursive", "clerical", "seal"):
+                    results[sc] = build_category_skeleton(
+                        cfg,
+                        repo,
+                        script=sc,
+                        full_charset=args.full_charset,
+                        version=args.out_version or "2.0.0",
+                    )
+                _print_json({"status": "built_all", "scripts": results})
+                return 0
+            if not args.script:
+                print("stats build-category requires --script <name> or --all-scripts", file=sys.stderr)
+                return 2
             res = build_category_skeleton(
                 cfg,
                 repo,
@@ -149,10 +164,78 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     if args.stats_cmd == "build-style":
         repo = _open_repo(cfg)
         try:
+            if getattr(args, "all_corpus", False):
+                rows = repo.conn.execute(
+                    """SELECT master_key, calligrapher, script_category, glyph_count
+                       FROM corpus_stage3_master_assets
+                       ORDER BY glyph_count DESC, master_key"""
+                ).fetchall()
+                limit = getattr(args, "limit", None)
+                if limit is not None and int(limit) > 0:
+                    rows = rows[: int(limit)]
+                shard_count = int(getattr(args, "shard_count", 1) or 1)
+                shard_index = int(getattr(args, "shard_index", 0) or 0)
+                if shard_count > 1:
+                    if shard_index < 0 or shard_index >= shard_count:
+                        print("--shard-index must be in [0, --shard-count)", file=sys.stderr)
+                        return 2
+                    rows = rows[shard_index::shard_count]
+                out_rows: list[dict[str, Any]] = []
+                errors: list[dict[str, str]] = []
+                prior_cache: dict[str, Any] = {}
+                for row in rows:
+                    mid = str(row["master_key"])
+                    try:
+                        pack = build_master_style_pack(
+                            cfg,
+                            repo,
+                            master_id=mid,
+                            display_name=str(row["calligrapher"] or mid),
+                            version=args.out_version or "2.0.0",
+                            _cache=prior_cache,
+                        )
+                        out_rows.append(
+                            {
+                                "master_id": mid,
+                                "calligrapher": str(row["calligrapher"] or ""),
+                                "script": str(row["script_category"] or ""),
+                                "source_glyph_count": int(row["glyph_count"] or 0),
+                                "glyph_count": int(pack["created_from"]["glyph_count"]),
+                                "outliers": len(pack.get("outliers") or []),
+                                "style_pack": str(cfg.paths.layer2_dir / mid / "style_pack.json"),
+                            }
+                        )
+                    except Exception as exc:  # noqa: BLE001 - batch reports per-master failures
+                        errors.append({"master_id": mid, "error": str(exc)})
+                summary = {
+                    "status": "built_all_corpus",
+                    "requested": len(rows),
+                    "built": len(out_rows),
+                    "failed": len(errors),
+                    "errors": errors[:50],
+                    "masters": out_rows,
+                }
+                if getattr(args, "out", None):
+                    out_path = Path(args.out)
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+                _print_json(summary)
+                return 0 if not errors else 2
+            if not args.master:
+                print("stats build-style requires --master <id> or --all-corpus", file=sys.stderr)
+                return 2
+            display_name = None
+            hit = repo.conn.execute(
+                "SELECT calligrapher FROM corpus_stage3_master_assets WHERE master_key = ? LIMIT 1",
+                (args.master,),
+            ).fetchone()
+            if hit is not None and hit["calligrapher"]:
+                display_name = str(hit["calligrapher"])
             res = build_master_style_pack(
                 cfg,
                 repo,
                 master_id=args.master,
+                display_name=display_name,
                 version=args.out_version or "2.0.0",
             )
             _print_json(res)
@@ -312,13 +395,14 @@ def _cmd_font(args: argparse.Namespace) -> int:
             if not glyph_irs:
                 _print_json({"status": "no_accepted_glyphs", "master": args.master})
                 return 2
-            style = canonical_script(glyph_rows[0].get("script", "kai"))
+            style = canonical_script(args.script or glyph_rows[0].get("script", "kai"))
             res = build_ttf_font(
                 cfg,
                 master_id=args.master,
                 glyph_irs=glyph_irs,
                 weight=args.weight,
                 charset=args.charset,
+                script=style,
             )
             repo.create_font_build(
                 build_id=res.build_id,
@@ -596,6 +680,30 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             store.close()
         return 0
 
+    if args.corpus_cmd == "ingest-glyphs":
+        from mogu.corpus.bridge import ingest_stage2_glyphs
+
+        repo = _open_repo(cfg)
+        try:
+            scripts = [x.strip() for x in args.scripts.split(",") if x.strip()] if getattr(args, "scripts", None) else None
+            summary = ingest_stage2_glyphs(
+                cfg,
+                repo,
+                scripts=scripts,
+                master=getattr(args, "master", None),
+                limit=int(args.limit) if getattr(args, "limit", None) is not None else None,
+                force=bool(getattr(args, "force", False)),
+                progress=not bool(getattr(args, "quiet", False)),
+            )
+        finally:
+            repo.close()
+        out_path = Path(args.out) if getattr(args, "out", None) else None
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(summary)
+        return 0
+
     if args.corpus_cmd == "stats":
         db_path = Path(args.db) if args.db else cfg.paths.db_path
         store = CorpusStore(db_path)
@@ -831,13 +939,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats = sub.add_parser("stats", help="L1/L2 statistical asset building & audit")
     stats_sub = p_stats.add_subparsers(dest="stats_cmd", required=True)
     p_sb = stats_sub.add_parser("build-category")
-    p_sb.add_argument("--script", required=True)
+    p_sb.add_argument("--script", default=None)
+    p_sb.add_argument("--all-scripts", action="store_true", help="Build all five canonical script skeletons")
     p_sb.add_argument("--full-charset", action="store_true")
     p_sb.add_argument("--out-version", default=None)
     p_sb.set_defaults(func=_cmd_stats)
 
     p_ss = stats_sub.add_parser("build-style")
-    p_ss.add_argument("--master", required=True)
+    p_ss.add_argument("--master", default=None)
+    p_ss.add_argument("--all-corpus", action="store_true", help="Build style packs for all Stage 3 master assets")
+    p_ss.add_argument("--limit", type=int, default=None, help="Optional master count cap for --all-corpus")
+    p_ss.add_argument("--out", default=None, help="Optional JSON summary path for --all-corpus")
+    p_ss.add_argument("--shard-index", type=int, default=0, help="Shard index for parallel --all-corpus builds")
+    p_ss.add_argument("--shard-count", type=int, default=1, help="Number of shards for parallel --all-corpus builds")
     p_ss.add_argument("--out-version", default=None)
     p_ss.set_defaults(func=_cmd_stats)
 
@@ -885,6 +999,7 @@ def build_parser() -> argparse.ArgumentParser:
     font_sub = p_font.add_subparsers(dest="font_cmd", required=True)
     p_fb = font_sub.add_parser("build")
     p_fb.add_argument("--master", required=True)
+    p_fb.add_argument("--script", default=None, help="Optional script override (default: infer from ingested glyphs)")
     p_fb.add_argument("--charset", default="gb2312")
     p_fb.add_argument("--weight", default="Regular")
     p_fb.set_defaults(func=_cmd_font)
@@ -949,7 +1064,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pf = pipe_sub.add_parser("font")
     p_pf.add_argument("--master", required=True)
-    p_pf.add_argument("--script", default="kai")
+    p_pf.add_argument("--script", default=None, help="Optional script override (default: infer from ingested glyphs)")
     p_pf.add_argument("--weight", default="Regular")
     p_pf.add_argument("--charset", default="gb2312")
     p_pf.add_argument("--render-only", action="store_true")
@@ -1038,6 +1153,18 @@ def build_parser() -> argparse.ArgumentParser:
         p_st.add_argument("--out", default=None)
         p_st.add_argument("--db", default=None)
         p_st.set_defaults(func=_cmd_corpus)
+
+    p_cig = corpus_sub.add_parser(
+        "ingest-glyphs",
+        help="Bridge production-eligible Stage 2 strokes into canonical callig-ir/2.0 GlyphIR rows for L1/L2/font",
+    )
+    p_cig.add_argument("--scripts", default=None, help="Comma-separated canonical scripts filter")
+    p_cig.add_argument("--master", default=None, help="Optional Stage 3 master_key or calligrapher filter")
+    p_cig.add_argument("--limit", type=int, default=None, help="Debug limit on scanned eligible records")
+    p_cig.add_argument("--force", action="store_true", help="Rewrite existing bridged glyphs instead of skipping")
+    p_cig.add_argument("--quiet", action="store_true")
+    p_cig.add_argument("--out", default=None)
+    p_cig.set_defaults(func=_cmd_corpus)
 
     p_s2 = corpus_sub.add_parser("stage2", help="Run Stage 2 script-specific prior optimisation over Stage 1 feature points")
     p_s2.add_argument("--datasets", default=None, help="Comma-separated dataset_id filter")

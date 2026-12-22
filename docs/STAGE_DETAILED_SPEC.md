@@ -562,6 +562,18 @@
 
 ---
 
+## 9.5 语料桥接：Stage 2 笔画 → callig-ir/2.0 GlyphIR（`corpus/bridge.py`）
+
+L1 `stats build-category`、L2 `stats build-style` 与字体编译读取 `glyphs` 表 + GlyphIR 文件，而采集 Stage 0–3 的数据存放在 `corpus_*` 表。`corpus ingest-glyphs` 补上两条数据面之间的桥接：
+
+1. **输入过滤**：与 Stage 3 一致 `corpus_stage2.status='ok' AND corpus_stage0.production_eligible=1 AND effective_script IN (5 大书体)`；可按 `--scripts` / `--master`（Stage 3 `master_key` 或书家名）/ `--limit` 过滤。
+2. **逐条转换**：解压 `strokes_z`；`entry_pt + body_samples + exit_pt` 组成 0..1000 em 中心线并去除相邻重复点；`pressure_envelope` 重采样到点数后乘以 Stage 1 半径（`r_left_mean/r_right_mean × 1000/108`）得到 `width_left_em/width_right_em/widths_em`（限制 3..220 em）；`stroke_class → kind`；`copy_A → tracing_copy`，其余认证映射到 `provenance_grade`；`quality_grade A/B/C → confidence 0.92/0.84/0.72` 且 `accepted=true`。
+3. **身份与溯源**：`master_id` 复用 Stage 3 的稳定键 `m_<sha1(calligrapher|script)[:12]>_<script>`（无书家记为 `unattributed_<script>`）；`work_id = source_id`，`source.plate_id = record_id`，`glyph_id = <master_id>/<source_id>/<char>/<record_id[:8]>`，并写入 dataset/source/record/calligrapher 以便回溯。
+4. **入库**：IR 紧凑 JSON 写入 `os/v2/glyphs/corpus/<script>/<record_id>.json`（已 gitignore），批量 `INSERT OR REPLACE INTO glyphs`；按确定性 `glyph_id` 幂等，`--force` 才重写。前 20 条与每 500 条抽样执行完整 JSON-Schema 校验，全部记录在转换器中强制检查笔画点数/宽度长度一致。
+5. **下游消费**：桥接后即可运行 `stats build-category --all-scripts --full-charset`、`stats build-style --all-corpus`、`pipeline unseen` 与 `pipeline font --render-only`。字体默认只包含该名家已观测到的字，GB2312 覆盖率按实际编译数记录；未观测字需走 `pipeline unseen`（需配置 VLM 审核）补齐后再编译。
+
+---
+
 ## 10. 下游环节 D：字体编译与 QA 输出
 
 **代码位置**：`src/mogu/font/builder.py`、`outlines.py`、`union.py`、`coverage.py`、`render.py`  
@@ -579,15 +591,16 @@
    - `stroke_ir_to_polygon`：中心线按 `max_chord_em=8` 细分，宽度支持非对称 `width_left_em/width_right_em`（回退 `widths_em/2`），法向偏移得到左右边界，再按 `entry_style/exit_style` 生成端帽：尖锋（tapered/露锋/出锋/悬针/燕尾）收成一点，方切（square/chisel）延长切平，其余圆帽用 5 点圆弧近似。
 3. **布尔并集与合法性校验 `union_and_validate_polygons`**：
    - 用 skia-pathops `OpBuilder` 非零绕数（WINDING）合并所有笔画多边形，保留内部闭合孔洞（如“口”中空）；
-   - Shapely 简化（tol=0.4em）与合法性校验；面积比低于 `min_area_ratio`（标点符号放宽到 0.002）或高于 `max_area_ratio` 判为失败，写入 `failed_glyphs`。
+   - Shapely 简化（tol=0.4em）与合法性校验；面积比低于 `min_area_ratio`（默认 0.005，稀疏 1–2 笔汉字约 0.6%；标点符号放宽到 0.002）或高于 `max_area_ratio` 判为失败，写入 `failed_glyphs`。
 4. **轮廓缓存**：按 `sha256(v2:gid:ir_sha256:min_area:max_area)[:24]` 缓存简化前轮廓 JSON；命中刷新 mtime 作 LRU；冷启动 ≥32 个时用 `ProcessPoolExecutor` 并行（最多 4  worker），失败回退串行。
 5. **构建 TTF**：fontTools `FontBuilder` 建立 `.notdef`、space、`uniXXXX` 字形；设置 `glyf / cmap / hmtx（全角宽 upm）/ vmtx / hhea / vhea / name / OS2 / post`；每个字形 `lsb=xMin`，`tsb=ascender-yMax`；保存 TTF，并尝试同轮廓导出 WOFF2（失败回退 WOFF）。
 6. **竖排支持**：对 `_VERTICAL_FORM_PAIRS` 中的字符合成旋转/垂直表现字形，注册 `vert` 替换；无竖排变体时为纯表意字建立 identity 映射，保证 GSUB 表存在；`vmtx/vhea` 写入垂直度量。
 7. **章法提示写入 manifest**：调用 `build_morphology_prior(script, master_id)` 取 `layout_hints / sources`，写 `morphology_layout_hints` 与 `morphology_layout_source`（无数据时为空）。
 8. **覆盖统计与 manifest**：`analyze_ttf_coverage` 读 cmap 统计总码点、CJK 数、GB2312 覆盖数与覆盖率、空字形、重复组；输出 manifest 含路径、SHA256、编译字形数、缓存命中、失败/重复选字记录、capabilities、coverage、morphology hints。
-9. **QA 渲染**：
+9. **QA 渲染与自动隔离**：
    - `verify_ttf_raster_ink`：FreeType 栅格化（默认 64px），检查空字、极端墨占比、碎片化、复杂字内部孔洞坍塌、源 IR 拓扑笔数与栅格连通域不一致；
-   - `render_font_qa_sheets`：输出多字号横排 `specimen_multisize.png`、竖排 `specimen_vertical.png`、分页总览 `specimen_overview_p{idx}.png`；竖排 row_step/col_step 由 manifest 的 `char_gap_ratio` / `line_pitch_ratio` 计算：`row_step = clamp(round(44*(1.18+0.35*gap)),48,68)`，`col_step = clamp(round(44*(0.95+0.25*line_pitch)),56,88)`；无 hints 时默认 56/64。
+   - `render_font_qa_sheets`：输出多字号横排 `specimen_multisize.png`、竖排 `specimen_vertical.png`、分页总览 `specimen_overview_p{idx}.png`；竖排 row_step/col_step 由 manifest 的 `char_gap_ratio` / `line_pitch_ratio` 计算：`row_step = clamp(round(44*(1.18+0.35*gap)),48,68)`，`col_step = clamp(round(44*(0.95+0.25*line_pitch)),56,88)`；无 hints 时默认 56/64；
+   - 若栅格检查仅发现少量（≤5% 且 ≤20 字）非空白结构缺陷（如 Stage 1 Hough 碎片导致的 `fragmented_ink`），`pipeline font` 自动隔离这些字、复用同一 `build_id` 重建并重跑栅格 QA；隔离字写入 manifest 的 `quarantined_glyphs` 和 review queue，不冒充通过；空字或大面积结构缺陷仍整体 `failed`。`render_only` 也会把 `raster_check / qa_status / quarantined_glyphs` 写回 manifest。
 
 ### 10.3 输出
 - `out_dir/{master_id}_{weight}.ttf`（必需）、`.woff2` 或 `.woff`（可选）、`manifest.json`；
@@ -606,6 +619,7 @@
 | Stage 2 | `corpus/stage2.py` | Stage 1 ok 行 | `corpus_stage2` 优化笔画 + 日志 | 非 ok 透传 `stage1_<status>`；未知书体仅保方向 |
 | Stage 2B | `corpus/morphology.py` | Stage 2 strokes + 同页 bbox + 原图 | `corpus_morphology` 51 项指标（笔画/布局/墨色） | 无 bbox 布局 unavailable；无图墨色 unavailable；保留 stub |
 | Stage 3 | `corpus/stage3.py` | Stage 2 ok + Stage 0 eligible + morphology + chassis | 三张统计表 + 5×10,200 骨架 JSONL + 606 名家 JSON | 未标书体跳过计数；未观测字 `chassis_prior`；重跑前重建表 |
+| 桥接 | `corpus/bridge.py` | Stage 2 ok + Stage 0 eligible + canonical script | `glyphs` 表 + gitignored `os/v2/glyphs/corpus/<script>/<record_id>.json`（callig-ir/2.0） | 空/非法笔画跳过并计数；已存在 glyph_id 幂等跳过 |
 | 下游 A | `compose/morphology_prior.py` | Stage 3 导出 | `morphology-prior/1.0`（char>master>category） | 无数据返回 None，不阻塞旧链路 |
 | 下游 B | `compose/request_builder.py` + `retrieve/index.py` | skeleton/style_pack/radical_bank/morphology prior | `style-fit-request/1.0` + 检索候选 | 旧资产缺失回退 Stage 3 metadata；无匹配原型标 fallback |
 | 下游 C | `callig_fit_style.rs` + `callig_fit_morph.rs` | style-fit request | PlateIr + 3 候选预览 + 六项能量 | 无骨架跳过并 warning；无 prior 仍走旧能量；材质 bounds 缺失用默认 |
@@ -645,18 +659,42 @@ PYTHONPATH=src python -m mogu.cli corpus stage3 \
 PYTHONPATH=src python -m mogu.cli corpus stage23 --workers 2 \
   --cache-dir ~/.cache/mogu_corpus_images
 
-# 3. 摘要查询
+# 3. Stage 2 → GlyphIR 桥接（供 L1/L2/font 使用；IR 文件位于 gitignored os/v2/glyphs/）
+PYTHONPATH=src python -m mogu.cli corpus ingest-glyphs \
+  --out corpus/harvested/corpus_bridge_summary.json
+
+# 4. L1 五书体骨架 + 审计，L2 全部名家 style_pack
+PYTHONPATH=src python -m mogu.cli stats build-category --all-scripts --full-charset
+for s in kai running cursive clerical seal; do
+  PYTHONPATH=src python -m mogu.cli stats audit --script "$s"
+done
+PYTHONPATH=src python -m mogu.cli stats build-style --all-corpus \
+  --out corpus/harvested/master_style_summary.json
+
+# 5. 字体编译与 QA（未配置 VLM 时用 --render-only，仅做栅格结构门禁与样张）
+PYTHONPATH=src python -m mogu.cli pipeline font --master <master_key> \
+  --charset gb2312 --render-only --max-overview-pages 2
+
+# 6. 摘要查询
 PYTHONPATH=src python -m mogu.cli corpus stage-summary
 PYTHONPATH=src python -m mogu.cli corpus morphology-summary
 PYTHONPATH=src python -m mogu.cli corpus stage3-summary
 
-# 4. 下游：生成请求 + Yanshi style-fit
+# 7. 下游：生成请求 + Yanshi style-fit
 PYTHONPATH=src python -c "..."   # build_style_fit_request(...) 写出 style_request.json
 yanshi-fit style-fit --request style_request.json --out-dir out_style_fit/
 
 # 5. 下游：字体编译与 QA（Python）
 # build_ttf_font(cfg, master_id=..., glyph_irs=..., script=...) -> render_font_qa_sheets(...)
 ```
+
+### 12.1 2026-12-22 全量实跑结果
+
+- `corpus ingest-glyphs`：58,314/58,314 合格字入库（`glyphs` 表 58,314，失败 0），按书体 kai 10,033 / running 24,237 / cursive 16,394 / clerical 4,719 / seal 2,931；611 个 master_id（606 名家 + 5 未署名）。
+- `stats build-category --all-scripts --full-charset`：5×10,200 行，`stats audit` 全部 passed。
+- `stats build-style --all-corpus --shard-count 2`：606/606 名家 style_pack 全部构建成功。
+- 代表名家字体（`--render-only --max-overview-pages 2`）：陈荆鸿 kai 607 字（隔离「烛」后重建通过）、启功 running 554 字、于右任 cursive 678 字、胡汉民 clerical 235 字、孙晓云 seal 108 字；五体栅格 QA 均 passed，空字 0。
+- `compose unseen --master m_b08e31bc2a41_kai --chars 龘鑫` → `yanshi-fit style-fit` 产出 3 候选，验证 L1/L2 新资产可被未见字链路消费。
 
 ---
 

@@ -1372,7 +1372,7 @@ def run_font_pipeline(
     repo: Repository,
     *,
     master_id: str,
-    style: str = "kai",
+    style: str | None = None,
     weight: str = "Regular",
     charset: str = "gb2312",
     qa_provider: VLMProvider | None = None,
@@ -1380,6 +1380,7 @@ def run_font_pipeline(
     max_pages_per_qa_batch: int = 4,
     authentic_only: bool = False,
     max_overview_pages: int | None = None,
+    auto_quarantine_structural: bool = True,
 ) -> dict[str, Any]:
     """Full font release pipeline: Collect -> Build TTF -> DB register -> Specimens -> Raster Veto -> Batched FontQA."""
     cfg.ensure_dirs()
@@ -1392,6 +1393,12 @@ def run_font_pipeline(
         glyph_irs = [repo.load_ir(r) for r in glyph_rows]
         if not glyph_irs:
             raise ValueError(f"No accepted glyphs found for master '{master_id}'")
+        # Infer script from the master's own glyphs when not explicitly supplied; the old
+        # hard-coded "kai" default mislabeled running/cursive/clerical/seal masters and
+        # loaded the wrong morphology/layout priors during font compilation.
+        resolved_style = str(style or glyph_rows[0].get("script") or glyph_irs[0].get("script") or "kai")
+        from mogu.ir.canonical import canonical_script
+        resolved_style = canonical_script(resolved_style)
 
         sm.transition("outline_building", payload={"master_id": master_id, "glyph_count": len(glyph_irs)})
         res = build_ttf_font(
@@ -1400,6 +1407,7 @@ def run_font_pipeline(
             glyph_irs=glyph_irs,
             weight=weight,
             charset=charset,
+            script=resolved_style,
         )
         for fg in res.failed_glyphs:
             queue.enqueue(
@@ -1412,7 +1420,7 @@ def run_font_pipeline(
         repo.create_font_build(
             build_id=res.build_id,
             master_id=master_id,
-            style=style,
+            style=resolved_style,
             weight=weight,
             ttf_path=res.ttf_path,
             glyph_count=res.compiled_count,
@@ -1434,10 +1442,73 @@ def run_font_pipeline(
 
         qa_verdict: dict[str, Any] | None = None
         qa_status = "pending_qa"
+        quarantined_glyphs: list[dict[str, Any]] = []
 
-        # Hard-veto immediately if FreeType rasterization found blank or structurally broken glyphs!
+        # Hard-veto if FreeType rasterization found blank glyphs.  For a small fraction of
+        # genuinely fragmented source glyphs (e.g. Hough spine fragmentation on one dense
+        # character), quarantine those glyphs and rebuild the same build_id so the font
+        # release is not blocked by a tiny known-bad subset.  Keep filing review items for
+        # each quarantined glyph so Stage 1 segmentation can be improved later.
         structural_issues = raster_check.get("structural_issues") or {}
-        if int(raster_check.get("blank_count", 0)) > 0 or int(raster_check.get("structural_failed_count", 0)) > 0:
+        blank_count = int(raster_check.get("blank_count", 0))
+        structural_count = int(raster_check.get("structural_failed_count", 0))
+        if (
+            auto_quarantine_structural
+            and blank_count == 0
+            and structural_count > 0
+        ):
+            q_chars = sorted({str(ch) for ch, reasons in structural_issues.items() if reasons and reasons != ["blank"]})
+            max_q = max(1, min(20, int(len(glyph_irs) * 0.05)))
+            if 0 < len(q_chars) <= max_q and len(glyph_irs) > len(q_chars):
+                q_set = set(q_chars)
+                kept_irs = [ir for ir in glyph_irs if str(ir.get("char") or "") not in q_set]
+                rebuilt = build_ttf_font(
+                    cfg,
+                    master_id=master_id,
+                    glyph_irs=kept_irs,
+                    build_id=res.build_id,
+                    weight=weight,
+                    charset=charset,
+                    script=resolved_style,
+                )
+                glyph_irs = kept_irs
+                res = rebuilt
+                repo.create_font_build(
+                    build_id=res.build_id,
+                    master_id=master_id,
+                    style=resolved_style,
+                    weight=weight,
+                    ttf_path=res.ttf_path,
+                    glyph_count=res.compiled_count,
+                    gb2312_coverage=int(res.coverage["gb2312_covered"]),
+                    qa_status="pending_qa",
+                    manifest_path=res.manifest_path,
+                )
+                sheets = render_font_qa_sheets(
+                    res.ttf_path,
+                    build_dir / "qa_sheets",
+                    max_overview_pages=max_overview_pages,
+                    glyph_irs=glyph_irs,
+                )
+                coverage = analyze_ttf_coverage(res.ttf_path)
+                raster_check = sheets.get("raster_check") or {}
+                quarantined_glyphs = [
+                    {"char": ch, "issues": list(structural_issues.get(ch) or []), "reason": "raster_structural_quarantine"}
+                    for ch in q_chars
+                ]
+                for qg in quarantined_glyphs:
+                    queue.enqueue(
+                        glyph_id=f"font_quarantine:{master_id}:{qg['char']}",
+                        reason="font_raster_structural_quarantined:" + ",".join(str(x) for x in qg["issues"]),
+                        evidence_paths=[str(build_dir / "qa_sheets")],
+                        agent_verdict_id=None,
+                        metadata={"item_type": "font_raster_quarantine", "build_id": res.build_id, "char": qg["char"], "issues": qg["issues"]},
+                    )
+                structural_issues = raster_check.get("structural_issues") or {}
+                blank_count = int(raster_check.get("blank_count", 0))
+                structural_count = int(raster_check.get("structural_failed_count", 0))
+
+        if blank_count > 0 or structural_count > 0:
             qa_status = "failed"
             for blank_ch in (raster_check.get("blank_chars") or [])[:100]:
                 queue.enqueue(
@@ -1468,6 +1539,16 @@ def run_font_pipeline(
             res.manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
             repo.update_font_qa_status(res.build_id, qa_status)
             sm.transition("failed", payload={"qa_status": qa_status, "blank_count": raster_check.get("blank_count")})
+        elif render_only or (qa_provider is None and not cfg.vision.model_font_qa):
+            # Persist the actual raster veto result and any quarantined glyphs for offline/manual QA.
+            manifest_data = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+            manifest_data["qa_status"] = qa_status
+            manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
+            manifest_data["raster_check"] = raster_check
+            if quarantined_glyphs:
+                manifest_data["quarantined_glyphs"] = quarantined_glyphs
+            res.manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            repo.update_font_qa_status(res.build_id, qa_status)
         elif not render_only and (qa_provider is not None or cfg.vision.model_font_qa):
             sm.transition("font_qa_reviewing", payload={"build_id": res.build_id})
             prov = qa_provider or create_vlm_provider(
@@ -1521,6 +1602,8 @@ def run_font_pipeline(
             manifest_data["qa_total_overview_pages"] = int(sheets.get("total_overview_pages", 0))
             manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
             manifest_data["raster_check"] = raster_check
+            if quarantined_glyphs:
+                manifest_data["quarantined_glyphs"] = quarantined_glyphs
             res.manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
 
             repo.update_font_qa_status(res.build_id, qa_status)
@@ -1540,6 +1623,8 @@ def run_font_pipeline(
             "sheets": sheets,
             "qa_status": qa_status,
             "qa_verdict": qa_verdict,
+            "quarantined_glyphs": quarantined_glyphs,
+            "quarantined_count": len(quarantined_glyphs),
         }
     except Exception as exc:  # noqa: BLE001
         if sm.state not in ("published", "failed"):

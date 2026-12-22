@@ -148,6 +148,7 @@ def build_master_style_pack(
     display_name: str | None = None,
     include_tracing_copy: bool = True,
     version: str = "2.0.0",
+    _cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build schema-validated L2 style_pack.json + outliers.jsonl + exemplars.jsonl for a master."""
     out_dir = cfg.paths.layer2_dir / master_id
@@ -192,7 +193,32 @@ def build_master_style_pack(
 
     # Normalize IRs with L0 chassis: repair degenerate fallback stroke kinds and map every
     # stroke to its real component radical + numeric slot before token/model aggregation.
-    chassis_map = load_chassis_map(cfg)
+    # Optional process-local cache avoids re-parsing 10k chassis / 5k skeleton JSON rows for
+    # every one of the 606 master assets in batch builds.
+    cache = _cache if _cache is not None else {}
+
+    def _file_key(path: Path) -> tuple[str, int, int] | None:
+        try:
+            st = path.stat()
+            return (str(path.resolve()), int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return None
+
+    def _cached_json(path: Path, loader, default):
+        key = _file_key(path)
+        if key is not None and key in cache:
+            return cache[key]
+        vals = loader() if path.exists() else default
+        if key is not None:
+            cache[key] = vals
+        return vals
+
+    def _chassis_loader() -> dict[str, Any]:
+        return load_chassis_map(cfg)
+
+    chassis_map = _cached_json(
+        Path(cfg.paths.layer0_dir) / "chassis_10k.jsonl", _chassis_loader, {}
+    )
     kept = [
         (
             r,
@@ -207,19 +233,27 @@ def build_master_style_pack(
     primary_script = scripts[0]
 
     # Load optional L1 category stroke_stats for empirical-Bayes shrinkage on small samples
-    cat_stroke_stats: dict[str, Any] = {}
     cat_stats_p = cfg.paths.layer1_dir / primary_script / "stroke_stats.json"
-    if cat_stats_p.exists():
-        cat_stroke_stats = json.loads(cat_stats_p.read_text(encoding="utf-8"))
-    cat_component_stats: dict[str, Any] = {}
+    cat_stroke_stats: dict[str, Any] = _cached_json(
+        cat_stats_p,
+        lambda: json.loads(cat_stats_p.read_text(encoding="utf-8")),
+        {},
+    )
     cat_comp_p = cfg.paths.layer1_dir / primary_script / "component_stats.json"
-    if cat_comp_p.exists():
+
+    def _load_component_stats() -> dict[str, Any]:
         try:
-            cat_component_stats = json.loads(cat_comp_p.read_text(encoding="utf-8"))
+            return json.loads(cat_comp_p.read_text(encoding="utf-8"))
         except Exception:
-            cat_component_stats = {}
-    cat_layout_prior = _load_category_layout_prior(cfg.paths.layer1_dir / primary_script / "skeleton.jsonl")
-    cat_advanced_prior = _load_category_advanced_prior(cfg.paths.layer1_dir / primary_script / "advanced_stats.json")
+            return {}
+
+    cat_component_stats: dict[str, Any] = _cached_json(cat_comp_p, _load_component_stats, {})
+    skel_p = cfg.paths.layer1_dir / primary_script / "skeleton.jsonl"
+    adv_p = cfg.paths.layer1_dir / primary_script / "advanced_stats.json"
+    cat_layout_prior = _cached_json(skel_p, lambda: _load_category_layout_prior(skel_p), {})
+    cat_advanced_prior = _cached_json(
+        adv_p, lambda: _load_category_advanced_prior(adv_p), None
+    )
     kept_adv_docs: list[dict[str, Any]] = []
     kept_adv_weights: list[float] = []
     kept_adv_scales: list[tuple[float, float]] = []
