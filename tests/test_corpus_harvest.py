@@ -190,10 +190,14 @@ def test_corpus_store_ingest_idempotent_and_no_images(tmp_path):
         assert len(rows) == 1
         assert rows[0]["bbox_norm"] == [0.1, 0.1, 0.2, 0.2]
         assert rows[0]["ground_truth_text"] == "天地玄黄 宇宙洪荒"
-        # No image blob table / bytes are created by corpus ingestion.
+        # No image binaries/blobs are created by corpus ingestion; corpus_images is only a
+        # registry of external cache paths/dimensions/hashes (added with Stage 0/1 support).
         tables = {r[0] for r in store.conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         assert "corpus_characters" in tables and "corpus_sources" in tables
-        assert "corpus_images" not in tables
+        assert "corpus_images" in tables and "corpus_stage0" in tables and "corpus_stage1" in tables
+        image_cols = {r[1] for r in store.conn.execute("PRAGMA table_info(corpus_images)")}
+        assert "image_blob" not in image_cols and "data" not in image_cols
+        assert store.conn.execute("SELECT COUNT(*) FROM corpus_images").fetchone()[0] == 0
     finally:
         store.close()
 

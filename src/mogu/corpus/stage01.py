@@ -1,0 +1,1420 @@
+"""Image-derived Stage 0 screening and Stage 1 feature points for the harvested corpus.
+
+Stage 0 measures visual quality and provenance for every harvested character crop.
+Stage 1 normalises the crop, extracts a glyph skeleton/radius field, fits stroke spines
+with Hough segments, and writes explicit structural / stroke / style keypoints compatible
+with the legacy ``mogu_feature_points.json`` field names (schema 1.1.0 fields).
+
+Original image binaries stay in an external cache (``corpus_images``); only metrics,
+feature JSON and compressed stroke polylines are persisted to SQLite.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import math
+import os
+import sqlite3
+import sys
+import time
+import zlib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+import cv2
+import numpy as np
+
+from mogu.store.db import connect, init_db
+
+try:  # pragma: no cover - optional dependency with deterministic OpenCV fallback
+    from skimage.morphology import skeletonize as _skimage_skeletonize
+
+    HAS_SKIMAGE = True
+except Exception:  # pragma: no cover
+    _skimage_skeletonize = None
+    HAS_SKIMAGE = False
+
+SCHEMA_VERSION = "mogu-corpus-stage01/1.0"
+FEATURE_SCHEMA_VERSION = "1.1.0"
+
+# ---- calibrated Stage 0 thresholds (from 320-sample CalliTrain audit, 2026-12-22) ----
+THRESHOLDS = {
+    "min_crop_side_fatal": 16,
+    "min_crop_side_warn": 30,
+    "min_ink_ratio_fatal": 0.006,
+    "sparse_ink_ratio_warn": 0.03,
+    "max_ink_ratio_fatal": 0.82,
+    "heavy_ink_ratio_warn": 0.62,
+    "min_contrast_fatal": 10.0,
+    "low_contrast_warn": 26.0,
+    "min_blur_fatal": 15.0,
+    "soft_blur_warn": 180.0,
+    "edge_ink_warn": 0.25,
+    "bbox_clip_fatal": 0.50,
+    "bbox_clip_warn": 0.02,
+    "fragmented_largest_ratio_warn": 0.35,
+    "fragmented_min_components": 3,
+    "many_components_warn": 14,
+    "sparse_bbox_fill_warn": 0.06,
+}
+
+# ---- Stage 1 normalisation constants ----
+CANVAS = 128
+INNER = 108
+PAD = (CANVAS - INNER) // 2
+SAMPLE_TS = [i / 11.0 for i in range(12)]
+BODY_TS = [i / 9.0 for i in range(1, 9)]
+MAX_STROKES = 16
+PROVENANCE_ELIGIBLE = ("authentic", "copy_A")
+
+_WORKER: dict[str, Any] = {}
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json_compact(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _round1(v: float) -> float:
+    return round(float(v), 1)
+
+
+# ---------------------------------------------------------------------------
+# image loading / crop helpers
+# ---------------------------------------------------------------------------
+def load_gray_image(path: str | Path) -> np.ndarray | None:
+    """Load an image as uint8 grayscale, compositing transparent PNGs onto white paper."""
+    p = str(path)
+    arr = cv2.imread(p, cv2.IMREAD_UNCHANGED)
+    if arr is None:
+        return None
+    if arr.ndim == 2:
+        return arr.astype(np.uint8, copy=False)
+    if arr.shape[2] == 4:
+        alpha = arr[:, :, 3:4].astype(np.float32) / 255.0
+        rgb = arr[:, :, :3].astype(np.float32)
+        comp = np.clip(rgb * alpha + 255.0 * (1.0 - alpha), 0, 255).astype(np.uint8)
+        return cv2.cvtColor(comp, cv2.COLOR_BGR2GRAY)
+    return cv2.cvtColor(arr[:, :, :3], cv2.COLOR_BGR2GRAY)
+
+
+def crop_with_bbox(
+    gray: np.ndarray,
+    bbox_norm: list[float] | None,
+) -> tuple[np.ndarray, float, tuple[int, int, int, int] | None]:
+    """Return (crop, bbox_clip_ratio, clipped_bbox_px)."""
+    h, w = gray.shape[:2]
+    if not bbox_norm or len(bbox_norm) != 4:
+        return gray, 0.0, None
+    try:
+        x0f, y0f, x1f, y1f = [float(v) for v in bbox_norm]
+    except Exception:
+        return gray, 1.0, None
+    ox0, oy0, ox1, oy1 = int(round(x0f * w)), int(round(y0f * h)), int(round(x1f * w)), int(round(y1f * h))
+    orig_w, orig_h = max(0, ox1 - ox0), max(0, oy1 - oy0)
+    cx0, cy0 = max(0, min(w, ox0)), max(0, min(h, oy0))
+    cx1, cy1 = max(0, min(w, ox1)), max(0, min(h, oy1))
+    if orig_w <= 0 or orig_h <= 0:
+        return np.zeros((0, 0), dtype=np.uint8), 1.0, (cx0, cy0, cx1, cy1)
+    clipped_area = max(0, cx1 - cx0) * max(0, cy1 - cy0)
+    clip_ratio = 1.0 - clipped_area / float(orig_w * orig_h)
+    crop = gray[cy0:cy1, cx0:cx1]
+    return crop, max(0.0, min(1.0, clip_ratio)), (cx0, cy0, cx1, cy1)
+
+
+# ---------------------------------------------------------------------------
+# Stage 0 visual screening
+# ---------------------------------------------------------------------------
+def _select_ink_mask(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float, str]:
+    """Downscale for metrics, choose dark-ink vs light-ink polarity, return mask."""
+    h, w = gray.shape[:2]
+    if max(h, w) > 192:
+        sc = 192.0 / max(h, w)
+        nw, nh = max(1, int(round(w * sc))), max(1, int(round(h * sc)))
+        mg = cv2.resize(gray, (nw, nh), interpolation=cv2.INTER_AREA)
+    else:
+        mg = gray
+    blur = float(cv2.Laplacian(mg, cv2.CV_64F).var())
+    contrast = float(mg.std())
+    if float(mg.max()) - float(mg.min()) < 8.0:
+        return mg, np.zeros(mg.shape, dtype=bool), blur, contrast, "flat"
+    thr_val, _ = cv2.threshold(mg, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    dark = mg <= thr_val
+    light = mg > thr_val
+
+    def score(m: np.ndarray) -> float:
+        ir = float(m.mean())
+        if ir < 0.004 or ir > 0.78:
+            return 99.0 + abs(ir - 0.20)
+        er = float(m[:2].mean() + m[-2:].mean() + m[:, :2].mean() + m[:, -2:].mean()) / 4.0
+        return er * 2.0 + abs(ir - 0.22) * 0.4 + (0.3 if ir > 0.55 else 0.0)
+
+    sd, sl = score(dark), score(light)
+    if sd <= sl:
+        m, pol = dark, "dark_ink"
+    else:
+        m, pol = light, "light_ink"
+    if score(m) >= 99.0 and min(sd, sl) < 99.0:
+        m, pol = (dark, "dark_ink") if sd <= sl else (light, "light_ink")
+    return mg, m, blur, contrast, pol
+
+
+def _cleanup_mask(mask: np.ndarray) -> tuple[np.ndarray, int, int, float]:
+    """Remove sub-pixel speckles; return cleaned mask, total components, significant, largest ratio."""
+    u = mask.astype(np.uint8) * 255
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(u, 8)
+    total_px = int(mask.sum())
+    if n <= 1 or total_px <= 0:
+        return mask, 0, 0, 0.0
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    min_area = max(2, int(total_px * 0.0004))
+    keep_idx = np.nonzero(areas >= min_area)[0] + 1
+    significant = int(np.count_nonzero(areas >= max(3, int(total_px * 0.005))))
+    largest_ratio = float(areas.max()) / max(1, total_px)
+    if len(keep_idx) == 0:
+        return mask, int(len(areas)), significant, largest_ratio
+    if len(keep_idx) == len(areas):
+        return mask, int(len(areas)), significant, largest_ratio
+    lut = np.zeros(n, dtype=np.uint8)
+    lut[keep_idx] = 1
+    return lut[labels].astype(bool), int(len(areas)), significant, largest_ratio
+
+
+def _quality_from_source_meta(source_meta: dict[str, Any]) -> str | None:
+    q = source_meta.get("quality")
+    if q is None:
+        return None
+    qs = str(q).strip().lower()
+    return qs if qs in ("blurry", "clear", "missing") else None
+
+
+def _provenance_class(dataset_id: str | None, source_meta: dict[str, Any]) -> str:
+    ds = str(dataset_id or "")
+    raw = source_meta.get("provenance_class") or source_meta.get("provenance")
+    if raw in ("authentic", "copy_A", "copy_B", "synthetic"):
+        return str(raw)
+    if ds == "Tongji209/HCSU":
+        subset = str(source_meta.get("subset") or "").lower()
+        if subset == "tie":
+            return "copy_A"  # 法帖拓本/摹刻本, still a high-fidelity historical reference
+        if subset == "bei":
+            return "authentic"
+    if ds in ("gtang666/CalliTrain", "gtang666/CalliBench"):
+        return "authentic"
+    return "authentic"
+
+
+def _failed_stage0_row(
+    record: sqlite3.Row,
+    *,
+    provenance_class: str,
+    defect: str,
+    image_w: int | None,
+    image_h: int | None,
+    now: str,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    metrics = {"thresholds_version": "stage0-v1", "error": defect}
+    if extra:
+        metrics.update(extra)
+    return {
+        "record_id": record["record_id"],
+        "source_id": record["source_id"],
+        "dataset_id": record["dataset_id"],
+        "char": record["char"],
+        "provenance_class": provenance_class,
+        "quality_grade": "C",
+        "clarity_score": 0.0,
+        "damage_score": 1.0,
+        "visual_gate_status": "FAIL",
+        "production_eligible": 0,
+        "reference_only": 0,
+        "defect_tags_json": _json_compact([defect]),
+        "crop_px_w": 0,
+        "crop_px_h": 0,
+        "image_width": image_w,
+        "image_height": image_h,
+        "ink_ratio": 0.0,
+        "edge_ink_ratio": 0.0,
+        "blur_score": 0.0,
+        "contrast": 0.0,
+        "ink_components": 0,
+        "bbox_clip_ratio": 1.0 if defect == "bbox_invalid" else 0.0,
+        "metrics_json": _json_compact(metrics),
+        "created_at": now,
+    }
+
+
+def compute_stage0_from_crop(
+    crop: np.ndarray,
+    bbox_clip_ratio: float,
+    source_meta: dict[str, Any],
+    dataset_id: str | None,
+    image_w: int | None,
+    image_h: int | None,
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
+    """Compute Stage 0 metrics on a crop.
+
+    Returns ``(stage0_fields_without_identity, metric_gray, grayscale_mask_or_empty)``.
+    The mask is reused by Stage 1 to avoid a second threshold pass.
+    """
+    h, w = crop.shape[:2]
+    metrics_gray, mask_raw, blur, contrast, polarity = _select_ink_mask(crop)
+    mask, total_comps, sig_comps, largest_ratio = _cleanup_mask(mask_raw)
+    ink_px = int(mask.sum())
+    ink_ratio = float(ink_px) / max(1, mask.size)
+    if ink_px > 0:
+        border = np.concatenate([mask[:2].ravel(), mask[-2:].ravel(), mask[:, :2].ravel(), mask[:, -2:].ravel()])
+        edge_ratio = float(border.mean())
+        ys, xs = np.nonzero(mask)
+        bw = int(xs.max() - xs.min() + 1)
+        bh = int(ys.max() - ys.min() + 1)
+        bbox_fill = float(bw * bh) / max(1, mask.size)
+    else:
+        edge_ratio = 0.0
+        bbox_fill = 0.0
+    min_side = min(h, w)
+    src_quality = _quality_from_source_meta(source_meta)
+
+    fatal: list[str] = []
+    warnings: list[str] = []
+    th = THRESHOLDS
+    if min_side < th["min_crop_side_fatal"]:
+        fatal.append("crop_too_small")
+    elif min_side < th["min_crop_side_warn"]:
+        warnings.append("low_resolution")
+    if bbox_clip_ratio > th["bbox_clip_fatal"]:
+        fatal.append("bbox_mostly_clipped")
+    elif bbox_clip_ratio > th["bbox_clip_warn"]:
+        warnings.append("bbox_partial_clip")
+    if polarity == "flat":
+        fatal.append("flat_or_empty_image")
+    elif ink_px == 0 or ink_ratio < th["min_ink_ratio_fatal"]:
+        fatal.append("empty_ink")
+    elif ink_ratio < th["sparse_ink_ratio_warn"]:
+        warnings.append("sparse_ink")
+    if ink_ratio > th["max_ink_ratio_fatal"]:
+        fatal.append("ink_saturated")
+    elif ink_ratio > th["heavy_ink_ratio_warn"]:
+        warnings.append("heavy_ink")
+    if contrast < th["min_contrast_fatal"]:
+        fatal.append("severe_low_contrast")
+    elif contrast < th["low_contrast_warn"]:
+        warnings.append("low_contrast")
+    if blur < th["min_blur_fatal"]:
+        fatal.append("severe_blur")
+    elif blur < th["soft_blur_warn"]:
+        warnings.append("soft_blur")
+    if edge_ratio > th["edge_ink_warn"]:
+        warnings.append("edge_clipping")
+    if ink_px > 0 and sig_comps >= th["fragmented_min_components"] and largest_ratio < th["fragmented_largest_ratio_warn"]:
+        warnings.append("fragmented_ink")
+    if sig_comps > th["many_components_warn"]:
+        warnings.append("many_ink_components")
+    if ink_px > 0 and bbox_fill < th["sparse_bbox_fill_warn"]:
+        warnings.append("sparse_glyph_in_crop")
+    if src_quality == "blurry":
+        warnings.append("source_quality_blurry")
+    elif src_quality == "missing":
+        fatal.append("source_quality_missing")
+
+    if fatal:
+        grade, gate = "C", "FAIL"
+    elif warnings:
+        grade, gate = "B", "REVIEW"
+    else:
+        grade, gate = "A", "PASS"
+
+    provenance = _provenance_class(dataset_id, source_meta)
+    production_eligible = int(grade == "A" and provenance in PROVENANCE_ELIGIBLE)
+    reference_only = int((grade == "B" or provenance not in PROVENANCE_ELIGIBLE) and grade != "C")
+
+    clarity = 0.45 * min(1.0, blur / 300.0) + 0.20 * min(1.0, contrast / 45.0) + 0.20 * min(1.0, min_side / 48.0) + 0.15 * min(1.0, ink_ratio / 0.08)
+    if src_quality == "blurry":
+        clarity *= 0.7
+    clarity = max(0.0, min(1.0, clarity))
+    damage = 0.45 * min(1.0, bbox_clip_ratio) + 0.35 * min(1.0, max(0.0, edge_ratio - 0.02) / 0.30) + 0.20 * min(1.0, max(0, sig_comps - 1) / 6.0)
+    damage = max(0.0, min(1.0, damage))
+
+    fields = {
+        "provenance_class": provenance,
+        "quality_grade": grade,
+        "clarity_score": round(clarity, 4),
+        "damage_score": round(damage, 4),
+        "visual_gate_status": gate,
+        "production_eligible": production_eligible,
+        "reference_only": reference_only,
+        "defect_tags_json": _json_compact(fatal + warnings),
+        "crop_px_w": int(w),
+        "crop_px_h": int(h),
+        "image_width": image_w,
+        "image_height": image_h,
+        "ink_ratio": round(ink_ratio, 5),
+        "edge_ink_ratio": round(edge_ratio, 5),
+        "blur_score": round(blur, 3),
+        "contrast": round(contrast, 3),
+        "ink_components": int(sig_comps),
+        "bbox_clip_ratio": round(float(bbox_clip_ratio), 5),
+        "metrics_json": _json_compact(
+            {
+                "thresholds_version": "stage0-v1",
+                "polarity": polarity,
+                "min_side": int(min_side),
+                "blur_score": round(blur, 3),
+                "contrast": round(contrast, 3),
+                "ink_ratio": round(ink_ratio, 5),
+                "edge_ink_ratio": round(edge_ratio, 5),
+                "ink_components_total": int(total_comps),
+                "ink_components_significant": int(sig_comps),
+                "largest_component_ratio": round(float(largest_ratio), 4),
+                "bbox_fill": round(float(bbox_fill), 4),
+                "source_quality": src_quality,
+                "bbox_clip_ratio": round(float(bbox_clip_ratio), 5),
+            }
+        ),
+    }
+    return fields, metrics_gray, (mask_raw if polarity != "flat" else np.zeros_like(mask_raw))
+
+
+# ---------------------------------------------------------------------------
+# Stage 1 skeleton + keypoints
+# ---------------------------------------------------------------------------
+def _skeletonize_fallback(mask: np.ndarray) -> np.ndarray:
+    img = mask.astype(np.uint8) * 255
+    skel = np.zeros_like(img)
+    k = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
+    temp = img.copy()
+    for _ in range(32):
+        er = cv2.erode(temp, k)
+        op = cv2.dilate(er, k)
+        skel = cv2.bitwise_or(skel, cv2.subtract(temp, op))
+        temp = er
+        if cv2.countNonZero(temp) == 0:
+            break
+    return skel > 0
+
+
+def _skeletonize(mask: np.ndarray) -> np.ndarray:
+    if HAS_SKIMAGE and _skimage_skeletonize is not None:
+        return _skimage_skeletonize(mask)
+    return _skeletonize_fallback(mask)
+
+
+def _normalize_mask(mask_raw: np.ndarray) -> tuple[np.ndarray, int, int, int, int, int, int, float] | None:
+    """Tight-crop ink and fit to INNER box inside CANVAS; return canvas + geometry."""
+    ys, xs = np.nonzero(mask_raw)
+    if len(xs) < 2:
+        return None
+    x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+    tw, th = x1 - x0, y1 - y0
+    tight = mask_raw[y0:y1, x0:x1].astype(np.uint8) * 255
+    scale = INNER / float(max(tw, th))
+    nw = max(2, int(round(tw * scale)))
+    nh = max(2, int(round(th * scale)))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
+    resized = cv2.resize(tight, (nw, nh), interpolation=interp)
+    resized = (resized > 100).astype(np.uint8)
+    canvas = np.zeros((CANVAS, CANVAS), dtype=np.uint8)
+    ox = (CANVAS - nw) // 2
+    oy = (CANVAS - nh) // 2
+    canvas[oy : oy + nh, ox : ox + nw] = resized
+    return canvas, tw, th, nw, nh, ox, oy, scale
+
+
+def _normalize_stroke_segment(x1: int, y1: int, x2: int, y2: int) -> tuple[int, int, int, int, float, float]:
+    dx, dy = x2 - x1, y2 - y1
+    length = math.hypot(dx, dy)
+    if abs(dx) >= abs(dy):
+        if dx < 0:
+            x1, y1, x2, y2 = x2, y2, x1, y1
+    else:
+        if dy < 0:
+            x1, y1, x2, y2 = x2, y2, x1, y1
+    dx, dy = x2 - x1, y2 - y1
+    ang = math.degrees(math.atan2(dy, dx))
+    if ang > 90.0:
+        ang -= 180.0
+    elif ang < -90.0:
+        ang += 180.0
+    return x1, y1, x2, y2, length, ang
+
+
+def _classify_stroke(ang: float, chord_norm: float, dy: int, dx: int) -> str:
+    abs_ang = abs(ang)
+    if abs_ang <= 22.0:
+        if chord_norm < 60.0 and abs_ang > 12.0:
+            return "dian"
+        return "heng"
+    if abs(abs_ang - 90.0) <= 20.0:
+        return "shu"
+    if chord_norm < 55.0 and abs_ang > 25.0:
+        return "dian"
+    if dy < 0 and dx > 0:
+        return "ti"
+    if dx < 0 and dy >= 0:
+        return "pie"
+    if dx >= 0 and dy >= 0:
+        return "na"
+    return "dian"
+
+
+def _merge_collinear_segments(segs: list[tuple[float, int, int, int, int, float]]) -> list[tuple[float, int, int, int, int, float]]:
+    """Merge Hough fragments that lie on the same centreline (split thick strokes)."""
+    out: list[tuple[float, int, int, int, int, float]] = []
+    for seg in segs:
+        length, x1, y1, x2, y2, ang = seg
+        merged = False
+        for i, k in enumerate(out):
+            da = abs(ang - k[5])
+            da = min(da, 180.0 - da)
+            if da > 15.0:
+                continue
+            kdx, kdy = k[3] - k[1], k[4] - k[2]
+            klen = math.hypot(kdx, kdy)
+            if klen < 1e-3:
+                continue
+            ux, uy = kdx / klen, kdy / klen
+            p1 = abs(-(y1 - k[2]) * ux + (x1 - k[1]) * uy)
+            p2 = abs(-(y2 - k[2]) * ux + (x2 - k[1]) * uy)
+            if max(p1, p2) > 3.5:
+                continue
+            t1 = (x1 - k[1]) * ux + (y1 - k[2]) * uy
+            t2 = (x2 - k[1]) * ux + (y2 - k[2]) * uy
+            lo = min(0.0, t1, t2)
+            hi = max(klen, t1, t2)
+            if min(t1, t2) > klen + 8.0 or max(t1, t2) < -8.0:
+                continue
+            nx1 = int(round(k[1] + ux * lo))
+            ny1 = int(round(k[2] + uy * lo))
+            nx2 = int(round(k[1] + ux * hi))
+            ny2 = int(round(k[2] + uy * hi))
+            nx1, ny1, nx2, ny2, nlen, nang = _normalize_stroke_segment(nx1, ny1, nx2, ny2)
+            out[i] = (nlen, nx1, ny1, nx2, ny2, nang)
+            merged = True
+            break
+        if not merged:
+            out.append(seg)
+    out.sort(key=lambda s: s[0], reverse=True)
+    return out
+
+
+def _extract_skeleton_strokes(
+    canvas: np.ndarray,
+    dist: np.ndarray,
+    skeleton: np.ndarray,
+) -> tuple[list[dict[str, Any]], list[float], list[float], list[float], list[float], float, float, int, int]:
+    """Return stroke keypoints and style accumulators."""
+    sk_u8 = skeleton.astype(np.uint8) * 255
+    p = np.pad(canvas, 1)
+    n8 = (
+        p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
+        + p[1:-1, :-2] + p[1:-1, 2:]
+        + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+    )
+    deg = n8 * (canvas > 0)
+    n_end = int(np.count_nonzero((deg == 1) & (canvas > 0)))
+    junction_px = ((deg >= 3) & (canvas > 0)).astype(np.uint8)
+    n_junc = int(cv2.connectedComponents(junction_px, 8)[0] - 1) if int(junction_px.sum()) else 0
+
+    lines = cv2.HoughLinesP(sk_u8, 1, np.pi / 180.0, threshold=7, minLineLength=8, maxLineGap=3)
+    segs: list[tuple[float, int, int, int, int, float]] = []
+    if lines is not None:
+        for l in lines[:120]:
+            x1, y1, x2, y2 = [int(v) for v in l[0]]
+            x1, y1, x2, y2, length, ang = _normalize_stroke_segment(x1, y1, x2, y2)
+            if length >= 7.0:
+                segs.append((length, x1, y1, x2, y2, ang))
+    segs.sort(key=lambda s: s[0], reverse=True)
+    kept: list[tuple[float, int, int, int, int, float]] = []
+    for seg in segs:
+        _, x1, y1, x2, y2, ang = seg
+        mx, my = (x1 + x2) * 0.5, (y1 + y2) * 0.5
+        duplicate = False
+        for k in kept:
+            kmx, kmy = (k[1] + k[3]) * 0.5, (k[2] + k[4]) * 0.5
+            if math.hypot(mx - kmx, my - kmy) < 3.5:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(seg)
+        if len(kept) >= MAX_STROKES * 2:
+            break
+    kept = _merge_collinear_segments(kept)[:MAX_STROKES]
+
+    sk_pts = np.argwhere(skeleton)
+    if sk_pts.size:
+        sk_x = sk_pts[:, 1].astype(np.float32)
+        sk_y = sk_pts[:, 0].astype(np.float32)
+    else:
+        sk_x = sk_y = None
+
+    stroke_kps: list[dict[str, Any]] = []
+    heng_angles: list[float] = []
+    short_heng_angles: list[float] = []
+    arch_ratios: list[float] = []
+    wobble_vals: list[float] = []
+
+    for idx, (length, x1, y1, x2, y2, ang) in enumerate(kept):
+        dx, dy = x2 - x1, y2 - y1
+        if length < 1e-3:
+            continue
+        chord_norm = length / INNER * 1000.0
+        xa = x1 + np.array(SAMPLE_TS, dtype=np.float32) * dx
+        ya = y1 + np.array(SAMPLE_TS, dtype=np.float32) * dy
+        xi = np.clip(xa.astype(np.int32), 0, CANVAS - 1)
+        yi = np.clip(ya.astype(np.int32), 0, CANVAS - 1)
+        rs = dist[yi, xi]
+        rmean = float(rs.mean()) if rs.size else 1.0
+        press = [round(float(v / max(1.0, rmean)), 3) for v in rs]
+        scls = _classify_stroke(ang, chord_norm, dy, dx)
+
+        arch = 0.0
+        if sk_x is not None and length >= 6.0:
+            ux, uy = dx / length, dy / length
+            vx = sk_x - x1
+            vy = sk_y - y1
+            proj = vx * ux + vy * uy
+            perp = np.abs(vx * uy - vy * ux)
+            near = (proj >= 0.15 * length) & (proj <= 0.85 * length) & (perp <= max(3.0, 0.20 * length))
+            if int(near.sum()) >= 2:
+                arch = float(np.percentile(perp[near], 90)) / length
+        arc_ratio = 1.0 + arch
+
+        if scls == "heng" and chord_norm >= 110.0 and arc_ratio < 1.12:
+            heng_angles.append(ang)
+            arch_ratios.append(arch)
+        elif -18.0 <= ang <= 16.0 and 60.0 <= chord_norm < 110.0 and arc_ratio < 1.12:
+            short_heng_angles.append(ang)
+        if scls in ("heng", "shu") and chord_norm >= 75.0 and arc_ratio < 1.12:
+            wobble_vals.append(arch * chord_norm)
+
+        def to_norm_x(v: float) -> float:
+            return (float(v) - PAD) / INNER * 1000.0
+
+        def to_norm_y(v: float) -> float:
+            return (float(v) - PAD) / INNER * 1000.0
+
+        entry = [round(to_norm_x(x1), 1), round(to_norm_y(y1), 1)]
+        exitp = [round(to_norm_x(x2), 1), round(to_norm_y(y2), 1)]
+        body = [
+            [round(to_norm_x(x1 + t * dx), 1), round(to_norm_y(y1 + t * dy), 1)]
+            for t in BODY_TS
+        ]
+        stroke_kps.append(
+            {
+                "stroke_idx": len(stroke_kps),
+                "stroke_class": scls,
+                "entry_pt": entry,
+                "body_samples": body,
+                "turn_pts": [],
+                "exit_pt": exitp,
+                "pressure_envelope": press,
+                "r_left_mean": round(rmean, 2),
+                "r_right_mean": round(rmean, 2),
+                "chord_angle_deg": round(ang, 2),
+                "arc_chord_ratio": round(arc_ratio, 3),
+            }
+        )
+
+    if not stroke_kps:
+        coords = np.argwhere(skeleton)
+        if len(coords) >= 2:
+            sy0, sx0 = coords[0]
+            sy1, sx1 = coords[-1]
+            p0 = [(sx0 - PAD) / INNER * 1000.0, (sy0 - PAD) / INNER * 1000.0]
+            p1 = [(sx1 - PAD) / INNER * 1000.0, (sy1 - PAD) / INNER * 1000.0]
+            body = [
+                [round(p0[0] + (p1[0] - p0[0]) * t, 1), round(p0[1] + (p1[1] - p0[1]) * t, 1)]
+                for t in BODY_TS
+            ]
+            stroke_kps.append(
+                {
+                    "stroke_idx": 0,
+                    "stroke_class": "dian",
+                    "entry_pt": [round(p0[0], 1), round(p0[1], 1)],
+                    "body_samples": body,
+                    "turn_pts": [],
+                    "exit_pt": [round(p1[0], 1), round(p1[1], 1)],
+                    "pressure_envelope": [1.0] * 12,
+                    "r_left_mean": 1.0,
+                    "r_right_mean": 1.0,
+                    "chord_angle_deg": 0.0,
+                    "arc_chord_ratio": 1.0,
+                }
+            )
+    return stroke_kps, heng_angles, short_heng_angles, arch_ratios, wobble_vals, deg_junction_ratio(n_junc, len(stroke_kps)), 0.0, n_end, n_junc
+
+
+def deg_junction_ratio(n_junc: int, n_strokes: int) -> float:
+    return float(n_junc) / max(1, n_strokes)
+
+
+def extract_stage1_from_mask(
+    mask_raw: np.ndarray,
+    char: str,
+    script: str | None,
+    chassis: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Extract Stage 1 keypoints from an ink mask. Returns None when mask is empty."""
+    norm = _normalize_mask(mask_raw)
+    if norm is None:
+        return None
+    canvas, tw, th, nw, nh, ox, oy, _scale = norm
+    if int(canvas.sum()) == 0:
+        return None
+    dist = cv2.distanceTransform(canvas, cv2.DIST_L2, 5)
+    skeleton = _skeletonize(canvas > 0)
+    if int(skeleton.sum()) == 0:
+        return None
+    stroke_kps, heng_angles, short_heng_angles, arch_ratios, wobble_vals, ligature_proxy, _, n_end, n_junc = _extract_skeleton_strokes(canvas, dist, skeleton)
+
+    # structural features on normalised canvas
+    ys_c, xs_c = np.nonzero(canvas)
+    weights = np.maximum(dist[ys_c, xs_c], 0.1)
+    ocx = float((xs_c * weights).sum() / weights.sum())
+    ocy = float((ys_c * weights).sum() / weights.sum())
+    cen_x = (ocx - PAD) / INNER * 1000.0
+    cen_y = (ocy - PAD) / INNER * 1000.0
+    bx0 = (ox - PAD) / INNER * 1000.0
+    by0 = (oy - PAD) / INNER * 1000.0
+    bx1 = (ox + nw - PAD) / INNER * 1000.0
+    by1 = (oy + nh - PAD) / INNER * 1000.0
+
+    midx = ox + nw * 0.5
+    midy = oy + nh * 0.5
+    half = INNER * 0.25
+    xa, xb = max(0, int(midx - half)), min(CANVAS, int(midx + half))
+    ya, yb = max(0, int(midy - half)), min(CANVAS, int(midy + half))
+    core_ratio = float(canvas[ya:yb, xa:xb].sum()) / max(1.0, float(canvas.sum()))
+
+    # component slots from normalised canvas components
+    n_cc, labels_cc, stats_cc, cents_cc = cv2.connectedComponentsWithStats(canvas, 8)
+    comp_slots: list[dict[str, Any]] = []
+    if n_cc > 1:
+        order = np.argsort(stats_cc[1:, cv2.CC_STAT_AREA])[::-1][:6] + 1
+        total_area = max(1.0, float(canvas.sum()))
+        for rank, cid in enumerate(order):
+            bx = (float(stats_cc[cid, cv2.CC_STAT_LEFT]) - PAD) / INNER * 1000.0
+            by = (float(stats_cc[cid, cv2.CC_STAT_TOP]) - PAD) / INNER * 1000.0
+            bw = float(stats_cc[cid, cv2.CC_STAT_WIDTH]) / INNER * 1000.0
+            bh = float(stats_cc[cid, cv2.CC_STAT_HEIGHT]) / INNER * 1000.0
+            comp_slots.append(
+                {
+                    "slot_id": f"comp_{rank}",
+                    "bbox": [round(bx, 1), round(by, 1), round(bx + bw, 1), round(by + bh, 1)],
+                    "centroid": [
+                        round((float(cents_cc[cid][0]) - PAD) / INNER * 1000.0, 1),
+                        round((float(cents_cc[cid][1]) - PAD) / INNER * 1000.0, 1),
+                    ],
+                    "area_ratio": round(float(stats_cc[cid, cv2.CC_STAT_AREA]) / total_area, 4),
+                }
+            )
+
+    # skeleton radii for thick/thin and junction stress
+    sr = dist[skeleton]
+    if sr.size:
+        thick_thin = float(np.percentile(sr, 85) / max(1.2, np.percentile(sr, 25)))
+    else:
+        mat = dist[canvas > 0]
+        thick_thin = float(np.percentile(mat, 85) / max(1.2, np.percentile(mat, 25))) if mat.size else 1.0
+    thick_thin = max(1.0, min(4.0, thick_thin))
+
+    if n_junc > 0:
+        jr = dist[(canvas > 0) & (n8_for_canvas(canvas) >= 3)]
+        rmed = float(np.median(sr)) if sr.size else 1.0
+        corner_pause = float(np.mean(jr) / max(1e-3, rmed)) if jr.size else 1.0
+        corner_pause = max(0.5, min(2.5, corner_pause))
+    else:
+        corner_pause = 1.0
+
+    ref_sc = int(chassis["stroke_count"]) if chassis and chassis.get("stroke_count") is not None else None
+    ids_op = str(chassis.get("ids_operator") or "single") if chassis else "single"
+    sc = len(stroke_kps)
+    kang_deg = round(float(np.median(heng_angles or short_heng_angles)), 2) if (heng_angles or short_heng_angles) else 0.0
+    has_heng = bool(any(s["stroke_class"] == "heng" for s in stroke_kps) or kang_deg != 0.0 or heng_angles or short_heng_angles)
+    arch_ratio = round(float(np.median(arch_ratios)), 4) if arch_ratios else 0.0
+    ink_density = round(min(0.95, float(canvas.sum()) / max(1.0, float(nw * nh) * 1.35)), 3)
+    wobble_vals_filtered = [v for v in wobble_vals if v > 0.0]
+    wavy_cnt = int(sum(1 for v in wobble_vals_filtered if v > 6.5))
+    wobble_rms = round(float(np.median(wobble_vals_filtered)), 2) if wobble_vals_filtered else 0.0
+
+    structural = {
+        "ink_bbox": [round(bx0, 1), round(by0, 1), round(bx1, 1), round(by1, 1)],
+        "optical_centroid": [round(cen_x, 1), round(cen_y, 1)],
+        "zhonggong_ratio": round(core_ratio, 3),
+        "aspect_ratio": round(tw / max(1.0, float(th)), 3),
+        "lr_ratio": round(float(np.count_nonzero(xs_c < ocx)) / max(1, len(xs_c)), 3),
+        "tb_ratio": round(float(np.count_nonzero(ys_c < ocy)) / max(1, len(ys_c)), 3),
+        "enclosure_leg_ratio": None,
+        "ids_operator": ids_op,
+        "component_slots": comp_slots,
+        "avoidance_pairs": [],
+        "benchmark_stroke_count": ref_sc,
+        "stroke_count_delta": (sc - ref_sc) if ref_sc is not None else None,
+    }
+    ligature_rate = min(1.0, float(n_junc) / max(1.0, float(sc)))
+    style = {
+        "kangjian_deg": kang_deg,
+        "arch_ratio": arch_ratio,
+        "thick_thin_ratio": round(thick_thin, 3),
+        "ligature_rate": round(ligature_rate, 3),
+        "corner_pause_index": round(corner_pause, 3),
+        "ink_density": ink_density,
+        "reversed_strokes_count": 0,
+        "wavy_strokes_count": wavy_cnt,
+        "wobble_rms_px": wobble_rms,
+        "has_horizontal_stroke": has_heng,
+        "kangjian_deg_raw": kang_deg if has_heng else None,
+    }
+    return {
+        "schema_version": FEATURE_SCHEMA_VERSION,
+        "char": char,
+        "script_category": script or "unknown",
+        "structural_keypoints": structural,
+        "stroke_keypoints": stroke_kps,
+        "style_keypoints": style,
+        "skeleton_stats": {"endpoints": n_end, "junctions": n_junc, "normalized_mask_px": int(canvas.sum())},
+    }
+
+
+def n8_for_canvas(canvas: np.ndarray) -> np.ndarray:
+    p = np.pad(canvas, 1)
+    return (
+        p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
+        + p[1:-1, :-2] + p[1:-1, 2:]
+        + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
+    )
+
+
+# ---------------------------------------------------------------------------
+# row constructors
+# ---------------------------------------------------------------------------
+def _stage1_ok_row(
+    record: sqlite3.Row,
+    grade: str,
+    features: dict[str, Any],
+    now: str,
+) -> dict[str, Any]:
+    sk = features["structural_keypoints"]
+    sz = features["style_keypoints"]
+    strokes = features["stroke_keypoints"]
+    comp = zlib.compress(json.dumps(strokes, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 6)
+    return {
+        "record_id": record["record_id"],
+        "source_id": record["source_id"],
+        "dataset_id": record["dataset_id"],
+        "char": record["char"],
+        "script": record["script"],
+        "calligrapher": record["calligrapher"],
+        "status": "ok",
+        "quality_grade": grade,
+        "ink_bbox_json": _json_compact(sk["ink_bbox"]),
+        "stroke_count": int(len(strokes)),
+        "structural_json": _json_compact(sk),
+        "style_json": _json_compact(sz),
+        "stroke_keypoints_z": comp,
+        "created_at": now,
+    }
+
+
+def _stage1_stub_row(record: sqlite3.Row, status: str, grade: str | None, now: str, detail: str | None = None) -> dict[str, Any]:
+    return {
+        "record_id": record["record_id"],
+        "source_id": record["source_id"],
+        "dataset_id": record["dataset_id"],
+        "char": record["char"],
+        "script": record["script"],
+        "calligrapher": record["calligrapher"],
+        "status": status,
+        "quality_grade": grade,
+        "ink_bbox_json": None,
+        "stroke_count": 0,
+        "structural_json": _json_compact({"detail": detail}) if detail else None,
+        "style_json": None,
+        "stroke_keypoints_z": None,
+        "created_at": now,
+    }
+
+
+# ---------------------------------------------------------------------------
+# worker (one task per source image; decodes page once for all its chars)
+# ---------------------------------------------------------------------------
+def _load_chassis(path: str | None) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if not path:
+        return out
+    p = Path(path)
+    if not p.exists():
+        return out
+    try:
+        with p.open(encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except Exception:
+                    continue
+                ch = r.get("char")
+                if ch:
+                    out[ch] = {
+                        "ids_operator": r.get("ids_operator") or r.get("structure_op") or "single",
+                        "stroke_count": r.get("stroke_count"),
+                    }
+    except Exception:
+        return out
+    return out
+
+
+def _worker_init(db_path: str, cache_dir: str, mode: str, chassis_path: str | None, skip_existing: bool) -> None:
+    cv2.setNumThreads(1)
+    dbp = Path(db_path).resolve()
+    conn = sqlite3.connect(f"{dbp.as_uri()}?mode=ro", uri=True, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=30000")
+    _WORKER.clear()
+    _WORKER.update(
+        {
+            "conn": conn,
+            "cache_dir": Path(cache_dir),
+            "mode": mode,
+            "skip_existing": bool(skip_existing),
+            "chassis": _load_chassis(chassis_path),
+        }
+    )
+
+
+def _parse_json_obj(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        v = json.loads(raw)
+        return v if isinstance(v, dict) else {}
+    except Exception:
+        return {}
+
+
+def _parse_bbox(raw: Any) -> list[float] | None:
+    if not raw:
+        return None
+    try:
+        v = json.loads(raw) if isinstance(raw, str) else raw
+        if isinstance(v, list) and len(v) == 4:
+            return [float(x) for x in v]
+    except Exception:
+        return None
+    return None
+
+
+def _process_source(source_id: str) -> dict[str, Any]:
+    st = _WORKER
+    conn: sqlite3.Connection = st["conn"]
+    cache_dir: Path = st["cache_dir"]
+    mode: str = st["mode"]
+    skip_existing: bool = st["skip_existing"]
+    chassis_map: dict[str, dict[str, Any]] = st["chassis"]
+
+    now = _utc_now()
+    source = conn.execute("SELECT * FROM corpus_sources WHERE source_id = ?", (source_id,)).fetchone()
+    if source is None:
+        return {"source_id": source_id, "stage0": [], "stage1": [], "processed": 0, "errors": 1}
+    source_meta = _parse_json_obj(source["metadata_json"])
+    provenance_default = _provenance_class(source["dataset_id"], source_meta)
+    chars = conn.execute(
+        "SELECT * FROM corpus_characters WHERE source_id = ? ORDER BY COALESCE(char_index, 0), record_id",
+        (source_id,),
+    ).fetchall()
+    if not chars:
+        return {"source_id": source_id, "stage0": [], "stage1": [], "processed": 0, "errors": 0}
+
+    if skip_existing:
+        existing0: set[str] = set()
+        existing1: set[str] = set()
+        if mode in ("stage0", "stage01"):
+            existing0 = {
+                r[0]
+                for r in conn.execute("SELECT record_id FROM corpus_stage0 WHERE source_id = ?", (source_id,))
+            }
+        if mode in ("stage1", "stage01"):
+            existing1 = {
+                r[0]
+                for r in conn.execute("SELECT record_id FROM corpus_stage1 WHERE source_id = ?", (source_id,))
+            }
+        filtered = []
+        for c in chars:
+            rid = c["record_id"]
+            need0 = (mode in ("stage0", "stage01")) and rid not in existing0
+            need1 = (mode in ("stage1", "stage01")) and rid not in existing1
+            if need0 or need1:
+                filtered.append(c)
+        chars = filtered
+        if not chars:
+            return {"source_id": source_id, "stage0": [], "stage1": [], "processed": 0, "errors": 0}
+
+    image = conn.execute("SELECT * FROM corpus_images WHERE source_id = ?", (source_id,)).fetchone()
+    image_path = None
+    image_w = image_h = None
+    if image is not None and str(image["status"]) == "ok":
+        image_path = cache_dir / str(image["local_relpath"])
+        image_w, image_h = image["image_width"], image["image_height"]
+
+    def rows_for_failure(defect: str, status: str, detail: str | None = None) -> tuple[list[dict], list[dict]]:
+        r0, r1 = [], []
+        for c in chars:
+            if mode in ("stage0", "stage01"):
+                row = _failed_stage0_row(
+                    c,
+                    provenance_class=provenance_default,
+                    defect=defect,
+                    image_w=image_w,
+                    image_h=image_h,
+                    now=now,
+                )
+                r0.append(row)
+            if mode in ("stage1", "stage01"):
+                r1.append(_stage1_stub_row(c, status, "C" if mode == "stage01" else None, now, detail))
+        return r0, r1
+
+    if image_path is None:
+        r0, r1 = rows_for_failure("image_unavailable", "no_image")
+        return {"source_id": source_id, "stage0": r0, "stage1": r1, "processed": len(chars), "errors": len(chars)}
+    gray = load_gray_image(image_path)
+    if gray is None:
+        r0, r1 = rows_for_failure("image_decode_failed", "image_decode_failed")
+        return {"source_id": source_id, "stage0": r0, "stage1": r1, "processed": len(chars), "errors": len(chars)}
+    if image_w is None or image_h is None:
+        image_h, image_w = gray.shape[:2]
+
+    out0: list[dict[str, Any]] = []
+    out1: list[dict[str, Any]] = []
+    errors = 0
+    for c in chars:
+        bbox = _parse_bbox(c["bbox_norm_json"])
+        if bbox is not None:
+            crop, clip_ratio, _ = crop_with_bbox(gray, bbox)
+            if crop.ndim != 2 or crop.size == 0:
+                if mode in ("stage0", "stage01"):
+                    out0.append(
+                        _failed_stage0_row(
+                            c,
+                            provenance_class=provenance_default,
+                            defect="bbox_invalid" if clip_ratio >= 1.0 else "crop_too_small",
+                            image_w=image_w,
+                            image_h=image_h,
+                            now=now,
+                        )
+                    )
+                if mode in ("stage1", "stage01"):
+                    out1.append(_stage1_stub_row(c, "crop_invalid", "C" if mode == "stage01" else None, now))
+                errors += 1
+                continue
+        else:
+            # HCSU isolated glyph: full image is the crop and has no bbox
+            crop, clip_ratio = gray, 0.0
+            if crop.ndim != 2 or crop.size == 0:
+                if mode in ("stage0", "stage01"):
+                    out0.append(
+                        _failed_stage0_row(
+                            c,
+                            provenance_class=provenance_default,
+                            defect="crop_too_small",
+                            image_w=image_w,
+                            image_h=image_h,
+                            now=now,
+                        )
+                    )
+                if mode in ("stage1", "stage01"):
+                    out1.append(_stage1_stub_row(c, "crop_invalid", "C" if mode == "stage01" else None, now))
+                errors += 1
+                continue
+
+        fields0, _mgray, mask_raw = compute_stage0_from_crop(
+            crop, clip_ratio, source_meta, c["dataset_id"], image_w, image_h
+        )
+        grade0 = fields0["quality_grade"]
+        if mode in ("stage0", "stage01"):
+            row0 = dict(fields0)
+            row0.update(
+                {
+                    "record_id": c["record_id"],
+                    "source_id": c["source_id"],
+                    "dataset_id": c["dataset_id"],
+                    "char": c["char"],
+                }
+            )
+            row0.setdefault("created_at", now)
+            row0["created_at"] = now
+            out0.append(row0)
+
+        if mode in ("stage1", "stage01"):
+            if fields0["defect_tags_json"] and "empty_ink" in fields0["defect_tags_json"]:
+                out1.append(_stage1_stub_row(c, "no_ink", grade0, now))
+                continue
+            try:
+                features = extract_stage1_from_mask(mask_raw, c["char"], c["script"], chassis_map.get(c["char"]))
+            except Exception as exc:  # noqa: BLE001
+                errors += 1
+                out1.append(_stage1_stub_row(c, "extract_error", grade0, now, f"{type(exc).__name__}: {exc}"[:180]))
+                continue
+            if features is None:
+                out1.append(_stage1_stub_row(c, "no_ink", grade0, now))
+            else:
+                row1 = _stage1_ok_row(c, grade0, features, now)
+                out1.append(row1)
+    # when stage1-only, quality_grade is included from in-memory stage0 computation above
+    return {"source_id": source_id, "stage0": out0, "stage1": out1, "processed": len(chars), "errors": errors}
+
+
+# ---------------------------------------------------------------------------
+# DB upserts and orchestration
+# ---------------------------------------------------------------------------
+_STAGE0_COLS = [
+    "record_id", "source_id", "dataset_id", "char", "provenance_class", "quality_grade",
+    "clarity_score", "damage_score", "visual_gate_status", "production_eligible",
+    "reference_only", "defect_tags_json", "crop_px_w", "crop_px_h", "image_width",
+    "image_height", "ink_ratio", "edge_ink_ratio", "blur_score", "contrast",
+    "ink_components", "bbox_clip_ratio", "metrics_json", "created_at",
+]
+_STAGE1_COLS = [
+    "record_id", "source_id", "dataset_id", "char", "script", "calligrapher", "status",
+    "quality_grade", "ink_bbox_json", "stroke_count", "structural_json", "style_json",
+    "stroke_keypoints_z", "created_at",
+]
+
+
+def _upsert_rows(conn: sqlite3.Connection, table: str, cols: list[str], rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    placeholders = ",".join("?" for _ in cols)
+    updates = ",".join(f"{c}=excluded.{c}" for c in cols if c != "record_id")
+    sql = f"INSERT INTO {table} ({','.join(cols)}) VALUES ({placeholders}) ON CONFLICT(record_id) DO UPDATE SET {updates}"
+    conn.executemany(sql, [tuple(r.get(c) for c in cols) for r in rows])
+
+
+def _select_sources(
+    conn: sqlite3.Connection,
+    *,
+    datasets: list[str] | None,
+    limit_sources: int | None,
+    only_existing_images: bool,
+) -> list[str]:
+    sql = "SELECT DISTINCT c.source_id AS source_id FROM corpus_characters c JOIN corpus_sources s ON s.source_id=c.source_id"
+    where = []
+    params: list[Any] = []
+    if datasets:
+        where.append("c.dataset_id IN (" + ",".join("?" for _ in datasets) + ")")
+        params.extend(datasets)
+    if only_existing_images:
+        where.append("EXISTS (SELECT 1 FROM corpus_images i WHERE i.source_id=c.source_id AND i.status='ok')")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY c.source_id"
+    if limit_sources is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit_sources))
+    return [str(r[0]) for r in conn.execute(sql, params)]
+
+
+def _build_summary(
+    conn: sqlite3.Connection,
+    *,
+    db_path: Path,
+    cache_dir: Path,
+    mode: str,
+    elapsed: float,
+    processed_chars: int,
+    error_chars: int,
+    sources_processed: int,
+) -> dict[str, Any]:
+    now = _utc_now()
+    total_chars = int(conn.execute("SELECT COUNT(*) FROM corpus_characters").fetchone()[0])
+    s0_total = int(conn.execute("SELECT COUNT(*) FROM corpus_stage0").fetchone()[0])
+    s1_total = int(conn.execute("SELECT COUNT(*) FROM corpus_stage1").fetchone()[0])
+    summary: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "generated_at": now,
+        "db_path": str(db_path),
+        "cache_dir": str(cache_dir),
+        "mode": mode,
+        "elapsed_sec": round(elapsed, 2),
+        "run": {
+            "sources_processed": sources_processed,
+            "characters_processed": processed_chars,
+            "characters_with_error": error_chars,
+        },
+        "scope": {"characters_total": total_chars},
+        "coverage": {
+            "characters_total": total_chars,
+            "stage0_rows": s0_total,
+            "stage1_rows": s1_total,
+            "stage0_coverage": round(s0_total / max(1, total_chars), 6),
+            "stage1_coverage": round(s1_total / max(1, total_chars), 6),
+        },
+        "thresholds": THRESHOLDS,
+    }
+
+    s0: dict[str, Any] = {
+        "records": s0_total,
+        "by_grade": {},
+        "by_gate": {},
+        "by_provenance": {},
+        "by_dataset": {},
+        "production_eligible": 0,
+        "reference_only": 0,
+        "defect_counts": {},
+    }
+    for row in conn.execute(
+        "SELECT dataset_id, provenance_class, quality_grade, visual_gate_status, production_eligible, reference_only, defect_tags_json FROM corpus_stage0"
+    ):
+        ds = row["dataset_id"] or "unknown"
+        grade = row["quality_grade"] or "unknown"
+        gate = row["visual_gate_status"] or "unknown"
+        prov = row["provenance_class"] or "unknown"
+        s0["by_grade"][grade] = s0["by_grade"].get(grade, 0) + 1
+        s0["by_gate"][gate] = s0["by_gate"].get(gate, 0) + 1
+        s0["by_provenance"][prov] = s0["by_provenance"].get(prov, 0) + 1
+        s0["production_eligible"] += int(row["production_eligible"] or 0)
+        s0["reference_only"] += int(row["reference_only"] or 0)
+        dss = s0["by_dataset"].setdefault(ds, {"total": 0, "by_grade": {}, "production_eligible": 0, "reference_only": 0})
+        dss["total"] += 1
+        dss["by_grade"][grade] = dss["by_grade"].get(grade, 0) + 1
+        dss["production_eligible"] += int(row["production_eligible"] or 0)
+        dss["reference_only"] += int(row["reference_only"] or 0)
+        try:
+            defects = json.loads(row["defect_tags_json"] or "[]")
+        except Exception:
+            defects = []
+        for tag in defects:
+            s0["defect_counts"][tag] = s0["defect_counts"].get(tag, 0) + 1
+    summary["stage0"] = s0
+
+    s1: dict[str, Any] = {
+        "records": s1_total,
+        "by_status": {},
+        "by_dataset": {},
+        "by_script": {},
+        "by_quality_grade": {},
+    }
+    n_ok = 0
+    sum_stroke = 0.0
+    sum_ink = 0.0
+    sum_core = 0.0
+    sum_thick = 0.0
+    sum_lig = 0.0
+    kangs: list[float] = []
+    sum_kang = 0.0
+    n_arch = 0
+    sum_arch = 0.0
+    deltas: list[int] = []
+    for row in conn.execute(
+        "SELECT dataset_id, script, status, quality_grade, stroke_count, structural_json, style_json FROM corpus_stage1"
+    ):
+        ds = row["dataset_id"] or "unknown"
+        script = row["script"] or "unknown"
+        status = row["status"] or "unknown"
+        grade = row["quality_grade"] or "unknown"
+        s1["by_status"][status] = s1["by_status"].get(status, 0) + 1
+        s1["by_dataset"][ds] = s1["by_dataset"].get(ds, 0) + 1
+        s1["by_script"][script] = s1["by_script"].get(script, 0) + 1
+        s1["by_quality_grade"][grade] = s1["by_quality_grade"].get(grade, 0) + 1
+        if status != "ok":
+            continue
+        n_ok += 1
+        sum_stroke += float(row["stroke_count"] or 0)
+        try:
+            sk = json.loads(row["structural_json"] or "{}")
+            sz = json.loads(row["style_json"] or "{}")
+        except Exception:
+            continue
+        sum_ink += float(sz.get("ink_density") or 0.0)
+        sum_core += float(sk.get("zhonggong_ratio") or 0.0)
+        sum_thick += float(sz.get("thick_thin_ratio") or 0.0)
+        sum_lig += float(sz.get("ligature_rate") or 0.0)
+        if sz.get("has_horizontal_stroke") and sz.get("kangjian_deg") is not None:
+            kval = float(sz.get("kangjian_deg") or 0.0)
+            kangs.append(kval)
+            sum_kang += kval
+        if sz.get("arch_ratio") is not None:
+            sum_arch += float(sz.get("arch_ratio") or 0.0)
+            n_arch += 1
+        d = sk.get("stroke_count_delta")
+        if d is not None:
+            deltas.append(int(d))
+    if n_ok:
+        s1["mean_stroke_count"] = round(sum_stroke / n_ok, 3)
+        s1["mean_ink_density"] = round(sum_ink / n_ok, 4)
+        s1["mean_zhonggong_ratio"] = round(sum_core / n_ok, 4)
+        s1["mean_thick_thin_ratio"] = round(sum_thick / n_ok, 4)
+        s1["mean_ligature_rate"] = round(sum_lig / n_ok, 4)
+    if kangs:
+        ks = sorted(kangs)
+        s1["kangjian"] = {
+            "n": len(ks),
+            "mean_deg": round(sum_kang / len(ks), 3),
+            "median_deg": round(float(np.median(ks)), 3),
+            "p10": round(float(np.percentile(ks, 10)), 3),
+            "p90": round(float(np.percentile(ks, 90)), 3),
+        }
+    if n_arch:
+        s1["mean_arch_ratio"] = round(sum_arch / n_arch, 4)
+    if deltas:
+        s1["stroke_count_delta"] = {
+            "n": len(deltas),
+            "mean": round(float(np.mean(deltas)), 3),
+            "median": round(float(np.median(deltas)), 3),
+            "abs_le_2_rate": round(sum(1 for d in deltas if abs(d) <= 2) / len(deltas), 4),
+        }
+    summary["stage1"] = s1
+    return summary
+
+
+def run_stage01(
+    db_path: str | Path,
+    cache_dir: str | Path,
+    *,
+    mode: str = "stage01",
+    datasets: list[str] | None = None,
+    workers: int | None = None,
+    limit_sources: int | None = None,
+    skip_existing: bool = False,
+    chassis_path: str | Path | None = None,
+    progress: bool = True,
+) -> dict[str, Any]:
+    """Run Stage 0 / Stage 1 processing over all harvested characters.
+
+    ``mode`` is one of ``stage0``, ``stage1`` or ``stage01`` (both).
+    Processing is source-centric (one page image decode feeds all its character crops).
+    """
+    if mode not in ("stage0", "stage1", "stage01"):
+        raise ValueError(f"unknown stage mode: {mode}")
+    db = Path(db_path)
+    cache = Path(cache_dir)
+    if not db.exists():
+        raise FileNotFoundError(f"database not found: {db}")
+    init_db(db).close()
+    if chassis_path is None:
+        default_chassis = db.parent / "layer0_structural" / "chassis_10k.jsonl"
+        if not default_chassis.exists():
+            default_chassis = Path("os/v2/layer0_structural/chassis_10k.jsonl")
+        chassis_path = default_chassis if default_chassis.exists() else None
+    if workers is None:
+        workers = max(1, min(2, os.cpu_count() or 1))
+
+    t0 = time.perf_counter()
+    conn = connect(db)
+    conn.execute("PRAGMA busy_timeout=60000")
+    try:
+        source_ids = _select_sources(
+            conn,
+            datasets=datasets,
+            limit_sources=limit_sources,
+            only_existing_images=False,
+        )
+        total_chars_planned = sum(
+            int(conn.execute("SELECT COUNT(*) FROM corpus_characters WHERE source_id = ?", (sid,)).fetchone()[0])
+            for sid in source_ids
+        )
+    finally:
+        conn.close()
+
+    processed_chars = 0
+    error_chars = 0
+    sources_processed = 0
+    pending0: list[dict[str, Any]] = []
+    pending1: list[dict[str, Any]] = []
+    writer = connect(db)
+    writer.execute("PRAGMA busy_timeout=60000")
+    writer.execute("PRAGMA synchronous=NORMAL")
+    last_log = time.perf_counter()
+    pool: concurrent.futures.ProcessPoolExecutor | None = None
+
+    def flush() -> None:
+        nonlocal pending0, pending1
+        if mode in ("stage0", "stage01") and pending0:
+            _upsert_rows(writer, "corpus_stage0", _STAGE0_COLS, pending0)
+            pending0 = []
+        if mode in ("stage1", "stage01") and pending1:
+            _upsert_rows(writer, "corpus_stage1", _STAGE1_COLS, pending1)
+            pending1 = []
+        writer.commit()
+
+    try:
+        if workers <= 1:
+            _worker_init(str(db), str(cache), mode, str(chassis_path) if chassis_path else None, skip_existing)
+            iterator = map(_process_source, source_ids)
+            pool = None
+        else:
+            pool = concurrent.futures.ProcessPoolExecutor(
+                max_workers=workers,
+                initializer=_worker_init,
+                initargs=(str(db), str(cache), mode, str(chassis_path) if chassis_path else None, skip_existing),
+            )
+            iterator = pool.map(_process_source, source_ids, chunksize=1)
+        for res in iterator:
+            sources_processed += 1
+            processed_chars += int(res.get("processed", 0))
+            error_chars += int(res.get("errors", 0))
+            if mode in ("stage0", "stage01"):
+                pending0.extend(res.get("stage0") or [])
+            if mode in ("stage1", "stage01"):
+                pending1.extend(res.get("stage1") or [])
+            if len(pending0) + len(pending1) >= 500:
+                flush()
+            if progress and (sources_processed % 100 == 0 or time.perf_counter() - last_log > 30):
+                last_log = time.perf_counter()
+                print(
+                    f"[stage01] sources {sources_processed}/{len(source_ids)} chars {processed_chars}/{total_chars_planned} errors {error_chars}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        flush()
+        if pool is not None:
+            pool.shutdown(wait=True)
+    finally:
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+        if workers <= 1 and _WORKER.get("conn") is not None:
+            _WORKER["conn"].close()
+        writer.commit()
+        elapsed = time.perf_counter() - t0
+        summary = _build_summary(
+            writer,
+            db_path=db,
+            cache_dir=cache,
+            mode=mode,
+            elapsed=elapsed,
+            processed_chars=processed_chars,
+            error_chars=error_chars,
+            sources_processed=sources_processed,
+        )
+        writer.close()
+    return summary
+
+
+def summarize_stage01(db_path: str | Path, cache_dir: str | Path | None = None) -> dict[str, Any]:
+    db = Path(db_path)
+    conn = connect(db)
+    try:
+        return _build_summary(
+            conn,
+            db_path=db,
+            cache_dir=Path(cache_dir or ""),
+            mode="summary",
+            elapsed=0.0,
+            processed_chars=0,
+            error_chars=0,
+            sources_processed=0,
+        )
+    finally:
+        conn.close()

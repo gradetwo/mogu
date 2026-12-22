@@ -1,0 +1,156 @@
+{
+  "schema_version": "mogu-corpus-stage01/1.0",
+  "feature_schema_version": "1.1.0",
+  "generated_at": "2026-12-22T09:50:40.511318+00:00",
+  "db_path": "os/v2/index.sqlite",
+  "cache_dir": "/home/user/.cache/mogu_corpus_images",
+  "mode": "stage1",
+  "elapsed_sec": 924.69,
+  "run": {
+    "sources_processed": 17568,
+    "characters_processed": 390347,
+    "characters_with_error": 0
+  },
+  "scope": {
+    "characters_total": 390347
+  },
+  "coverage": {
+    "characters_total": 390347,
+    "stage0_rows": 390347,
+    "stage1_rows": 390347,
+    "stage0_coverage": 1.0,
+    "stage1_coverage": 1.0
+  },
+  "thresholds": {
+    "min_crop_side_fatal": 16,
+    "min_crop_side_warn": 30,
+    "min_ink_ratio_fatal": 0.006,
+    "sparse_ink_ratio_warn": 0.03,
+    "max_ink_ratio_fatal": 0.82,
+    "heavy_ink_ratio_warn": 0.62,
+    "min_contrast_fatal": 10.0,
+    "low_contrast_warn": 26.0,
+    "min_blur_fatal": 15.0,
+    "soft_blur_warn": 180.0,
+    "edge_ink_warn": 0.25,
+    "bbox_clip_fatal": 0.5,
+    "bbox_clip_warn": 0.02,
+    "fragmented_largest_ratio_warn": 0.35,
+    "fragmented_min_components": 3,
+    "many_components_warn": 14,
+    "sparse_bbox_fill_warn": 0.06
+  },
+  "stage0": {
+    "records": 390347,
+    "by_grade": {
+      "A": 357077,
+      "B": 32623,
+      "C": 647
+    },
+    "by_gate": {
+      "PASS": 357077,
+      "REVIEW": 32623,
+      "FAIL": 647
+    },
+    "by_provenance": {
+      "authentic": 386568,
+      "copy_A": 3779
+    },
+    "by_dataset": {
+      "gtang666/CalliBench": {
+        "total": 121594,
+        "by_grade": {
+          "A": 111466,
+          "B": 9744,
+          "C": 384
+        },
+        "production_eligible": 111466,
+        "reference_only": 9744
+      },
+      "gtang666/CalliTrain": {
+        "total": 261734,
+        "by_grade": {
+          "A": 242997,
+          "B": 18479,
+          "C": 258
+        },
+        "production_eligible": 242997,
+        "reference_only": 18479
+      },
+      "Tongji209/HCSU": {
+        "total": 7019,
+        "by_grade": {
+          "B": 4400,
+          "A": 2614,
+          "C": 5
+        },
+        "production_eligible": 2614,
+        "reference_only": 4400
+      }
+    },
+    "production_eligible": 357077,
+    "reference_only": 32623,
+    "defect_counts": {
+      "fragmented_ink": 12509,
+      "low_resolution": 12899,
+      "crop_too_small": 579,
+      "edge_clipping": 578,
+      "low_contrast": 2750,
+      "many_ink_components": 1110,
+      "soft_blur": 1049,
+      "sparse_ink": 72,
+      "sparse_glyph_in_crop": 19,
+      "severe_low_contrast": 64,
+      "severe_blur": 26,
+      "flat_or_empty_image": 7,
+      "empty_ink": 4,
+      "heavy_ink": 22,
+      "source_quality_blurry": 4164,
+      "source_quality_missing": 5
+    }
+  },
+  "stage1": {
+    "records": 390347,
+    "by_status": {
+      "ok": 390336,
+      "no_ink": 11
+    },
+    "by_dataset": {
+      "gtang666/CalliBench": 121594,
+      "gtang666/CalliTrain": 261734,
+      "Tongji209/HCSU": 7019
+    },
+    "by_script": {
+      "unknown": 321714,
+      "running": 27989,
+      "kai": 13103,
+      "cursive": 18454,
+      "clerical": 5738,
+      "seal": 3349
+    },
+    "by_quality_grade": {
+      "A": 357077,
+      "B": 32623,
+      "C": 647
+    },
+    "mean_stroke_count": 10.802,
+    "mean_ink_density": 0.2308,
+    "mean_zhonggong_ratio": 0.4526,
+    "mean_thick_thin_ratio": 2.1792,
+    "mean_ligature_rate": 0.3223,
+    "kangjian": {
+      "n": 372446,
+      "mean_deg": -4.378,
+      "median_deg": -4.16,
+      "p10": -15.71,
+      "p90": 6.62
+    },
+    "mean_arch_ratio": 0.0382,
+    "stroke_count_delta": {
+      "n": 388934,
+      "mean": 3.18,
+      "median": 3.0,
+      "abs_le_2_rate": 0.3419
+    }
+  }
+}

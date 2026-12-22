@@ -187,6 +187,78 @@ CREATE INDEX IF NOT EXISTS idx_corpus_annotations_config ON corpus_annotations(c
 CREATE INDEX IF NOT EXISTS idx_corpus_annotations_page ON corpus_annotations(page_id);
 CREATE INDEX IF NOT EXISTS idx_corpus_annotations_source ON corpus_annotations(source_id);
 CREATE INDEX IF NOT EXISTS idx_corpus_annotations_dataset ON corpus_annotations(dataset_id);
+
+-- Cache registry for original corpus images (binaries stay outside the repo).
+CREATE TABLE IF NOT EXISTS corpus_images (
+  source_id TEXT PRIMARY KEY,
+  dataset_id TEXT,
+  row_index INTEGER,
+  image_filename TEXT,
+  local_relpath TEXT NOT NULL,
+  image_width INTEGER,
+  image_height INTEGER,
+  file_bytes INTEGER,
+  sha256 TEXT,
+  status TEXT NOT NULL,
+  fetched_at TEXT,
+  FOREIGN KEY(source_id) REFERENCES corpus_sources(source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_corpus_images_dataset ON corpus_images(dataset_id, status);
+
+-- Stage 0: visual/provenance screening for every harvested character.
+CREATE TABLE IF NOT EXISTS corpus_stage0 (
+  record_id TEXT PRIMARY KEY,
+  source_id TEXT,
+  dataset_id TEXT,
+  char TEXT,
+  provenance_class TEXT,
+  quality_grade TEXT NOT NULL,
+  clarity_score REAL,
+  damage_score REAL,
+  visual_gate_status TEXT,
+  production_eligible INTEGER NOT NULL DEFAULT 0,
+  reference_only INTEGER NOT NULL DEFAULT 0,
+  defect_tags_json TEXT,
+  crop_px_w INTEGER,
+  crop_px_h INTEGER,
+  image_width INTEGER,
+  image_height INTEGER,
+  ink_ratio REAL,
+  edge_ink_ratio REAL,
+  blur_score REAL,
+  contrast REAL,
+  ink_components INTEGER,
+  bbox_clip_ratio REAL,
+  metrics_json TEXT,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(source_id) REFERENCES corpus_sources(source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage0_source ON corpus_stage0(source_id);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage0_dataset ON corpus_stage0(dataset_id, quality_grade);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage0_gate ON corpus_stage0(visual_gate_status);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage0_grade ON corpus_stage0(quality_grade);
+
+-- Stage 1: image-derived structural/stroke/style feature points for every decodable character.
+CREATE TABLE IF NOT EXISTS corpus_stage1 (
+  record_id TEXT PRIMARY KEY,
+  source_id TEXT,
+  dataset_id TEXT,
+  char TEXT,
+  script TEXT,
+  calligrapher TEXT,
+  status TEXT NOT NULL,
+  quality_grade TEXT,
+  ink_bbox_json TEXT,
+  stroke_count INTEGER,
+  structural_json TEXT,
+  style_json TEXT,
+  stroke_keypoints_z BLOB,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(source_id) REFERENCES corpus_sources(source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage1_source ON corpus_stage1(source_id);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage1_dataset ON corpus_stage1(dataset_id, status);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage1_script ON corpus_stage1(script, status);
 """
 
 

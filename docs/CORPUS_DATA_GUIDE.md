@@ -129,3 +129,78 @@ PYTHONPATH=src python -m mogu.cli corpus annotations --page-id 36462.jpg --limit
 - 单测：`tests/test_corpus_harvest.py`（解析、行对齐、元数据优先级、签名启发式、SQLite 幂等/替换、CLI）。
 - 离线复现：`--cache-dir /tmp/mogu_corpus_cache --offline`；缓存文件包括 `callibench/<config>/offset_*.json`（7 个 config 的分块原始行）、`callitrain/default/offset_*.json` 与合并的 `callitrain_rows.jsonl`、`callibench_meta.json`、`callibench_ocr_flags.json`、`hcsu_bei_annotations.json`、`hcsu_tie_annotations.json`。
 - 采集限流：datasets-server 对 CalliBench 全量请求会触发 HTTP 429，采集器采用分块断点缓存、低并发（默认 2）与带 `Retry-After` 的指数退避，可在中断后直接从缺失分块续跑。
+
+## 7. Stage 0 视觉门禁与 Stage 1 图像特征点（采集语料）
+
+采集层的 390,347 条字符记录只有 bbox/GT/元数据，没有 legacy `strokes/profile` 矢量数据。
+为此新增了一条**基于原始图像**的 Stage 0/1 管线（`src/mogu/corpus/stage01.py`），图片本身只放
+外部缓存，不进入 git；SQLite 只保存指标、特征 JSON、压缩骨架多段线与来源登记。
+
+```bash
+# 1) 拉取原始图片到外部缓存（不入库），并把相对路径/宽高/sha256 登记到 corpus_images
+PYTHONPATH=src python -m mogu.cli corpus fetch-images \
+  --cache-dir ~/.cache/mogu_corpus_images --workers 32
+# 说明：HCSU 的 bei.zip/tie.zip 为 AES 加密包，密码公开写在 HCSU README 中，
+# 默认已内置（也可用环境变量 MOGU_HCSU_ZIP_PASSWORD 覆盖）；需安装 .[vision] 中的 pyzipper。
+# 压缩包实际目录用短书体名（如“蔡襄-楷/”），注解里可能是“蔡襄-楷书/”；
+# fetch-images 会自动按短书体名/异体作者名（如 文徵明/文征明）回退匹配。
+
+# 2) 全量 Stage 0 + Stage 1（按来源页解码一次，处理该页全部单字裁剪）
+PYTHONPATH=src python -m mogu.cli corpus stage01 \
+  --cache-dir ~/.cache/mogu_corpus_images --workers 2 \
+  --out corpus/harvested/stage01_summary.json
+
+# 也可分开运行 / 断点续跑 / 查看统计
+PYTHONPATH=src python -m mogu.cli corpus stage0 --cache-dir ~/.cache/mogu_corpus_images --resume
+PYTHONPATH=src python -m mogu.cli corpus stage1 --cache-dir ~/.cache/mogu_corpus_images --resume
+PYTHONPATH=src python -m mogu.cli corpus stage-summary
+```
+
+### Stage 0（`corpus_stage0`）
+
+对每条字符裁剪计算：Otsu + 边界墨迹比例自动判定极性（黑字白纸/白字黑底/黑底朱墨），
+墨迹占比、边缘墨迹占比、Laplacian 方差清晰度、对比度、连通域数量/最大连通域占比、
+bbox 出界裁切比例；并结合来源元数据（如 HCSU `quality: blurry/clear/missing`）。
+
+- 分级：`A` = PASS（无致命缺陷且无告警，生产准入）；`B` = REVIEW（可作参考，`reference_only=1`）；
+  `C` = FAIL（空图/解码失败/严重糊/bbox 越界/墨迹饱和，隔离，不参与生产）。
+- 准入：`production_eligible = (grade == "A" and provenance_class in ("authentic","copy_A"))`。
+- 来源分类：CalliTrain/CalliBench 页面图 → `authentic`；HCSU `bei` 碑拓 → `authentic`；
+  HCSU `tie` 法帖 → `copy_A`（高保真摹刻本）。如后续发现临摹/复制关系，可在
+  `corpus_sources.metadata_json` 写 `provenance_class` 覆盖。
+- 阈值集中在 `src/mogu/corpus/stage01.py` 的 `THRESHOLDS`，当前基于 320 张 CalliTrain 抽样
+  与 HCSU 60 张抽样校准（写作 `stage0-v1`）；每条记录的 `metrics_json` 保留原始指标以便重标定。
+
+### Stage 1（`corpus_stage1`）
+
+对每个可解码裁剪：
+
+1. 将墨迹 tight bbox 等比缩放到 128×128 归一画布中的 `108×108` 内框（短边居中），
+   避免形变；对 192px 以上图像先用 INTER_AREA 降采样。
+2. OpenCV distanceTransform 得到笔宽场；scikit-image `skeletonize`（缺失时回退 OpenCV
+   形态学细化）得到骨架；统计端点/分叉点。
+3. 在骨架上用 `cv2.HoughLinesP` 提取并合并共线线段，作为显式 stroke spine（最多 16 条），
+   输出 legacy `1.1.0` 字段：`entry_pt / body_samples / turn_pts / exit_pt /
+   pressure_envelope / r_left_mean / r_right_mean / chord_angle_deg / arc_chord_ratio`；
+   骨架上采样距离场得到压力包络；骨架相对弦的垂距得到 `arch_ratio` / `wobble_rms_px`。
+4. 结构层：`ink_bbox`、`optical_centroid`（distance 加权）、`zhonggong_ratio`、
+   `aspect_ratio`、`lr_ratio`、`tb_ratio`、`ids_operator`、`component_slots`、
+   `benchmark_stroke_count`（读 `os/v2/layer0_structural/chassis_10k.jsonl`）、
+   `stroke_count_delta`。
+5. 风格层：`kangjian_deg`（主横画中位角，短横回退）、`thick_thin_ratio`（骨架半径 P85/P25）、
+   `ligature_rate`（骨架交叉点簇数 / stroke_count）、`corner_pause_index`（分叉处半径/中位半径）、
+   `ink_density`、`wavy_strokes_count`、`has_horizontal_stroke`。
+
+输出写入 `corpus_stage1.structural_json`、`style_json`、`stroke_keypoints_z`（zlib 压缩 JSON），
+`status` 区分 `ok / no_ink / no_image / image_decode_failed / extract_error`。Stage 1 覆盖全部
+可解码记录（含 B/C），`quality_grade` 沿用 Stage 0，便于下游按质量过滤；无图片记录也保留
+stub 行，从而 Stage 0/1 与 `corpus_characters` 一一对齐（390,347 行）。
+
+**已知限制（务必向下游标注）**：
+- 图像骨架/Hough 得到的是**无书写方向、无笔顺**的几何 spine；`reversed_strokes_count=0`、
+  `turn_pts=[]`（直段拟合），`stroke_count` 是图像折线段数而非规范笔顺笔画数，
+  `stroke_count_delta` 只能作为相对基准，不应直接当成错笔。
+- 行草牵丝与楷书折笔在二值骨架中会粘连，`ligature_rate` 是交叉点簇数 / 骨架折线段数的代理；
+  复杂的篆书/草书需要更细的笔画分离模型。
+- 现有 Stage 0/1 只是给后续专家/模型提供可复现基线（可重算、可重标定阈值），
+  不替代人工审核与后续多模态模型。

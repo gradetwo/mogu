@@ -24,6 +24,9 @@ dependencies = [
 [project.optional-dependencies]
 vision = [
     "httpx>=0.23",
+    "opencv-python-headless>=4.8",
+    "scikit-image>=0.22",
+    "pyzipper>=0.3.6",
 ]
 dev = [
     "pytest>=8.0",

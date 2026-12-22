@@ -659,6 +659,53 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
         finally:
             store.close()
         return 0
+
+    if args.corpus_cmd == "fetch-images":
+        from mogu.corpus.images import fetch_corpus_images
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        cache_dir = Path(args.cache_dir) if args.cache_dir else (Path.home() / ".cache" / "mogu_corpus_images")
+        datasets = [x.strip() for x in args.datasets.split(",") if x.strip()] if args.datasets else None
+        summary = fetch_corpus_images(
+            db_path,
+            cache_dir,
+            datasets=datasets,
+            workers=int(args.workers),
+            limit=int(args.limit) if args.limit is not None else None,
+        )
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(summary)
+        return 0 if summary.get("failed", 0) == 0 else 2
+
+    if args.corpus_cmd in ("stage0", "stage1", "stage01", "stage-summary"):
+        from mogu.corpus.stage01 import run_stage01, summarize_stage01
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        cache_dir = Path(args.cache_dir) if args.cache_dir else (Path.home() / ".cache" / "mogu_corpus_images")
+        out_path = Path(args.out) if args.out else None
+        if args.corpus_cmd == "stage-summary":
+            summary = summarize_stage01(db_path, cache_dir)
+        else:
+            datasets = [x.strip() for x in args.datasets.split(",") if x.strip()] if args.datasets else None
+            summary = run_stage01(
+                db_path,
+                cache_dir,
+                mode=args.corpus_cmd,
+                datasets=datasets,
+                workers=int(args.workers) if args.workers is not None else None,
+                limit_sources=int(args.limit) if args.limit is not None else None,
+                skip_existing=bool(args.resume),
+                chassis_path=Path(args.chassis) if args.chassis else None,
+                progress=not bool(args.quiet),
+            )
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(summary)
+        return 0
     return 1
 
 
@@ -883,6 +930,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_ce.add_argument("--out", default=None)
     p_ce.add_argument("--db", default=None)
     p_ce.set_defaults(func=_cmd_corpus)
+
+    p_cf = corpus_sub.add_parser("fetch-images", help="Fetch original corpus images into an external cache (never stored in repo)")
+    p_cf.add_argument("--cache-dir", default=None)
+    p_cf.add_argument("--datasets", default=None, help="Comma-separated: callitrain,callibench,hcsu (default: all)")
+    p_cf.add_argument("--workers", type=int, default=16)
+    p_cf.add_argument("--limit", type=int, default=None)
+    p_cf.add_argument("--out", default=None)
+    p_cf.add_argument("--db", default=None)
+    p_cf.set_defaults(func=_cmd_corpus)
+
+    for stage_name, stage_help in (
+        ("stage0", "Run Stage 0 provenance + visual quality screening for harvested character crops"),
+        ("stage1", "Run Stage 1 skeleton/stroke/style feature-point extraction for harvested character crops"),
+        ("stage01", "Run Stage 0 and Stage 1 together for all harvested character crops"),
+        ("stage-summary", "Print Stage 0/1 coverage and statistics summary from SQLite"),
+    ):
+        p_st = corpus_sub.add_parser(stage_name, help=stage_help)
+        p_st.add_argument("--cache-dir", default=None, help="External original-image cache dir (default: ~/.cache/mogu_corpus_images)")
+        p_st.add_argument("--datasets", default=None, help="Comma-separated dataset_id filter, e.g. gtang666/CalliTrain,Tongji209/HCSU")
+        p_st.add_argument("--workers", type=int, default=None)
+        p_st.add_argument("--limit", type=int, default=None, help="Limit number of source images (debug/verification only)")
+        p_st.add_argument("--resume", action="store_true", help="Skip characters already present in the target stage table")
+        p_st.add_argument("--chassis", default=None, help="Path to layer0 chassis_10k.jsonl (auto-detected by default)")
+        p_st.add_argument("--quiet", action="store_true")
+        p_st.add_argument("--out", default=None)
+        p_st.add_argument("--db", default=None)
+        p_st.set_defaults(func=_cmd_corpus)
 
     p_cache = sub.add_parser("cache", help="Cache maintenance utilities")
     cache_sub = p_cache.add_subparsers(dest="cache_cmd", required=True)
