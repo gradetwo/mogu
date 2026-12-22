@@ -305,3 +305,89 @@ Stage 3 全量（59.22s）：
 - 名家资产 606 条，覆盖 421 位书家；导出 `layer1_categories/corpus_stage3` 67MB、
   `layer2_masters/corpus_stage3` 7.2MB（均 gitignore，不入补丁）；
 - 全量回归：`121 passed, 2 skipped`。
+
+## 9. Stage 2B 专家维度形态层（`corpus_morphology` 与 Stage 3 扩展）
+
+针对专家意见补齐旧 Stage 2/3 缺失的动作/章法/墨色维度。新增 `corpus_morphology`
+（`src/mogu/corpus/morphology.py`，PK `record_id`）并在 `corpus_stage3` 记录内写入
+`morphology_stats`、在书体主骨架与名家资产内写入 `morphology_macro`。
+
+```bash
+# Stage 2B：派生笔画动作/拓扑 + 页级字距行距 + 灰度墨色（读外部缓存，不落图片）
+PYTHONPATH=src python -m mogu.cli corpus morphology --workers 2 \
+  --out corpus/harvested/morphology_summary.json
+
+# 摘要 / 串联运行（stage23 现为 stage2 → morphology → stage3）
+PYTHONPATH=src python -m mogu.cli corpus morphology-summary
+PYTHONPATH=src python -m mogu.cli corpus stage23 --workers 2 --cache-dir ~/.cache/mogu_corpus_images
+```
+
+### 9.1 维度清单（`morphology_json`）
+
+- `stroke_morphology`
+  - `stroke_class_distribution`：六类笔画占比与归一化熵；
+  - `stroke_class_transitions`：相邻笔画类别转移对（`heng>shu` 等）与转移数；
+  - `length_profile`：逐笔弦长、长度占比向量、`length_ratio_cv`、`max_stroke_ratio`、主笔
+    `main_stroke`（类别/长度占比/角度/归一化位置/笔序位置）；
+  - `entry_exit_profile`：起笔/收笔相对弦角、端部压力比（`tip pressure / stroke median`）、
+    尖锋/圆钝/顿笔分类（pointed ≤0.70，swollen ≥1.30）；
+  - `pressure_rhythm`：12 点压力包络的峰值位置、峰数、后半/前半升降比、首尾不对称度；
+  - `turn_shape`：**连接笔画对转角**（`turn_basis=connected_stroke_pair_junctions`）计数
+    （≥20°、≥45°）、最大/平均转角、方折比（≥45°）、圆转比（20°..45°）；另保留段内
+    `intra_stroke_turn_count_ge_20 / intra_stroke_max_turn_deg_mean / curvature_deg_per_1000`
+    （Stage 2 是 Hough 直段，`turn_pts` 为空，段内转角≈0，所以横折角必须落到连接级）；
+  - `connection_topology`：笔画端点/中点最近距离图（阈值 40/1000）、连接对数、平均度、
+    孤立笔画比、牵丝长度、连接笔画弦角差（记录 `order_source=hough_spine_order`）；
+  - `structural_morphology`：部件槽位面积熵、最大部件面积占比、光学重心偏移
+    `centroid_offset_x/y`、IDS 操作符与笔画数差；
+  - `stroke_details`：逐笔明细（起收角/端部类型/压力峰/转角/曲率/弧弦比）。
+- `page_layout`（来自 `corpus_characters.bbox_norm`，不读图）
+  - 单字 `glyph_area_norm / glyph_width_norm / glyph_height_norm`、同列字间距 `char_gap_ratio`、
+    字距 `char_pitch_ratio`、列内相对位置；
+  - 页级 `line_count / chars_per_line_mean / line_pitch_ratio / line_axis_slope_abs_deg /
+    line_axis_sway_norm / page_glyph_size_cv`；默认竖排按列聚类，`line_index` 可用时优先；
+  - 无 bbox 的 HCSU 独立字返回 `available=false, reason=no_bbox`，不伪造。
+- `ink_tone`（来自外部缓存灰度裁剪图；只读，不落图）
+  - `ink_tone_mean/std/p10/p90`、`ink_tone_contrast`（墨迹与背景灰度差）；
+  - `flying_white_ratio`：3×3 闭运算补洞面积 / 闭运算后墨迹面积（小孔/飞白代理）；
+  - `dry_brush_ratio`：墨迹外轮廓填充内、暗度 < 0.60×p90 的面积占比（枯笔/淡墨代理，
+    包含封闭部件内部空白，属轮廓级代理）。
+  - 无图/平坦/无墨分别返回 `image_missing / flat_image / no_ink`；Stage 2 非 ok 行只写 stub。
+
+### 9.2 Stage 3 聚合与先验增强
+
+- `corpus_stage3.record_json["morphology_stats"]`：`observed/mixed` 单字对 50 个形态指标按
+  页面均衡权重聚合，并以同一 `α=n/(n+6)` 向书体形态先验收缩（`source=shrunk_to_category`
+  或 `raw`）；`chassis_prior` 缺字使用书体形态先验（`source=category_prior`）。
+- `corpus_stage3_category_masters.payload_json["morphology_macro"]`：五书体形态均值/方差/
+  样本数/有效样本数，并随 `master_skeleton.json` 导出。
+- `corpus_stage3_master_assets.asset_json["morphology_macro"]`：名家形态原始与向书体先验收缩
+  后（`α=n/(n+25)`）的均值/方差，随名家 JSON 导出。
+
+### 9.3 对照专家意见的覆盖情况
+
+| 专家维度 | 落地字段 |
+|---|---|
+| 笔画类别分布 | `stroke_class_distribution` / `class_*_ratio` |
+| 笔顺与连接拓扑 | `stroke_class_transitions`、`connection_topology`（启发式笔序，非真实笔顺） |
+| 起收笔习惯 | `entry_exit_profile`、`entry/exit_tip_ratio`、pointed/swollen 分类 |
+| 转折方式 | `turn_shape`：连接笔画对 `square_turn_ratio / round_turn_ratio / turn_count_ge_20`；段内 `curvature_deg_per_1000`（Hough 直段下为连接级代理） |
+| 提按节奏 | `pressure_rhythm`（峰值位置/峰数/升降比/不对称度） |
+| 笔画相对长度与主笔 | `length_profile`、`max_stroke_ratio`、`main_stroke` |
+| 部件结构比例 | `structural_morphology` + Stage 3 `component_slots` |
+| 重心与倾斜基线 | `centroid_offset_x/y`、Stage 1 `zhonggong/kangjian` |
+| 字距/行距/章法 | `page_layout`（字距、字距比、行距比、行轴斜率与摆动） |
+| 墨色层次/飞白 | `ink_tone`（灰度暗度分布、flying white、dry brush） |
+| 异体/俗字选择 | 仍未做（需跨样本字形聚类，属于下一阶段） |
+
+### 9.4 限制
+
+- 笔序来自 Stage 1 Hough 骨架线段顺序，不是从真迹恢复的真实笔顺；连接图使用端点/中点
+  最近距离（阈值 40/1000），对断笔和粘连敏感。
+- Stage 2 的笔画是 Hough 拟合直段（`turn_pts=[]`），不能从单段折线测横折；`turn_shape`
+  的方折/圆转改为连接笔画对的弦角差代理（≥45° 方折、20°..45° 圆转），只反映连接级
+  转角倾向，不等于原迹圆转弧笔的真实曲率；段内曲率单独保留在 `curvature_deg_per_1000`。
+- 页级布局假设竖排按列聚类；横排或多栏页面会退化；HCSU 无页级 bbox，相关指标缺失。
+- `flying_white_ratio` 只捕小孔，`dry_brush_ratio` 是外轮廓内灰度低阈值占比（会把封闭部件
+  内部空白计入），二者是图像代理而非宣纸/拓本物理墨色测量。
+- Stage 3 端到端只统计显式五大书体且生产准入的行（58,314）；其余 298,763 未标书体行仍不强行归类。

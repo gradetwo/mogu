@@ -722,14 +722,26 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             chassis = Path(args.chassis) if getattr(args, "chassis", None) else None
             export_dir = Path(args.export_dir) if getattr(args, "export_dir", None) else None
             include_reference = bool(getattr(args, "include_reference", False))
-            s2 = None
-            s3 = None
+            workers = int(args.workers) if getattr(args, "workers", None) is not None else 2
+            cache_dir = Path(getattr(args, "cache_dir", None)) if getattr(args, "cache_dir", None) else (Path.home() / ".cache" / "mogu_corpus_images")
+            s2 = sd = s3 = None
             if args.corpus_cmd in ("stage2", "stage23"):
                 s2 = run_stage2(
                     db_path,
                     datasets=datasets,
-                    workers=int(args.workers) if getattr(args, "workers", None) is not None else None,
+                    workers=workers if workers != 2 else None,
                     limit=int(args.limit) if getattr(args, "limit", None) is not None else None,
+                    skip_existing=bool(getattr(args, "resume", False)),
+                    progress=not bool(args.quiet),
+                )
+            if args.corpus_cmd == "stage23":
+                from mogu.corpus.morphology import run_morphology
+                sd = run_morphology(
+                    db_path,
+                    cache_dir,
+                    datasets=datasets,
+                    workers=workers,
+                    limit_sources=int(args.limit) if getattr(args, "limit", None) is not None else None,
                     skip_existing=bool(getattr(args, "resume", False)),
                     progress=not bool(args.quiet),
                 )
@@ -742,9 +754,34 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                     progress=not bool(args.quiet),
                 )
             if args.corpus_cmd == "stage23":
-                summary = {"stage2": s2, "stage3": s3}
+                summary = {"stage2": s2, "morphology": sd, "stage3": s3}
             else:
                 summary = s2 if s2 is not None else s3
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(summary)
+        return 0
+
+    if args.corpus_cmd in ("morphology", "morphology-summary"):
+        from mogu.corpus.morphology import run_morphology, summarize_morphology
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        cache_dir = Path(args.cache_dir) if getattr(args, "cache_dir", None) else (Path.home() / ".cache" / "mogu_corpus_images")
+        out_path = Path(args.out) if getattr(args, "out", None) else None
+        if args.corpus_cmd == "morphology-summary":
+            summary = summarize_morphology(db_path)
+        else:
+            datasets = [x.strip() for x in args.datasets.split(",") if x.strip()] if getattr(args, "datasets", None) else None
+            summary = run_morphology(
+                db_path,
+                cache_dir,
+                datasets=datasets,
+                workers=int(args.workers) if getattr(args, "workers", None) is not None else 2,
+                limit_sources=int(args.limit) if getattr(args, "limit", None) is not None else None,
+                skip_existing=bool(getattr(args, "resume", False)),
+                progress=not bool(args.quiet),
+            )
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -1020,6 +1057,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_s3.add_argument("--chassis", default=None, help="Path to layer0 chassis_10k.jsonl (auto-detected next to DB by default)")
         p_s3.add_argument("--export-dir", default=None, help="Optional export root (default: gitignored layer1/layer2 dirs next to DB)")
         p_s3.add_argument("--include-reference", action="store_true", help="Include Stage 0 B/reference rows (default: production-eligible A only)")
+        p_s3.add_argument("--cache-dir", default=None, help="External original-image cache dir (stage23 morphology pass)")
         p_s3.add_argument("--datasets", default=None, help="Comma-separated dataset_id filter (stage23 only)")
         p_s3.add_argument("--workers", type=int, default=None)
         p_s3.add_argument("--limit", type=int, default=None, help="Limit Stage 2 characters (stage23 only)")
@@ -1038,6 +1076,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_s3s.add_argument("--db", default=None)
     p_s3s.add_argument("--out", default=None)
     p_s3s.set_defaults(func=_cmd_corpus)
+
+    p_mo = corpus_sub.add_parser("morphology", help="Stage 2B: expert-dimension morphology extraction (stroke action/topology, page layout, ink tone)")
+    p_mo.add_argument("--cache-dir", default=None, help="External original-image cache dir (default: ~/.cache/mogu_corpus_images)")
+    p_mo.add_argument("--datasets", default=None, help="Comma-separated dataset_id filter")
+    p_mo.add_argument("--workers", type=int, default=2)
+    p_mo.add_argument("--limit", type=int, default=None, help="Limit number of source pages (debug only)")
+    p_mo.add_argument("--resume", action="store_true", help="Skip sources whose Stage 2 ok rows are already in corpus_morphology")
+    p_mo.add_argument("--quiet", action="store_true")
+    p_mo.add_argument("--out", default=None)
+    p_mo.add_argument("--db", default=None)
+    p_mo.set_defaults(func=_cmd_corpus)
+
+    p_ms = corpus_sub.add_parser("morphology-summary", help="Print morphology coverage/status summary from SQLite")
+    p_ms.add_argument("--db", default=None)
+    p_ms.add_argument("--out", default=None)
+    p_ms.set_defaults(func=_cmd_corpus)
 
     p_cache = sub.add_parser("cache", help="Cache maintenance utilities")
     cache_sub = p_cache.add_subparsers(dest="cache_cmd", required=True)

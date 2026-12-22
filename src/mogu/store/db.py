@@ -289,6 +289,26 @@ CREATE TABLE IF NOT EXISTS corpus_stage2 (
 CREATE INDEX IF NOT EXISTS idx_corpus_stage2_source ON corpus_stage2(source_id);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage2_dataset ON corpus_stage2(dataset_id, status);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage2_script ON corpus_stage2(effective_script, status);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage2_status_source ON corpus_stage2(status, source_id);
+
+-- Stage 2B / morphology: expert-dimension profiles per character (stroke action, topology,
+-- page layout, grayscale ink tone).  Derived from Stage 2 stroke keypoints plus the
+-- external original-image cache and page bbox metadata; no image bytes are stored.
+CREATE TABLE IF NOT EXISTS corpus_morphology (
+  record_id TEXT PRIMARY KEY,
+  source_id TEXT,
+  dataset_id TEXT,
+  char TEXT,
+  effective_script TEXT,
+  status TEXT NOT NULL,
+  ink_status TEXT,
+  morphology_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(source_id) REFERENCES corpus_sources(source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_corpus_morphology_source ON corpus_morphology(source_id);
+CREATE INDEX IF NOT EXISTS idx_corpus_morphology_script ON corpus_morphology(effective_script, status);
+CREATE INDEX IF NOT EXISTS idx_corpus_morphology_ink ON corpus_morphology(ink_status);
 
 -- Stage 3: 5-category full-charset statistical skeleton bank (5 x 10,200 records).
 CREATE TABLE IF NOT EXISTS corpus_stage3 (

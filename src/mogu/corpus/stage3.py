@@ -35,6 +35,7 @@ from typing import Any, Iterable
 
 from mogu.store.db import connect, init_db
 from mogu.stats.category import OP_SLOT_LAYOUTS
+from mogu.corpus.morphology import MORPHOLOGY_KEYS, flatten_morphology_metrics
 
 SCHEMA_VERSION = "mogu-corpus-stage3/1.0"
 CANONICAL_SCRIPT_5 = ("kai", "running", "cursive", "clerical", "seal")
@@ -230,6 +231,11 @@ def _metric_stats(metrics: dict[str, WStat]) -> dict[str, dict[str, Any]]:
     return {k: (metrics[k].to_dict() if k in metrics else {"mean": 0.0, "var": 0.0, "n": 0, "n_eff": 0.0}) for k in _METRIC_KEYS}
 
 
+def _all_metric_stats(metrics: dict[str, WStat]) -> dict[str, dict[str, Any]]:
+    """Generic WStat summary for expert-morphology keys (outside the 11 base metrics)."""
+    return {str(k): (v.to_dict() if v is not None else {"mean": 0.0, "var": 0.0, "n": 0, "n_eff": 0.0}) for k, v in (metrics or {}).items()}
+
+
 def _macro_from_stats(stats: dict[str, dict[str, Any]]) -> dict[str, Any]:
     def mv(k: str, suffix_m: str = "mean", suffix_v: str = "var") -> tuple[float, float]:
         s = stats.get(k) or {}
@@ -350,6 +356,7 @@ def _blank_cat_agg() -> dict[str, Any]:
         "metrics": defaultdict(WStat),
         "by_char": {},
         "stroke_atoms": defaultdict(StrokeAtomAcc),
+        "morphology": defaultdict(WStat),
         "radicals": defaultdict(lambda: {"weight": 0.0, "count": 0, "chars": set()}),
     }
 
@@ -361,6 +368,7 @@ def _blank_master_agg() -> dict[str, Any]:
         "chars": set(),
         "metrics": defaultdict(WStat),
         "stroke_atoms": defaultdict(StrokeAtomAcc),
+        "morphology": defaultdict(WStat),
         "radicals": defaultdict(lambda: {"weight": 0.0, "count": 0, "chars": set()}),
         "exemplars": [],
     }
@@ -375,8 +383,10 @@ def _select_stage3_rows(conn: sqlite3.Connection, *, include_reference: bool = F
     return conn.execute(
         f"""SELECT s2.record_id, s2.source_id, s2.dataset_id, s2.char, s2.effective_script,
                    s2.calligrapher, s2.quality_grade, s2.stroke_count, s2.structural_json,
-                   s2.style_json, s2.strokes_z
+                   s2.style_json, s2.strokes_z,
+                   json_extract(m.morphology_json, '$.metrics') AS morphology_metrics_json
             FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id
+            LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id
             WHERE {where}
             ORDER BY s2.effective_script, s2.char, s2.record_id"""
     ).fetchall()
@@ -484,6 +494,35 @@ def _piecewise_prior(cat_prior: dict[str, float], chassis_sc: int, rule: dict[st
     return sc_prior, prop, stroke_stats
 
 
+def _shrink_morph_stats(
+    raw: dict[str, Any],
+    prior: dict[str, dict[str, float]] | None,
+    alpha: float,
+) -> dict[str, Any]:
+    """Empirical-Bayes shrink expert-morphology metrics for one character."""
+    stats = _all_metric_stats(raw or {})
+    out: dict[str, Any] = {}
+    prior = prior or {}
+    for k in MORPHOLOGY_KEYS:
+        st = stats.get(k)
+        if not st or not st.get("n"):
+            continue
+        om = float(st.get("mean", 0.0) or 0.0)
+        ov = float(st.get("var", 0.0) or 0.0)
+        pr = prior.get(k) or {}
+        if "mean" in pr and "var" in pr:
+            m, v = _shrink_mean_var(om, ov, float(pr["mean"]), float(pr["var"]), alpha)
+            src = "shrunk_to_category"
+        else:
+            m, v = om, ov
+            src = "raw"
+        out[k] = {
+            "mean": round(m, 4), "var": round(v, 4), "n": int(st.get("n", 0) or 0),
+            "sample_count": int(st.get("count", 0) or 0), "source": src,
+        }
+    return out
+
+
 def _observed_char_record(
     cat: str,
     chassis: dict[str, Any],
@@ -492,6 +531,7 @@ def _observed_char_record(
     cat_conf: float,
     rule: dict[str, float],
     now: str,
+    morph_prior: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, Any]:
     stats = _metric_stats(group["metrics"])
     n = int(group["n"])
@@ -575,6 +615,7 @@ def _observed_char_record(
             "stroke_radius_mean": round(rad_m, 4), "stroke_radius_var": round(rad_v, 4),
             "stroke_len_mean": round(len_m, 4), "stroke_len_var": round(len_v, 4),
         },
+        "morphology_stats": _shrink_morph_stats(group.get("morphology", {}), morph_prior, alpha),
         "exemplar_support_count": int(n),
         "work_count": int(len(group["works"])),
         "master_count": int(len(group["masters"])),
@@ -597,6 +638,7 @@ def _unseen_char_record(
     cat_conf: float,
     rule: dict[str, float],
     now: str,
+    morph_prior: dict[str, dict[str, float]] | None = None,
 ) -> dict[str, Any]:
     sc_mean = max(1.0, chassis["stroke_count"] * float(rule["mean_scale"]))
     sc_var = float(rule["var_base"])
@@ -640,6 +682,11 @@ def _unseen_char_record(
             "wobble_mean": cat_prior["wobble_mean"], "wobble_var": cat_prior["wobble_var"],
             "stroke_radius_mean": cat_prior["stroke_radius_mean"], "stroke_radius_var": cat_prior["stroke_radius_var"],
             "stroke_len_mean": cat_prior["stroke_len_mean"], "stroke_len_var": cat_prior["stroke_len_var"],
+        },
+        "morphology_stats": {
+            k: {"mean": round(float(v["mean"]), 4), "var": round(float(v["var"]), 4), "n": 0, "source": "category_prior"}
+            for k, v in (morph_prior or {}).items()
+            if "mean" in v and "var" in v
         },
         "exemplar_support_count": 0,
         "work_count": 0,
@@ -724,6 +771,19 @@ def _build_category_master(
         d["confidence"] = round(min(0.98, conf * (0.35 + 0.65 * min(1.0, int(d.get("sample_count", 0)) / 500.0))), 3)
         stroke_atoms[cls] = d
     macros = macro
+    morph_stats = _all_metric_stats(agg.get("morphology", {}))
+    morphology_macro: dict[str, Any] = {}
+    for k in MORPHOLOGY_KEYS:
+        st = morph_stats.get(k) or {}
+        if st.get("n"):
+            morphology_macro[k] = {
+                "mean": round(float(st.get("mean", 0.0) or 0.0), 4),
+                "var": round(float(st.get("var", 0.0) or 0.0), 4),
+                "n": int(st.get("n", 0) or 0),
+                "sample_count": int(st.get("count", 0) or 0),
+                "n_eff": round(float(st.get("n_eff", 0.0) or 0.0), 4),
+                "availability": True,
+            }
     radical_bank = _radical_list(agg["radicals"], 50)
     exemplars = []
     for ch, g in agg["by_char"].items():
@@ -751,6 +811,8 @@ def _build_category_master(
         "weighting_mode": "page_balanced_mean_var",
         "generated_utc": now,
         "macro_metrics": macros,
+        "morphology_macro": morphology_macro,
+        "morphology_dimensions": len(morphology_macro),
         "stroke_atoms": stroke_atoms,
         "radical_bank": radical_bank,
         "exemplars": exemplars,
@@ -812,7 +874,7 @@ def run_stage3(
             f"""SELECT COUNT(*) FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id=s2.record_id
                 WHERE {eligible_pred} AND (s2.effective_script IS NULL OR s2.effective_script NOT IN ('kai','running','cursive','clerical','seal'))"""
         ).fetchone()[0] or 0)
-        input_counts = {"rows": len(rows), "by_script": Counter(), "unlabeled_skipped": unlabeled_skipped, "non_canonical_skipped": 0}
+        input_counts = {"rows": len(rows), "by_script": Counter(), "unlabeled_skipped": unlabeled_skipped, "non_canonical_skipped": 0, "rows_with_morphology": 0}
 
         for r in rows:
             cat = str(r["effective_script"] or "unknown")
@@ -840,6 +902,16 @@ def run_stage3(
                 style = {}
             if not isinstance(strokes, list):
                 strokes = []
+            morph_metrics = None
+            try:
+                if r["morphology_metrics_json"]:
+                    morph_metrics = json.loads(r["morphology_metrics_json"])
+            except Exception:
+                morph_metrics = None
+            mvals = flatten_morphology_metrics({"metrics": morph_metrics} if isinstance(morph_metrics, dict) else None)
+            if mvals:
+                input_counts["rows_with_morphology"] += 1
+                _update_metrics(agg["morphology"], mvals, w)
             arc_r = _f(structural.get("aspect_ratio"))
             zg = _f(structural.get("zhonggong_ratio"))
             has_heng = bool(style.get("has_horizontal_stroke"))
@@ -872,13 +944,16 @@ def run_stage3(
 
             cg = agg["by_char"].get(ch)
             if cg is None:
-                cg = {"n": 0, "works": set(), "masters": Counter(), "metrics": defaultdict(WStat), "best": None}
+                cg = {"n": 0, "works": set(), "masters": Counter(), "metrics": defaultdict(WStat),
+                      "morphology": defaultdict(WStat), "best": None}
                 agg["by_char"][ch] = cg
             cg["n"] += 1
             cg["works"].add(src)
             if callig:
                 cg["masters"][callig] += 1
             _update_metrics(cg["metrics"], vals, w)
+            if mvals:
+                _update_metrics(cg["morphology"], mvals, w)
             chassis_row = chassis_map.get(ch) or {
                 "char": ch, "ids": ch, "ids_operator": "single", "components": [ch],
                 "stroke_count": max(1, int(sc or 1)), "stroke_order_priors": [], "in_gb2312": _in_gb2312(ch),
@@ -902,6 +977,8 @@ def run_stage3(
                 mg["works"].add(src)
                 mg["chars"].add(ch)
                 _update_metrics(mg["metrics"], vals, w)
+                if mvals:
+                    _update_metrics(mg["morphology"], mvals, w)
                 _radical_inc(mg["radicals"], chassis_row["components"], ch, w)
                 _push_exemplar(
                     mg["exemplars"],
@@ -955,6 +1032,7 @@ def run_stage3(
         cat_priors: dict[str, dict[str, float]] = {}
         cat_confs: dict[str, float] = {}
         cat_atom_priors: dict[str, dict[str, Any]] = {}
+        cat_morph_priors: dict[str, dict[str, dict[str, float]]] = {}
         cat_macro: dict[str, dict[str, Any]] = {}
         for cat in CANONICAL_SCRIPT_5:
             agg = cat_aggs[cat]
@@ -965,6 +1043,11 @@ def run_stage3(
             cat_confs[cat] = conf
             cat_atom_priors[cat] = atoms
             cat_macro[cat] = payload["macro_metrics"]
+            cat_morph_priors[cat] = {
+                k: {"mean": float(v["mean"]), "var": float(v["var"])}
+                for k, v in (payload.get("morphology_macro") or {}).items()
+                if v.get("availability")
+            }
         _upsert_rows(conn, "corpus_stage3_category_masters", _CAT_MASTER_COLS, cat_master_rows, ("script_category",))
         conn.commit()
 
@@ -992,9 +1075,15 @@ def run_stage3(
                         gb_hits += 1
                     group = char_groups.get(ch)
                     if group is not None and int(group["n"]) > 0:
-                        rec = _observed_char_record(cat, chassis, group, prior, conf, rule, now)
+                        rec = _observed_char_record(
+                            cat, chassis, group, prior, conf, rule, now,
+                            morph_prior=cat_morph_priors.get(cat),
+                        )
                     else:
-                        rec = _unseen_char_record(cat, chassis, prior, conf, rule, now)
+                        rec = _unseen_char_record(
+                            cat, chassis, prior, conf, rule, now,
+                            morph_prior=cat_morph_priors.get(cat),
+                        )
                     counts[rec["source"]] += 1
                     total_by_source[rec["source"]] += 1
                     conf_sum += float(rec["confidence"])
@@ -1039,6 +1128,7 @@ def run_stage3(
                 "mean_confidence": round(conf_sum / max(1, len(chassis_rows)), 4),
                 "file": str(bank_file),
                 "category_confidence": conf,
+                "morphology_metrics_available": int(cat_payloads[cat].get("morphology_dimensions", 0)),
             }
             if progress:
                 print(
@@ -1076,6 +1166,25 @@ def run_stage3(
                 d = acc.to_dict() if acc is not None else StrokeAtomAcc().to_dict()
                 raw_atoms[cls] = d
                 atoms[cls] = _shrink_atom(d, cat_atom_priors[cat].get(cls), alpha)
+            raw_morph_stats = _all_metric_stats(mg.get("morphology", {}))
+            morph_prior = cat_morph_priors.get(cat) or {}
+            morph_macro: dict[str, Any] = {}
+            for k in MORPHOLOGY_KEYS:
+                st = raw_morph_stats.get(k) or {}
+                if not st.get("n"):
+                    continue
+                om = float(st.get("mean", 0.0) or 0.0)
+                ov = float(st.get("var", 0.0) or 0.0)
+                pr = morph_prior.get(k) or {}
+                if "mean" in pr and "var" in pr:
+                    m, v = _shrink_mean_var(om, ov, float(pr["mean"]), float(pr["var"]), alpha)
+                else:
+                    m, v = om, ov
+                morph_macro[k] = {
+                    "raw_mean": round(om, 4), "raw_var": round(ov, 4),
+                    "mean": round(m, 4), "var": round(v, 4),
+                    "n": int(st.get("n", 0) or 0),
+                }
             asset = {
                 "schema_version": SCHEMA_VERSION,
                 "calligrapher": callig,
@@ -1090,6 +1199,7 @@ def run_stage3(
                 "generated_utc": now,
                 "macro_metrics": shrunk,
                 "raw_macro_metrics": raw_macro,
+                "morphology_macro": morph_macro,
                 "stroke_atoms": atoms,
                 "raw_stroke_atoms": raw_atoms,
                 "radical_bank": _radical_list(mg["radicals"], 30),
@@ -1218,6 +1328,7 @@ def _build_stage3_summary(
             "stage2_ok_rows": stage2_ok,
             "eligible_rows_considered": input_counts["rows"],
             "eligible_by_script": dict(input_counts["by_script"]),
+            "rows_with_morphology": int(input_counts.get("rows_with_morphology", 0)),
             "unlabeled_skipped": int(input_counts["unlabeled_skipped"]),
             "non_canonical_skipped": int(input_counts["non_canonical_skipped"]),
         },
