@@ -83,6 +83,83 @@ CREATE INDEX IF NOT EXISTS idx_glyphs_accepted ON glyphs(accepted);
 CREATE INDEX IF NOT EXISTS idx_glyphs_dedup ON glyphs(master_id, work_id, char, crop_sha256);
 CREATE INDEX IF NOT EXISTS idx_verdicts_glyph ON verdicts(glyph_id);
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id);
+
+-- External corpus metadata registry (images are referenced by URL/path, never stored in-repo).
+CREATE TABLE IF NOT EXISTS corpus_sources (
+  source_id TEXT PRIMARY KEY,
+  dataset_id TEXT,
+  dataset_url TEXT,
+  source_kind TEXT,
+  work_title TEXT,
+  calligrapher TEXT,
+  dynasty TEXT,
+  script TEXT,
+  script_label TEXT,
+  medium TEXT,
+  layout TEXT,
+  license TEXT,
+  license_url TEXT,
+  commercial_use_allowed INTEGER,
+  image_url TEXT,
+  source_file_url TEXT,
+  source_path TEXT,
+  image_filename TEXT,
+  source_row_index INTEGER,
+  source_order INTEGER,
+  char_count_actual INTEGER,
+  image_width INTEGER,
+  image_height INTEGER,
+  metadata_json TEXT,
+  created_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS corpus_characters (
+  record_id TEXT PRIMARY KEY,
+  source_id TEXT NOT NULL,
+  dataset_id TEXT,
+  char TEXT NOT NULL,
+  codepoint TEXT,
+  char_index INTEGER,
+  line_index INTEGER,
+  line_text TEXT,
+  ground_truth_text TEXT,
+  bbox_norm_json TEXT,
+  bbox_px_json TEXT,
+  polygon_norm_json TEXT,
+  col INTEGER,
+  turn INTEGER,
+  calligrapher TEXT,
+  dynasty TEXT,
+  script TEXT,
+  script_label TEXT,
+  work_title TEXT,
+  license TEXT,
+  commercial_use_allowed INTEGER,
+  image_url TEXT,
+  source_file_url TEXT,
+  source_path TEXT,
+  image_filename TEXT,
+  image_width INTEGER,
+  image_height INTEGER,
+  metadata_confidence REAL,
+  calligrapher_source TEXT,
+  dynasty_source TEXT,
+  script_source TEXT,
+  extraction_method TEXT,
+  raw_shape_json TEXT,
+  created_at TEXT,
+  FOREIGN KEY(source_id) REFERENCES corpus_sources(source_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_corpus_chars_char ON corpus_characters(char);
+CREATE INDEX IF NOT EXISTS idx_corpus_chars_source ON corpus_characters(source_id);
+CREATE INDEX IF NOT EXISTS idx_corpus_chars_calligrapher ON corpus_characters(calligrapher);
+CREATE INDEX IF NOT EXISTS idx_corpus_chars_dynasty ON corpus_characters(dynasty);
+CREATE INDEX IF NOT EXISTS idx_corpus_chars_script ON corpus_characters(script);
+CREATE INDEX IF NOT EXISTS idx_corpus_chars_license ON corpus_characters(license);
+CREATE INDEX IF NOT EXISTS idx_corpus_chars_safe ON corpus_characters(commercial_use_allowed);
+CREATE INDEX IF NOT EXISTS idx_corpus_sources_dataset ON corpus_sources(dataset_id);
+CREATE INDEX IF NOT EXISTS idx_corpus_sources_author ON corpus_sources(calligrapher);
 """
 
 

@@ -43,6 +43,27 @@ python -m mogu.cli font build --master ouyang_xun --charset gb2312 --weight Regu
 python -m mogu.cli font qa --build-id <build_id> --render-only
 ```
 
+## External Corpus Registry (metadata-only, no image binaries)
+
+Open-license calligraphy metadata, character ground truth, bounding boxes and provenance can be
+harvested and registered into SQLite without committing or storing any image bytes:
+
+```bash
+# Harvest 100k character records (cached, reproducible) and import into os/v2/index.sqlite
+python -m mogu.cli corpus harvest --limit 100000 --import-db \
+  --out corpus/harvested/mogu_corpus_100k.jsonl.gz
+
+# Re-import a snapshot (replaces previous corpus snapshot cleanly)
+python -m mogu.cli corpus import --path corpus/harvested/mogu_corpus_100k.jsonl.gz --replace
+
+# Coverage statistics and filtered queries
+python -m mogu.cli corpus stats
+python -m mogu.cli corpus query --char 永 --script running --limit 5
+```
+
+See `docs/CORPUS_DATA_GUIDE.md` for schema, license attribution, image-reference policy and the
+current 100k snapshot coverage report.
+
 ## License
 
 `MITNC-1.0` — see `LICENSE`.

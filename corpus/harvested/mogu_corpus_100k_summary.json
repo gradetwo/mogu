@@ -1,0 +1,573 @@
+{
+  "schema_version": "mogu-corpus-harvest-summary/1.0",
+  "generated_at": "2026-12-22T05:58:02.999151+00:00",
+  "limit": 100000,
+  "output": "corpus/harvested/mogu_corpus_100k.jsonl.gz",
+  "seed": 2026,
+  "datasets": {
+    "HCSU": {
+      "dataset": "Tongji209/HCSU",
+      "license": "CC-BY-NC-4.0",
+      "commercial_use_allowed": false,
+      "records": 7007,
+      "per_subset": {
+        "bei": 3229,
+        "tie": 3778
+      }
+    },
+    "CalliBench_OCR_flags": {
+      "dataset": "gtang666/CalliBench",
+      "config": "Full_page_ocr",
+      "pages_with_flags": 785,
+      "fields": [
+        "author",
+        "style",
+        "layout"
+      ]
+    },
+    "CalliTrain": {
+      "dataset": "gtang666/CalliTrain",
+      "license": "Apache-2.0",
+      "commercial_use_allowed": true,
+      "records": 92993,
+      "pages_used": 2717,
+      "metadata_prioritized_chars": {
+        "0": 18319,
+        "1": 74674
+      },
+      "pages_available": 7357
+    }
+  },
+  "selection_policy": "All HCSU Bei/Tie explicit multi-attribute isolated characters; then CalliTrain page-level character boxes prioritized (0) pages with CalliBench author/style/layout, (1) pages with signature-text author heuristic, (2) remaining pages; deterministic seed.",
+  "coverage": {
+    "character_records": 100000,
+    "source_records": 9724,
+    "unique_chars": 4504,
+    "datasets": {
+      "Tongji209/HCSU": 7007,
+      "gtang666/CalliTrain": 92993
+    },
+    "licenses": {
+      "CC-BY-NC-4.0": 7007,
+      "Apache-2.0": 92993
+    },
+    "commercial_use_allowed": {
+      "false": 7007,
+      "true": 92993
+    },
+    "scripts": {
+      "kai": 3155,
+      "cursive": 7130,
+      "running": 10407,
+      "clerical": 1517,
+      "seal": 3117,
+      "unknown": 74674
+    },
+    "dynasties": {
+      "宋": 2100,
+      "清": 11203,
+      "唐": 1954,
+      "明": 2492,
+      "元": 552,
+      "民国": 19738,
+      "晋": 360,
+      "隋": 257,
+      "三国": 222,
+      "现代": 30876,
+      "unknown": 11928,
+      "清末民国": 7837,
+      "当代": 10481
+    },
+    "top_calligraphers": [
+      [
+        "于右任",
+        9057
+      ],
+      [
+        "启功",
+        6786
+      ],
+      [
+        "赵朴初",
+        3835
+      ],
+      [
+        "吴昌硕",
+        2482
+      ],
+      [
+        "沈鹏",
+        2422
+      ],
+      [
+        "赖少其",
+        2196
+      ],
+      [
+        "溥儒",
+        2074
+      ],
+      [
+        "郭沫若",
+        1728
+      ],
+      [
+        "沙孟海",
+        1696
+      ],
+      [
+        "周慧珺",
+        1537
+      ],
+      [
+        "陆俨少",
+        1480
+      ],
+      [
+        "unknown",
+        1336
+      ],
+      [
+        "何绍基",
+        1240
+      ],
+      [
+        "星云",
+        1091
+      ],
+      [
+        "康有为",
+        951
+      ],
+      [
+        "梁漱溟",
+        926
+      ],
+      [
+        "陈宝琛",
+        888
+      ],
+      [
+        "管峻",
+        878
+      ],
+      [
+        "林散之",
+        863
+      ],
+      [
+        "范曾",
+        778
+      ],
+      [
+        "白蕉",
+        760
+      ],
+      [
+        "吴湖帆",
+        747
+      ],
+      [
+        "梁同书",
+        706
+      ],
+      [
+        "王文治",
+        701
+      ],
+      [
+        "张大千",
+        699
+      ],
+      [
+        "舒同",
+        692
+      ],
+      [
+        "武中奇",
+        685
+      ],
+      [
+        "程十发",
+        678
+      ],
+      [
+        "刘炳森",
+        668
+      ],
+      [
+        "苏轼",
+        656
+      ]
+    ],
+    "calligrapher_coverage": 0.9866,
+    "dynasty_coverage": 0.8807,
+    "script_coverage": 0.2533,
+    "bbox_coverage": 0.9299,
+    "image_reference_coverage": 1.0,
+    "bytes_jsonl_uncompressed_est": 155504415
+  },
+  "image_policy": "Images are NOT stored in repo or DB; only URLs/source paths/row locators are registered.",
+  "import": {
+    "sources_ingested": 9724,
+    "characters_ingested": 100000
+  },
+  "db_path": "/home/user/Doubao/chats/38461394314998274/mogu/os/v2/index.sqlite",
+  "db_coverage": {
+    "characters": 100000,
+    "sources": 9724,
+    "unique_chars": 4504,
+    "with_bbox": 92993,
+    "with_ground_truth_text": 100000,
+    "with_calligrapher": 98664,
+    "with_dynasty": 88072,
+    "with_script": 25326,
+    "commercial_use_allowed": 92993,
+    "by_dataset": [
+      {
+        "value": "gtang666/CalliTrain",
+        "count": 92993
+      },
+      {
+        "value": "Tongji209/HCSU",
+        "count": 7007
+      }
+    ],
+    "by_license": [
+      {
+        "value": "Apache-2.0",
+        "count": 92993
+      },
+      {
+        "value": "CC-BY-NC-4.0",
+        "count": 7007
+      }
+    ],
+    "by_script": [
+      {
+        "value": "unknown",
+        "count": 74674
+      },
+      {
+        "value": "running",
+        "count": 10407
+      },
+      {
+        "value": "cursive",
+        "count": 7130
+      },
+      {
+        "value": "kai",
+        "count": 3155
+      },
+      {
+        "value": "seal",
+        "count": 3117
+      },
+      {
+        "value": "clerical",
+        "count": 1517
+      }
+    ],
+    "by_dynasty": [
+      {
+        "value": "现代",
+        "count": 30876
+      },
+      {
+        "value": "民国",
+        "count": 19738
+      },
+      {
+        "value": "unknown",
+        "count": 11928
+      },
+      {
+        "value": "清",
+        "count": 11203
+      },
+      {
+        "value": "当代",
+        "count": 10481
+      },
+      {
+        "value": "清末民国",
+        "count": 7837
+      },
+      {
+        "value": "明",
+        "count": 2492
+      },
+      {
+        "value": "宋",
+        "count": 2100
+      },
+      {
+        "value": "唐",
+        "count": 1954
+      },
+      {
+        "value": "元",
+        "count": 552
+      },
+      {
+        "value": "晋",
+        "count": 360
+      },
+      {
+        "value": "隋",
+        "count": 257
+      },
+      {
+        "value": "三国",
+        "count": 222
+      }
+    ],
+    "top_calligraphers": [
+      {
+        "value": "于右任",
+        "count": 9057
+      },
+      {
+        "value": "启功",
+        "count": 6786
+      },
+      {
+        "value": "赵朴初",
+        "count": 3835
+      },
+      {
+        "value": "吴昌硕",
+        "count": 2482
+      },
+      {
+        "value": "沈鹏",
+        "count": 2422
+      },
+      {
+        "value": "赖少其",
+        "count": 2196
+      },
+      {
+        "value": "溥儒",
+        "count": 2074
+      },
+      {
+        "value": "郭沫若",
+        "count": 1728
+      },
+      {
+        "value": "沙孟海",
+        "count": 1696
+      },
+      {
+        "value": "周慧珺",
+        "count": 1537
+      },
+      {
+        "value": "陆俨少",
+        "count": 1480
+      },
+      {
+        "value": "unknown",
+        "count": 1336
+      },
+      {
+        "value": "何绍基",
+        "count": 1240
+      },
+      {
+        "value": "星云",
+        "count": 1091
+      },
+      {
+        "value": "康有为",
+        "count": 951
+      },
+      {
+        "value": "梁漱溟",
+        "count": 926
+      },
+      {
+        "value": "陈宝琛",
+        "count": 888
+      },
+      {
+        "value": "管峻",
+        "count": 878
+      },
+      {
+        "value": "林散之",
+        "count": 863
+      },
+      {
+        "value": "范曾",
+        "count": 778
+      },
+      {
+        "value": "白蕉",
+        "count": 760
+      },
+      {
+        "value": "吴湖帆",
+        "count": 747
+      },
+      {
+        "value": "梁同书",
+        "count": 706
+      },
+      {
+        "value": "王文治",
+        "count": 701
+      },
+      {
+        "value": "张大千",
+        "count": 699
+      },
+      {
+        "value": "舒同",
+        "count": 692
+      },
+      {
+        "value": "武中奇",
+        "count": 685
+      },
+      {
+        "value": "程十发",
+        "count": 678
+      },
+      {
+        "value": "刘炳森",
+        "count": 668
+      },
+      {
+        "value": "苏轼",
+        "count": 656
+      }
+    ],
+    "top_chars": [
+      {
+        "char": "生",
+        "count": 772
+      },
+      {
+        "char": "人",
+        "count": 686
+      },
+      {
+        "char": "书",
+        "count": 670
+      },
+      {
+        "char": "山",
+        "count": 663
+      },
+      {
+        "char": "年",
+        "count": 648
+      },
+      {
+        "char": "月",
+        "count": 604
+      },
+      {
+        "char": "先",
+        "count": 554
+      },
+      {
+        "char": "不",
+        "count": 538
+      },
+      {
+        "char": "之",
+        "count": 517
+      },
+      {
+        "char": "无",
+        "count": 504
+      },
+      {
+        "char": "云",
+        "count": 491
+      },
+      {
+        "char": "有",
+        "count": 481
+      },
+      {
+        "char": "九",
+        "count": 476
+      },
+      {
+        "char": "天",
+        "count": 465
+      },
+      {
+        "char": "风",
+        "count": 449
+      },
+      {
+        "char": "正",
+        "count": 448
+      },
+      {
+        "char": "春",
+        "count": 414
+      },
+      {
+        "char": "十",
+        "count": 413
+      },
+      {
+        "char": "丁",
+        "count": 409
+      },
+      {
+        "char": "为",
+        "count": 388
+      },
+      {
+        "char": "八",
+        "count": 384
+      },
+      {
+        "char": "千",
+        "count": 355
+      },
+      {
+        "char": "大",
+        "count": 352
+      },
+      {
+        "char": "花",
+        "count": 348
+      },
+      {
+        "char": "日",
+        "count": 341
+      },
+      {
+        "char": "秋",
+        "count": 337
+      },
+      {
+        "char": "一",
+        "count": 326
+      },
+      {
+        "char": "时",
+        "count": 325
+      },
+      {
+        "char": "三",
+        "count": 324
+      },
+      {
+        "char": "右",
+        "count": 320
+      }
+    ],
+    "image_rows_instore": 0,
+    "image_policy": "metadata-only: image bytes are never written to SQLite or repo"
+  }
+}

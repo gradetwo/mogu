@@ -546,6 +546,100 @@ def _cmd_cache(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_corpus(args: argparse.Namespace) -> int:
+    from mogu.corpus.harvest import harvest_corpus
+    from mogu.corpus.records import summarize_records
+    from mogu.corpus.store import CorpusStore
+
+    cfg = load_config(args.config)
+    if args.corpus_cmd == "harvest":
+        out = Path(args.out)
+        summary_path = Path(args.summary) if args.summary else out.with_name(out.stem.replace(".jsonl", "") + "_summary.json")
+        cache_dir = Path(args.cache_dir) if args.cache_dir else out.parent / ".harvest_cache"
+        summary = harvest_corpus(
+            out,
+            summary_path=summary_path,
+            limit=int(args.limit),
+            cache_dir=cache_dir,
+            seed=int(args.seed),
+            workers=int(args.workers),
+            offline=bool(args.offline),
+        )
+        if args.import_db:
+            store = CorpusStore(Path(args.db) if args.db else cfg.paths.db_path)
+            try:
+                imp = store.import_jsonl(out, replace=not bool(args.append_db))
+                summary["import"] = imp
+                summary["db_path"] = str(Path(args.db) if args.db else cfg.paths.db_path)
+                summary["db_coverage"] = store.coverage()
+            finally:
+                store.close()
+            summary_path.parent.mkdir(parents=True, exist_ok=True)
+            summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(summary)
+        return 0
+
+    if args.corpus_cmd == "import":
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        store = CorpusStore(db_path)
+        try:
+            res = store.import_jsonl(Path(args.path), replace=bool(args.replace))
+            res["db_path"] = str(db_path)
+            res["coverage"] = store.coverage()
+            _print_json(res)
+        finally:
+            store.close()
+        return 0
+
+    if args.corpus_cmd == "stats":
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        store = CorpusStore(db_path)
+        try:
+            _print_json(store.coverage())
+        finally:
+            store.close()
+        return 0
+
+    if args.corpus_cmd == "query":
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        store = CorpusStore(db_path)
+        try:
+            rows = store.query(
+                char=args.char,
+                calligrapher=args.calligrapher,
+                script=args.script,
+                dynasty=args.dynasty,
+                dataset_id=args.dataset_id,
+                commercial_only=bool(args.commercial_only),
+                limit=int(args.limit),
+            )
+            _print_json(rows)
+        finally:
+            store.close()
+        return 0
+
+    if args.corpus_cmd == "export":
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        store = CorpusStore(db_path)
+        try:
+            rows = store.query(
+                char=args.char,
+                calligrapher=args.calligrapher,
+                script=args.script,
+                dynasty=args.dynasty,
+                dataset_id=args.dataset_id,
+                commercial_only=bool(args.commercial_only),
+                limit=int(args.limit),
+            )
+            if args.out:
+                Path(args.out).write_text(json.dumps(rows, ensure_ascii=False, indent=1), encoding="utf-8")
+            _print_json(summarize_records(rows))
+        finally:
+            store.close()
+        return 0
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mogu", description="Mogu Calligraphy Asset Platform v2 CLI")
     parser.add_argument("--config", default=None, help="Path to mogu.toml")
@@ -712,6 +806,49 @@ def build_parser() -> argparse.ArgumentParser:
     p_pf.add_argument("--authentic-only", action="store_true", help="Exclude synthetic/imitation glyphs from font build")
     p_pf.add_argument("--max-overview-pages", type=int, default=None, help="Cap overview specimen pages rendered")
     p_pf.set_defaults(func=_cmd_pipeline)
+
+    p_corpus = sub.add_parser("corpus", help="External calligraphy corpus harvest, SQLite registry, stats & queries")
+    corpus_sub = p_corpus.add_subparsers(dest="corpus_cmd", required=True)
+
+    p_ch = corpus_sub.add_parser("harvest", help="Harvest open-license calligraphy metadata + ground-truth text (no images)")
+    p_ch.add_argument("--out", default="corpus/harvested/mogu_corpus_100k.jsonl.gz")
+    p_ch.add_argument("--summary", default=None)
+    p_ch.add_argument("--limit", type=int, default=100000)
+    p_ch.add_argument("--cache-dir", default=None)
+    p_ch.add_argument("--seed", type=int, default=2026)
+    p_ch.add_argument("--workers", type=int, default=8)
+    p_ch.add_argument("--offline", action="store_true")
+    p_ch.add_argument("--import-db", action="store_true")
+    p_ch.add_argument("--append-db", action="store_true", help="Append instead of replacing corpus tables when importing")
+    p_ch.add_argument("--db", default=None)
+    p_ch.set_defaults(func=_cmd_corpus)
+
+    p_ci = corpus_sub.add_parser("import", help="Import harvested corpus JSONL(.gz) into SQLite")
+    p_ci.add_argument("--path", required=True)
+    p_ci.add_argument("--replace", action="store_true", help="Clear corpus tables before import (fresh snapshot)")
+    p_ci.add_argument("--db", default=None)
+    p_ci.set_defaults(func=_cmd_corpus)
+
+    p_cs = corpus_sub.add_parser("stats", help="Corpus registry coverage statistics")
+    p_cs.add_argument("--db", default=None)
+    p_cs.set_defaults(func=_cmd_corpus)
+
+    p_cq = corpus_sub.add_parser("query", help="Query character metadata records")
+    for name in ("char", "calligrapher", "script", "dynasty", "dataset-id"):
+        p_cq.add_argument(f"--{name}", default=None)
+    p_cq.add_argument("--commercial-only", action="store_true")
+    p_cq.add_argument("--limit", type=int, default=20)
+    p_cq.add_argument("--db", default=None)
+    p_cq.set_defaults(func=_cmd_corpus)
+
+    p_ce = corpus_sub.add_parser("export", help="Export filtered records as JSON")
+    for name in ("char", "calligrapher", "script", "dynasty", "dataset-id"):
+        p_ce.add_argument(f"--{name}", default=None)
+    p_ce.add_argument("--commercial-only", action="store_true")
+    p_ce.add_argument("--limit", type=int, default=100000)
+    p_ce.add_argument("--out", default=None)
+    p_ce.add_argument("--db", default=None)
+    p_ce.set_defaults(func=_cmd_corpus)
 
     p_cache = sub.add_parser("cache", help="Cache maintenance utilities")
     cache_sub = p_cache.add_subparsers(dest="cache_cmd", required=True)
