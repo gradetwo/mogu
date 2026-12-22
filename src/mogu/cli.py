@@ -553,13 +553,17 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
 
     cfg = load_config(args.config)
     if args.corpus_cmd == "harvest":
-        out = Path(args.out)
+        full_mode = bool(getattr(args, "all", False))
+        if args.out:
+            out = Path(args.out)
+        else:
+            out = Path("corpus/harvested/mogu_corpus_full.jsonl.gz" if full_mode else "corpus/harvested/mogu_corpus_100k.jsonl.gz")
         summary_path = Path(args.summary) if args.summary else out.with_name(out.stem.replace(".jsonl", "") + "_summary.json")
         cache_dir = Path(args.cache_dir) if args.cache_dir else out.parent / ".harvest_cache"
         summary = harvest_corpus(
             out,
             summary_path=summary_path,
-            limit=int(args.limit),
+            limit=None if full_mode else int(args.limit),
             cache_dir=cache_dir,
             seed=int(args.seed),
             workers=int(args.workers),
@@ -811,9 +815,10 @@ def build_parser() -> argparse.ArgumentParser:
     corpus_sub = p_corpus.add_subparsers(dest="corpus_cmd", required=True)
 
     p_ch = corpus_sub.add_parser("harvest", help="Harvest open-license calligraphy metadata + ground-truth text (no images)")
-    p_ch.add_argument("--out", default="corpus/harvested/mogu_corpus_100k.jsonl.gz")
+    p_ch.add_argument("--out", default=None)
     p_ch.add_argument("--summary", default=None)
     p_ch.add_argument("--limit", type=int, default=100000)
+    p_ch.add_argument("--all", action="store_true", help="Harvest ALL valid records from HCSU + CalliTrain (ignores --limit)")
     p_ch.add_argument("--cache-dir", default=None)
     p_ch.add_argument("--seed", type=int, default=2026)
     p_ch.add_argument("--workers", type=int, default=8)

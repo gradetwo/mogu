@@ -2,7 +2,25 @@
 
 本模块把公开授权的书法/字帖数据集中的**字符文本、字符框、上下文真值文本、作者、朝代、书体（字体风格）、布局与来源许可**抽取为统一 JSONL，并登记到 SQLite；**任何图片二进制都不入库、不进仓库**，只登记可回溯的原始文件 URL / 数据集路径 / 行号 / 图片文件名。
 
-## 1. 当前 100k 快照
+## 1. 当前全量快照（CalliTrain + HCSU 全部有效字符）
+
+- 输出：`corpus/harvested/mogu_corpus_full.jsonl.gz`（gzip JSONL，27.5MB）
+- 摘要：`corpus/harvested/mogu_corpus_full_summary.json`
+- 字符记录：**268,753**（CalliTrain 261,734 + HCSU 7,019）；唯一汉字：**5,310**；来源页面/单字：14,376
+- HCSU 原始标注 7,020 条，其中 `□` 占位符 1 条按无效字符跳过；CJK 扩展 B 等增补平面生僻字已完整保留（`U+20000+`）。
+- CalliTrain 全部 7,357 个页面、全部 261,734 个有效单字框均已纳入。
+- 覆盖：ground truth 文本 100%；原始图片路径/URL 100%；bbox 97.39%（HCSU 单字图无框）；作者 44.54%；朝代 40.11%；书体/字体风格 9.43%（来源只对部分页面提供显式标注，缺失保持 `null`，不伪造）；可商用许可 97.39%（CalliTrain Apache-2.0），HCSU 7,019 条 CC-BY-NC-4.0 非商用。
+- 元数据来源分布：页面显式标注（CalliBench Author/Style/Layout + Full_page_ocr flags）、HCSU 显式作者/朝代/书体、以及 reference 文本签名启发式（带 `calligrapher_source` 低置信度标记）。
+
+命令：
+
+```bash
+PYTHONPATH=src python -m mogu.cli corpus harvest --all --import-db \
+  --out corpus/harvested/mogu_corpus_full.jsonl.gz \
+  --summary corpus/harvested/mogu_corpus_full_summary.json
+```
+
+## 1b. 早期 100k 快照
 
 - 输出：`corpus/harvested/mogu_corpus_100k.jsonl.gz`（gzip JSONL，每行一条 source 或 character 记录）
 - 摘要：`corpus/harvested/mogu_corpus_100k_summary.json`

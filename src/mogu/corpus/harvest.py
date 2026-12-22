@@ -260,13 +260,18 @@ def build_hcsu_records(
     """Convert HCSU isolated-character annotations into source + character records."""
     records: list[dict[str, Any]] = []
     per_subset = Counter()
+    annotations_total = 0
+    skipped_invalid: Counter[str] = Counter()
+    char_count = 0
     for subset in ("bei", "tie"):
         rows = annotations.get(subset) or []
+        annotations_total += len(rows)
         for idx, row in enumerate(rows):
-            if limit is not None and sum(1 for r in records if r.get("record_type") == "character") >= limit:
+            if limit is not None and char_count >= limit:
                 break
             ch = str(row.get("char") or "").strip()
             if not is_single_cjk(ch):
+                skipped_invalid[f"{subset}:{ch or '<empty>'}"] += 1
                 continue
             calligrapher = normalize_author(row.get("calligrapher"))
             dynasty = normalize_dynasty(row.get("dynasty"))
@@ -324,9 +329,16 @@ def build_hcsu_records(
             records.append(src)
             records.extend(chars)
             per_subset[subset] += len(chars)
-        if limit is not None and sum(1 for r in records if r.get("record_type") == "character") >= limit:
+            char_count += len(chars)
+        if limit is not None and char_count >= limit:
             break
-    return records, {"per_subset": dict(per_subset)}
+    return records, {
+        "per_subset": dict(per_subset),
+        "annotations_total": annotations_total,
+        "valid_chars": char_count,
+        "skipped_invalid": dict(skipped_invalid),
+        "skipped_invalid_count": sum(skipped_invalid.values()),
+    }
 
 
 def _valid_shape_count(page: dict[str, Any]) -> int:
@@ -354,7 +366,7 @@ def build_callitrain_records(
     bench_meta: dict[str, dict[str, Any]],
     hcsu_pairs: dict[str, str],
     *,
-    limit: int,
+    limit: int | None,
     seed: int = 2026,
     page_priority_stats: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -427,7 +439,7 @@ def build_callitrain_records(
     pages_used = 0
     used_priority: Counter[str] = Counter()
     for info in ordered:
-        if got >= limit:
+        if limit is not None and got >= limit:
             break
         p = info["page"]
         row_idx = int(p["row"])
@@ -478,9 +490,10 @@ def build_callitrain_records(
             c["label_image_path"] = image_path
             if info["layout"]:
                 c.setdefault("extra", {})["layout"] = info["layout"]
-        remaining = limit - got
-        if len(chars) > remaining:
-            chars = chars[:remaining]
+        if limit is not None:
+            remaining = limit - got
+            if len(chars) > remaining:
+                chars = chars[:remaining]
         src["char_count_actual"] = len(chars)
         src["metadata_json"] = {
             "bench_meta": bench_meta.get(fn) or bench_meta.get(str(image_path or "")) or {},
@@ -500,6 +513,7 @@ def build_callitrain_records(
         "pages_used": pages_used,
         "metadata_prioritized_chars": dict(used_priority),
         "pages_available": len(ordered),
+        "valid_shapes_available": sum(x["n"] for x in ordered),
     }
     if page_priority_stats is not None:
         page_priority_stats.update(stats)
@@ -510,15 +524,15 @@ def harvest_corpus(
     out_path: Path,
     summary_path: Path | None = None,
     *,
-    limit: int = 100000,
+    limit: int | None = 100000,
     cache_dir: Path | None = None,
     seed: int = 2026,
     workers: int = 8,
     offline: bool = False,
 ) -> dict[str, Any]:
-    """Harvest ``limit`` character records from open datasets and write gzipped JSONL + summary."""
-    if limit <= 0:
-        raise ValueError("limit must be positive")
+    """Harvest ``limit`` character records (``None`` = all valid records) and write gzipped JSONL + summary."""
+    if limit is not None and limit <= 0:
+        raise ValueError("limit must be positive or None (all)")
     cache_dir = cache_dir or (out_path.parent / ".harvest_cache")
     cache_dir.mkdir(parents=True, exist_ok=True)
     bench_meta = fetch_callibench_meta(cache_dir, offline=offline, workers=workers)
@@ -536,9 +550,9 @@ def harvest_corpus(
 
     hcsu_records, hcsu_meta = build_hcsu_records(hcsu, limit=limit)
     hcsu_chars = sum(1 for r in hcsu_records if r.get("record_type") == "character")
-    remaining = max(0, limit - hcsu_chars)
+    remaining = None if limit is None else max(0, limit - hcsu_chars)
     ct_stats: dict[str, Any] = {}
-    if remaining > 0:
+    if remaining is None or remaining > 0:
         ct_records, ct_stats = build_callitrain_records(
             pages, bench_meta, hcsu_pairs, limit=remaining, seed=seed, page_priority_stats=ct_stats
         )
@@ -557,7 +571,7 @@ def harvest_corpus(
         if key in seen:
             continue
         if r.get("record_type") == "character":
-            if char_count >= limit:
+            if limit is not None and char_count >= limit:
                 continue
             char_count += 1
         seen.add(key)
@@ -574,6 +588,8 @@ def harvest_corpus(
         "schema_version": "mogu-corpus-harvest-summary/1.0",
         "generated_at": utc_now(),
         "limit": limit,
+        "mode": "all" if limit is None else "limited",
+        "characters": char_count,
         "output": str(out_path),
         "seed": seed,
         "datasets": {
@@ -602,6 +618,9 @@ def harvest_corpus(
             "All HCSU Bei/Tie explicit multi-attribute isolated characters; then CalliTrain "
             "page-level character boxes prioritized (0) pages with CalliBench author/style/layout, "
             "(1) pages with signature-text author heuristic, (2) remaining pages; deterministic seed."
+            if limit is not None
+            else "FULL mode: include all valid single CJK characters (including supplementary-plane "
+            "extensions) from HCSU Bei/Tie annotations and every CalliTrain page; deterministic metadata-priority ordering."
         ),
         "coverage": summarize_records(deduped),
         "image_policy": "Images are NOT stored in repo or DB; only URLs/source paths/row locators are registered.",

@@ -49,9 +49,9 @@ Open-license calligraphy metadata, character ground truth, bounding boxes and pr
 harvested and registered into SQLite without committing or storing any image bytes:
 
 ```bash
-# Harvest 100k character records (cached, reproducible) and import into os/v2/index.sqlite
-python -m mogu.cli corpus harvest --limit 100000 --import-db \
-  --out corpus/harvested/mogu_corpus_100k.jsonl.gz
+# Harvest ALL valid records from HCSU + CalliTrain (or use --limit 100000 for a subset)
+python -m mogu.cli corpus harvest --all --import-db \
+  --out corpus/harvested/mogu_corpus_full.jsonl.gz
 
 # Re-import a snapshot (replaces previous corpus snapshot cleanly)
 python -m mogu.cli corpus import --path corpus/harvested/mogu_corpus_100k.jsonl.gz --replace

@@ -42,12 +42,29 @@ def _page(row=7, fn="10.jpg", image_path="23451.jpg", ref="天地玄黄 宇宙�
 
 def test_cjk_and_choice_parsing():
     assert is_single_cjk("永")
+    assert is_single_cjk("𣃁")  # CJK Extension B supplementary plane
+    assert not is_single_cjk("□")
     assert not is_single_cjk("A")
     assert not is_single_cjk("永字")
     q = "<image>\n这篇书法作品的作者是:\nA: 溥侗\nB: 于右任\nC: 张廷玉."
     assert parse_choice_answer(q, "B") == "于右任"
     assert parse_choice_answer(q, "于右任") == "于右任"
     assert detect_signature_author("落款于右任", ["于右任", "启功"])[0] == "于右任"
+
+
+def test_callitrain_full_mode_collects_every_page_without_limit():
+    pages = [
+        _page(row=1, fn="a.jpg", shapes=[{"label": "𣃁", "points": [[0.1, 0.1], [0.2, 0.2]]}]),
+        _page(row=2, fn="b.jpg", shapes=[{"label": "地", "points": [[0.1, 0.1], [0.2, 0.2]]}]),
+        _page(row=3, fn="c.jpg", shapes=[{"label": "□", "points": [[0.1, 0.1], [0.2, 0.2]]}]),
+    ]
+    recs, stats = build_callitrain_records(pages, {}, {}, limit=None, seed=1)
+    chars = [r for r in recs if r["record_type"] == "character"]
+    assert len(chars) == 2
+    assert {c["char"] for c in chars} == {"𣃁", "地"}
+    assert chars[0]["codepoint"].startswith("U+")
+    assert stats["valid_shapes_available"] == 2
+    assert stats["pages_used"] == 2  # page with only placeholder □ contributes no char record
 
 
 def test_align_labels_to_lines():

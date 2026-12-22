@@ -8,7 +8,18 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
-CJK_RE = re.compile(r"^[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]$")
+# Full CJK ideograph coverage: Unified, Extension A, Compatibility, and supplementary-plane
+# extensions B–I / Compatibility Supplement (e.g. rare epigraphic characters U+20000+).
+CJK_RE = re.compile(
+    r"^["
+    r"\u3400-\u4dbf"
+    r"\u4e00-\u9fff"
+    r"\uf900-\ufaff"
+    r"\U00020000-\U0002ee5f"
+    r"\U0002f800-\U0002fa1f"
+    r"\U00030000-\U000323af"
+    r"]$"
+)
 
 SCRIPT_STYLE_MAP = {
     "楷书": "kai",
