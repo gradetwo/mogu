@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -240,16 +241,37 @@ def render_font_qa_sheets(
     multi_path = out_dir / "specimen_multisize.png"
     multi_h.save(multi_path)
 
-    # 2. Vertical layout sheet (48px columns right-to-left, up to 200 chars)
+    # 2. Vertical layout sheet (right-to-left columns; pitch informed by Stage 3 layout prior)
+    layout_hints: dict[str, Any] = {}
+    try:
+        manifest_p = ttf_path.parent / "manifest.json"
+        if manifest_p.exists():
+            manifest_doc = json.loads(manifest_p.read_text(encoding="utf-8"))
+            raw_hints = manifest_doc.get("morphology_layout_hints")
+            if isinstance(raw_hints, dict):
+                layout_hints = raw_hints
+    except Exception:
+        layout_hints = {}
+    def _hint_float(key: str, default: float) -> float:
+        try:
+            v = float(layout_hints.get(key, default))
+            return v if v == v and v > 0 else default
+        except (TypeError, ValueError):
+            return default
+    char_gap = _hint_float("char_gap_ratio", 0.23)
+    line_pitch = _hint_float("line_pitch_ratio", 2.0)
+    vert_font_px = 44
+    row_step = max(48, min(68, int(round(vert_font_px * (1.18 + 0.35 * char_gap)))))
+    col_step = max(56, min(88, int(round(vert_font_px * (0.95 + 0.25 * line_pitch)))))
     vert_chars = specimen_chars[:max_specimen_chars]
     rows_per_col = 12
     n_cols = max(8, (len(vert_chars) + rows_per_col - 1) // rows_per_col)
-    vert_w = max(640, n_cols * 64 + 64)
-    vert_h = rows_per_col * 56 + 64
+    vert_w = max(640, n_cols * col_step + 64)
+    vert_h = rows_per_col * row_step + 64
     vert_img = Image.new("RGB", (vert_w, vert_h), (252, 250, 245))
     vdraw = ImageDraw.Draw(vert_img)
     vfnt = ImageFont.truetype(str(ttf_path), size=44)
-    col_x = vert_w - 76
+    col_x = vert_w - (col_step + 12)
     row_y = 28
     for idx, ch in enumerate(vert_chars):
         draw_ch = vert_char_map.get(ch, ch)
@@ -260,10 +282,10 @@ def render_font_qa_sheets(
                 vdraw.text((col_x, row_y), ch, font=vfnt, fill=(18, 18, 18), features=["vert"])
             except (TypeError, KeyError, OSError):
                 vdraw.text((col_x, row_y), ch, font=vfnt, fill=(18, 18, 18))
-        row_y += 56
+        row_y += row_step
         if (idx + 1) % rows_per_col == 0:
             row_y = 28
-            col_x -= 64
+            col_x -= col_step
             if col_x < 16:
                 break
     vert_path = out_dir / "specimen_vertical.png"

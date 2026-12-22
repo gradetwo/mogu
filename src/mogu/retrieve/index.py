@@ -9,6 +9,7 @@ from typing import Any
 from mogu.config import MoguConfig
 from mogu.retrieve.signatures import stroke_signature_similarity
 from mogu.stats.alignment import resample_centerline
+from mogu.compose.morphology_prior import morphology_similarity
 
 
 def _load_radical_bank(bank_path: Path) -> list[dict[str, Any]]:
@@ -25,6 +26,7 @@ def retrieve_for_char(
     top_k: int = 5,
     allow_imitation: bool = False,
     allow_cross_slot: bool = True,
+    morphology_prior: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Retrieve top-k radical prototypes with explicit score breakdown and provenance flags."""
     bank_path = cfg.paths.layer2_dir / master_id / "radical_bank.jsonl"
@@ -34,6 +36,11 @@ def retrieve_for_char(
     target_sig = chassis_rec.get("stroke_order_priors") or []
 
     scored: list[dict[str, Any]] = []
+    morphology_active = bool(
+        isinstance(morphology_prior, dict)
+        and isinstance(morphology_prior.get("metrics"), dict)
+        and morphology_prior["metrics"]
+    )
     for proto in prototypes:
         grade = proto.get("provenance_grade", "authentic")
         if grade == "imitation_A" and not allow_imitation:
@@ -58,7 +65,13 @@ def retrieve_for_char(
 
         sig_sim = stroke_signature_similarity(target_sig, proto.get("stroke_kind_signature", []))
         qual = float(proto.get("confidence", 0.5))
-        raw_score = 0.45 * comp_hit + 0.30 * sig_sim + 0.25 * qual
+        morph_sim = 0.0
+        morph_residuals: dict[str, float] = {}
+        if morphology_active:
+            morph_sim, morph_residuals = morphology_similarity(morphology_prior, proto)
+            raw_score = 0.38 * comp_hit + 0.24 * sig_sim + 0.18 * qual + 0.20 * morph_sim
+        else:
+            raw_score = 0.45 * comp_hit + 0.30 * sig_sim + 0.25 * qual
         if grade == "imitation_A":
             raw_score *= 0.5  # Section 5.4 hard penalty for imitation materials
         if raw_score <= 0.05:
@@ -86,6 +99,14 @@ def retrieve_for_char(
         if shared_cid:
             for gs in geom_strokes:
                 gs.setdefault("component_id", shared_cid)
+        breakdown = {
+            "component_hit": round(comp_hit, 3),
+            "signature_similarity": round(sig_sim, 3),
+            "quality": round(qual, 3),
+            "imitation_penalty": 0.5 if grade == "imitation_A" else 1.0,
+        }
+        if morphology_active:
+            breakdown["morphology_similarity"] = round(morph_sim, 4)
         scored.append({
             "source_glyph_id": proto["source_glyph_id"],
             "component_id": proto["component_id"],
@@ -94,12 +115,8 @@ def retrieve_for_char(
             "migrated": migrated,
             "provenance_grade": grade,
             "score": round(raw_score, 4),
-            "breakdown": {
-                "component_hit": round(comp_hit, 3),
-                "signature_similarity": round(sig_sim, 3),
-                "quality": round(qual, 3),
-                "imitation_penalty": 0.5 if grade == "imitation_A" else 1.0,
-            },
+            "breakdown": breakdown,
+            "morphology_residuals": morph_residuals if morphology_active else {},
             "geometry": {
                 "bbox_em": proto.get("bbox_em"),
                 "width_ratio": proto.get("width_ratio"),
@@ -120,4 +137,5 @@ def retrieve_for_char(
         "fallback_reason": None if radical_available else "no_matching_master_radical_fallback_to_L1",
         "prototypes": top,
         "used_imitation": any(item["provenance_grade"] == "imitation_A" for item in top),
+        "morphology_used": morphology_active,
     }

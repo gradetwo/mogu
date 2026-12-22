@@ -340,6 +340,7 @@ def build_ttf_font(
     min_area_ratio: float = 0.01,
     max_area_ratio: float = 0.95,
     outline_cache_dir: Path | None = None,
+    script: str | None = None,
 ) -> FontBuildResult:
     """Compile accepted GlyphIR records into a real TTF with vhea/vmtx and manifest.json.
 
@@ -677,6 +678,25 @@ def build_ttf_font(
 
     coverage = analyze_ttf_coverage(ttf_path)
 
+    # Stage 2B/3 page-layout priors (char gap, column pitch, glyph size) for downstream layout.
+    layout_hints: dict[str, float] = {}
+    layout_source: dict[str, Any] | None = None
+    try:
+        from mogu.compose.morphology_prior import build_morphology_prior
+
+        first_script = script
+        if not first_script and glyph_irs:
+            first_script = glyph_irs[0].get("script") or glyph_irs[0].get("script_category")
+        prior = build_morphology_prior(
+            cfg, script=first_script or "kai", char="", master_id=master_id
+        )
+        if prior:
+            layout_hints = dict(prior.get("layout_hints") or {})
+            layout_source = dict(prior.get("sources") or {})
+    except Exception:
+        layout_hints = {}
+        layout_source = None
+
     manifest = {
         "schema_version": "font-manifest/1.0",
         "build_id": bid,
@@ -717,6 +737,8 @@ def build_ttf_font(
             "empty_glyphs": coverage["empty_glyphs"],
             "duplicate_glyph_groups": coverage["duplicate_glyph_groups"],
         },
+        "morphology_layout_hints": layout_hints,
+        "morphology_layout_source": layout_source,
         "qa_verdict_id": None,
         "qa_status": "pending_qa",
         "mogu_version": MOGU_VERSION,

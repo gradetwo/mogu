@@ -9,6 +9,7 @@ from mogu.config import MoguConfig
 from mogu.ir.canonical import canonical_sha256
 from mogu.retrieve.index import retrieve_for_char
 from mogu.ir.canonical import canonical_script
+from mogu.compose.morphology_prior import build_morphology_prior, load_char_row
 
 
 def load_skeleton_index(cfg: MoguConfig, script: str) -> tuple[dict[str, dict[str, Any]], str]:
@@ -320,6 +321,29 @@ def build_style_fit_request(
         skeleton_entry, skeleton_version = _find_skeleton_entry(cfg, script, char)
     style_pack = style_pack_doc if style_pack_doc is not None else _load_style_pack(cfg, master_id)
 
+    morphology_prior = build_morphology_prior(
+        cfg, script=script, char=char, master_id=master_id
+    )
+    if skeleton_entry is None:
+        # Fallback to Stage 3 corpus row (components/priors/morphology) when legacy L1
+        # skeleton.jsonl has not been generated yet.
+        stage3_row = load_char_row(cfg, script, char)
+        if stage3_row:
+            skeleton_entry = {
+                k: v
+                for k, v in stage3_row.items()
+                if k in (
+                    "char", "ids", "ids_operator", "components", "component_slots",
+                    "stroke_count_prior", "stroke_order_priors", "proportion_stats",
+                    "stroke_stats", "morphology_stats", "script_category", "source",
+                )
+            }
+            skeleton_entry["version"] = str(stage3_row.get("schema_version") or "corpus-stage3/1.0")
+    elif morphology_prior:
+        skeleton_entry = dict(skeleton_entry)
+        skeleton_entry["morphology_stats"] = morphology_prior["metrics"]
+        skeleton_entry["morphology_source"] = morphology_prior["sources"]
+
     chassis_rec = skeleton_entry or {
         "char": char,
         "ids_operator": "single",
@@ -332,6 +356,7 @@ def build_style_fit_request(
         chassis_rec=chassis_rec,
         top_k=5,
         allow_imitation=allow_imitation,
+        morphology_prior=morphology_prior,
     )
 
     sample_count = 0
@@ -348,6 +373,7 @@ def build_style_fit_request(
         "stroke": 0.40 if small_sample else 0.30,
         "struct": 0.15 if small_sample else 0.30,
         "material": 0.15,
+        "morphology": 0.18 if morphology_prior else 0.0,
     }
     total_w = sum(weights.values())
     weights = {k: round(v / total_w, 4) for k, v in weights.items()}
@@ -374,6 +400,20 @@ def build_style_fit_request(
                     "max": round(med + 2.0 * mad, 4),
                 }
 
+    # Merge Stage 2B ink-tone / flying-white / dry-brush derived bounds into material_bounds;
+    # existing plate-fitted material bounds take precedence, morphology fills gaps.
+    if morphology_prior:
+        for k, v in (morphology_prior.get("material_hints") or {}).items():
+            fv = float(v)
+            if k not in material_bounds:
+                span = max(0.05, abs(fv) * 0.25)
+                material_bounds[k] = {
+                    "median": round(fv, 4),
+                    "min": round(max(0.0, fv - span), 4),
+                    "max": round(min(1.0, fv + span), 4),
+                    "source": "morphology_prior",
+                }
+
     yanshi_style_pack = convert_mogu_style_pack_to_yanshi_ir(style_pack, master_id=master_id, script=script)
     payload: dict[str, Any] = {
         "schema_version": "style-fit-request/1.0",
@@ -397,6 +437,8 @@ def build_style_fit_request(
         "material_bounds": material_bounds,
         "retrieval": retrieval,
     }
+    if morphology_prior:
+        payload["morphology_prior"] = morphology_prior
     if seed is not None:
         payload["seed"] = int(seed)
     if style_strength is not None:
