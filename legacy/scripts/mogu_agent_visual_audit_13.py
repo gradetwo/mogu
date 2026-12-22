@@ -4,24 +4,25 @@ Agent-Friendly Visual Inspection & Forensic Comparison Suite for Mogu Stages 1-3
 
 Generates 4 high-clarity artifacts designed specifically for visual-agent comparison:
   1. artifacts/visual_qa/agent_s1_outliers_and_slots.jpg
-     - Surfaces Stage 1 feature-extraction outliers: fake 0.0 kangjian, extreme zhonggong,
-       extreme thick/thin ratios, non-single-char labels, and high turn counts.
+     - Surfaces Stage 1 feature-extraction outliers: zero kangjian (legit no-horizontal
+       vs true heng-class fallback), extreme zhonggong, extreme thick/thin ratios,
+       and non-single-char labels.
   2. artifacts/visual_qa/agent_s2_true_ink_diff.jpg
-     - True 4-column diff per glyph:
-       [Raw Ink Before] | [Stage 2 Ink After] | [Signed Pixel Diff Heatmap] | [Spine Move Overlay]
-       (Red pixels = removed ink, Green pixels = added ink, eliminating stale-ink illusions.)
+     - True 4-column diff per glyph on the production Stage 2 path (C++17 native batch
+       or Python fallback): [Before] | [After] | [Signed Pixel Diff] | [Spine Overlay].
   3. artifacts/visual_qa/agent_s3_atoms_with_variance.jpg
      - Zero-clipping 6x6 matrix (5 categories + shoujin substyle x 6 stroke types),
-       rendering mean spine + +/-1 sigma band + entry/exit caps + LOW-N / LOW-CONF badges.
+       rendering mean spine + +/-1 sigma band + entry/exit caps + LOW-N / LOW-CONF /
+       HIGH-BOW / MISSING-DATA / NO-RADICALS warnings.
   4. artifacts/visual_qa/agent_s13_audit_report.json
      - Structured machine-readable summary of all discovered Stage 1-3 issues & outliers.
 """
 
 from __future__ import annotations
 
-import copy
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -29,9 +30,13 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
+DATA_ROOT = ROOT if (ROOT / "corpus").exists() else ROOT.parent
+CORPUS_DIR = DATA_ROOT / "corpus"
+REG_DIR = DATA_ROOT / "registry"
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import mogu_feature_points as fp  # noqa: E402
+import mogu_native_accel as acc  # noqa: E402
 import mogu_stage0_provenance as s0  # noqa: E402
 
 VIS_DIR = ROOT / "artifacts" / "visual_qa"
@@ -136,8 +141,73 @@ def render_spine_overlay(im_after: Image.Image, g_before: dict, g_after: dict, s
     return base
 
 
+_CHAR_RE = re.compile(rb'"char"\s*:\s*"((?:\\.|[^"\\])*)"')
+
+
+def _build_raw_locator() -> dict[tuple[str, str], tuple[Path, int, int]]:
+    """Lightweight byte-offset index of raw glyphs, avoiding a full 60MB JSON parse per tile."""
+    locator: dict[tuple[str, str], tuple[Path, int, int]] = {}
+    if not CORPUS_DIR.exists():
+        return locator
+    for fname, w in s0.CORPUS_PROVENANCE_META.items():
+        fp_c = CORPUS_DIR / fname
+        if not fp_c.exists():
+            continue
+        cid = w["calligrapher_id"]
+        offset = 0
+        with fp_c.open("rb") as f:
+            for line in f:
+                m = _CHAR_RE.search(line)
+                if m:
+                    try:
+                        ch = json.loads(b'"' + m.group(1) + b'"')
+                    except Exception:
+                        ch = m.group(1).decode("utf-8", errors="replace")
+                    if ch:
+                        locator[(cid, ch)] = (fp_c, offset, len(line))
+                offset += len(line)
+    return locator
+
+
+def _load_raw_glyph(locator: dict, cid: str, ch: str) -> dict | None:
+    rec = locator.get((cid, ch))
+    if not rec:
+        return None
+    path, offset, length = rec
+    with path.open("rb") as f:
+        f.seek(offset)
+        return json.loads(f.read(length).decode("utf-8"))
+
+
+def _classify_kangjian(g: dict) -> tuple[bool, bool]:
+    """Return (has_heng_class, is_zero_kangjian).
+
+    ``has_horizontal_stroke`` in legacy keypoint JSONs was derived from a wrong
+    ``type`` field and is therefore False even for 11 glyphs with a heng-class
+    stroke.  Reading ``stroke_class`` directly keeps the visual audit honest.
+    """
+    sk = g.get("style_keypoints", {})
+    kj = float(sk.get("kangjian_deg", 0.0))
+    has_heng_class = any(
+        s.get("stroke_class") == "heng" for s in g.get("stroke_keypoints", [])
+    )
+    return has_heng_class, abs(kj) < 1e-6
+
+
 def build_stage1_audit():
-    report = {"files": {}, "fake_zero_kj_total": 0, "total_glyphs": 0, "extreme_tt": [], "extreme_zg": [], "non_single_char": []}
+    report = {
+        "files": {},
+        "total_glyphs": 0,
+        "zero_kj_total": 0,
+        "no_horizontal_total": 0,
+        "degenerate_zero_kj_total": 0,
+        "flag_mismatch_total": 0,
+        # Backward-compatible key now reports only true heng-class zero fallbacks.
+        "fake_zero_kj_total": 0,
+        "extreme_tt": [],
+        "extreme_zg": [],
+        "non_single_char": [],
+    }
     candidates = []
 
     for kp_path in sorted(FP_DIR.glob("*.keypoints.json")):
@@ -145,6 +215,9 @@ def build_stage1_audit():
         cid = d["calligrapher_id"]
         gs = d["glyphs"]
         zero_kj = 0
+        no_h_zero = 0
+        deg_zero = 0
+        flag_mismatch = 0
         nz_kj_vals = []
         non1 = 0
         for g in gs:
@@ -154,8 +227,15 @@ def build_stage1_audit():
             kj = float(sk.get("kangjian_deg", 0.0))
             tt = float(sk.get("thick_thin_ratio", 1.0))
             zg = float(tk.get("zhonggong_ratio", 0.7))
-            if abs(kj) < 1e-6:
+            has_heng_class, is_zero = _classify_kangjian(g)
+            if has_heng_class and sk.get("has_horizontal_stroke") is False:
+                flag_mismatch += 1
+            if is_zero:
                 zero_kj += 1
+                if has_heng_class:
+                    deg_zero += 1
+                else:
+                    no_h_zero += 1
             else:
                 nz_kj_vals.append(kj)
             if len(ch) != 1:
@@ -174,8 +254,10 @@ def build_stage1_audit():
                 anom = 5.0 + tt; tag = f"TT={tt:.2f}"
             elif zg < 0.38 or zg > 0.93:
                 anom = 5.0 + abs(zg - 0.7) * 5; tag = f"ZG={zg:.2f}"
-            elif abs(kj) < 1e-6:
-                anom = 3.5; tag = "KJ=0.0(fb)"
+            elif is_zero and has_heng_class:
+                anom = 7.5; tag = "KJ=0.0(DEG)"
+            elif is_zero:
+                anom = 2.0; tag = "NO-HENG"
             elif abs(kj) > 17.0:
                 anom = 4.0 + abs(kj) / 10.0; tag = f"KJ={kj:+.1f}"
             if anom > 0:
@@ -184,43 +266,39 @@ def build_stage1_audit():
         agg_kj = float(d.get("aggregate_stats", {}).get("kangjian_mean", 0.0))
         nz_mean = float(np.mean(nz_kj_vals)) if nz_kj_vals else 0.0
         report["total_glyphs"] += len(gs)
-        report["fake_zero_kj_total"] += zero_kj
+        report["zero_kj_total"] += zero_kj
+        report["no_horizontal_total"] += no_h_zero
+        report["degenerate_zero_kj_total"] += deg_zero
+        report["fake_zero_kj_total"] = report["degenerate_zero_kj_total"]
+        report["flag_mismatch_total"] += flag_mismatch
         report["files"][cid] = {
             "glyphs": len(gs),
             "kj_zero_count": zero_kj,
             "kj_zero_pct": round(100.0 * zero_kj / max(1, len(gs)), 1),
+            "no_horizontal_count": no_h_zero,
+            "degenerate_zero_count": deg_zero,
+            "flag_mismatch_count": flag_mismatch,
             "agg_kangjian_mean": round(agg_kj, 2),
             "nonzero_kangjian_mean": round(nz_mean, 2),
+            "agg_vs_valid_mean_deg": round(agg_kj - nz_mean, 2),
             "kj_dilution_deg": round(agg_kj - nz_mean, 2),
             "non_single_char_count": non1,
         }
 
-    # Load raw glyphs lookup for rendering Stage 1 spotlight tiles
-    raw_map = {}
-    for fname, w in s0.CORPUS_PROVENANCE_META.items():
-        cid = w["calligrapher_id"]
-        fp_c = ROOT / "corpus" / fname
-        if not fp_c.exists():
-            continue
-        raw_map.setdefault(cid, {})
-        for line in fp_c.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                obj = json.loads(line)
-                ch = obj.get("char", "")
-                if ch:
-                    raw_map[cid][ch] = obj
-
-    # Pick diverse top 12 outliers across calligraphers & categories
+    # Build a lightweight byte-offset index; only the <=12 picked tiles are fully parsed.
+    locator = _build_raw_locator()
     candidates.sort(key=lambda x: -x[0])
     picked = []
-    seen_cid_tag = set()
+    seen_bucket = set()
+    seen_glyph = set()
     for item in candidates:
-        key = (item[2], item[1].split("=")[0])
-        if key in seen_cid_tag:
+        cid, ch = item[2], item[3]
+        bucket = (cid, item[1].split("=")[0])
+        if bucket in seen_bucket or (cid, ch) in seen_glyph or (cid, ch) not in locator:
             continue
-        if item[3] in raw_map.get(item[2], {}):
-            seen_cid_tag.add(key)
-            picked.append(item)
+        seen_bucket.add(bucket)
+        seen_glyph.add((cid, ch))
+        picked.append(item)
         if len(picked) >= 12:
             break
 
@@ -237,10 +315,10 @@ def build_stage1_audit():
     dr = ImageDraw.Draw(sheet)
 
     dr.rectangle([0, 0, W, 74], fill=(24, 30, 38))
-    dr.text((20, 14), "Agent Stage 1 Audit — Keypoint Outliers, Fake-Zero Kangjian & Non-Single Labels", fill=(245, 245, 245), font=f_title)
+    dr.text((20, 14), "Agent Stage 1 Audit — Keypoint Outliers, Kangjian Zero Classification & Non-Single Labels", fill=(245, 245, 245), font=f_title)
     dr.text(
         (20, 48),
-        f"Scanned {report['total_glyphs']} glyphs across 11 works | kj==0.0: {report['fake_zero_kj_total']} | non-1char: {len(report['non_single_char'])} | extreme_TT(>3.2): {len(report['extreme_tt'])}",
+        f"Scanned {report['total_glyphs']} glyphs | zero-kj: {report['zero_kj_total']} (no-H: {report['no_horizontal_total']}, degenerate: {report['degenerate_zero_kj_total']}) | non-1char: {len(report['non_single_char'])} | extreme_TT: {len(report['extreme_tt'])}",
         fill=(140, 225, 175),
         font=f_sub,
     )
@@ -250,7 +328,7 @@ def build_stage1_audit():
         x0 = 20 + c * TW
         y0 = 90 + r * TH
         dr.rectangle([x0, y0, x0 + TW - 10, y0 + TH - 10], fill=(255, 255, 255), outline=(215, 210, 200), width=1)
-        g_raw = raw_map[cid][ch]
+        g_raw = _load_raw_glyph(locator, cid, ch)
         tile = render_ink_canvas(g_raw, size=186, pad=10)
         tdr = ImageDraw.Draw(tile)
         sc = (186 - 20) / 1000.0
@@ -268,8 +346,9 @@ def build_stage1_audit():
             tdr.rectangle([10 + ox * sc - 2, 10 + oy * sc - 2, 10 + ox * sc + 2, 10 + oy * sc + 2], fill=(150, 40, 185))
         sheet.paste(tile, (x0 + 7, y0 + 8))
 
-        badge_col = (205, 45, 45) if ("NON-1" in tag or "TT=" in tag or "ZG=" in tag) else (210, 125, 25)
-        dr.rectangle([x0 + 7, y0 + 8, x0 + 96, y0 + 26], fill=badge_col)
+        badge_col = (205, 45, 45) if ("NON-1" in tag or "TT=" in tag or "ZG=" in tag or "DEG" in tag) else (210, 125, 25)
+        badge_w = 108 if "DEG" in tag else 89
+        dr.rectangle([x0 + 7, y0 + 8, x0 + 7 + badge_w, y0 + 26], fill=badge_col)
         dr.text((x0 + 11, y0 + 10), tag, fill=(255, 255, 255), font=f_sm)
 
         dr.text((x0 + 8, y0 + 198), f"{cid[:16]} 「{ch}」", fill=(25, 25, 25), font=f_cn)
@@ -280,10 +359,10 @@ def build_stage1_audit():
         sc_ds = f"{sc_d:+d}" if sc_d is not None else "n/a"
         dr.text((x0 + 8, y0 + 236), f"strokes={len(kp_g['stroke_keypoints'])}  delta={sc_ds}", fill=(110, 110, 110), font=f_sm)
 
-    # Bottom table showing exact fake-zero kangjian dilution per work
+    # Bottom table: separate legit "no horizontal stroke" from true zero fallbacks.
     ty = 90 + rows * TH + 10
     dr.rectangle([20, ty, W - 20, H - 16], fill=(255, 255, 255), outline=(210, 205, 195), width=1)
-    dr.text((34, ty + 8), "Kangjian Fake-Zero Check (style_keypoints.kangjian_deg == 0.0 vs non-zero mean):", fill=(30, 35, 45), font=f_sub)
+    dr.text((34, ty + 8), "Kangjian Zero Audit (stroke_class=heng present? | zero angle = fallback):", fill=(30, 35, 45), font=f_sub)
     y_row = ty + 32
     items = list(report["files"].items())
     for i, (cid, st) in enumerate(items):
@@ -291,10 +370,14 @@ def build_stage1_audit():
         row = i % 6
         rx = 34 + col * 620
         ry = y_row + row * 18
-        warn = "  [HIGH ZERO]" if st["kj_zero_pct"] >= 25.0 else ""
+        warn = "  [DEG-ZERO]" if st["degenerate_zero_count"] > 0 else ""
         if st["non_single_char_count"] > 0:
             warn += f"  [NON-1CHAR={st['non_single_char_count']}]"
-        txt = f"{cid:28s} n={st['glyphs']:4d} | kj==0: {st['kj_zero_count']:2d} ({st['kj_zero_pct']:4.1f}%) | agg={st['agg_kangjian_mean']:+5.1f} vs nz={st['nonzero_kangjian_mean']:+5.1f}{warn}"
+        txt = (
+            f"{cid:28s} n={st['glyphs']:4d} | zero={st['kj_zero_count']:2d} "
+            f"(noH={st['no_horizontal_count']:2d} deg={st['degenerate_zero_count']:2d}) "
+            f"| agg={st['agg_kangjian_mean']:+5.1f} vs nz={st['nonzero_kangjian_mean']:+5.1f}{warn}"
+        )
         dr.text((rx, ry), txt, fill=(185, 40, 40) if warn else (55, 55, 55), font=f_sm)
 
     out_p = VIS_DIR / "agent_s1_outliers_and_slots.jpg"
@@ -302,53 +385,181 @@ def build_stage1_audit():
     return report, out_p
 
 
-def build_stage2_true_diff():
-    """Run Stage 2 live on raw glyphs and render TRUE Before-Ink | After-Ink | Diff Heatmap | Spine Overlay."""
+def _load_stage2_native():
+    """Run the production C++17 Stage 2 batch directly (no cache writes, no deepcopy)."""
+    packed = acc.load_or_build_packed_corpora(CORPUS_DIR, s0, use_cache=False)
+    pts_raw = packed["pts"]
+    st_off = packed["stroke_offsets"]
+    g_off = packed["glyph_st_offsets"]
+    g_cat = packed["glyph_cat_id"]
+    g_rsc = packed["glyph_ref_sc"]
+    g_meta = packed["glyph_meta"]
+    pts_opt, st_act, st_len, g_si, g_sd = acc.run_stage2_prior_native(
+        pts_raw, st_off, g_off, g_cat, g_rsc
+    )
+    delta = np.linalg.norm(pts_opt[:, :2] - pts_raw[:, :2], axis=1)
+    candidates = []
+    for gi, m in enumerate(g_meta):
+        s0_i, s1_i = int(g_off[gi]), int(g_off[gi + 1])
+        chunks = []
+        for s in range(s0_i, s1_i):
+            if not st_act[s]:
+                continue
+            p0 = int(st_off[s])
+            ln = int(st_len[s])
+            if ln > 0:
+                chunks.append(delta[p0 : p0 + ln])
+        mean_disp = float(np.concatenate(chunks).mean()) if chunks else 0.0
+        rev, hv, sub, frag, lig, hair = (int(v) for v in g_si[gi])
+        wb, wa = float(g_sd[gi, 0]), float(g_sd[gi, 1])
+        meta = {
+            "rule_mode": "orthodox_hv_prior" if m["cat"] in ("kai", "clerical", "seal") else "running_cursive_adaptive",
+            "reversed_strokes_fixed": rev,
+            "hv_stabilized_strokes": hv,
+            "corner_subseg_stabilized": sub,
+            "micro_fragments_pruned": frag,
+            "ligatures_preserved": lig,
+            "hairpin_spikes_detangled": hair,
+            "wobble_rms_before": round(wb, 2),
+            "wobble_rms_after": round(wa, 2),
+        }
+        if rev > 0 or hv > 0 or sub > 0 or frag > 0 or hair > 0 or mean_disp > 1.0:
+            score = mean_disp * 2.0 + rev * 1.5 + hv * 1.0 + hair * 0.5 + frag * 0.5 + sub * 0.5
+            candidates.append({
+                "score": score,
+                "mean_disp": mean_disp,
+                "cid": m["cid"],
+                "cat": m["cat"],
+                "char": m["char"],
+                "meta": meta,
+                "glyph_before": None,
+                "glyph_after": None,
+                "glyph_idx": gi,
+            })
+    ctx = {
+        "engine": "cpp17_native",
+        "packed": packed,
+        "pts_raw": pts_raw,
+        "pts_opt": pts_opt,
+        "st_act": st_act,
+        "st_len": st_len,
+    }
+    return candidates, ctx
+
+
+def _load_stage2_python():
+    """Fallback pure-Python Stage 2 audit (no deepcopy: apply_stage2_script_prior never mutates input)."""
     candidates = []
     for fname, w in s0.CORPUS_PROVENANCE_META.items():
         cid = w["calligrapher_id"]
         cat = w["script_category"]
-        fp_c = ROOT / "corpus" / fname
+        fp_c = CORPUS_DIR / fname
         if not fp_c.exists():
             continue
-        for line in fp_c.read_text(encoding="utf-8").splitlines():
-            if not line.strip():
-                continue
-            g_raw = json.loads(line)
-            ch = g_raw.get("char", "")
-            if not ch or not g_raw.get("strokes"):
-                continue
-            g_after, meta = fp.apply_stage2_script_prior(copy.deepcopy(g_raw), cat)
-            # Compute actual L2 point displacement sum
-            disp = 0.0
-            npts = 0
-            for s_b, s_a in zip(g_raw.get("strokes", []), g_after.get("strokes", [])):
-                pb, pa = s_b.get("profile", []), s_a.get("profile", [])
-                if len(pb) == len(pa):
+        with fp_c.open(encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                g_raw = json.loads(line)
+                ch = g_raw.get("char", "")
+                if not ch or not g_raw.get("strokes"):
+                    continue
+                g_after, meta_raw = fp.apply_stage2_script_prior(g_raw, cat)
+                disp = 0.0
+                npts = 0
+                for s_b, s_a in zip(g_raw.get("strokes", []), g_after.get("strokes", [])):
+                    pb, pa = s_b.get("profile", []), s_a.get("profile", [])
                     for p1, p2 in zip(pb, pa):
                         disp += math.hypot(p2["x"] - p1["x"], p2["y"] - p1["y"])
                         npts += 1
-            mean_disp = disp / max(1, npts)
-            rev_fix = int(meta.get("reversed_fixed", 0))
-            hv_fix = int(meta.get("hv_stabilized", 0))
-            hp_fix = int(meta.get("hairpins_fixed", 0))
-            if rev_fix > 0 or hv_fix > 0 or hp_fix > 0 or mean_disp > 1.0:
-                score = mean_disp * 2.0 + rev_fix * 1.5 + hv_fix * 1.0 + hp_fix * 0.5
-                candidates.append((score, mean_disp, cid, cat, ch, g_raw, g_after, meta))
+                mean_disp = disp / max(1, npts)
+                meta = {
+                    "rule_mode": meta_raw.get("rule_mode", ""),
+                    "reversed_strokes_fixed": int(meta_raw.get("reversed_strokes_fixed", 0)),
+                    "hv_stabilized_strokes": int(meta_raw.get("hv_stabilized_strokes", 0)),
+                    "corner_subseg_stabilized": int(meta_raw.get("corner_subseg_stabilized", 0)),
+                    "micro_fragments_pruned": int(meta_raw.get("micro_fragments_pruned", 0)),
+                    "ligatures_preserved": int(meta_raw.get("ligatures_preserved", 0)),
+                    "hairpin_spikes_detangled": int(meta_raw.get("hairpin_spikes_detangled", 0)),
+                    "wobble_rms_before": round(float(meta_raw.get("wobble_rms_before", 0.0)), 2),
+                    "wobble_rms_after": round(float(meta_raw.get("wobble_rms_after", 0.0)), 2),
+                }
+                if (
+                    meta["reversed_strokes_fixed"] > 0
+                    or meta["hv_stabilized_strokes"] > 0
+                    or meta["hairpin_spikes_detangled"] > 0
+                    or meta["corner_subseg_stabilized"] > 0
+                    or meta["micro_fragments_pruned"] > 0
+                    or mean_disp > 1.0
+                ):
+                    score = (
+                        mean_disp * 2.0
+                        + meta["reversed_strokes_fixed"] * 1.5
+                        + meta["hv_stabilized_strokes"] * 1.0
+                        + meta["hairpin_spikes_detangled"] * 0.5
+                        + meta["micro_fragments_pruned"] * 0.5
+                        + meta["corner_subseg_stabilized"] * 0.5
+                    )
+                    candidates.append({
+                        "score": score,
+                        "mean_disp": mean_disp,
+                        "cid": cid,
+                        "cat": cat,
+                        "char": ch,
+                        "meta": meta,
+                        "glyph_before": g_raw,
+                        "glyph_after": g_after,
+                        "glyph_idx": None,
+                    })
+    return candidates, {"engine": "python_fallback"}
 
-    candidates.sort(key=lambda x: -x[0])
-    # Always include the key previously-examined glyphs + top displacement glyphs across categories
-    must_chars = {("zhaomengfu_chibi", "卿"), ("caoquan_clerical", "世"), ("ouyangxun_jiuchenggong", "為"), ("seal_lezhilun", "良"), ("huizong_nongfang_scarce40", "霞")}
+
+def build_stage2_true_diff():
+    """Run Stage 2 on the production path and render TRUE Before-Ink | After-Ink | Diff | Spine."""
+    try:
+        candidates, ctx = _load_stage2_native()
+    except Exception as exc:  # noqa: BLE001 - audit must still run without native lib
+        candidates, ctx = _load_stage2_python()
+        ctx["native_error"] = f"{type(exc).__name__}: {exc}"
+    engine = ctx["engine"]
+
+    candidates.sort(key=lambda x: -x["score"])
+    # Always include key previously-examined glyphs + top displacement glyphs across categories
+    must_chars = {
+        ("zhaomengfu_chibi", "卿"),
+        ("caoquan_clerical", "世"),
+        ("ouyangxun_jiuchenggong", "為"),
+        ("seal_lezhilun", "良"),
+        ("huizong_nongfang_scarce40", "霞"),
+    }
     picked = []
     seen = set()
     for item in candidates:
-        if (item[2], item[4]) in must_chars and (item[2], item[4]) not in seen:
-            picked.append(item); seen.add((item[2], item[4]))
+        key = (item["cid"], item["char"])
+        if key in must_chars and key not in seen:
+            picked.append(item)
+            seen.add(key)
     for item in candidates:
-        if (item[2], item[4]) not in seen:
-            picked.append(item); seen.add((item[2], item[4]))
+        key = (item["cid"], item["char"])
+        if key not in seen:
+            picked.append(item)
+            seen.add(key)
         if len(picked) >= 8:
             break
+
+    # Materialize before/after glyphs only for the picked tiles (8 instead of 1500 deepcopies).
+    if ctx["engine"] == "cpp17_native":
+        packed = ctx["packed"]
+        for item in picked:
+            gi = item["glyph_idx"]
+            item["glyph_before"] = fp._reconstruct_glyph_from_packed(
+                gi, ctx["pts_raw"], packed["stroke_offsets"], None, None,
+                packed["glyph_st_offsets"], item["char"],
+            )
+            item["glyph_after"] = fp._reconstruct_glyph_from_packed(
+                gi, ctx["pts_opt"], packed["stroke_offsets"], ctx["st_len"], ctx["st_act"],
+                packed["glyph_st_offsets"], item["char"],
+            )
 
     SZ = 210
     PAD = 12
@@ -364,15 +575,19 @@ def build_stage2_true_diff():
 
     dr.rectangle([0, 0, W, 72], fill=(24, 30, 38))
     dr.text((20, 13), "Agent Stage 2 TRUE Ink Diff — Before Ink | After Ink | Pixel Diff | Spine Shift", fill=(245, 245, 245), font=f_title)
-    dr.text((20, 45), f"Red=Removed Ink (Before only) | Green=Added Ink (After only) | Orange=Before Spine | Blue=After Spine | Found {len(candidates)} modified glyphs", fill=(140, 225, 175), font=f_sub)
+    dr.text((20, 45), f"Red=Removed Ink | Green=Added Ink | Orange=Before Spine | Blue=After Spine | Found {len(candidates)} modified glyphs | Engine={engine}", fill=(140, 225, 175), font=f_sub)
 
     headers = ["1. Raw Ink (Before)", "2. Stage 2 Ink (After)", "3. Pixel Diff (R-/G+)", "4. Spine (Org->Blue)"]
     for ci, htxt in enumerate(headers):
         dr.text((240 + ci * (SZ + 10) + 24, 74), htxt, fill=(45, 50, 60), font=f_sm)
 
     diff_stats = []
-    for ri, (score, mean_disp, cid, cat, ch, g_b, g_a, meta) in enumerate(picked):
+    for ri, item in enumerate(picked):
         y0 = 96 + ri * ROW_H
+        cid, cat, ch = item["cid"], item["cat"], item["char"]
+        meta = item["meta"]
+        mean_disp = item["mean_disp"]
+        g_b, g_a = item["glyph_before"], item["glyph_after"]
         dr.rectangle([14, y0, W - 14, y0 + ROW_H - 8], fill=(255, 255, 255), outline=(218, 212, 204), width=1)
         im_b = render_ink_canvas(g_b, size=SZ, pad=PAD)
         im_a = render_ink_canvas(g_a, size=SZ, pad=PAD)
@@ -393,27 +608,42 @@ def build_stage2_true_diff():
         dr.text((24, y0 + 76), f"mean_disp = {mean_disp:.2f} u", fill=(180, 60, 25), font=f_sm)
         dr.text((24, y0 + 96), f"IoU = {iou:.3f}", fill=(60, 80, 120), font=f_sm)
         dr.text((24, y0 + 116), f"rem={rem}px  add={add}px", fill=(90, 90, 90), font=f_sm)
-        dr.text((24, y0 + 138), f"revFix={meta.get('reversed_strokes_fixed',0)} hv={meta.get('hv_stabilized_strokes',0)}", fill=(70, 70, 70), font=f_sm)
-        dr.text((24, y0 + 158), f"prune={meta.get('micro_fragments_pruned',0)} sub={meta.get('corner_subseg_stabilized',0)}", fill=(70, 70, 70), font=f_sm)
-        dr.text((24, y0 + 178), f"wob: {meta.get('wobble_rms_before',0):.1f}->{meta.get('wobble_rms_after',0):.1f}", fill=(30, 120, 60), font=f_sm)
+        dr.text((24, y0 + 138), f"rev={meta['reversed_strokes_fixed']} hv={meta['hv_stabilized_strokes']} hair={meta['hairpin_spikes_detangled']}", fill=(70, 70, 70), font=f_sm)
+        dr.text((24, y0 + 158), f"sub={meta['corner_subseg_stabilized']} prune={meta['micro_fragments_pruned']} lig={meta['ligatures_preserved']}", fill=(70, 70, 70), font=f_sm)
+        dr.text((24, y0 + 178), f"wob: {meta['wobble_rms_before']:.1f}->{meta['wobble_rms_after']:.1f}", fill=(30, 120, 60), font=f_sm)
 
         for ci, tim in enumerate([im_b, im_a, im_d, im_s]):
             sheet.paste(tim, (240 + ci * (SZ + 10), y0 + 10))
 
         diff_stats.append({
-            "calligrapher_id": cid, "category": cat, "char": ch,
-            "mean_disp_u": round(mean_disp, 2), "pixel_iou": round(iou, 3),
-            "removed_px": rem, "added_px": add,
-            "reversed_fixed": int(meta.get("reversed_fixed", 0)),
-            "hv_stabilized": int(meta.get("hv_stabilized", 0)),
-            "hairpins_fixed": int(meta.get("hairpins_fixed", 0)),
-            "wobble_before": round(float(meta.get("wobble_before", 0.0)), 2),
-            "wobble_after": round(float(meta.get("wobble_after", 0.0)), 2),
+            "calligrapher_id": cid,
+            "category": cat,
+            "char": ch,
+            "mean_disp_u": round(mean_disp, 2),
+            "pixel_iou": round(iou, 3),
+            "removed_px": rem,
+            "added_px": add,
+            "rule_mode": meta.get("rule_mode", ""),
+            "reversed_strokes_fixed": meta["reversed_strokes_fixed"],
+            "hv_stabilized_strokes": meta["hv_stabilized_strokes"],
+            "corner_subseg_stabilized": meta["corner_subseg_stabilized"],
+            "micro_fragments_pruned": meta["micro_fragments_pruned"],
+            "ligatures_preserved": meta["ligatures_preserved"],
+            "hairpin_spikes_detangled": meta["hairpin_spikes_detangled"],
+            "wobble_rms_before": meta["wobble_rms_before"],
+            "wobble_rms_after": meta["wobble_rms_after"],
         })
 
     out_p = VIS_DIR / "agent_s2_true_ink_diff.jpg"
     sheet.save(out_p, quality=92)
-    return {"modified_glyphs_found": len(candidates), "top_diff_rows": diff_stats}, out_p
+    report = {
+        "engine": engine,
+        "modified_glyphs_found": len(candidates),
+        "top_diff_rows": diff_stats,
+    }
+    if ctx.get("native_error"):
+        report["native_error"] = ctx["native_error"]
+    return report, out_p
 
 
 def build_stage3_atom_deepcheck():
@@ -440,20 +670,28 @@ def build_stage3_atom_deepcheck():
 
     dr.rectangle([0, 0, W, 72], fill=(24, 30, 38))
     dr.text((20, 13), "Agent Stage 3 Atom Deep-Check — Zero-Clipping 6x6 Matrix with ±1σ Band & Warnings", fill=(245, 245, 245), font=f_title)
-    dr.text((20, 45), "Blue/Gray band = ±1σ perpendicular spread | Red outline = LOW-N (<15) or LOW-CONF (<0.60) | Safe padded bounds", fill=(140, 225, 175), font=f_sub)
+    dr.text((20, 45), "Blue/Gray band = ±1σ spread | Red = LOW-N (<15), LOW-CONF (<0.60), HIGH-BOW, missing/non-finite data or NO-RADICALS", fill=(140, 225, 175), font=f_sub)
 
     warnings = []
     for ri, (label, path, col) in enumerate(rows_spec):
         d = json.loads(path.read_text(encoding="utf-8"))
         y0 = 84 + ri * CH
-        dr.rectangle([12, y0 + 2, LEFT - 8, y0 + CH - 6], fill=(255, 255, 255), outline=(215, 210, 200), width=1)
+        rad_count = len(d.get("radicals", {}))
+        no_radicals = rad_count == 0
+        if no_radicals:
+            warnings.append({
+                "category": label, "stroke_type": "ALL", "n": 0, "conf": 0.0,
+                "ang_deg": 0.0, "max_abs_d_perp": 0.0,
+                "flags": ["NO-RADICALS"],
+            })
+        dr.rectangle([12, y0 + 2, LEFT - 8, y0 + CH - 6], fill=(255, 255, 255), outline=(205, 45, 45) if no_radicals else (215, 210, 200), width=2 if no_radicals else 1)
         dr.rectangle([12, y0 + 2, 18, y0 + CH - 6], fill=col)
         dr.text((26, y0 + 30), label, fill=(25, 25, 25), font=f_cn)
         mm = d.get("macro_metrics", {})
         dr.text((26, y0 + 62), f"KJ={mm.get('kangjian_mean_deg', mm.get('kangjian_mean', 0)):+.1f}°", fill=(70, 70, 70), font=f_sm)
         dr.text((26, y0 + 80), f"ZG={mm.get('zhonggong_mean', 0):.2f}", fill=(70, 70, 70), font=f_sm)
         dr.text((26, y0 + 98), f"AR={mm.get('aspect_mean', 0):.2f}", fill=(70, 70, 70), font=f_sm)
-        dr.text((26, y0 + 116), f"radicals={len(d.get('radicals', {}))}", fill=(95, 95, 95), font=f_sm)
+        dr.text((26, y0 + 116), f"radicals={rad_count}" + (" (!)" if no_radicals else ""), fill=(185, 40, 40) if no_radicals else (95, 95, 95), font=f_sm)
 
         atoms = d.get("stroke_atoms", {})
         for ci, st in enumerate(stypes):
@@ -470,12 +708,21 @@ def build_stage3_atom_deepcheck():
             low_c = conf < 0.60
             max_abs_dp = max((abs(v) for v in dp), default=0.0)
             high_bow = max_abs_dp > 0.14 and st in ("heng", "shu", "ti")
-            is_warn = low_n or low_c or high_bow
+            missing_data = not dp or not rn or not dp_var
+            nonfinite = False
+            if dp or dp_var or rn:
+                vals = [float(v) for v in (dp + dp_var + rn + [ang, conf])]
+                nonfinite = any(not math.isfinite(v) for v in vals)
+            is_warn = low_n or low_c or high_bow or missing_data or nonfinite
             if is_warn:
+                flags = [f for f, cond in [
+                    ("LOW-N", low_n), ("LOW-CONF", low_c), ("HIGH-BOW", high_bow),
+                    ("MISSING-DATA", missing_data), ("NON-FINITE", nonfinite),
+                ] if cond]
                 warnings.append({
                     "category": label, "stroke_type": st, "n": n, "conf": round(conf, 2),
                     "ang_deg": round(ang, 1), "max_abs_d_perp": round(max_abs_dp, 3),
-                    "flags": [f for f, cond in [("LOW-N", low_n), ("LOW-CONF", low_c), ("HIGH-BOW", high_bow)] if cond],
+                    "flags": flags,
                 })
 
             border = (210, 50, 50) if is_warn else (218, 212, 204)
@@ -530,7 +777,16 @@ def build_stage3_atom_deepcheck():
             # Clean non-overlapping header & footer text
             dr.text((x0 + 8, y0 + 7), f"{st} (n={n})", fill=(25, 25, 25), font=f_sm)
             if is_warn:
-                badge = "LOW-N" if low_n else ("HIGH-BOW" if high_bow else "LOW-C")
+                if low_n:
+                    badge = "LOW-N"
+                elif missing_data:
+                    badge = "MISSING"
+                elif nonfinite:
+                    badge = "NON-FIN"
+                elif high_bow:
+                    badge = "HIGH-BOW"
+                else:
+                    badge = "LOW-C"
                 dr.rectangle([x0 + CW - 66, y0 + 6, x0 + CW - 10, y0 + 21], fill=(205, 45, 45))
                 dr.text((x0 + CW - 61, y0 + 7), badge, fill=(255, 255, 255), font=f_sm)
             dr.text((x0 + 8, y0 + CH - 24), f"ang={ang:+.0f}° c={conf:.2f} bow={max_abs_dp:.2f}", fill=(85, 85, 85), font=f_sm)
@@ -558,9 +814,12 @@ def main():
     print(f"Wrote {p2.name} ({p2.stat().st_size // 1024} KB)")
     print(f"Wrote {p3.name} ({p3.stat().st_size // 1024} KB)")
     print(f"Wrote {rep_p.name}")
-    print("Stage 1 fake-zero kangjian total:", s1_rep["fake_zero_kj_total"], "/", s1_rep["total_glyphs"])
+    print(
+        "Stage 1 zero-kangjian:", s1_rep["zero_kj_total"], "/", s1_rep["total_glyphs"],
+        f"(no-horizontal={s1_rep['no_horizontal_total']}, degenerate={s1_rep['degenerate_zero_kj_total']})",
+    )
     print("Stage 1 non-single-char:", len(s1_rep["non_single_char"]))
-    print("Stage 2 modified glyphs found:", s2_rep["modified_glyphs_found"])
+    print("Stage 2 modified glyphs found:", s2_rep["modified_glyphs_found"], "engine:", s2_rep.get("engine"))
     print("Stage 3 atom warnings:", len(s3_rep["atom_warnings"]))
     for w in s3_rep["atom_warnings"]:
         print(" ", w)

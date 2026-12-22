@@ -30,8 +30,10 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
-CORPUS_DIR = ROOT / "corpus"
-REG_DIR = ROOT / "registry"
+# In the v2 monorepo the raw corpora/registry live at repo root, one level above legacy/.
+DATA_ROOT = ROOT if (ROOT / "corpus").exists() else ROOT.parent
+CORPUS_DIR = DATA_ROOT / "corpus"
+REG_DIR = DATA_ROOT / "registry"
 IMIT_DIR = ROOT / "os" / "layer2" / "imitation_bank"
 VIS_DIR = ROOT / "artifacts" / "visual_qa"
 CHASSIS_PATH = ROOT / "os" / "layer0" / "topology_chassis_10k.jsonl"

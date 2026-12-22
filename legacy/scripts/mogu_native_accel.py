@@ -87,29 +87,8 @@ def _corpus_fingerprint(corpus_dir: Path, meta_map: dict) -> str:
     return h.hexdigest()[:16]
 
 
-def load_or_build_packed_corpora(corpus_dir: Path, s0_module):
-    """
-    Load all Stage-0-passing non-synthetic glyphs as contiguous C-order NumPy arrays.
-    Uses a binary .npz + metadata cache invalidated automatically by corpus mtime/size.
-    """
-    fp_hash = _corpus_fingerprint(corpus_dir, s0_module.CORPUS_PROVENANCE_META)
-    npz_path = CACHE_DIR / f"stage0_packed_{fp_hash}.npz"
-    meta_path = CACHE_DIR / f"stage0_packed_{fp_hash}.json"
-
-    if npz_path.exists() and meta_path.exists():
-        arrs = np.load(npz_path, allow_pickle=False)
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        return {
-            "pts": np.ascontiguousarray(arrs["pts"], dtype=np.float64),
-            "stroke_offsets": np.ascontiguousarray(arrs["stroke_offsets"], dtype=np.int32),
-            "glyph_st_offsets": np.ascontiguousarray(arrs["glyph_st_offsets"], dtype=np.int32),
-            "glyph_cat_id": np.ascontiguousarray(arrs["glyph_cat_id"], dtype=np.int32),
-            "glyph_ref_sc": np.ascontiguousarray(arrs["glyph_ref_sc"], dtype=np.int32),
-            "glyph_meta": meta["glyph_meta"],
-            "cid_meta": meta["cid_meta"],
-            "cache_hit": True,
-        }
-
+def build_packed_corpora(corpus_dir: Path, s0_module):
+    """Build contiguous Stage-0-passing arrays in memory (no cache writes/deletes)."""
     ref_sc_map = s0_module.load_benchmark_stroke_counts()
     pts_list = []
     stroke_offsets = [0]
@@ -168,28 +147,58 @@ def load_or_build_packed_corpora(corpus_dir: Path, s0_module):
                     "clarity": round(float(clarity), 4),
                 })
 
-    pts_arr = np.ascontiguousarray(np.array(pts_list, dtype=np.float64))
-    st_off = np.ascontiguousarray(np.array(stroke_offsets, dtype=np.int32))
-    g_off = np.ascontiguousarray(np.array(glyph_st_offsets, dtype=np.int32))
-    g_cat = np.ascontiguousarray(np.array(glyph_cat_id, dtype=np.int32))
-    g_rsc = np.ascontiguousarray(np.array(glyph_ref_sc, dtype=np.int32))
+    return {
+        "pts": np.ascontiguousarray(np.array(pts_list, dtype=np.float64)),
+        "stroke_offsets": np.ascontiguousarray(np.array(stroke_offsets, dtype=np.int32)),
+        "glyph_st_offsets": np.ascontiguousarray(np.array(glyph_st_offsets, dtype=np.int32)),
+        "glyph_cat_id": np.ascontiguousarray(np.array(glyph_cat_id, dtype=np.int32)),
+        "glyph_ref_sc": np.ascontiguousarray(np.array(glyph_ref_sc, dtype=np.int32)),
+        "glyph_meta": glyph_meta,
+        "cid_meta": cid_meta,
+        "cache_hit": False,
+    }
+
+
+def load_or_build_packed_corpora(corpus_dir: Path, s0_module, *, use_cache: bool = True):
+    """
+    Load all Stage-0-passing non-synthetic glyphs as contiguous C-order NumPy arrays.
+    Uses a binary .npz + metadata cache invalidated automatically by corpus mtime/size.
+    Pass ``use_cache=False`` for read-only visual audits (builds in memory, leaves cache untouched).
+    """
+    if not use_cache:
+        return build_packed_corpora(corpus_dir, s0_module)
+
+    fp_hash = _corpus_fingerprint(corpus_dir, s0_module.CORPUS_PROVENANCE_META)
+    npz_path = CACHE_DIR / f"stage0_packed_{fp_hash}.npz"
+    meta_path = CACHE_DIR / f"stage0_packed_{fp_hash}.json"
+
+    if npz_path.exists() and meta_path.exists():
+        arrs = np.load(npz_path, allow_pickle=False)
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        return {
+            "pts": np.ascontiguousarray(arrs["pts"], dtype=np.float64),
+            "stroke_offsets": np.ascontiguousarray(arrs["stroke_offsets"], dtype=np.int32),
+            "glyph_st_offsets": np.ascontiguousarray(arrs["glyph_st_offsets"], dtype=np.int32),
+            "glyph_cat_id": np.ascontiguousarray(arrs["glyph_cat_id"], dtype=np.int32),
+            "glyph_ref_sc": np.ascontiguousarray(arrs["glyph_ref_sc"], dtype=np.int32),
+            "glyph_meta": meta["glyph_meta"],
+            "cid_meta": meta["cid_meta"],
+            "cache_hit": True,
+        }
+
+    packed = build_packed_corpora(corpus_dir, s0_module)
+    pts_arr = packed["pts"]
+    st_off = packed["stroke_offsets"]
+    g_off = packed["glyph_st_offsets"]
+    g_cat = packed["glyph_cat_id"]
+    g_rsc = packed["glyph_ref_sc"]
 
     # Clean stale caches
     for old in CACHE_DIR.glob("stage0_packed_*"):
         old.unlink(missing_ok=True)
     np.savez(npz_path, pts=pts_arr, stroke_offsets=st_off, glyph_st_offsets=g_off, glyph_cat_id=g_cat, glyph_ref_sc=g_rsc)
-    meta_path.write_text(json.dumps({"glyph_meta": glyph_meta, "cid_meta": cid_meta}, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-
-    return {
-        "pts": pts_arr,
-        "stroke_offsets": st_off,
-        "glyph_st_offsets": g_off,
-        "glyph_cat_id": g_cat,
-        "glyph_ref_sc": g_rsc,
-        "glyph_meta": glyph_meta,
-        "cid_meta": cid_meta,
-        "cache_hit": False,
-    }
+    meta_path.write_text(json.dumps({"glyph_meta": packed["glyph_meta"], "cid_meta": packed["cid_meta"]}, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    return packed
 
 
 def run_stage2_prior_native(pts, stroke_offsets, glyph_st_offsets, glyph_cat_id, glyph_ref_sc):

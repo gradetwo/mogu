@@ -30,10 +30,11 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
-CORPUS_DIR = ROOT / "corpus"
+DATA_ROOT = ROOT if (ROOT / "corpus").exists() else ROOT.parent
+CORPUS_DIR = DATA_ROOT / "corpus"
 FP_DIR = ROOT / "os" / "layer1" / "feature_points"
 MS_DIR = ROOT / "os" / "layer1" / "master_strokes"
-REG_DIR = ROOT / "registry"
+REG_DIR = DATA_ROOT / "registry"
 VIS_DIR = ROOT / "artifacts" / "visual_qa"
 CHASSIS_PATH = ROOT / "os" / "layer0" / "topology_chassis_10k.jsonl"
 
@@ -593,6 +594,9 @@ def extract_glyph_feature_points(g, cid, script_category, substyle="", provenanc
     ink_density = min(0.95, total_ink_area / max(1.0, bw * bh * 1.35))
     ref_sc = s0.load_benchmark_stroke_counts().get(ch)
     sc_delta = (len(stroke_kps) - ref_sc) if ref_sc is not None else None
+    has_heng_class = any(s.get("stroke_class") == "heng" for s in stroke_kps)
+    kangjian_deg = round(float(np.median(heng_angles or short_heng_angles)), 2) if (heng_angles or short_heng_angles) else 0.0
+    has_horizontal_stroke = bool(has_heng_class or kangjian_deg != 0.0)
 
     return {
         "schema_version": "1.1.0",
@@ -617,7 +621,7 @@ def extract_glyph_feature_points(g, cid, script_category, substyle="", provenanc
         },
         "stroke_keypoints": stroke_kps,
         "style_keypoints": {
-            "kangjian_deg": round(float(np.median(heng_angles or short_heng_angles)), 2) if (heng_angles or short_heng_angles) else 0.0,
+            "kangjian_deg": kangjian_deg,
             "arch_ratio": round(float(np.median(arch_ratios)), 4) if arch_ratios else 0.0,
             "thick_thin_ratio": round(thick_thin, 3),
             "ligature_rate": round(lig_rate, 3),
@@ -626,6 +630,8 @@ def extract_glyph_feature_points(g, cid, script_category, substyle="", provenanc
             "reversed_strokes_count": reversed_cnt,
             "wavy_strokes_count": wavy_cnt,
             "wobble_rms_px": round(float(np.mean(wobble_vals)), 2) if wobble_vals else 0.0,
+            "has_horizontal_stroke": has_horizontal_stroke,
+            "kangjian_deg_raw": kangjian_deg if has_horizontal_stroke else None,
         },
     }
 
@@ -1122,7 +1128,7 @@ def main():
         # Flag explicit has_horizontal_stroke so downstream never confuses 'no horizontal' with 0.0° tilt
         for x in fps:
             sk = x["style_keypoints"]
-            has_h = any(s.get("type") == "heng" for s in x.get("stroke_keypoints", [])) or (sk.get("kangjian_deg", 0.0) != 0.0)
+            has_h = any(s.get("stroke_class") == "heng" for s in x.get("stroke_keypoints", [])) or (sk.get("kangjian_deg", 0.0) != 0.0)
             sk["has_horizontal_stroke"] = bool(has_h)
             sk["kangjian_deg_raw"] = sk["kangjian_deg"] if has_h else None
 

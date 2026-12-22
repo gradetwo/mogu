@@ -23,7 +23,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
-CORPUS_DIR = ROOT / "corpus"
+DATA_ROOT = ROOT if (ROOT / "corpus").exists() else ROOT.parent
+CORPUS_DIR = DATA_ROOT / "corpus"
 OUT_CAT_DIR = ROOT / "os" / "layer0_categories"
 SUBSTYLE_DIR = OUT_CAT_DIR / "substyles"
 FULL_CHARSET_DIR = OUT_CAT_DIR / "full_charset_stats"
