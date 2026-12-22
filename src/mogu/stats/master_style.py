@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,18 @@ from mogu.ir.canonical import atomic_write_json, canonical_script
 from mogu.ir.validate import validate_style_pack
 from mogu.stats.alignment import stroke_geometry_tokens
 from mogu.stats.robust import effective_sample_size, empirical_bayes_shrink, robust_summary, robust_z_scores
+from mogu.stats.advanced import (
+    ADVANCED_FEATURE_KEYS,
+    aggregate_advanced_features,
+    extract_glyph_advanced_features,
+    flatten_advanced_features,
+    observation_policy_for_ir,
+)
+from mogu.stats.hierarchical import (
+    dirichlet_multinomial_posterior,
+    gaussian_posterior_with_missing,
+    shrink_covariance,
+)
 from mogu.store.repository import Repository
 
 
@@ -93,6 +106,35 @@ def _load_category_layout_prior(skeleton_jsonl: Path, max_rows: int = 5000) -> d
     return {k: robust_summary(buckets[k], weights[k]) for k in buckets if buckets[k]}
 
 
+def _load_category_advanced_prior(path: Path) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    mv = doc.get("multivariate") if isinstance(doc, dict) else None
+    if not isinstance(mv, dict):
+        return None
+    keys = mv.get("feature_keys")
+    mean = mv.get("mean")
+    cov = mv.get("cov")
+    if not (isinstance(keys, list) and isinstance(mean, list) and isinstance(cov, list)):
+        return None
+    if len(keys) != len(ADVANCED_FEATURE_KEYS) or len(mean) != len(ADVANCED_FEATURE_KEYS):
+        return None
+    try:
+        mu = np.asarray([float(x) if x is not None else float("nan") for x in mean], dtype=np.float64)
+        if not np.all(np.isfinite(mu)) or len(cov) != len(keys):
+            return None
+        C = np.asarray(cov, dtype=np.float64)
+        if C.shape != (len(keys), len(keys)) or not np.all(np.isfinite(C)):
+            return None
+        return {"mean": mu, "cov": C, "keys": keys, "n": mv.get("n", 0), "source": "L1_category"}
+    except Exception:
+        return None
+
+
 def build_master_style_pack(
     cfg: MoguConfig,
     repo: Repository,
@@ -159,6 +201,15 @@ def build_master_style_pack(
         except Exception:
             cat_component_stats = {}
     cat_layout_prior = _load_category_layout_prior(cfg.paths.layer1_dir / primary_script / "skeleton.jsonl")
+    cat_advanced_prior = _load_category_advanced_prior(cfg.paths.layer1_dir / primary_script / "advanced_stats.json")
+    kept_adv_docs: list[dict[str, Any]] = []
+    kept_adv_weights: list[float] = []
+    kept_adv_scales: list[tuple[float, float]] = []
+    for _r, ir_k, w_k, _gm_k in kept:
+        kept_adv_docs.append(extract_glyph_advanced_features(ir_k))
+        kept_adv_weights.append(w_k)
+        pol = observation_policy_for_ir(ir_k)
+        kept_adv_scales.append((float(pol.get("geometry_scale", 1.0)), float(pol.get("width_scale", 1.0))))
 
     # Material distribution
     brush_weights: dict[str, float] = defaultdict(float)
@@ -265,16 +316,22 @@ def build_master_style_pack(
             ):
                 if field_name in cat_k and "median" in cat_k[field_name]:
                     prior_val = float(cat_k[field_name]["median"])
+                    # Adaptive prior strength from L1 one-way random-effects ICC (tau*=(1-ICC)/ICC)
+                    # when available; falls back to configured scalar strength otherwise.
+                    tau_adaptive = float(cat_k[field_name].get("tau_star", cfg.gates.shrinkage_prior_strength) or cfg.gates.shrinkage_prior_strength)
+                    tau_adaptive = max(2.0, min(100.0, tau_adaptive))
                     shrunk_v, sw_val = empirical_bayes_shrink(
-                        target_sum["median"], prior_val, n_eff_k, cfg.gates.shrinkage_prior_strength
+                        target_sum["median"], prior_val, n_eff_k, tau_adaptive
                     )
                     target_sum["median"] = shrunk_v
+                    target_sum["adaptive_tau"] = round(tau_adaptive, 4)
                     shrunk_fields.append(field_name)
             shrinkage_report[kind] = {
                 "n_eff": round(n_eff_k, 3),
                 "master_weight": sw_val,
                 "prior_script": primary_script,
                 "shrunk_fields": shrunk_fields,
+                "adaptive_tau_used": True,
             }
 
         nib_a_rate = round(float(np.mean(nib_a_id)), 3) if nib_a_id else 0.0
@@ -305,6 +362,16 @@ def build_master_style_pack(
                 "weight_in_style_fit": round(min(1.0, tilt_rate * 0.5), 3),
             },
         }
+
+    # Hierarchical Dirichlet-Multinomial posterior for discrete entry/exit/corner styles.
+    # Keeps the empirical probabilities for backward compatibility and adds posterior mean/variance.
+    for kind in list(by_stroke_kind.keys()):
+        raw_entry = by_stroke_kind[kind].get("entry_style") or {}
+        raw_exit = by_stroke_kind[kind].get("exit_style") or {}
+        prior_kind = ((cat_stroke_stats.get(kind) or {}).get("entry_style") if isinstance(cat_stroke_stats.get(kind), dict) else None)
+        alpha_entry = max(2.0, min(30.0, float((cat_stroke_stats.get(kind) or {}).get("n", 4) or 4)))
+        by_stroke_kind[kind]["entry_style_posterior"] = dirichlet_multinomial_posterior(raw_entry, prior_kind if isinstance(prior_kind, dict) else None, alpha=alpha_entry)
+        by_stroke_kind[kind]["exit_style_posterior"] = dirichlet_multinomial_posterior(raw_exit, None, alpha=alpha_entry)
 
     by_component_slot: dict[str, Any] = {}
     for ckey, citems in sorted(by_comp_raw.items()):
@@ -404,6 +471,45 @@ def build_master_style_pack(
                 "shrunk_fields": shrunk_g,
             }
 
+    # ---- Eight-dimensional explicit features + multivariate Gaussian style posterior ----
+    advanced_tokens = aggregate_advanced_features(
+        kept_adv_docs, kept_adv_weights, observation_scales=kept_adv_scales
+    )
+    if kept_adv_docs:
+        feature_mat = np.stack([flatten_advanced_features(d) for d in kept_adv_docs], axis=0)
+        empirical_cov = shrink_covariance(feature_mat, kept_adv_weights)
+        if cat_advanced_prior is not None:
+            # Hierarchical posterior: L1 category Gaussian prior + per-glyph partial observations.
+            prior_cov = cat_advanced_prior["cov"]
+            # Observation noise is at least 10% of prior variance (provenance-weighted likelihood).
+            noise_var = np.maximum(1e-3, 0.10 * np.maximum(1e-8, np.diag(prior_cov)))
+            post = gaussian_posterior_with_missing(
+                feature_mat,
+                prior_mean=cat_advanced_prior["mean"],
+                prior_cov=prior_cov,
+                noise_var=noise_var,
+            )
+            mv_mean = post["mean"]
+            mv_cov = post["cov"]
+            mv_source = "L1_prior_gaussian_posterior_with_missing"
+            mv_extra = {"posterior_sd": [round(float(x), 6) for x in post["sd"]],
+                        "observed_dims": post["observed_dims"], "missing_dims": post["missing_dims"]}
+        else:
+            mv_mean = empirical_cov["mean"]
+            mv_cov = empirical_cov["cov"]
+            mv_source = "style_pack_empirical_shrunk_covariance"
+            mv_extra = {"shrinkage_alpha": empirical_cov["shrinkage_alpha"]}
+        advanced_tokens["multivariate"] = {
+            "feature_keys": list(ADVANCED_FEATURE_KEYS),
+            "mean": [round(float(x), 6) if math.isfinite(float(x)) else None for x in mv_mean],
+            "cov": [[round(float(v), 8) for v in row] for row in mv_cov],
+            "n": empirical_cov["n"],
+            "p": empirical_cov["p"],
+            "n_eff": empirical_cov["n_eff"],
+            "source": mv_source,
+            **mv_extra,
+        }
+
     grade_counts = Counter(r["provenance_grade"] for r, _, _, _ in kept)
     work_ids = {r["work_id"] for r, _, _, _ in kept}
     yanshi_vers = sorted({str(ir["provenance"].get("yanshi_version", "unknown")) for _, ir, _, _ in kept})
@@ -496,6 +602,7 @@ def build_master_style_pack(
             "by_stroke_kind": by_stroke_kind,
             "by_component_slot": by_component_slot,
             "global": global_tokens,
+            "advanced": advanced_tokens,
         },
         "shrinkage_to_category": shrinkage_report,
         "radical_prototypes": radical_prototypes,

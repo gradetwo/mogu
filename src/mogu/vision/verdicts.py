@@ -56,9 +56,22 @@ def evaluate_fit_verdict(
     max_hotspot_residual: float = 0.0,
     hotspot_trigger: float = 0.35,
     prev_overall: float | None = None,
+    topology_report: dict[str, Any] | None = None,
 ) -> GateDecision:
     """Apply Section 7.3.2 gating rules without letting metrics auto-pass or auto-veto."""
     validate_verdict_consistency(verdict)
+
+    # Deterministic hard topological guard runs before trusting a visual PASS.
+    # Severe mechanical failures (empty render / collapsed counters / gross illegal crossings)
+    # route to human review; they can never be overridden by a high VLM score.
+    if isinstance(topology_report, dict) and topology_report.get("severe"):
+        codes = ",".join(str(c) for c in (topology_report.get("severe_codes") or ["severe_topology_violation"]))
+        return GateDecision(
+            action="human_queue",
+            reason=f"topology_guard_severe:{codes}",
+            metric_flag=True,
+            needs_second_review=True,
+        )
 
     checklist = verdict.get("checklist") or {}
     hard_vetoes = sorted(

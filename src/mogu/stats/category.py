@@ -20,6 +20,14 @@ from mogu.stats.alignment import (
     stroke_geometry_tokens,
 )
 from mogu.stats.robust import robust_summary
+from mogu.stats.advanced import (
+    aggregate_advanced_features,
+    extract_glyph_advanced_features,
+    flatten_advanced_features,
+    observation_policy_for_ir,
+    ADVANCED_FEATURE_KEYS,
+)
+from mogu.stats.hierarchical import estimate_variance_components, shrink_covariance
 from mogu.store.repository import Repository
 
 # Canonical slot bounding boxes in 1000x1000 em square for each IDS operator
@@ -113,6 +121,10 @@ def build_category_skeleton(
     all_rows = repo.query_glyphs(accepted=True, min_confidence=cfg.gates.skeleton_min_confidence)
     by_char: dict[str, list[dict[str, Any]]] = defaultdict(list)
     stroke_pool: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    stroke_groups: dict[str, dict[str, list[tuple[str, float]]]] = defaultdict(lambda: defaultdict(list))
+    advanced_docs: list[dict[str, Any]] = []
+    advanced_weights: list[float] = []
+    advanced_obs_scales: list[tuple[float, float]] = []
     comp_pool: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     comp_any_slot: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
@@ -127,6 +139,17 @@ def build_category_skeleton(
         ir = repo.load_ir(r)
         ir["_weight"] = w
         by_char[ir["char"]].append(ir)
+        prov = ir.get("provenance") if isinstance(ir.get("provenance"), dict) else {}
+        src = ir.get("source") if isinstance(ir.get("source"), dict) else {}
+        group_key = (
+            f"{src.get('master_id') or prov.get('master_id', '')}:"
+            f"{src.get('work_id') or prov.get('work_id', '')}"
+        )
+        adv_doc = extract_glyph_advanced_features(ir)
+        advanced_docs.append(adv_doc)
+        advanced_weights.append(w)
+        policy = observation_policy_for_ir(ir)
+        advanced_obs_scales.append((float(policy.get("geometry_scale", 1.0)), float(policy.get("width_scale", 1.0))))
 
         # Group strokes per component to compute observed component bboxes
         comp_pts: dict[tuple[str, str], list[list[float]]] = defaultdict(list)
@@ -134,6 +157,9 @@ def build_category_skeleton(
             tok = stroke_geometry_tokens(st)
             tok["_weight"] = w
             stroke_pool[st["kind"]].append(tok)
+            for field_name in ("chord_angle_deg", "arc_chord_ratio", "thick_thin_ratio", "width_mean_em"):
+                if field_name in tok and tok[field_name] is not None:
+                    stroke_groups[st["kind"]][field_name].append((group_key, float(tok[field_name])))
             cid = st.get("component_id")
             cslot = str(st.get("component_slot", "single"))
             if cid:
@@ -152,13 +178,27 @@ def build_category_skeleton(
     stroke_stats: dict[str, Any] = {}
     for kind, items in sorted(stroke_pool.items()):
         wts = [x["_weight"] for x in items]
-        stroke_stats[kind] = {
+        entry: dict[str, Any] = {
             "n": len(items),
             "chord_angle_deg": robust_summary([x["chord_angle_deg"] for x in items], wts),
             "arc_chord_ratio": robust_summary([x["arc_chord_ratio"] for x in items], wts),
             "thick_thin_ratio": robust_summary([x["thick_thin_ratio"] for x in items], wts),
             "width_mean_em": robust_summary([x["width_mean_em"] for x in items], wts),
         }
+        # One-way random-effects variance decomposition grouped by master:work -> ICC & adaptive tau.
+        for field_name in ("chord_angle_deg", "arc_chord_ratio", "thick_thin_ratio", "width_mean_em"):
+            grouped: dict[str, list[float]] = defaultdict(list)
+            for gk, val in stroke_groups.get(kind, {}).get(field_name, []):
+                grouped[gk].append(val)
+            vc = estimate_variance_components(list(grouped.values()))
+            entry[field_name]["icc"] = vc["icc"]
+            entry[field_name]["tau_star"] = vc["tau_star"]
+            entry[field_name]["variance_components"] = {
+                "n_groups": vc["n_groups"],
+                "sigma2_between": vc["sigma2_between"],
+                "sigma2_within": vc["sigma2_within"],
+            }
+        stroke_stats[kind] = entry
 
     component_stats: dict[str, Any] = {}
     learned_comp_box: dict[tuple[str, str], list[float]] = {}
@@ -426,6 +466,33 @@ def build_category_skeleton(
 
     atomic_write_json(out_dir / "stroke_stats.json", stroke_stats)
     atomic_write_json(out_dir / "component_stats.json", component_stats)
+
+    # L1 advanced-feature prior (44-D explicit representation): robust summaries + shrunk covariance.
+    advanced_stats = aggregate_advanced_features(
+        advanced_docs, advanced_weights, observation_scales=advanced_obs_scales
+    )
+    if advanced_docs:
+        mat = np.stack([flatten_advanced_features(d) for d in advanced_docs], axis=0)
+        cov_info = shrink_covariance(mat, advanced_weights)
+        advanced_stats["multivariate"] = {
+            "feature_keys": list(ADVANCED_FEATURE_KEYS),
+            "mean": [round(float(x), 6) if math.isfinite(float(x)) else None for x in cov_info["mean"]],
+            "cov": [[round(float(v), 8) for v in row] for row in cov_info["cov"]],
+            "shrinkage_alpha": cov_info["shrinkage_alpha"],
+            "n": cov_info["n"],
+            "p": cov_info["p"],
+            "n_eff": cov_info["n_eff"],
+        }
+    atomic_write_json(out_dir / "advanced_stats.json", advanced_stats)
+    atomic_write_json(out_dir / "observation_policy.json", {
+        "version": "1.0",
+        "policy": {
+            "authentic_ink": {"geometry_scale": 1.0, "width_scale": 1.0, "ink_missing": False},
+            "rubbing": {"geometry_scale": 1.15, "width_scale": 1.8, "ink_missing": True},
+            "tracing_copy": {"geometry_scale": 1.15, "width_scale": 1.35, "ink_missing": False},
+            "later_copy": {"geometry_scale": 1.35, "width_scale": 1.8, "ink_missing": True},
+        },
+    })
 
     meta = {
         "script": cat,

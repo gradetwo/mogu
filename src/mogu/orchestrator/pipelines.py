@@ -1095,6 +1095,7 @@ def run_unseen_pipeline(
                             candidates=cands_,
                             reference_paths=refs,
                             out_dir=cdir_ / "blind_rank",
+                            swap_test=True,
                         )
                         return ch_, req_, cdir_, cands_, dup_, v_, win_id_, None
                     except Exception as br_exc:  # noqa: BLE001

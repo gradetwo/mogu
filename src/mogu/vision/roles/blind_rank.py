@@ -28,9 +28,13 @@ def run_blind_rank(
     out_dir: Path,
     seed: int = 42,
     round_num: int = 1,
+    swap_test: bool = False,
 ) -> tuple[dict[str, Any], str | None, dict[str, str]]:
     """Anonymize candidates, build comparison sheet, and invoke BlindRank VLM.
 
+    When ``swap_test=True``, a second sheet with reversed candidate column order (same labels
+    and images) is evaluated; a winner is accepted only when both orders agree, cancelling
+    simple left/right position bias. Inconsistent pairs are recorded as ties (winner=None).
     Returns (verdict_doc, winner_candidate_id_or_None, label_to_candidate_id).
     """
     rubric_text = RUBRIC_PATH.read_text(encoding="utf-8")
@@ -83,4 +87,51 @@ def run_blind_rank(
 
     winner_label = verdict.get("winner")
     winner_id = label_to_id.get(str(winner_label)) if winner_label and verdict.get("verdict") == "pass" else None
+
+    if swap_test and verdict.get("verdict") == "pass":
+        rev_items = [
+            {"label": b["label"], "render_path": b["render_path"]}
+            for b in reversed(blind_items)
+        ]
+        rev_sheet = generate_blind_rank_sheet(
+            rev_items,
+            reference_paths,
+            char=char,
+            script=script,
+            out_path=out_dir / f"blind_rank_{char}_s{seed}_swapped.png",
+        )
+        rev_resp = provider.complete_json(
+            role="blind_rank",
+            prompt=prompt,
+            prompt_version=PROMPT_VERSION,
+            image_paths=[Path(rev_sheet["sheet_path"])],
+            extra_context={
+                "char": char,
+                "master_id": master_id,
+                "seed": seed,
+                "swap_pass": 2,
+                "rubric_hash": rubric_hash,
+            },
+        )
+        rev_verdict = dict(rev_resp.parsed_json)
+        rev_winner_label = rev_verdict.get("winner")
+        consistent = (
+            str(rev_verdict.get("verdict")) == "pass"
+            and str(rev_winner_label) == str(winner_label)
+        )
+        verdict.setdefault("inputs", {})["swap_test"] = {
+            "enabled": True,
+            "consistent": bool(consistent),
+            "first_winner_label": str(winner_label) if winner_label is not None else None,
+            "swap_winner_label": str(rev_winner_label) if rev_winner_label is not None else None,
+            "swap_panel_sha256": rev_sheet["sheet_sha256"],
+            "swap_model": rev_resp.model,
+            "swap_cache_hit": rev_resp.cache_hit,
+        }
+        if not consistent:
+            # Position-order disagreement is treated as a tie / review trigger.
+            verdict["swap_consistent"] = False
+            winner_id = None
+        else:
+            verdict["swap_consistent"] = True
     return verdict, winner_id, label_to_id

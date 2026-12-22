@@ -62,6 +62,14 @@ def test_l1_skeleton_build_and_degeneracy_auditor(tmp_cfg: MoguConfig, tmp_repo:
     skel_jsonl = tmp_cfg.paths.layer1_dir / "kai" / "skeleton.jsonl"
     audit = audit_category_skeleton(skel_jsonl)
     assert audit["passed"] is True, f"Audit failed: {audit}"
+    adv_path = tmp_cfg.paths.layer1_dir / "kai" / "advanced_stats.json"
+    assert adv_path.exists()
+    adv_l1 = json.loads(adv_path.read_text(encoding="utf-8"))
+    assert len(adv_l1["feature_keys"]) == 44
+    assert len(adv_l1["multivariate"]["mean"]) == 44
+    stroke_stats = json.loads((tmp_cfg.paths.layer1_dir / "kai" / "stroke_stats.json").read_text(encoding="utf-8"))
+    assert "icc" in stroke_stats["heng"]["chord_angle_deg"]
+    assert 2.0 <= stroke_stats["heng"]["chord_angle_deg"]["tau_star"] <= 100.0
 
     # Regression test: v1-style degenerate entries (all identical zhonggong & single)
     bad_jsonl = tmp_cfg.paths.layer1_dir / "kai" / "bad_skeleton.jsonl"
@@ -107,6 +115,15 @@ def test_l2_master_style_pack_and_radical_bank_and_retrieval(tmp_cfg: MoguConfig
     pack = sp_res
     assert pack["schema_version"] == "1.0"
     assert pack["created_from"]["glyph_count"] <= 5
+    # Phase-1 enhancements: 44-D explicit advanced features, shrunk covariance and Dirichlet posteriors.
+    adv = pack["style_tokens"]["advanced"]
+    assert len(adv["feature_keys"]) == 44
+    assert "macro_support_0" in adv["scalars"] and "aerial_energy_mean" in adv["scalars"]
+    assert len(adv["multivariate"]["mean"]) == 44
+    assert adv["multivariate"]["cov"] and len(adv["multivariate"]["cov"]) == 44
+    for kind_entry in pack["style_tokens"]["by_stroke_kind"].values():
+        assert "entry_style_posterior" in kind_entry
+        assert "exit_style_posterior" in kind_entry
 
     rad_res = build_radical_bank(tmp_cfg, tmp_repo, master_id="ouyangxun", include_imitation=True)
     assert rad_res["prototype_count"] >= 0
