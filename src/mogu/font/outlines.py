@@ -67,11 +67,21 @@ def _cap_points(
     if half_w < 1e-3:
         return []
 
-    if style in ("tapered", "pressed_tail", "pointed"):
+    s = style.strip().lower().replace("-", "_")
+    pointed_styles = {
+        "tapered", "pressed_tail", "pointed",
+        # yanshi EntryStyle / ExitStyle 实际序列化枚举：露锋、出锋、悬针、燕尾
+        "lu_feng", "lufeng", "exposed",
+        "chu_feng", "chufeng", "flick",
+        "xuan_zhen", "xuanzhen", "needle",
+        "yan_wei", "yanwei", "swallowtail",
+    }
+    square_styles = {"square", "exposed_tip", "chisel", "qie_feng", "qiefeng"}
+    if s in pointed_styles:
         tip = center + direction * (half_w * 1.35)
         return [tip]
 
-    if style in ("square", "exposed_tip", "chisel"):
+    if s in square_styles:
         ext = direction * (half_w * 0.35)
         if is_exit:
             return [p_left + ext, p_right + ext]
@@ -131,9 +141,14 @@ def stroke_ir_to_polygon(stroke: dict[str, Any], *, max_chord_em: float = 8.0) -
             norm = 1.0
         tangents[i] = v / norm
 
-    # Apply asymmetric corner widening/narrowing if corner_style is specified
-    corner_style = str(stroke.get("corner_style", "none"))
-    if corner_style not in ("none", "") and n >= 3:
+    # Apply asymmetric corner widening/narrowing only for genuinely angular corner styles.
+    # yanshi serializes CornerStyle as round / square_chisel / auto / zhuan_uniform; round and
+    # zhuan_uniform (seal-script even thickness) must NOT invent hard brush corners.
+    corner_style = str(stroke.get("corner_style", "none")).strip().lower().replace("-", "_")
+    corner_widen_styles = {
+        "square_chisel", "square", "chisel", "fangzhe", "folded", "sharp", "auto",
+    }
+    if corner_style in corner_widen_styles and n >= 3:
         for i in range(1, n - 1):
             t_prev = tangents[i - 1]
             t_next = tangents[i + 1]

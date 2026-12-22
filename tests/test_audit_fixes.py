@@ -589,6 +589,12 @@ def test_stats_alignment_component_slot_shrinkage_and_upsert(tmp_path: Path) -> 
     assert "水@single" in sp["style_tokens"]["by_component_slot"]
     assert "shrunk_fields" in sp["shrinkage_to_category"]["heng"]
     assert len(sp["shrinkage_to_category"]["heng"]["shrunk_fields"]) >= 3
+    # 高层相对比例/部件比例也进入经验贝叶斯收缩，而非只存硬阈值或绝对大小。
+    assert "global_layout" in sp["shrinkage_to_category"]
+    assert "component:水@single" in sp["shrinkage_to_category"]
+    assert set(sp["shrinkage_to_category"]["component:水@single"]["shrunk_fields"]) >= {
+        "width_ratio", "height_ratio", "aspect_ratio",
+    }
     repo.close()
 
 

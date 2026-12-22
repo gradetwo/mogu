@@ -40,6 +40,59 @@ def _glyph_global_metrics(ir: dict[str, Any]) -> dict[str, float]:
     }
 
 
+def _load_category_layout_prior(skeleton_jsonl: Path, max_rows: int = 5000) -> dict[str, dict[str, float]]:
+    """Aggregate script-level relative-proportion priors from L1 skeleton centerlines.
+
+    Stores distribution shape (median/MAD/q10/q90) rather than a single mean so master-level
+    estimates can be shrunk as a probabilistic prior, not a hard rule.
+    """
+    if not skeleton_jsonl.exists():
+        return {}
+    buckets: dict[str, list[float]] = defaultdict(list)
+    weights: dict[str, list[float]] = defaultdict(list)
+    try:
+        with skeleton_jsonl.open("r", encoding="utf-8") as fh:
+            for i, line in enumerate(fh):
+                if i >= max_rows:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except Exception:
+                    continue
+                pts = [
+                    pt
+                    for st in (row.get("strokes") or [])
+                    for pt in (st.get("centerline_mean_em") or st.get("centerline_em") or [])
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2
+                ]
+                if not pts:
+                    continue
+                xs = [float(pt[0]) for pt in pts]
+                ys = [float(pt[1]) for pt in pts]
+                bw = max(1.0, max(xs) - min(xs))
+                bh = max(1.0, max(ys) - min(ys))
+                core = sum(1 for x, y in zip(xs, ys) if 250.0 <= x <= 750.0 and 250.0 <= y <= 750.0)
+                conf = float(row.get("confidence", 0.5) or 0.5)
+                src = str(row.get("source", "observed"))
+                w = max(0.05, conf * (0.35 if src == "assembled" else 1.0))
+                vals = {
+                    "aspect_ratio": bw / bh,
+                    "zhonggong_ratio": core / max(1, len(pts)),
+                    "cx": float(np.mean(xs)),
+                    "cy": float(np.mean(ys)),
+                }
+                for k, v in vals.items():
+                    buck = "optical_centroid" if k in ("cx", "cy") else k
+                    buckets[f"{buck}.{k}" if buck == "optical_centroid" else k].append(v)
+                    weights[f"{buck}.{k}" if buck == "optical_centroid" else k].append(w)
+    except Exception:
+        return {}
+    return {k: robust_summary(buckets[k], weights[k]) for k in buckets if buckets[k]}
+
+
 def build_master_style_pack(
     cfg: MoguConfig,
     repo: Repository,
@@ -98,6 +151,14 @@ def build_master_style_pack(
     cat_stats_p = cfg.paths.layer1_dir / primary_script / "stroke_stats.json"
     if cat_stats_p.exists():
         cat_stroke_stats = json.loads(cat_stats_p.read_text(encoding="utf-8"))
+    cat_component_stats: dict[str, Any] = {}
+    cat_comp_p = cfg.paths.layer1_dir / primary_script / "component_stats.json"
+    if cat_comp_p.exists():
+        try:
+            cat_component_stats = json.loads(cat_comp_p.read_text(encoding="utf-8"))
+        except Exception:
+            cat_component_stats = {}
+    cat_layout_prior = _load_category_layout_prior(cfg.paths.layer1_dir / primary_script / "skeleton.jsonl")
 
     # Material distribution
     brush_weights: dict[str, float] = defaultdict(float)
@@ -248,16 +309,47 @@ def build_master_style_pack(
     by_component_slot: dict[str, Any] = {}
     for ckey, citems in sorted(by_comp_raw.items()):
         cwts = [x["weight"] for x in citems]
-        by_component_slot[ckey] = {
+        n_eff_c = effective_sample_size(cwts)
+        c_summary = {
             "n": len(citems),
-            "n_eff": round(effective_sample_size(cwts), 3),
+            "n_eff": round(n_eff_c, 3),
             "width_ratio": robust_summary([x["width_ratio"] for x in citems], cwts),
             "height_ratio": robust_summary([x["height_ratio"] for x in citems], cwts),
             "aspect_ratio": robust_summary([x["aspect_ratio"] for x in citems], cwts),
             "stroke_count": robust_summary([x["stroke_count"] for x in citems], cwts),
         }
+        # 部件相对比例是跨时期更稳定的高层先验：小样本名家估计向 L1 脚本先验收缩。
+        if n_eff_c < 30.0 and ckey in cat_component_stats:
+            comp = cat_component_stats.get(ckey) or {}
+            bbox = comp.get("median_bbox_em")
+            if isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+                bw = max(1.0, float(bbox[2]) - float(bbox[0]))
+                bh = max(1.0, float(bbox[3]) - float(bbox[1]))
+                priors = {
+                    "width_ratio": bw / 1000.0,
+                    "height_ratio": bh / 1000.0,
+                    "aspect_ratio": bw / bh,
+                }
+                shrunk_c: list[str] = []
+                sw_c = 1.0
+                for field_name, prior_val in priors.items():
+                    shrunk_v, sw_c = empirical_bayes_shrink(
+                        c_summary[field_name]["median"],
+                        prior_val,
+                        n_eff_c,
+                        cfg.gates.shrinkage_prior_strength,
+                    )
+                    c_summary[field_name]["median"] = shrunk_v
+                    shrunk_c.append(field_name)
+                shrinkage_report[f"component:{ckey}"] = {
+                    "n_eff": round(n_eff_c, 3),
+                    "master_weight": sw_c,
+                    "prior_script": primary_script,
+                    "shrunk_fields": shrunk_c,
+                }
+        by_component_slot[ckey] = c_summary
 
-    # Global layout tokens
+    # Global layout tokens (relative proportions + optical centroid, not absolute size/ink)
     wts_k = [w for _, _, w, _ in kept]
     global_tokens = {
         "aspect_ratio": robust_summary([gm["aspect_ratio"] for _, _, _, gm in kept], wts_k),
@@ -273,6 +365,44 @@ def build_master_style_pack(
             ],
         },
     }
+    if cat_layout_prior and n_eff_global < 30.0:
+        shrunk_g: list[str] = []
+        sw_g = 1.0
+        for field_name in ("aspect_ratio", "zhonggong_ratio"):
+            prior = cat_layout_prior.get(field_name)
+            if prior and "median" in prior:
+                shrunk_v, sw_g = empirical_bayes_shrink(
+                    global_tokens[field_name]["median"],
+                    float(prior["median"]),
+                    n_eff_global,
+                    cfg.gates.shrinkage_prior_strength,
+                )
+                global_tokens[field_name]["median"] = shrunk_v
+                shrunk_g.append(field_name)
+        centroid_shrunk = False
+        for axis, key in enumerate(("cx", "cy")):
+            prior = cat_layout_prior.get(f"optical_centroid.{key}")
+            if prior and "median" in prior:
+                shrunk_v, sw_g = empirical_bayes_shrink(
+                    global_tokens["optical_centroid"]["median"][axis],
+                    float(prior["median"]),
+                    n_eff_global,
+                    cfg.gates.shrinkage_prior_strength,
+                )
+                global_tokens["optical_centroid"]["median"][axis] = shrunk_v
+                centroid_shrunk = True
+        if centroid_shrunk:
+            shrunk_g.append("optical_centroid")
+        if shrunk_g:
+            global_tokens["optical_centroid"]["median"] = [
+                round(float(x), 4) for x in global_tokens["optical_centroid"]["median"]
+            ]
+            shrinkage_report["global_layout"] = {
+                "n_eff": round(n_eff_global, 3),
+                "master_weight": sw_g,
+                "prior_script": primary_script,
+                "shrunk_fields": shrunk_g,
+            }
 
     grade_counts = Counter(r["provenance_grade"] for r, _, _, _ in kept)
     work_ids = {r["work_id"] for r, _, _, _ in kept}

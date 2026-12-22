@@ -695,3 +695,44 @@ def test_small_cjk_punctuation_not_dropped_by_hanzi_min_area_ratio(tmp_path: Pat
     assert cmap.get(0xFE11) == "uniFE11"
     assert cmap.get(0xFE13) == "uniFE13"
     tt.close()
+
+
+def test_yanshi_real_cap_and_corner_style_enums_affect_outline() -> None:
+    """Real yanshi IR emits lu_feng/qie_feng/chu_feng/xuan_zhen/yan_wei/round styles."""
+    from mogu.font.outlines import stroke_ir_to_polygon
+
+    def _stroke(entry: str, exit_: str, corner: str = "round") -> dict:
+        return {
+            "kind": "heng",
+            "entry_style": entry,
+            "exit_style": exit_,
+            "corner_style": corner,
+            "centerline_em": [[120.0, 500.0], [500.0, 500.0], [880.0, 500.0]],
+            "widths_em": [40.0, 40.0, 40.0],
+            "width_left_em": [20.0, 20.0, 20.0],
+            "width_right_em": [20.0, 20.0, 20.0],
+        }
+
+    # 露锋入笔 + 悬针出锋应产生尖头（尖端超出起止中心点），而不是默认圆头。
+    pointed = stroke_ir_to_polygon(_stroke("lu_feng", "xuan_zhen"))
+    round_poly = stroke_ir_to_polygon(_stroke("cang_feng", "hui_feng"))
+    assert max(p[0] for p in pointed) > max(p[0] for p in round_poly)
+    assert min(p[0] for p in pointed) < min(p[0] for p in round_poly)
+    # 切锋入笔应保留平直斜切刃口（两个 x≈113 的方角），而非圆头的弧形外扩。
+    chisel = stroke_ir_to_polygon(_stroke("qie_feng", "chui_lu"))
+    assert sum(1 for x, _y in chisel if 110.0 <= x <= 115.0) == 2
+    assert min(x for x, _y in round_poly) < min(x for x, _y in chisel)
+    # 默认圆转与篆书匀圆不得被折角增强篡改宽度；方折仍局部加粗。
+    def _bent(corner: str) -> list[tuple[float, float]]:
+        st = _stroke("cang_feng", "hui_feng", corner)
+        st["centerline_em"] = [[200.0, 250.0], [200.0, 760.0], [800.0, 760.0]]
+        st["widths_em"] = [40.0, 40.0, 40.0]
+        st["width_left_em"] = [20.0, 20.0, 20.0]
+        st["width_right_em"] = [20.0, 20.0, 20.0]
+        return stroke_ir_to_polygon(st)
+
+    round_bent = _bent("round")
+    zhuan_bent = _bent("zhuan_uniform")
+    square_bent = _bent("square_chisel")
+    assert round_bent == zhuan_bent
+    assert square_bent != round_bent

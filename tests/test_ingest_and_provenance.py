@@ -41,6 +41,17 @@ def test_ingest_confidence_and_deduplication(
 ) -> None:
     conf = compute_ingest_confidence({"soft_iou": 0.88, "edge_chamfer_em": 1.2, "skeleton_dist_em": 1.0, "width_rel_err": 0.04, "kinematics_stability": 0.92})
     assert 0.80 < conf <= 1.0
+    # 真实 yanshi IR 量纲（1000-em 坐标）不能把正常拟合压到 ~0.4。
+    real_like = compute_ingest_confidence(
+        {"soft_iou": 0.70, "edge_chamfer_em": 12.0, "skeleton_dist_em": 5.0, "width_rel_err": 0.42},
+        fit_confidence=0.75,
+    )
+    assert 0.65 <= real_like <= 0.85
+    weak_real = compute_ingest_confidence(
+        {"soft_iou": 0.32, "edge_chamfer_em": 80.0, "skeleton_dist_em": 20.0, "width_rel_err": 0.72},
+        fit_confidence=0.30,
+    )
+    assert weak_real < 0.50
 
     run_dir = tmp_path / "yanshi_run"
     g1 = run_dir / "g1"

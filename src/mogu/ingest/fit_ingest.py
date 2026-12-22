@@ -15,21 +15,35 @@ from mogu.store.blobs import BlobStore
 from mogu.store.repository import Repository
 
 
-def compute_ingest_confidence(metrics: dict[str, Any] | None) -> float:
-    """Section 5.2.1 initial ingest confidence formula."""
+def compute_ingest_confidence(
+    metrics: dict[str, Any] | None,
+    *,
+    fit_confidence: float | None = None,
+) -> float:
+    """Ingest confidence calibrated for real yanshi IR metrics.
+
+    Real callig-fit IR reports `edge_chamfer_em` / `skeleton_dist_em` in the 1000-em
+    coordinate space (typically ~5-30 em, not ~1 em) and `width_rel_err` ~0.2-0.6 on
+    rubbings/cursive hands. The original fixed scales (12 em / 10 em / 0.25) collapsed
+    every genuine fit to ~0.4, below `skeleton_min_confidence` (0.65), so real glyphs
+    could never enter L1/L2 statistics even after approval. Keep visual IoU primary,
+    use realistic robust scales, and blend yanshi's own fit confidence when available.
+    """
     m = metrics or {}
     soft_iou = float(m.get("soft_iou", m.get("iou", 0.0)))
-    edge_chamfer = float(m.get("edge_chamfer_em", 12.0))
-    skel_dist = float(m.get("skeleton_dist_em", 10.0))
-    width_err = float(m.get("width_rel_err", 0.25))
-    kin_stab = float(m.get("kinematics_stability", 0.5))
+    edge_chamfer = float(m.get("edge_chamfer_em", 18.0))
+    skel_dist = float(m.get("skeleton_dist_em", 8.0))
+    width_err = float(m.get("width_rel_err", 0.35))
+    kin_stab = m.get("kinematics_stability")
+    if kin_stab is None:
+        kin_stab = fit_confidence if fit_confidence is not None else 0.5
 
     raw = (
-        0.35 * min(1.0, max(0.0, soft_iou) / 0.90)
-        + 0.20 * (1.0 - min(1.0, max(0.0, edge_chamfer) / 12.0))
-        + 0.15 * (1.0 - min(1.0, max(0.0, skel_dist) / 10.0))
-        + 0.15 * (1.0 - min(1.0, max(0.0, width_err) / 0.25))
-        + 0.15 * min(1.0, max(0.0, kin_stab))
+        0.40 * min(1.0, max(0.0, soft_iou) / 0.80)
+        + 0.15 * (1.0 - min(1.0, max(0.0, edge_chamfer) / 45.0))
+        + 0.15 * (1.0 - min(1.0, max(0.0, skel_dist) / 15.0))
+        + 0.15 * (1.0 - min(1.0, max(0.0, width_err) / 0.80))
+        + 0.15 * min(1.0, max(0.0, float(kin_stab)))
     )
     return round(min(1.0, max(0.0, raw)), 4)
 
@@ -296,9 +310,11 @@ def ingest_fit_run(
                                 continue
 
                             # Read metrics from quality.metrics (yanshi PlateIR) or top-level metrics
-                            metrics_src = (ir.get("quality") or {}).get("metrics") or ir.get("metrics")
-                            conf = compute_ingest_confidence(metrics_src)
                             qual = ir.setdefault("quality", {})
+                            metrics_src = qual.get("metrics") or ir.get("metrics")
+                            prev_conf = qual.get("confidence")
+                            fit_conf = float(prev_conf) if isinstance(prev_conf, (int, float)) else None
+                            conf = compute_ingest_confidence(metrics_src, fit_confidence=fit_conf)
                             qual["confidence"] = conf
                             qual["accepted"] = None  # Pending Vision Fit Critic review (NEVER auto-accepted!)
                             qual.setdefault("agent_review", None)
