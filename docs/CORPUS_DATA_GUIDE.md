@@ -204,3 +204,104 @@ stub 行，从而 Stage 0/1 与 `corpus_characters` 一一对齐（390,347 行�
   复杂的篆书/草书需要更细的笔画分离模型。
 - 现有 Stage 0/1 只是给后续专家/模型提供可复现基线（可重算、可重标定阈值），
   不替代人工审核与后续多模态模型。
+
+## 8. Stage 2 书体先验优化与 Stage 3 五大书体骨架 / 名家资产（采集语料）
+
+Stage 2/3 继续沿用「原图在外部缓存，特征/统计/资产信息入库」的策略：SQLite 存特征与统计记录，
+大体积 JSONL/JSON 导出到已 gitignore 的 `os/v2/layer1_categories/corpus_stage3/` 与
+`os/v2/layer2_masters/corpus_stage3/`，不进入 git 补丁。
+
+```bash
+# Stage 2：对全部 corpus_stage1 行做书体分流与骨架先验优化（纯 CPU，无需原图）
+PYTHONPATH=src python -m mogu.cli corpus stage2 --workers 2 \
+  --out corpus/harvested/stage2_summary.json
+
+# Stage 3：读 corpus_stage2 + Stage 0 准入 + Layer-0 chassis，生成 5×10,200 统计骨架库与名家资产
+PYTHONPATH=src python -m mogu.cli corpus stage3 \
+  --out corpus/harvested/stage3_summary.json
+
+# 一起运行 / 查询统计
+PYTHONPATH=src python -m mogu.cli corpus stage23 --workers 2 --quiet
+PYTHONPATH=src python -m mogu.cli corpus stage2-summary
+PYTHONPATH=src python -m mogu.cli corpus stage3-summary
+```
+
+### Stage 2（`corpus_stage2`，`src/mogu/corpus/stage2.py`）
+
+对每条 Stage 1 `ok` 记录（`stroke_keypoints_z` 解压得到最多 16 条骨架 spine）：
+
+1. **书写方向规范化（所有书体）**：按 `stroke_class` 将线段定向到习惯方向——横左→右、竖上→下、
+   撇右上→左下、捺左上→右下、提左下→右上、点优先向下；端点反向时同步反转 `body_samples` 与
+   `pressure_envelope`，并交换 `r_left_mean/r_right_mean`。Stage 1 已经用 `_normalize_stroke_segment`
+   统一过 Hough 线段方向，因此这一步实际翻转计数通常为 0，但仍作为 Stage 2 的显式不变量校验并记录。
+2. **楷/隶/篆横竖轴稳定（`orthodox_hv_prior`）**：只对 `heng/shu`、弦长 ≥70（归一化 0..1000 坐标）、
+   `arc_chord_ratio <= 1.15` 的候选笔画，按字内同类轴线中位角做**有界阻尼**（多候选因偏差 22%–35%、
+   单候选 10%，最大修正 6°/2°）；保留扛肩倾角与篆书弧线，不硬拉平到 0°/90°。
+3. **行/草自适应（`running_cursive_adaptive`）**与**未知书体（`unknown_adaptive`）**：只做方向规范化，
+   不施加横平竖直先验，保留连笔、弧线与原始几何（未知书体不伪造书体标签）。
+4. 输出 `corpus_stage2.strokes_z`（压缩优化后 stroke keypoints）、`structural_json`、`style_json`
+   （含 `stage2` 日志）、`prior_log_json`；`status` 透传上游非 ok 状态（如 `stage1_no_ink`）。
+   每条记录保留 `direction_fixes / axis_adjusted / axis_jitter_before_deg / axis_jitter_after_deg /
+   wobble_before / wobble_after`，便于审计。
+
+### Stage 3（`corpus_stage3` + `corpus_stage3_category_masters` + `corpus_stage3_master_assets`）
+
+输入过滤：默认只使用 `corpus_stage2.status='ok'` 且 `corpus_stage0.production_eligible=1`
+（Stage 0 A 级 + authentic/copy_A；`--include-reference` 可放宽到 provenance 合格的全部 A/B row）。
+显式书体属于五大类 `kai / running / cursive / clerical / seal` 的行才进入分类统计（SQL 层直接过滤，
+避免把数十万条未标注书体的大字段载入内存）；其余准入行用单独 SQL 计数为 `unlabeled_skipped`，不强行归类。
+页面均衡权重仅按进入分类统计的行计数。
+
+1. **页面均衡加权**：每个来源页的总权重为 1（`1 / 该页准入字符数`），用加权在线均值/方差聚合
+   `aspect_ratio / zhonggong_ratio / kangjian_deg / stroke_count / thick_thin_ratio / ink_density /
+   arch_ratio / ligature_rate / wobble_rms_px / stroke_radius / stroke_len`，避免大幅面多字页压过单字页。
+2. **书体统计骨架库（`corpus_stage3`，5×10,200 = 51,000 行）**：
+   - 对 Layer-0 `chassis_10k.jsonl` 的每个字，按 `script_category` 输出符合
+     `schemas/category_statistical_skeleton.schema.json` 的记录（存 `record_json` 并拆出常用列）；
+   - 有观测样本的字：`source=observed`（支持数 ≥3 且 ≥2 页）或 `mixed`，按
+     `alpha=n/(n+6)` 向书体先验做经验贝叶斯收缩；`component_slots` 用 IDS 槽位先验并随支持度缩小方差；
+   - 无观测样本的字：`source=chassis_prior`，使用 chassis 笔画数 × 书体缩放规则与书体宏统计先验，
+     `confidence=0.30×书体置信度`，不伪装成观测数据；
+   - 导出 `os/v2/layer1_categories/corpus_stage3/<cat>/full_charset.jsonl` 与 `master_skeleton.json`。
+3. **书体 master skeleton（`corpus_stage3_category_masters`，5 行）**：每类输出 `macro_metrics`
+   （页面均衡均值/方差/工作数/名家数/置信度）、6 类笔画原子统计（`heng/shu/pie/na/dian/ti`：
+   角度均值/方差、弦弧比、弦长、半径、12 点压力包络均值/方差）、由 chassis 部件聚合的
+   `radical_bank`（前 50）与 `exemplars`（前 32 字）。
+4. **名家资产（`corpus_stage3_master_assets`）**：按 `(calligrapher, script_category)` 聚合，
+   以 `prior_strength=25` 向书体先验收缩；输出收缩前后宏统计、6 类笔画原子、部件库（前 30）、
+   代表字（前 8），每条资产导出到 `os/v2/layer2_masters/corpus_stage3/<cat>/<master_key>.json`。
+
+**Stage 2/3 已知限制**：
+- Stage 2 的轴稳定只作用于**直骨架段**；Stage 1 的 `wobble_rms_px` 来自骨架弧率代理，对直线
+  Hough 段旋转不改变其几何弧率，因此 `wobble_before == wobble_after`，真实改善体现在
+  `axis_jitter_before/after_deg`，不要把它当作曲线去抖模型。
+- Stage 3 仍以显式书体标注为准；CalliTrain/CalliBench 大部分页面缺少书体标签（`unlabeled_skipped`），
+  因此 `chassis_prior` 占比较高是数据事实，不是生成失败；后续可通过书家标注或视觉分类器补标后重跑。
+- 笔画原子统计不含笔顺方向/提按时序（Stage 1 无方向），压力包络是图像距离场沿骨架的相对宽度；
+  名家资产是统计先验资产，不是可直接渲染的矢量笔画库。
+
+### 8.1 全量运行结果（mogu@88e03de，2026-12-22）
+
+Stage 2 全量（`--workers 2`，207.23s，0 条处理错误）：
+- `corpus_stage2` = 390,347 行，覆盖率 100%：`ok` 390,336，`stage1_no_ink` 11；
+- 规则分流：`unknown_adaptive` 321,712，`running_cursive_adaptive` 46,436，`orthodox_hv_prior` 22,188；
+- 书体方向不变量校验（`direction_fixes`）0 次翻转（Stage 1 已规范方向）；
+- 楷/隶/篆 `orthodox_hv_prior` 实际调整 107,050 条横竖骨架，平均 `axis_jitter`
+  **11.2954° → 8.2461°（-27.0%）**；行/草与未知书体不改几何；全体均值 13.2852° → 13.1119°。
+
+Stage 3 全量（59.22s）：
+- 准入候选 58,314 行：kai 10,033 / running 24,237 / cursive 16,394 / clerical 4,719 / seal 2,931；
+  `unlabeled_skipped` 298,763（CalliTrain/CalliBench 缺显式书体的生产准入行，未伪造归类）；
+- 骨架库 51,000 行（5×10,200），全部通过 `category_statistical_skeleton.schema.json` 校验；
+
+| 书体 | glyphs | works | masters | observed/mixed/prior | observed_chars | 分类置信度 |
+|---|---:|---:|---:|---|---:|---:|
+| kai | 10,033 | 654 | 91 | 928 / 1,525 / 7,747 | 2,518 | 0.95 |
+| running | 24,237 | 1,609 | 262 | 1,645 / 1,633 / 6,922 | 3,389 | 0.95 |
+| cursive | 16,394 | 1,251 | 167 | 1,325 / 1,464 / 7,411 | 2,842 | 0.95 |
+| clerical | 4,719 | 489 | 48 | 487 / 1,087 / 8,626 | 1,608 | 0.949 |
+| seal | 2,931 | 234 | 38 | 305 / 904 / 8,991 | 1,223 | 0.923 |
+
+- 名家资产 606 条，覆盖 421 位书家；导出 `layer1_categories/corpus_stage3` 67MB、
+  `layer2_masters/corpus_stage3` 7.2MB（均 gitignore，不入补丁）；
+- 全量回归：`121 passed, 2 skipped`。

@@ -1,0 +1,1284 @@
+"""Corpus Stage 3 — five-category full-charset statistical skeletons & master assets.
+
+Stage 3 consumes Stage 2 optimised glyphs (explicit script only, production-eligible
+Stage 0 A rows by default) and builds two complementary assets:
+
+1. **Five canonical category statistical skeleton banks** (kai, running, cursive,
+   clerical, seal) over the 10,200-character Layer-0 chassis.  Every record carries
+   IDS topology, component slots, stroke-count prior, proportion statistics, and a
+   confidence value.  Observed corpus glyphs are aggregated with page-balanced
+   weights and empirical-Bayes shrunk toward the category prior; unseen characters
+   are explicitly marked ``source="chassis_prior"`` instead of pretending to be
+   observed.
+2. **Category master skeletons and calligrapher master assets**: work/page-balanced
+   macro statistics, six-class stroke atom summaries (angle, arc, pressure envelope,
+   radius), radical/component banks built from the Layer-0 chassis decomposition,
+   and exemplar glyph references.
+
+No image bytes are written here: assets live in SQLite and in gitignored
+``os/v2/layer1_categories/corpus_stage3`` / ``os/v2/layer2_masters/corpus_stage3``
+exports (or a caller-supplied ``--export-dir``).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import sqlite3
+import time
+import zlib
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from mogu.store.db import connect, init_db
+from mogu.stats.category import OP_SLOT_LAYOUTS
+
+SCHEMA_VERSION = "mogu-corpus-stage3/1.0"
+CANONICAL_SCRIPT_5 = ("kai", "running", "cursive", "clerical", "seal")
+STROKE_CLASSES = ("heng", "shu", "pie", "na", "dian", "ti")
+PRIOR_STRENGTH = 25.0
+CHAR_SHRINK_N = 6.0
+
+SCRIPT_STROKE_RULES = {
+    "kai": {"mean_scale": 1.00, "var_base": 0.12, "min_ratio": 0.90, "max_ratio": 1.15},
+    "clerical": {"mean_scale": 0.98, "var_base": 0.20, "min_ratio": 0.85, "max_ratio": 1.15},
+    "seal": {"mean_scale": 1.04, "var_base": 0.35, "min_ratio": 0.82, "max_ratio": 1.25},
+    "running": {"mean_scale": 0.86, "var_base": 0.65, "min_ratio": 0.60, "max_ratio": 1.10},
+    "cursive": {"mean_scale": 0.54, "var_base": 1.40, "min_ratio": 0.25, "max_ratio": 1.00},
+}
+
+DEFAULT_CAT_PRIOR = {
+    "aspect_mean": 1.0, "aspect_var": 0.08,
+    "kangjian_mean": -3.0, "kangjian_var": 30.0,
+    "zhonggong_mean": 0.40, "zhonggong_var": 0.015,
+    "stroke_count_mean": 10.0, "stroke_count_var": 12.0,
+    "thick_thin_mean": 2.0, "thick_thin_var": 0.5,
+    "ink_density_mean": 0.22, "ink_density_var": 0.01,
+    "arch_mean": 0.04, "arch_var": 0.002,
+    "ligature_mean": 0.32, "ligature_var": 0.04,
+    "wobble_mean": 5.0, "wobble_var": 20.0,
+    "stroke_radius_mean": 4.0, "stroke_radius_var": 1.5,
+    "stroke_len_mean": 110.0, "stroke_len_var": 900.0,
+}
+
+_METRIC_KEYS = (
+    "aspect", "zhonggong", "kangjian", "stroke_count", "thick_thin",
+    "ink_density", "arch", "ligature", "wobble", "stroke_radius", "stroke_len",
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json_compact(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _f(v: Any) -> float | None:
+    try:
+        if v is None:
+            return None
+        x = float(v)
+        return x if math.isfinite(x) else None
+    except Exception:
+        return None
+
+
+class WStat:
+    """Weighted online mean/variance accumulator (weights = inverse page size)."""
+
+    __slots__ = ("n", "sw", "sw2", "swx", "swx2")
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.sw = 0.0
+        self.sw2 = 0.0
+        self.swx = 0.0
+        self.swx2 = 0.0
+
+    def add(self, x: float | None, w: float) -> None:
+        if x is None or not math.isfinite(x) or w <= 0.0:
+            return
+        self.n += 1
+        self.sw += w
+        self.sw2 += w * w
+        self.swx += w * x
+        self.swx2 += w * x * x
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.n == 0 or self.sw <= 0.0:
+            return {"mean": 0.0, "var": 0.0, "n": 0, "n_eff": 0.0}
+        mean = self.swx / self.sw
+        var = max(0.0, self.swx2 / self.sw - mean * mean)
+        n_eff = (self.sw * self.sw) / self.sw2 if self.sw2 > 0 else 0.0
+        return {
+            "mean": round(mean, 4),
+            "var": round(var, 4),
+            "n": int(self.n),
+            "n_eff": round(n_eff, 3),
+        }
+
+
+class StrokeAtomAcc:
+    """Weighted six-class stroke atom accumulator (no per-stroke point storage)."""
+
+    __slots__ = (
+        "n", "sw", "sw_ang", "sw_ang2", "sw_arc", "sw_arc2",
+        "sw_len", "sw_len2", "sw_rad", "sw_rad2", "sw_p", "sw_p2", "p_n",
+    )
+
+    def __init__(self) -> None:
+        self.n = 0
+        self.sw = 0.0
+        self.sw_ang = 0.0
+        self.sw_ang2 = 0.0
+        self.sw_arc = 0.0
+        self.sw_arc2 = 0.0
+        self.sw_len = 0.0
+        self.sw_len2 = 0.0
+        self.sw_rad = 0.0
+        self.sw_rad2 = 0.0
+        self.sw_p = [0.0] * 12
+        self.sw_p2 = [0.0] * 12
+        self.p_n = 0
+
+    def add(self, angle: float, arc: float, length: float, radius: float, pressure: list[float] | None, w: float) -> None:
+        if w <= 0.0:
+            return
+        self.n += 1
+        self.sw += w
+        self.sw_ang += w * angle
+        self.sw_ang2 += w * angle * angle
+        self.sw_arc += w * arc
+        self.sw_arc2 += w * arc * arc
+        self.sw_len += w * length
+        self.sw_len2 += w * length * length
+        self.sw_rad += w * radius
+        self.sw_rad2 += w * radius * radius
+        if pressure:
+            p = [float(x) for x in pressure[:12]]
+            if len(p) < 12:
+                p.extend([p[-1] if p else 1.0] * (12 - len(p)))
+            for i in range(12):
+                self.sw_p[i] += w * p[i]
+                self.sw_p2[i] += w * p[i] * p[i]
+            self.p_n += 1
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.n == 0 or self.sw <= 0.0:
+            return {
+                "sample_count": 0,
+                "angle_mean_deg": 0.0,
+                "angle_var_deg": 0.0,
+                "arc_chord_ratio_mean": 1.0,
+                "arc_chord_ratio_var": 0.0,
+                "chord_len_mean": 0.0,
+                "chord_len_var": 0.0,
+                "radius_mean_px": 0.0,
+                "radius_var": 0.0,
+                "pressure_envelope_mean": [1.0] * 12,
+                "pressure_envelope_std": [0.0] * 12,
+            }
+        sw = self.sw
+        ang_m = self.sw_ang / sw
+        arc_m = self.sw_arc / sw
+        len_m = self.sw_len / sw
+        rad_m = self.sw_rad / sw
+        p_mean, p_std = [], []
+        if self.p_n > 0:
+            psw = sw
+            for i in range(12):
+                pm = self.sw_p[i] / psw
+                pv = max(0.0, self.sw_p2[i] / psw - pm * pm)
+                p_mean.append(round(pm, 4))
+                p_std.append(round(math.sqrt(pv), 4))
+        else:
+            p_mean = [1.0] * 12
+            p_std = [0.0] * 12
+        return {
+            "sample_count": int(self.n),
+            "weight_sum": round(sw, 3),
+            "angle_mean_deg": round(ang_m, 2),
+            "angle_var_deg": round(max(0.0, self.sw_ang2 / sw - ang_m * ang_m), 3),
+            "arc_chord_ratio_mean": round(arc_m, 4),
+            "arc_chord_ratio_var": round(max(0.0, self.sw_arc2 / sw - arc_m * arc_m), 5),
+            "chord_len_mean": round(len_m, 2),
+            "chord_len_var": round(max(0.0, self.sw_len2 / sw - len_m * len_m), 2),
+            "radius_mean_px": round(rad_m, 3),
+            "radius_var": round(max(0.0, self.sw_rad2 / sw - rad_m * rad_m), 4),
+            "pressure_envelope_mean": p_mean,
+            "pressure_envelope_std": p_std,
+        }
+
+
+def _stroke_class(classes: Iterable[str]) -> list[str]:
+    return [c for c in STROKE_CLASSES if c in classes]
+
+
+def _shrink_mean_var(obs_mean: float, obs_var: float, prior_mean: float, prior_var: float, alpha: float) -> tuple[float, float]:
+    a = max(0.0, min(1.0, alpha))
+    mean = a * obs_mean + (1.0 - a) * prior_mean
+    var = a * obs_var + (1.0 - a) * prior_var + a * (1.0 - a) * ((obs_mean - prior_mean) ** 2)
+    return round(mean, 4), round(max(0.0, var), 4)
+
+
+def _metric_stats(metrics: dict[str, WStat]) -> dict[str, dict[str, Any]]:
+    return {k: (metrics[k].to_dict() if k in metrics else {"mean": 0.0, "var": 0.0, "n": 0, "n_eff": 0.0}) for k in _METRIC_KEYS}
+
+
+def _macro_from_stats(stats: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    def mv(k: str, suffix_m: str = "mean", suffix_v: str = "var") -> tuple[float, float]:
+        s = stats.get(k) or {}
+        return float(s.get("mean", 0.0) or 0.0), float(s.get("var", 0.0) or 0.0)
+
+    out: dict[str, Any] = {}
+    for k in _METRIC_KEYS:
+        m, v = mv(k)
+        out[f"{k}_mean"] = round(m, 4)
+        out[f"{k}_var"] = round(v, 4)
+    return out
+
+
+def _weighted_confidence(n_eff: float, n_works: int) -> float:
+    if n_eff <= 0.0:
+        return 0.0
+    return round(min(0.98, 0.30 + 0.65 * (1.0 - math.exp(-n_eff / 120.0))), 3)
+
+
+def _cat_prior_from_macro(macro: dict[str, Any]) -> dict[str, float]:
+    out = {}
+    for k in _METRIC_KEYS:
+        out[f"{k}_mean"] = float(macro.get(f"{k}_mean", DEFAULT_CAT_PRIOR.get(f"{k}_mean", 0.0)) or 0.0)
+        out[f"{k}_var"] = float(macro.get(f"{k}_var", DEFAULT_CAT_PRIOR.get(f"{k}_var", 0.0)) or 0.0)
+    # fill missing with defaults
+    for k, v in DEFAULT_CAT_PRIOR.items():
+        out.setdefault(k, v)
+    return out
+
+
+def _in_gb2312(ch: str) -> bool:
+    if len(ch) != 1:
+        return False
+    try:
+        ch.encode("gb2312")
+        return True
+    except Exception:
+        return False
+
+
+def load_chassis(path: str | Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    with Path(path).open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            if not r.get("char"):
+                continue
+            comps = []
+            for c in r.get("components") or []:
+                if isinstance(c, dict):
+                    s = str(c.get("radical") or c.get("char") or "")
+                else:
+                    s = str(c)
+                if s:
+                    comps.append(s)
+            rows.append(
+                {
+                    "char": str(r["char"]),
+                    "ids": str(r.get("ids") or r["char"]),
+                    "ids_operator": str(r.get("ids_operator") or "single"),
+                    "components": comps or [str(r["char"])],
+                    "stroke_count": int(r.get("stroke_count") or 1),
+                    "stroke_order_priors": [str(x) for x in (r.get("stroke_order_priors") or [])],
+                    "in_gb2312": _in_gb2312(str(r["char"])),
+                }
+            )
+    return rows
+
+
+def _push_exemplar(lst: list[dict[str, Any]], item: dict[str, Any], limit: int, unique_key: str = "char") -> None:
+    if any(x.get(unique_key) == item.get(unique_key) for x in lst):
+        # Keep only the best occurrence for the same key.
+        idx = next(i for i, x in enumerate(lst) if x.get(unique_key) == item.get(unique_key))
+        if item.get("score", 0.0) <= lst[idx].get("score", 0.0):
+            return
+        lst.pop(idx)
+    lst.append(item)
+    lst.sort(key=lambda x: (-float(x.get("score", 0.0)), str(x.get("char", ""))))
+    if len(lst) > limit:
+        del lst[limit:]
+
+
+def _exemplar_score(chassis_sc: int, stroke_count: int, style: dict[str, Any], structural: dict[str, Any]) -> float:
+    sc_pen = abs(stroke_count - max(1, chassis_sc)) / max(3.0, float(max(1, chassis_sc)))
+    ink = _f(style.get("ink_density"))
+    ink_pen = abs((ink if ink is not None else 0.22) - 0.22)
+    zg = _f(structural.get("zhonggong_ratio"))
+    zg_pen = abs((zg if zg is not None else 0.42) - 0.42)
+    return round(1.0 - 0.25 * min(1.0, sc_pen) - 0.20 * min(1.0, ink_pen) - 0.15 * min(1.0, zg_pen), 4)
+
+
+def _stroke_geom(stroke: dict[str, Any]) -> tuple[float, float, float, float, list[float] | None]:
+    cls = str(stroke.get("stroke_class") or "")
+    ang = float(_f(stroke.get("chord_angle_deg")) or 0.0)
+    arc = float(_f(stroke.get("arc_chord_ratio")) or 1.0)
+    entry = stroke.get("entry_pt") or [0.0, 0.0]
+    exitp = stroke.get("exit_pt") or [0.0, 0.0]
+    try:
+        length = math.hypot(float(exitp[0]) - float(entry[0]), float(exitp[1]) - float(entry[1]))
+    except Exception:
+        length = 0.0
+    rl = _f(stroke.get("r_left_mean")) or 0.0
+    rr = _f(stroke.get("r_right_mean")) or rl
+    radius = 0.5 * (rl + rr)
+    pressure = stroke.get("pressure_envelope")
+    if not isinstance(pressure, list):
+        pressure = None
+    return ang, arc, length, radius, pressure
+
+
+def _blank_cat_agg() -> dict[str, Any]:
+    return {
+        "glyph_count": 0,
+        "works": set(),
+        "masters": set(),
+        "metrics": defaultdict(WStat),
+        "by_char": {},
+        "stroke_atoms": defaultdict(StrokeAtomAcc),
+        "radicals": defaultdict(lambda: {"weight": 0.0, "count": 0, "chars": set()}),
+    }
+
+
+def _blank_master_agg() -> dict[str, Any]:
+    return {
+        "glyph_count": 0,
+        "works": set(),
+        "chars": set(),
+        "metrics": defaultdict(WStat),
+        "stroke_atoms": defaultdict(StrokeAtomAcc),
+        "radicals": defaultdict(lambda: {"weight": 0.0, "count": 0, "chars": set()}),
+        "exemplars": [],
+    }
+
+
+def _select_stage3_rows(conn: sqlite3.Connection, *, include_reference: bool = False) -> list[sqlite3.Row]:
+    script_filter = "s2.effective_script IN ('kai','running','cursive','clerical','seal')"
+    if include_reference:
+        where = f"s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A') AND {script_filter}"
+    else:
+        where = f"s2.status='ok' AND s0.production_eligible=1 AND {script_filter}"
+    return conn.execute(
+        f"""SELECT s2.record_id, s2.source_id, s2.dataset_id, s2.char, s2.effective_script,
+                   s2.calligrapher, s2.quality_grade, s2.stroke_count, s2.structural_json,
+                   s2.style_json, s2.strokes_z
+            FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id
+            WHERE {where}
+            ORDER BY s2.effective_script, s2.char, s2.record_id"""
+    ).fetchall()
+
+
+def _build_input_weights(conn: sqlite3.Connection, include_reference: bool = False) -> dict[str, float]:
+    where = (
+        "s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A')"
+        if include_reference else
+        "s2.status='ok' AND s0.production_eligible=1"
+    )
+    rows = conn.execute(
+        f"""SELECT s2.source_id, COUNT(*) FROM corpus_stage2 s2
+            JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id
+            WHERE {where} AND s2.effective_script IN ('kai','running','cursive','clerical','seal')
+            GROUP BY s2.source_id"""
+    ).fetchall()
+    return {str(r[0]): 1.0 / max(1, int(r[1])) for r in rows}
+
+
+def _update_metrics(metrics: dict[str, WStat], values: dict[str, float | None], w: float) -> None:
+    for k, v in values.items():
+        if v is None:
+            continue
+        metrics[k].add(v, w)
+
+
+def _radical_inc(container: dict[str, Any], comps: list[str], ch: str, w: float) -> None:
+    for c in comps:
+        item = container[c]
+        item["weight"] += w
+        item["count"] += 1
+        if len(item["chars"]) < 6:
+            item["chars"].add(ch)
+
+
+def _radical_list(container: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+    items = sorted(container.items(), key=lambda kv: (-kv[1]["weight"], -kv[1]["count"], kv[0]))[:limit]
+    out = []
+    for comp, d in items:
+        out.append(
+            {
+                "component": comp,
+                "weight": round(float(d["weight"]), 3),
+                "count": int(d["count"]),
+                "exemplar_chars": sorted(d["chars"])[:6],
+            }
+        )
+    return out
+
+
+def _shrink_atom(raw: dict[str, Any], prior: dict[str, Any] | None, alpha: float) -> dict[str, Any]:
+    out = dict(raw)
+    if not prior or int(raw.get("sample_count", 0)) == 0:
+        if prior:
+            out = dict(prior)
+            out["sample_count"] = int(raw.get("sample_count", 0))
+            out["prior_fallback"] = True
+        return out
+    a = max(0.0, min(1.0, alpha))
+    for mk, vk in (
+        ("angle_mean_deg", "angle_var_deg"),
+        ("arc_chord_ratio_mean", "arc_chord_ratio_var"),
+        ("chord_len_mean", "chord_len_var"),
+        ("radius_mean_px", "radius_var"),
+    ):
+        om = float(raw.get(mk, 0.0) or 0.0)
+        ov = float(raw.get(vk, 0.0) or 0.0)
+        pm = float(prior.get(mk, om) or 0.0)
+        pv = float(prior.get(vk, ov) or 0.0)
+        m, v = _shrink_mean_var(om, ov, pm, pv, a)
+        out[mk] = m
+        out[vk] = v
+    p_raw = raw.get("pressure_envelope_mean") or [1.0] * 12
+    p_prior = prior.get("pressure_envelope_mean") or [1.0] * 12
+    out["pressure_envelope_mean"] = [round(a * float(x) + (1 - a) * float(y), 4) for x, y in zip(p_raw, p_prior)]
+    out["shrunk_toward_category"] = True
+    return out
+
+
+def _piecewise_prior(cat_prior: dict[str, float], chassis_sc: int, rule: dict[str, float]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Fallback prior for characters never observed in a category."""
+    sc_mean = max(1.0, chassis_sc * float(rule["mean_scale"]))
+    sc_var = float(rule["var_base"])
+    sc_prior = {
+        "mean": round(sc_mean, 3),
+        "var": round(sc_var, 3),
+        "min_allowed": max(1, int(math.floor(sc_mean * float(rule["min_ratio"])))),
+        "max_allowed": max(1, int(math.ceil(sc_mean * float(rule["max_ratio"])))),
+    }
+    sc_prior["max_allowed"] = max(sc_prior["min_allowed"], sc_prior["max_allowed"])
+    prop = {
+        "aspect_mean": cat_prior["aspect_mean"], "aspect_var": cat_prior["aspect_var"],
+        "kangjian_mean": cat_prior["kangjian_mean"], "kangjian_var": cat_prior["kangjian_var"],
+        "zhonggong_mean": cat_prior["zhonggong_mean"], "zhonggong_var": cat_prior["zhonggong_var"],
+    }
+    stroke_stats = {
+        "thick_thin_mean": cat_prior["thick_thin_mean"], "thick_thin_var": cat_prior["thick_thin_var"],
+        "ink_density_mean": cat_prior["ink_density_mean"], "ink_density_var": cat_prior["ink_density_var"],
+        "arch_mean": cat_prior["arch_mean"], "arch_var": cat_prior["arch_var"],
+        "ligature_mean": cat_prior["ligature_mean"], "ligature_var": cat_prior["ligature_var"],
+        "wobble_mean": cat_prior["wobble_mean"], "wobble_var": cat_prior["wobble_var"],
+        "stroke_radius_mean": cat_prior["stroke_radius_mean"], "stroke_radius_var": cat_prior["stroke_radius_var"],
+    }
+    return sc_prior, prop, stroke_stats
+
+
+def _observed_char_record(
+    cat: str,
+    chassis: dict[str, Any],
+    group: dict[str, Any],
+    cat_prior: dict[str, float],
+    cat_conf: float,
+    rule: dict[str, float],
+    now: str,
+) -> dict[str, Any]:
+    stats = _metric_stats(group["metrics"])
+    n = int(group["n"])
+    n_eff = float(stats.get("aspect", {}).get("n_eff", 0.0) or 0.0)
+    # Empirical-Bayes weight from raw support (bounded), independent of page weights.
+    alpha = min(0.95, n / (n + CHAR_SHRINK_N))
+    def blended(key: str, prior_key: str) -> tuple[float, float]:
+        obs_m = float(stats.get(key, {}).get("mean", 0.0) or 0.0)
+        obs_v = float(stats.get(key, {}).get("var", 0.0) or 0.0)
+        pm = float(cat_prior.get(prior_key + "_mean", DEFAULT_CAT_PRIOR.get(prior_key + "_mean", 0.0)) or 0.0)
+        pv = float(cat_prior.get(prior_key + "_var", DEFAULT_CAT_PRIOR.get(prior_key + "_var", 0.0)) or 0.0)
+        return _shrink_mean_var(obs_m, obs_v, pm, pv, alpha)
+
+    aspect_m, aspect_v = blended("aspect", "aspect")
+    zg_m, zg_v = blended("zhonggong", "zhonggong")
+    kj_m, kj_v = blended("kangjian", "kangjian")
+    sc_m, sc_v = blended("stroke_count", "stroke_count")
+    tt_m, tt_v = blended("thick_thin", "thick_thin")
+    ink_m, ink_v = blended("ink_density", "ink_density")
+    arch_m, arch_v = blended("arch", "arch")
+    lig_m, lig_v = blended("ligature", "ligature")
+    wob_m, wob_v = blended("wobble", "wobble")
+    rad_m, rad_v = blended("stroke_radius", "stroke_radius")
+    len_m, len_v = blended("stroke_len", "stroke_len")
+
+    sc_mean = max(1.0, sc_m)
+    sc_std = math.sqrt(max(0.25, sc_v))
+    if n >= 3:
+        min_allowed = max(1, int(math.floor(sc_mean - 1.5 * sc_std)))
+        max_allowed = max(min_allowed, int(math.ceil(sc_mean + 1.5 * sc_std)))
+    else:
+        min_allowed = max(1, int(math.floor(sc_mean * float(rule["min_ratio"]))))
+        max_allowed = max(min_allowed, int(math.ceil(sc_mean * float(rule["max_ratio"]))))
+
+    comp_var = round(18.0 + 24.0 * (1.0 - alpha), 1)
+    boxes = OP_SLOT_LAYOUTS.get(chassis["ids_operator"], OP_SLOT_LAYOUTS["single"])
+    comp_slots = []
+    for i, comp in enumerate(chassis["components"]):
+        slot_box = boxes[min(i, len(boxes) - 1)]
+        comp_slots.append(
+            {
+                "component": comp,
+                "box_mean": [round(float(x), 1) for x in slot_box],
+                "box_var": [comp_var] * 4,
+            }
+        )
+    source = "observed" if (n >= 3 and len(group["works"]) >= 2) else "mixed"
+    confidence = round(min(0.98, cat_conf * (0.35 + 0.65 * alpha)), 3)
+    top_masters = [
+        {"calligrapher": str(a), "count": int(c)}
+        for a, c in group["masters"].most_common(5)
+    ]
+    best = group.get("best") or {}
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "char": chassis["char"],
+        "script_category": cat,
+        "in_gb2312": bool(chassis["in_gb2312"]),
+        "ids": chassis["ids"],
+        "ids_operator": chassis["ids_operator"],
+        "components": list(chassis["components"]),
+        "component_slots": comp_slots,
+        "stroke_count_prior": {
+            "mean": round(sc_mean, 3),
+            "var": round(sc_v, 3),
+            "min_allowed": int(min_allowed),
+            "max_allowed": int(max_allowed),
+        },
+        "stroke_order_priors": list(chassis["stroke_order_priors"]),
+        "proportion_stats": {
+            "aspect_mean": round(aspect_m, 4), "aspect_var": round(aspect_v, 4),
+            "kangjian_mean": round(kj_m, 4), "kangjian_var": round(kj_v, 4),
+            "zhonggong_mean": round(zg_m, 4), "zhonggong_var": round(zg_v, 4),
+        },
+        "stroke_stats": {
+            "thick_thin_mean": round(tt_m, 4), "thick_thin_var": round(tt_v, 4),
+            "ink_density_mean": round(ink_m, 4), "ink_density_var": round(ink_v, 4),
+            "arch_mean": round(arch_m, 4), "arch_var": round(arch_v, 4),
+            "ligature_mean": round(lig_m, 4), "ligature_var": round(lig_v, 4),
+            "wobble_mean": round(wob_m, 4), "wobble_var": round(wob_v, 4),
+            "stroke_radius_mean": round(rad_m, 4), "stroke_radius_var": round(rad_v, 4),
+            "stroke_len_mean": round(len_m, 4), "stroke_len_var": round(len_v, 4),
+        },
+        "exemplar_support_count": int(n),
+        "work_count": int(len(group["works"])),
+        "master_count": int(len(group["masters"])),
+        "n_eff": round(n_eff, 3),
+        "shrink_weight": round(alpha, 4),
+        "source": source,
+        "confidence": confidence,
+        "weighting_mode": "page_balanced_mean_var",
+        "top_masters": top_masters,
+        "exemplar_record_id": best.get("record_id"),
+        "exemplar_source_id": best.get("source_id"),
+        "updated_at": now,
+    }
+
+
+def _unseen_char_record(
+    cat: str,
+    chassis: dict[str, Any],
+    cat_prior: dict[str, float],
+    cat_conf: float,
+    rule: dict[str, float],
+    now: str,
+) -> dict[str, Any]:
+    sc_mean = max(1.0, chassis["stroke_count"] * float(rule["mean_scale"]))
+    sc_var = float(rule["var_base"])
+    sc_prior = {
+        "mean": round(sc_mean, 3),
+        "var": round(sc_var, 3),
+        "min_allowed": max(1, int(math.floor(sc_mean * float(rule["min_ratio"])))),
+        "max_allowed": max(1, int(math.ceil(sc_mean * float(rule["max_ratio"])))),
+    }
+    sc_prior["max_allowed"] = max(sc_prior["min_allowed"], sc_prior["max_allowed"])
+    boxes = OP_SLOT_LAYOUTS.get(chassis["ids_operator"], OP_SLOT_LAYOUTS["single"])
+    comp_slots = [
+        {
+            "component": comp,
+            "box_mean": [round(float(x), 1) for x in boxes[min(i, len(boxes) - 1)]],
+            "box_var": [42.0] * 4,
+        }
+        for i, comp in enumerate(chassis["components"])
+    ]
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "char": chassis["char"],
+        "script_category": cat,
+        "in_gb2312": bool(chassis["in_gb2312"]),
+        "ids": chassis["ids"],
+        "ids_operator": chassis["ids_operator"],
+        "components": list(chassis["components"]),
+        "component_slots": comp_slots,
+        "stroke_count_prior": sc_prior,
+        "stroke_order_priors": list(chassis["stroke_order_priors"]),
+        "proportion_stats": {
+            "aspect_mean": cat_prior["aspect_mean"], "aspect_var": cat_prior["aspect_var"],
+            "kangjian_mean": cat_prior["kangjian_mean"], "kangjian_var": cat_prior["kangjian_var"],
+            "zhonggong_mean": cat_prior["zhonggong_mean"], "zhonggong_var": cat_prior["zhonggong_var"],
+        },
+        "stroke_stats": {
+            "thick_thin_mean": cat_prior["thick_thin_mean"], "thick_thin_var": cat_prior["thick_thin_var"],
+            "ink_density_mean": cat_prior["ink_density_mean"], "ink_density_var": cat_prior["ink_density_var"],
+            "arch_mean": cat_prior["arch_mean"], "arch_var": cat_prior["arch_var"],
+            "ligature_mean": cat_prior["ligature_mean"], "ligature_var": cat_prior["ligature_var"],
+            "wobble_mean": cat_prior["wobble_mean"], "wobble_var": cat_prior["wobble_var"],
+            "stroke_radius_mean": cat_prior["stroke_radius_mean"], "stroke_radius_var": cat_prior["stroke_radius_var"],
+            "stroke_len_mean": cat_prior["stroke_len_mean"], "stroke_len_var": cat_prior["stroke_len_var"],
+        },
+        "exemplar_support_count": 0,
+        "work_count": 0,
+        "master_count": 0,
+        "n_eff": 0.0,
+        "shrink_weight": 0.0,
+        "source": "chassis_prior",
+        "confidence": round(0.30 * cat_conf, 3),
+        "weighting_mode": "page_balanced_mean_var",
+        "top_masters": [],
+        "exemplar_record_id": None,
+        "exemplar_source_id": None,
+        "updated_at": now,
+    }
+
+
+_STAGE3_COLS = [
+    "script_category", "char", "in_gb2312", "ids", "ids_operator", "components_json",
+    "source", "support_count", "work_count", "master_count", "confidence",
+    "stroke_count_prior_json", "proportion_stats_json", "component_slots_json",
+    "stroke_order_priors_json", "stroke_stats_json", "top_masters_json",
+    "record_json", "updated_at",
+]
+
+_CAT_MASTER_COLS = [
+    "script_category", "glyph_count", "work_count", "master_count", "observed_chars",
+    "confidence", "macro_metrics_json", "stroke_atoms_json", "radical_bank_json",
+    "exemplar_chars_json", "payload_json", "updated_at",
+]
+
+_MASTER_ASSET_COLS = [
+    "master_key", "calligrapher", "script_category", "glyph_count", "work_count",
+    "support_chars", "confidence", "asset_json", "updated_at",
+]
+
+
+def _upsert_rows(conn: sqlite3.Connection, table: str, cols: list[str], rows: list[dict[str, Any]], conflict_cols: tuple[str, ...]) -> None:
+    if not rows:
+        return
+    placeholders = ",".join("?" for _ in cols)
+    updates = ",".join(f"{c}=excluded.{c}" for c in cols if c not in conflict_cols)
+    sql = f"INSERT INTO {table} ({','.join(cols)}) VALUES ({placeholders}) ON CONFLICT({','.join(conflict_cols)}) DO UPDATE SET {updates}"
+    conn.executemany(sql, [tuple(r.get(c) for c in cols) for r in rows])
+
+
+def _write_json(path: Path, obj: Any, *, pretty: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(obj, ensure_ascii=False, indent=2 if pretty else None, separators=None if pretty else (",", ":"))
+    path.write_text(text, encoding="utf-8")
+
+
+def _build_category_master(
+    cat: str,
+    agg: dict[str, Any],
+    now: str,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, float], float]:
+    stats = _metric_stats(agg["metrics"])
+    macro_raw = _macro_from_stats(stats)
+    n = int(agg["glyph_count"])
+    n_eff = max((float(stats[k].get("n_eff", 0.0) or 0.0) for k in _METRIC_KEYS), default=0.0)
+    n_works = len(agg["works"])
+    n_masters = len(agg["masters"])
+    conf = _weighted_confidence(n_eff, n_works) if n > 0 else 0.0
+    macro = dict(macro_raw)
+    macro.update(
+        {
+            "glyph_count": n,
+            "work_count": n_works,
+            "master_count": n_masters,
+            "observed_chars": len(agg["by_char"]),
+            "weighting_mode": "page_balanced_mean_var",
+            "confidence": conf,
+        }
+    )
+    cat_prior = _cat_prior_from_macro(macro)
+    stroke_atoms: dict[str, Any] = {}
+    all_classes = set(agg["stroke_atoms"].keys()) | set(STROKE_CLASSES)
+    for cls in _stroke_class(all_classes):
+        acc = agg["stroke_atoms"].get(cls)
+        d = acc.to_dict() if acc is not None else StrokeAtomAcc().to_dict()
+        d["availability"] = bool(int(d.get("sample_count", 0)) > 0)
+        d["confidence"] = round(min(0.98, conf * (0.35 + 0.65 * min(1.0, int(d.get("sample_count", 0)) / 500.0))), 3)
+        stroke_atoms[cls] = d
+    macros = macro
+    radical_bank = _radical_list(agg["radicals"], 50)
+    exemplars = []
+    for ch, g in agg["by_char"].items():
+        best = g.get("best") or {}
+        exemplars.append(
+            {
+                "char": ch,
+                "support_count": int(g["n"]),
+                "work_count": len(g["works"]),
+                "master_count": len(g["masters"]),
+                "score": float(best.get("score", 0.0) or 0.0),
+                "record_id": best.get("record_id"),
+                "source_id": best.get("source_id"),
+                "calligrapher": best.get("calligrapher"),
+                "stroke_count": best.get("stroke_count"),
+            }
+        )
+    exemplars.sort(key=lambda x: (-x["support_count"], -x["work_count"], -x["score"], x["char"]))
+    exemplars = exemplars[:32]
+    payload = {
+        "schema_version": SCHEMA_VERSION,
+        "script_category": cat,
+        "is_top_level_category": True,
+        "canonical_5_categories": list(CANONICAL_SCRIPT_5),
+        "weighting_mode": "page_balanced_mean_var",
+        "generated_utc": now,
+        "macro_metrics": macros,
+        "stroke_atoms": stroke_atoms,
+        "radical_bank": radical_bank,
+        "exemplars": exemplars,
+        "source_stats": {
+            "production_eligible_glyphs": n,
+            "observed_chars": len(agg["by_char"]),
+            "work_count": n_works,
+            "master_count": n_masters,
+        },
+    }
+    row = {
+        "script_category": cat,
+        "glyph_count": n,
+        "work_count": n_works,
+        "master_count": n_masters,
+        "observed_chars": len(agg["by_char"]),
+        "confidence": conf,
+        "macro_metrics_json": _json_compact(macro),
+        "stroke_atoms_json": _json_compact(stroke_atoms),
+        "radical_bank_json": _json_compact(radical_bank),
+        "exemplar_chars_json": _json_compact(exemplars),
+        "payload_json": _json_compact(payload),
+        "updated_at": now,
+    }
+    return row, payload, stroke_atoms, cat_prior, conf
+
+
+def run_stage3(
+    db_path: str | Path,
+    *,
+    chassis_path: str | Path | None = None,
+    export_dir: str | Path | None = None,
+    include_reference: bool = False,
+    progress: bool = True,
+) -> dict[str, Any]:
+    t0 = time.time()
+    db_path = Path(db_path)
+    conn = init_db(db_path)
+    try:
+        if chassis_path is None:
+            chassis_path = db_path.parent / "layer0_structural" / "chassis_10k.jsonl"
+        chassis_path = Path(chassis_path)
+        if not chassis_path.exists():
+            raise FileNotFoundError(f"Layer-0 chassis not found: {chassis_path}")
+        chassis_rows = load_chassis(chassis_path)
+        chassis_map = {r["char"]: r for r in chassis_rows}
+        if progress:
+            print(f"[Stage 3] chassis={len(chassis_rows)} chars, loading Stage 2 rows...", flush=True)
+
+        weights = _build_input_weights(conn, include_reference=include_reference)
+        rows = _select_stage3_rows(conn, include_reference=include_reference)
+        cat_aggs: dict[str, dict[str, Any]] = {cat: _blank_cat_agg() for cat in CANONICAL_SCRIPT_5}
+        master_aggs: dict[tuple[str, str], dict[str, Any]] = {}
+        eligible_pred = (
+            "s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A')"
+            if include_reference else "s2.status='ok' AND s0.production_eligible=1"
+        )
+        unlabeled_skipped = int(conn.execute(
+            f"""SELECT COUNT(*) FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id=s2.record_id
+                WHERE {eligible_pred} AND (s2.effective_script IS NULL OR s2.effective_script NOT IN ('kai','running','cursive','clerical','seal'))"""
+        ).fetchone()[0] or 0)
+        input_counts = {"rows": len(rows), "by_script": Counter(), "unlabeled_skipped": unlabeled_skipped, "non_canonical_skipped": 0}
+
+        for r in rows:
+            cat = str(r["effective_script"] or "unknown")
+            if cat not in cat_aggs:
+                if cat != "unknown":
+                    input_counts["non_canonical_skipped"] += 1
+                continue
+            input_counts["by_script"][cat] += 1
+            agg = cat_aggs[cat]
+            agg["glyph_count"] += 1
+            src = str(r["source_id"] or "")
+            callig = str(r["calligrapher"] or "")
+            ch = str(r["char"] or "")
+            agg["works"].add(src)
+            if callig:
+                agg["masters"].add(callig)
+            w = float(weights.get(src, 1.0))
+            try:
+                structural = json.loads(r["structural_json"]) if r["structural_json"] else {}
+                style = json.loads(r["style_json"]) if r["style_json"] else {}
+                strokes = json.loads(zlib.decompress(r["strokes_z"]).decode("utf-8")) if r["strokes_z"] else []
+            except Exception:
+                strokes = []
+                structural = {}
+                style = {}
+            if not isinstance(strokes, list):
+                strokes = []
+            arc_r = _f(structural.get("aspect_ratio"))
+            zg = _f(structural.get("zhonggong_ratio"))
+            has_heng = bool(style.get("has_horizontal_stroke"))
+            kj = _f(style.get("kangjian_deg")) if has_heng else None
+            sc = float(r["stroke_count"] or 0)
+            # stroke-level geometry for mean radius / length
+            radii, lens = [], []
+            for st in strokes:
+                if not isinstance(st, dict):
+                    continue
+                _ang, _arc, length, radius, _p = _stroke_geom(st)
+                radii.append(radius)
+                lens.append(length)
+            avg_radius = (sum(radii) / len(radii)) if radii else None
+            avg_len = (sum(lens) / len(lens)) if lens else None
+            vals = {
+                "aspect": arc_r,
+                "zhonggong": zg,
+                "kangjian": kj,
+                "stroke_count": sc if sc > 0 else None,
+                "thick_thin": _f(style.get("thick_thin_ratio")),
+                "ink_density": _f(style.get("ink_density")),
+                "arch": _f(style.get("arch_ratio")),
+                "ligature": _f(style.get("ligature_rate")),
+                "wobble": _f(style.get("wobble_rms_px")),
+                "stroke_radius": avg_radius,
+                "stroke_len": avg_len,
+            }
+            _update_metrics(agg["metrics"], vals, w)
+
+            cg = agg["by_char"].get(ch)
+            if cg is None:
+                cg = {"n": 0, "works": set(), "masters": Counter(), "metrics": defaultdict(WStat), "best": None}
+                agg["by_char"][ch] = cg
+            cg["n"] += 1
+            cg["works"].add(src)
+            if callig:
+                cg["masters"][callig] += 1
+            _update_metrics(cg["metrics"], vals, w)
+            chassis_row = chassis_map.get(ch) or {
+                "char": ch, "ids": ch, "ids_operator": "single", "components": [ch],
+                "stroke_count": max(1, int(sc or 1)), "stroke_order_priors": [], "in_gb2312": _in_gb2312(ch),
+            }
+            score = _exemplar_score(chassis_row["stroke_count"], int(sc or 0), style, structural)
+            if cg["best"] is None or score > float(cg["best"].get("score", 0.0)):
+                cg["best"] = {
+                    "record_id": r["record_id"], "source_id": src, "calligrapher": callig or None,
+                    "char": ch, "stroke_count": int(sc or 0), "score": score,
+                }
+            _radical_inc(agg["radicals"], chassis_row["components"], ch, w)
+
+            # master asset aggregation
+            if callig:
+                mkey = (callig, cat)
+                mg = master_aggs.get(mkey)
+                if mg is None:
+                    mg = _blank_master_agg()
+                    master_aggs[mkey] = mg
+                mg["glyph_count"] += 1
+                mg["works"].add(src)
+                mg["chars"].add(ch)
+                _update_metrics(mg["metrics"], vals, w)
+                _radical_inc(mg["radicals"], chassis_row["components"], ch, w)
+                _push_exemplar(
+                    mg["exemplars"],
+                    {
+                        "record_id": r["record_id"], "source_id": src, "calligrapher": callig or None,
+                        "char": ch, "stroke_count": int(sc or 0), "score": score,
+                    },
+                    8,
+                )
+                # Also master stroke atoms
+                for st in strokes:
+                    if not isinstance(st, dict):
+                        continue
+                    cls = str(st.get("stroke_class") or "")
+                    if cls not in STROKE_CLASSES:
+                        continue
+                    ang, arc, length, radius, pressure = _stroke_geom(st)
+                    mg["stroke_atoms"][cls].add(ang, arc, length, radius, pressure, w)
+            for st in strokes:
+                if not isinstance(st, dict):
+                    continue
+                cls = str(st.get("stroke_class") or "")
+                if cls not in STROKE_CLASSES:
+                    continue
+                ang, arc, length, radius, pressure = _stroke_geom(st)
+                agg["stroke_atoms"][cls].add(ang, arc, length, radius, pressure, w)
+
+        if progress:
+            print(f"[Stage 3] aggregated {len(rows)} eligible rows in {time.time() - t0:.1f}s", flush=True)
+
+        # Resolve export locations: default to gitignored layer1/layer2 dirs next to the DB.
+        if export_dir is None:
+            export_root = db_path.parent
+            export_l1 = export_root / "layer1_categories" / "corpus_stage3"
+            export_l2 = export_root / "layer2_masters" / "corpus_stage3"
+        else:
+            export_root = Path(export_dir)
+            export_l1 = export_root / "layer1_categories"
+            export_l2 = export_root / "layer2_masters"
+        export_l1.mkdir(parents=True, exist_ok=True)
+        export_l2.mkdir(parents=True, exist_ok=True)
+
+        now = _utc_now()
+        conn.execute("DELETE FROM corpus_stage3")
+        conn.execute("DELETE FROM corpus_stage3_category_masters")
+        conn.execute("DELETE FROM corpus_stage3_master_assets")
+        conn.commit()
+
+        cat_master_rows: list[dict[str, Any]] = []
+        cat_payloads: dict[str, dict[str, Any]] = {}
+        cat_priors: dict[str, dict[str, float]] = {}
+        cat_confs: dict[str, float] = {}
+        cat_atom_priors: dict[str, dict[str, Any]] = {}
+        cat_macro: dict[str, dict[str, Any]] = {}
+        for cat in CANONICAL_SCRIPT_5:
+            agg = cat_aggs[cat]
+            row, payload, atoms, prior, conf = _build_category_master(cat, agg, now)
+            cat_master_rows.append(row)
+            cat_payloads[cat] = payload
+            cat_priors[cat] = prior
+            cat_confs[cat] = conf
+            cat_atom_priors[cat] = atoms
+            cat_macro[cat] = payload["macro_metrics"]
+        _upsert_rows(conn, "corpus_stage3_category_masters", _CAT_MASTER_COLS, cat_master_rows, ("script_category",))
+        conn.commit()
+
+        # Build the 5 x 10,200 full-charset statistical banks.
+        bank_summary: dict[str, Any] = {}
+        total_bank_rows = 0
+        total_by_source = Counter()
+        for cat in CANONICAL_SCRIPT_5:
+            cat_dir = export_l1 / cat
+            cat_dir.mkdir(parents=True, exist_ok=True)
+            _write_json(cat_dir / "master_skeleton.json", cat_payloads[cat], pretty=True)
+            bank_file = cat_dir / "full_charset.jsonl"
+            prior = cat_priors[cat]
+            conf = cat_confs[cat]
+            rule = SCRIPT_STROKE_RULES[cat]
+            char_groups = cat_aggs[cat]["by_char"]
+            bank_rows: list[dict[str, Any]] = []
+            counts = Counter()
+            conf_sum = 0.0
+            gb_hits = 0
+            with bank_file.open("w", encoding="utf-8") as fh:
+                for chassis in chassis_rows:
+                    ch = chassis["char"]
+                    if chassis["in_gb2312"]:
+                        gb_hits += 1
+                    group = char_groups.get(ch)
+                    if group is not None and int(group["n"]) > 0:
+                        rec = _observed_char_record(cat, chassis, group, prior, conf, rule, now)
+                    else:
+                        rec = _unseen_char_record(cat, chassis, prior, conf, rule, now)
+                    counts[rec["source"]] += 1
+                    total_by_source[rec["source"]] += 1
+                    conf_sum += float(rec["confidence"])
+                    fh.write(_json_compact(rec) + "\n")
+                    bank_rows.append(
+                        {
+                            "script_category": cat,
+                            "char": ch,
+                            "in_gb2312": 1 if chassis["in_gb2312"] else 0,
+                            "ids": rec["ids"],
+                            "ids_operator": rec["ids_operator"],
+                            "components_json": _json_compact(rec["components"]),
+                            "source": rec["source"],
+                            "support_count": int(rec["exemplar_support_count"]),
+                            "work_count": int(rec["work_count"]),
+                            "master_count": int(rec["master_count"]),
+                            "confidence": float(rec["confidence"]),
+                            "stroke_count_prior_json": _json_compact(rec["stroke_count_prior"]),
+                            "proportion_stats_json": _json_compact(rec["proportion_stats"]),
+                            "component_slots_json": _json_compact(rec["component_slots"]),
+                            "stroke_order_priors_json": _json_compact(rec["stroke_order_priors"]),
+                            "stroke_stats_json": _json_compact(rec["stroke_stats"]),
+                            "top_masters_json": _json_compact(rec["top_masters"]),
+                            "record_json": _json_compact(rec),
+                            "updated_at": now,
+                        }
+                    )
+                    if len(bank_rows) >= 1000:
+                        _upsert_rows(conn, "corpus_stage3", _STAGE3_COLS, bank_rows, ("script_category", "char"))
+                        bank_rows.clear()
+            if bank_rows:
+                _upsert_rows(conn, "corpus_stage3", _STAGE3_COLS, bank_rows, ("script_category", "char"))
+            conn.commit()
+            total_bank_rows += len(chassis_rows)
+            bank_summary[cat] = {
+                "total_chars": len(chassis_rows),
+                "gb2312_chars": gb_hits,
+                "observed": counts.get("observed", 0),
+                "mixed": counts.get("mixed", 0),
+                "chassis_prior": counts.get("chassis_prior", 0),
+                "direct_observed_hits": counts.get("observed", 0) + counts.get("mixed", 0),
+                "mean_confidence": round(conf_sum / max(1, len(chassis_rows)), 4),
+                "file": str(bank_file),
+                "category_confidence": conf,
+            }
+            if progress:
+                print(
+                    f"[Stage 3] {cat}: bank={len(chassis_rows)} observed={counts.get('observed',0)} "
+                    f"mixed={counts.get('mixed',0)} prior={counts.get('chassis_prior',0)} ({time.time()-t0:.1f}s)",
+                    flush=True,
+                )
+
+        # Build calligrapher master assets (empirical-Bayes shrunk toward category prior).
+        master_rows: list[dict[str, Any]] = []
+        master_summaries: list[dict[str, Any]] = []
+        master_dir = export_l2
+        master_dir.mkdir(parents=True, exist_ok=True)
+        for (callig, cat), mg in sorted(master_aggs.items(), key=lambda kv: (-kv[1]["glyph_count"], kv[0])):
+            n = int(mg["glyph_count"])
+            alpha = min(0.95, n / (n + PRIOR_STRENGTH))
+            raw_stats = _metric_stats(mg["metrics"])
+            raw_macro = _macro_from_stats(raw_stats)
+            prior = cat_priors[cat]
+            shrunk: dict[str, Any] = {}
+            for k in _METRIC_KEYS:
+                om = float(raw_stats[k].get("mean", 0.0) or 0.0)
+                ov = float(raw_stats[k].get("var", 0.0) or 0.0)
+                pm = float(prior.get(f"{k}_mean", DEFAULT_CAT_PRIOR.get(f"{k}_mean", 0.0)) or 0.0)
+                pv = float(prior.get(f"{k}_var", DEFAULT_CAT_PRIOR.get(f"{k}_var", 0.0)) or 0.0)
+                m, v = _shrink_mean_var(om, ov, pm, pv, alpha)
+                shrunk[f"{k}_mean"] = m
+                shrunk[f"{k}_var"] = v
+            cat_conf = cat_confs[cat]
+            mconf = round(min(0.98, alpha * cat_conf), 3)
+            raw_atoms: dict[str, Any] = {}
+            atoms: dict[str, Any] = {}
+            for cls in STROKE_CLASSES:
+                acc = mg["stroke_atoms"].get(cls)
+                d = acc.to_dict() if acc is not None else StrokeAtomAcc().to_dict()
+                raw_atoms[cls] = d
+                atoms[cls] = _shrink_atom(d, cat_atom_priors[cat].get(cls), alpha)
+            asset = {
+                "schema_version": SCHEMA_VERSION,
+                "calligrapher": callig,
+                "script_category": cat,
+                "glyph_count": n,
+                "work_count": len(mg["works"]),
+                "support_chars": len(mg["chars"]),
+                "confidence": mconf,
+                "shrink_weight": round(alpha, 4),
+                "prior_strength": PRIOR_STRENGTH,
+                "weighting_mode": "page_balanced_mean_var",
+                "generated_utc": now,
+                "macro_metrics": shrunk,
+                "raw_macro_metrics": raw_macro,
+                "stroke_atoms": atoms,
+                "raw_stroke_atoms": raw_atoms,
+                "radical_bank": _radical_list(mg["radicals"], 30),
+                "exemplars": mg["exemplars"][:8],
+            }
+            master_key = "m_" + hashlib.sha1(f"{callig}|{cat}".encode("utf-8")).hexdigest()[:12] + "_" + cat
+            asset["master_key"] = master_key
+            row = {
+                "master_key": master_key,
+                "calligrapher": callig,
+                "script_category": cat,
+                "glyph_count": n,
+                "work_count": len(mg["works"]),
+                "support_chars": len(mg["chars"]),
+                "confidence": mconf,
+                "asset_json": _json_compact(asset),
+                "updated_at": now,
+            }
+            master_rows.append(row)
+            master_summaries.append(
+                {
+                    "master_key": master_key,
+                    "calligrapher": callig,
+                    "script_category": cat,
+                    "glyph_count": n,
+                    "work_count": len(mg["works"]),
+                    "support_chars": len(mg["chars"]),
+                    "confidence": mconf,
+                }
+            )
+            if len(master_rows) >= 500:
+                _upsert_rows(conn, "corpus_stage3_master_assets", _MASTER_ASSET_COLS, master_rows, ("master_key",))
+                master_rows.clear()
+            _write_json(master_dir / cat / f"{master_key}.json", asset)
+        if master_rows:
+            _upsert_rows(conn, "corpus_stage3_master_assets", _MASTER_ASSET_COLS, master_rows, ("master_key",))
+        conn.commit()
+
+        # Export indexes.
+        index_summary = {
+            "schema_version": SCHEMA_VERSION,
+            "generated_utc": now,
+            "canonical_5_categories": list(CANONICAL_SCRIPT_5),
+            "weighting_mode": "page_balanced_mean_var",
+            "eligibility": "stage2_ok AND stage0_production_eligible" if not include_reference else "stage2_ok AND provenance authentic/copy_A",
+            "full_charset_banks": bank_summary,
+        }
+        _write_json(export_l1 / "index_summary.json", index_summary, pretty=True)
+        master_index = {
+            "schema_version": SCHEMA_VERSION,
+            "generated_utc": now,
+            "total_master_assets": len(master_summaries),
+            "distinct_calligraphers": len({m["calligrapher"] for m in master_summaries}),
+            "top_masters": master_summaries[:100],
+        }
+        _write_json(export_l2 / "index.json", master_index, pretty=True)
+
+        elapsed = round(time.time() - t0, 2)
+        summary = _build_stage3_summary(
+            conn, db_path=db_path, chassis_path=chassis_path, export_l1=export_l1, export_l2=export_l2,
+            input_counts=input_counts, bank_summary=bank_summary, total_bank_rows=total_bank_rows,
+            total_by_source=total_by_source, master_summaries=master_summaries, cat_macro=cat_macro,
+            elapsed_sec=elapsed, include_reference=include_reference,
+        )
+        return summary
+    finally:
+        conn.close()
+
+
+def _build_stage3_summary(
+    conn: sqlite3.Connection,
+    *,
+    db_path: Path,
+    chassis_path: Path,
+    export_l1: Path,
+    export_l2: Path,
+    input_counts: dict[str, Any],
+    bank_summary: dict[str, Any],
+    total_bank_rows: int,
+    total_by_source: Counter,
+    master_summaries: list[dict[str, Any]],
+    cat_macro: dict[str, Any],
+    elapsed_sec: float,
+    include_reference: bool,
+) -> dict[str, Any]:
+    def scalar(sql: str) -> int:
+        row = conn.execute(sql).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+
+    stage3_rows = scalar("SELECT COUNT(*) FROM corpus_stage3")
+    cat_rows = scalar("SELECT COUNT(*) FROM corpus_stage3_category_masters")
+    master_rows = scalar("SELECT COUNT(*) FROM corpus_stage3_master_assets")
+    stage2_rows = scalar("SELECT COUNT(*) FROM corpus_stage2")
+    stage2_ok = scalar("SELECT COUNT(*) FROM corpus_stage2 WHERE status='ok'")
+    by_cat_bank = {
+        str(r[0]): {
+            "total": int(r[1]), "observed_or_mixed": int(r[2] or 0),
+            "chassis_prior": int(r[3] or 0), "mean_confidence": round(float(r[4] or 0.0), 4),
+        }
+        for r in conn.execute(
+            """SELECT script_category, COUNT(*), SUM(source!='chassis_prior'), SUM(source='chassis_prior'), AVG(confidence)
+               FROM corpus_stage3 GROUP BY script_category ORDER BY script_category"""
+        )
+    }
+    masters_by_cat = Counter(m["script_category"] for m in master_summaries)
+    cats = {}
+    for cat in CANONICAL_SCRIPT_5:
+        macro = cat_macro.get(cat, {})
+        cats[cat] = {
+            "macro_metrics": macro,
+            "bank": bank_summary.get(cat, {}),
+            "bank_db": by_cat_bank.get(cat, {}),
+            "master_assets": int(masters_by_cat.get(cat, 0)),
+        }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "generated_at": _utc_now(),
+        "db_path": str(db_path),
+        "chassis_path": str(chassis_path),
+        "export_dirs": {"layer1_categories": str(export_l1), "layer2_masters": str(export_l2)},
+        "eligibility": "stage2_ok AND stage0_production_eligible" if not include_reference else "stage2_ok AND provenance authentic/copy_A",
+        "weighting_mode": "page_balanced_mean_var",
+        "elapsed_sec": elapsed_sec,
+        "input": {
+            "stage2_rows": stage2_rows,
+            "stage2_ok_rows": stage2_ok,
+            "eligible_rows_considered": input_counts["rows"],
+            "eligible_by_script": dict(input_counts["by_script"]),
+            "unlabeled_skipped": int(input_counts["unlabeled_skipped"]),
+            "non_canonical_skipped": int(input_counts["non_canonical_skipped"]),
+        },
+        "coverage": {
+            "stage3_bank_rows": stage3_rows,
+            "expected_bank_rows": total_bank_rows,
+            "category_masters": cat_rows,
+            "master_assets": master_rows,
+            "bank_by_source": dict(total_by_source),
+        },
+        "categories": cats,
+        "master_assets": {
+            "total": master_rows,
+            "distinct_calligraphers": len({m["calligrapher"] for m in master_summaries}),
+            "top_10": master_summaries[:10],
+        },
+    }
+
+
+def summarize_stage3(db_path: str | Path) -> dict[str, Any]:
+    conn = connect(Path(db_path))
+    try:
+        def scalar(sql: str) -> int:
+            row = conn.execute(sql).fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+
+        cats = {}
+        for r in conn.execute(
+            """SELECT script_category, glyph_count, work_count, master_count, observed_chars,
+                      confidence, macro_metrics_json
+               FROM corpus_stage3_category_masters ORDER BY script_category"""
+        ):
+            cats[str(r[0])] = {
+                "glyph_count": int(r[1] or 0),
+                "work_count": int(r[2] or 0),
+                "master_count": int(r[3] or 0),
+                "observed_chars": int(r[4] or 0),
+                "confidence": round(float(r[5] or 0.0), 4),
+                "macro_metrics": json.loads(r[6]) if r[6] else {},
+            }
+        # Group source counts per category.
+        b: dict[str, Counter] = defaultdict(Counter)
+        for r in conn.execute("SELECT script_category, source, COUNT(*) FROM corpus_stage3 GROUP BY 1,2"):
+            b[str(r[0])][str(r[1])] = int(r[2])
+        bank = {cat: {"total": sum(c.values()), "by_source": dict(c)} for cat, c in b.items()}
+        masters = {
+            str(r[0]): int(r[1])
+            for r in conn.execute("SELECT script_category, COUNT(*) FROM corpus_stage3_master_assets GROUP BY 1")
+        }
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "db_path": str(db_path),
+            "coverage": {
+                "stage2_rows": scalar("SELECT COUNT(*) FROM corpus_stage2"),
+                "stage3_bank_rows": scalar("SELECT COUNT(*) FROM corpus_stage3"),
+                "category_masters": scalar("SELECT COUNT(*) FROM corpus_stage3_category_masters"),
+                "master_assets": scalar("SELECT COUNT(*) FROM corpus_stage3_master_assets"),
+            },
+            "categories": cats,
+            "bank": bank,
+            "master_assets_by_category": masters,
+        }
+    finally:
+        conn.close()

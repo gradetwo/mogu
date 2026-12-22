@@ -1,0 +1,78 @@
+{
+  "schema_version": "mogu-corpus-stage2/1.0",
+  "db_path": "/home/user/Doubao/chats/38461394314998274/mogu/os/v2/index.sqlite",
+  "coverage": {
+    "characters_total": 390347,
+    "stage1_rows": 390347,
+    "stage2_rows": 390347,
+    "stage2_coverage": 1.0
+  },
+  "stage2": {
+    "records": 390347,
+    "by_status": {
+      "ok": 390336,
+      "stage1_no_ink": 11
+    },
+    "by_rule": {
+      "unknown_adaptive": 321712,
+      "running_cursive_adaptive": 46436,
+      "orthodox_hv_prior": 22188,
+      "upstream_unavailable": 11
+    },
+    "by_rule_ok": {
+      "unknown_adaptive": 321712,
+      "running_cursive_adaptive": 46436,
+      "orthodox_hv_prior": 22188
+    },
+    "by_rule_stats": {
+      "unknown_adaptive": {
+        "rows": 321712,
+        "total_axis_adjusted": 0,
+        "total_direction_fixes": 0,
+        "mean_axis_jitter_before_deg": 13.4199,
+        "mean_axis_jitter_after_deg": 13.4199,
+        "axis_jitter_reduction_pct": 0.0,
+        "mean_stroke_count": 10.8024
+      },
+      "running_cursive_adaptive": {
+        "rows": 46436,
+        "total_axis_adjusted": 0,
+        "total_direction_fixes": 0,
+        "mean_axis_jitter_before_deg": 13.303,
+        "mean_axis_jitter_after_deg": 13.303,
+        "axis_jitter_reduction_pct": 0.0,
+        "mean_stroke_count": 10.5092
+      },
+      "orthodox_hv_prior": {
+        "rows": 22188,
+        "total_axis_adjusted": 107050,
+        "total_direction_fixes": 0,
+        "mean_axis_jitter_before_deg": 11.2954,
+        "mean_axis_jitter_after_deg": 8.2461,
+        "axis_jitter_reduction_pct": 27.0,
+        "mean_stroke_count": 11.4069
+      }
+    },
+    "by_effective_script": {
+      "unknown": 321714,
+      "running": 27989,
+      "cursive": 18454,
+      "kai": 13103,
+      "clerical": 5738,
+      "seal": 3349
+    },
+    "by_dataset": {
+      "gtang666/CalliTrain": 261734,
+      "gtang666/CalliBench": 121594,
+      "Tongji209/HCSU": 7019
+    },
+    "ok_rows": 390336,
+    "total_direction_fixes": 0,
+    "total_axis_adjusted": 107050,
+    "mean_axis_jitter_before_deg": 13.2852,
+    "mean_axis_jitter_after_deg": 13.1119,
+    "mean_wobble_before": 8.3908,
+    "mean_wobble_after": 8.3908,
+    "mean_stroke_count": 10.8019
+  }
+}

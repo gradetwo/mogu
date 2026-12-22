@@ -259,6 +259,90 @@ CREATE TABLE IF NOT EXISTS corpus_stage1 (
 CREATE INDEX IF NOT EXISTS idx_corpus_stage1_source ON corpus_stage1(source_id);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage1_dataset ON corpus_stage1(dataset_id, status);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage1_script ON corpus_stage1(script, status);
+
+-- Stage 2: script-specific prior optimisation over Stage 1 stroke keypoints.
+CREATE TABLE IF NOT EXISTS corpus_stage2 (
+  record_id TEXT PRIMARY KEY,
+  source_id TEXT,
+  dataset_id TEXT,
+  char TEXT,
+  script TEXT,
+  effective_script TEXT,
+  calligrapher TEXT,
+  status TEXT NOT NULL,
+  quality_grade TEXT,
+  rule_mode TEXT,
+  stroke_count INTEGER,
+  direction_fixes INTEGER DEFAULT 0,
+  axis_adjusted INTEGER DEFAULT 0,
+  axis_jitter_before_deg REAL,
+  axis_jitter_after_deg REAL,
+  wobble_before REAL,
+  wobble_after REAL,
+  structural_json TEXT,
+  style_json TEXT,
+  strokes_z BLOB,
+  prior_log_json TEXT,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(source_id) REFERENCES corpus_sources(source_id)
+);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage2_source ON corpus_stage2(source_id);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage2_dataset ON corpus_stage2(dataset_id, status);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage2_script ON corpus_stage2(effective_script, status);
+
+-- Stage 3: 5-category full-charset statistical skeleton bank (5 x 10,200 records).
+CREATE TABLE IF NOT EXISTS corpus_stage3 (
+  script_category TEXT NOT NULL,
+  char TEXT NOT NULL,
+  in_gb2312 INTEGER NOT NULL DEFAULT 0,
+  ids TEXT,
+  ids_operator TEXT,
+  components_json TEXT,
+  source TEXT NOT NULL,
+  support_count INTEGER NOT NULL DEFAULT 0,
+  work_count INTEGER NOT NULL DEFAULT 0,
+  master_count INTEGER NOT NULL DEFAULT 0,
+  confidence REAL NOT NULL DEFAULT 0,
+  stroke_count_prior_json TEXT,
+  proportion_stats_json TEXT,
+  component_slots_json TEXT,
+  stroke_order_priors_json TEXT,
+  stroke_stats_json TEXT,
+  top_masters_json TEXT,
+  record_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (script_category, char)
+);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage3_source ON corpus_stage3(source);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage3_char ON corpus_stage3(char);
+
+CREATE TABLE IF NOT EXISTS corpus_stage3_category_masters (
+  script_category TEXT PRIMARY KEY,
+  glyph_count INTEGER NOT NULL DEFAULT 0,
+  work_count INTEGER NOT NULL DEFAULT 0,
+  master_count INTEGER NOT NULL DEFAULT 0,
+  observed_chars INTEGER NOT NULL DEFAULT 0,
+  confidence REAL NOT NULL DEFAULT 0,
+  macro_metrics_json TEXT,
+  stroke_atoms_json TEXT,
+  radical_bank_json TEXT,
+  exemplar_chars_json TEXT,
+  payload_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS corpus_stage3_master_assets (
+  master_key TEXT PRIMARY KEY,
+  calligrapher TEXT NOT NULL,
+  script_category TEXT NOT NULL,
+  glyph_count INTEGER NOT NULL DEFAULT 0,
+  work_count INTEGER NOT NULL DEFAULT 0,
+  support_chars INTEGER NOT NULL DEFAULT 0,
+  confidence REAL NOT NULL DEFAULT 0,
+  asset_json TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage3_master_author ON corpus_stage3_master_assets(calligrapher, script_category);
 """
 
 

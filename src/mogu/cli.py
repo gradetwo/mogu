@@ -706,6 +706,50 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         _print_json(summary)
         return 0
+
+    if args.corpus_cmd in ("stage2", "stage3", "stage23", "stage2-summary", "stage3-summary"):
+        from mogu.corpus.stage2 import run_stage2, summarize_stage2
+        from mogu.corpus.stage3 import run_stage3, summarize_stage3
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        out_path = Path(args.out) if args.out else None
+        if args.corpus_cmd == "stage2-summary":
+            summary = summarize_stage2(db_path)
+        elif args.corpus_cmd == "stage3-summary":
+            summary = summarize_stage3(db_path)
+        else:
+            datasets = [x.strip() for x in args.datasets.split(",") if x.strip()] if getattr(args, "datasets", None) else None
+            chassis = Path(args.chassis) if getattr(args, "chassis", None) else None
+            export_dir = Path(args.export_dir) if getattr(args, "export_dir", None) else None
+            include_reference = bool(getattr(args, "include_reference", False))
+            s2 = None
+            s3 = None
+            if args.corpus_cmd in ("stage2", "stage23"):
+                s2 = run_stage2(
+                    db_path,
+                    datasets=datasets,
+                    workers=int(args.workers) if getattr(args, "workers", None) is not None else None,
+                    limit=int(args.limit) if getattr(args, "limit", None) is not None else None,
+                    skip_existing=bool(getattr(args, "resume", False)),
+                    progress=not bool(args.quiet),
+                )
+            if args.corpus_cmd in ("stage3", "stage23"):
+                s3 = run_stage3(
+                    db_path,
+                    chassis_path=chassis,
+                    export_dir=export_dir,
+                    include_reference=include_reference,
+                    progress=not bool(args.quiet),
+                )
+            if args.corpus_cmd == "stage23":
+                summary = {"stage2": s2, "stage3": s3}
+            else:
+                summary = s2 if s2 is not None else s3
+        if out_path is not None:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(summary)
+        return 0
     return 1
 
 
@@ -957,6 +1001,43 @@ def build_parser() -> argparse.ArgumentParser:
         p_st.add_argument("--out", default=None)
         p_st.add_argument("--db", default=None)
         p_st.set_defaults(func=_cmd_corpus)
+
+    p_s2 = corpus_sub.add_parser("stage2", help="Run Stage 2 script-specific prior optimisation over Stage 1 feature points")
+    p_s2.add_argument("--datasets", default=None, help="Comma-separated dataset_id filter")
+    p_s2.add_argument("--workers", type=int, default=None)
+    p_s2.add_argument("--limit", type=int, default=None, help="Limit characters processed (debug only)")
+    p_s2.add_argument("--resume", action="store_true", help="Skip characters already present in corpus_stage2")
+    p_s2.add_argument("--quiet", action="store_true")
+    p_s2.add_argument("--out", default=None)
+    p_s2.add_argument("--db", default=None)
+    p_s2.set_defaults(func=_cmd_corpus)
+
+    for stage_name, stage_help in (
+        ("stage3", "Build Stage 3 five-category full-charset statistical skeletons and calligrapher master assets"),
+        ("stage23", "Run Stage 2 and Stage 3 together"),
+    ):
+        p_s3 = corpus_sub.add_parser(stage_name, help=stage_help)
+        p_s3.add_argument("--chassis", default=None, help="Path to layer0 chassis_10k.jsonl (auto-detected next to DB by default)")
+        p_s3.add_argument("--export-dir", default=None, help="Optional export root (default: gitignored layer1/layer2 dirs next to DB)")
+        p_s3.add_argument("--include-reference", action="store_true", help="Include Stage 0 B/reference rows (default: production-eligible A only)")
+        p_s3.add_argument("--datasets", default=None, help="Comma-separated dataset_id filter (stage23 only)")
+        p_s3.add_argument("--workers", type=int, default=None)
+        p_s3.add_argument("--limit", type=int, default=None, help="Limit Stage 2 characters (stage23 only)")
+        p_s3.add_argument("--resume", action="store_true", help="Skip Stage 2 rows already present (stage23 only)")
+        p_s3.add_argument("--quiet", action="store_true")
+        p_s3.add_argument("--out", default=None)
+        p_s3.add_argument("--db", default=None)
+        p_s3.set_defaults(func=_cmd_corpus)
+
+    p_s2s = corpus_sub.add_parser("stage2-summary", help="Print Stage 2 coverage and statistics summary from SQLite")
+    p_s2s.add_argument("--db", default=None)
+    p_s2s.add_argument("--out", default=None)
+    p_s2s.set_defaults(func=_cmd_corpus)
+
+    p_s3s = corpus_sub.add_parser("stage3-summary", help="Print Stage 3 coverage and statistics summary from SQLite")
+    p_s3s.add_argument("--db", default=None)
+    p_s3s.add_argument("--out", default=None)
+    p_s3s.set_defaults(func=_cmd_corpus)
 
     p_cache = sub.add_parser("cache", help="Cache maintenance utilities")
     cache_sub = p_cache.add_subparsers(dest="cache_cmd", required=True)

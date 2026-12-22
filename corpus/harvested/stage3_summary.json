@@ -1,0 +1,386 @@
+{
+  "schema_version": "mogu-corpus-stage3/1.0",
+  "generated_at": "2026-12-22T10:18:59.588370+00:00",
+  "db_path": "/home/user/Doubao/chats/38461394314998274/mogu/os/v2/index.sqlite",
+  "chassis_path": "/home/user/Doubao/chats/38461394314998274/mogu/os/v2/layer0_structural/chassis_10k.jsonl",
+  "export_dirs": {
+    "layer1_categories": "/home/user/Doubao/chats/38461394314998274/mogu/os/v2/layer1_categories/corpus_stage3",
+    "layer2_masters": "/home/user/Doubao/chats/38461394314998274/mogu/os/v2/layer2_masters/corpus_stage3"
+  },
+  "eligibility": "stage2_ok AND stage0_production_eligible",
+  "weighting_mode": "page_balanced_mean_var",
+  "elapsed_sec": 59.22,
+  "input": {
+    "stage2_rows": 390347,
+    "stage2_ok_rows": 390336,
+    "eligible_rows_considered": 58314,
+    "eligible_by_script": {
+      "clerical": 4719,
+      "cursive": 16394,
+      "kai": 10033,
+      "running": 24237,
+      "seal": 2931
+    },
+    "unlabeled_skipped": 298763,
+    "non_canonical_skipped": 0
+  },
+  "coverage": {
+    "stage3_bank_rows": 51000,
+    "expected_bank_rows": 51000,
+    "category_masters": 5,
+    "master_assets": 606,
+    "bank_by_source": {
+      "chassis_prior": 39697,
+      "observed": 4690,
+      "mixed": 6613
+    }
+  },
+  "categories": {
+    "kai": {
+      "macro_metrics": {
+        "aspect_mean": 1.0079,
+        "aspect_var": 0.0651,
+        "zhonggong_mean": 0.4395,
+        "zhonggong_var": 0.0086,
+        "kangjian_mean": -7.7522,
+        "kangjian_var": 43.6993,
+        "stroke_count_mean": 12.0168,
+        "stroke_count_var": 10.1178,
+        "thick_thin_mean": 1.9882,
+        "thick_thin_var": 0.2347,
+        "ink_density_mean": 0.2147,
+        "ink_density_var": 0.0038,
+        "arch_mean": 0.0438,
+        "arch_var": 0.0008,
+        "ligature_mean": 0.3793,
+        "ligature_var": 0.0603,
+        "wobble_mean": 8.1139,
+        "wobble_var": 19.4945,
+        "stroke_radius_mean": 3.322,
+        "stroke_radius_var": 1.3759,
+        "stroke_len_mean": 184.2206,
+        "stroke_len_var": 1526.9857,
+        "glyph_count": 10033,
+        "work_count": 654,
+        "master_count": 91,
+        "observed_chars": 2518,
+        "weighting_mode": "page_balanced_mean_var",
+        "confidence": 0.95
+      },
+      "bank": {
+        "total_chars": 10200,
+        "gb2312_chars": 6763,
+        "observed": 928,
+        "mixed": 1525,
+        "chassis_prior": 7747,
+        "direct_observed_hits": 2453,
+        "mean_confidence": 0.3406,
+        "file": "/home/user/Doubao/chats/38461394314998274/mogu/os/v2/layer1_categories/corpus_stage3/kai/full_charset.jsonl",
+        "category_confidence": 0.95
+      },
+      "bank_db": {
+        "total": 10200,
+        "observed_or_mixed": 2453,
+        "chassis_prior": 7747,
+        "mean_confidence": 0.3406
+      },
+      "master_assets": 91
+    },
+    "running": {
+      "macro_metrics": {
+        "aspect_mean": 0.8899,
+        "aspect_var": 0.0934,
+        "zhonggong_mean": 0.4604,
+        "zhonggong_var": 0.0107,
+        "kangjian_mean": -6.0397,
+        "kangjian_var": 88.2836,
+        "stroke_count_mean": 11.4694,
+        "stroke_count_var": 10.3682,
+        "thick_thin_mean": 2.1989,
+        "thick_thin_var": 0.3359,
+        "ink_density_mean": 0.2165,
+        "ink_density_var": 0.0036,
+        "arch_mean": 0.0382,
+        "arch_var": 0.0011,
+        "ligature_mean": 0.3352,
+        "ligature_var": 0.0527,
+        "wobble_mean": 8.4024,
+        "wobble_var": 21.877,
+        "stroke_radius_mean": 3.3128,
+        "stroke_radius_var": 1.7825,
+        "stroke_len_mean": 173.6706,
+        "stroke_len_var": 1589.1354,
+        "glyph_count": 24237,
+        "work_count": 1609,
+        "master_count": 262,
+        "observed_chars": 3389,
+        "weighting_mode": "page_balanced_mean_var",
+        "confidence": 0.95
+      },
+      "bank": {
+        "total_chars": 10200,
+        "gb2312_chars": 6763,
+        "observed": 1645,
+        "mixed": 1633,
+        "chassis_prior": 6922,
+        "direct_observed_hits": 3278,
+        "mean_confidence": 0.3741,
+        "file": "/home/user/Doubao/chats/38461394314998274/mogu/os/v2/layer1_categories/corpus_stage3/running/full_charset.jsonl",
+        "category_confidence": 0.95
+      },
+      "bank_db": {
+        "total": 10200,
+        "observed_or_mixed": 3278,
+        "chassis_prior": 6922,
+        "mean_confidence": 0.3741
+      },
+      "master_assets": 262
+    },
+    "cursive": {
+      "macro_metrics": {
+        "aspect_mean": 0.8481,
+        "aspect_var": 0.0809,
+        "zhonggong_mean": 0.4415,
+        "zhonggong_var": 0.0117,
+        "kangjian_mean": -5.7542,
+        "kangjian_var": 88.8364,
+        "stroke_count_mean": 10.7218,
+        "stroke_count_var": 10.1905,
+        "thick_thin_mean": 2.2172,
+        "thick_thin_var": 0.3536,
+        "ink_density_mean": 0.2041,
+        "ink_density_var": 0.0041,
+        "arch_mean": 0.0347,
+        "arch_var": 0.0009,
+        "ligature_mean": 0.3476,
+        "ligature_var": 0.0602,
+        "wobble_mean": 8.0409,
+        "wobble_var": 19.399,
+        "stroke_radius_mean": 3.2282,
+        "stroke_radius_var": 2.0963,
+        "stroke_len_mean": 172.0456,
+        "stroke_len_var": 1361.7889,
+        "glyph_count": 16394,
+        "work_count": 1251,
+        "master_count": 167,
+        "observed_chars": 2842,
+        "weighting_mode": "page_balanced_mean_var",
+        "confidence": 0.95
+      },
+      "bank": {
+        "total_chars": 10200,
+        "gb2312_chars": 6763,
+        "observed": 1325,
+        "mixed": 1464,
+        "chassis_prior": 7411,
+        "direct_observed_hits": 2789,
+        "mean_confidence": 0.3564,
+        "file": "/home/user/Doubao/chats/38461394314998274/mogu/os/v2/layer1_categories/corpus_stage3/cursive/full_charset.jsonl",
+        "category_confidence": 0.95
+      },
+      "bank_db": {
+        "total": 10200,
+        "observed_or_mixed": 2789,
+        "chassis_prior": 7411,
+        "mean_confidence": 0.3564
+      },
+      "master_assets": 167
+    },
+    "clerical": {
+      "macro_metrics": {
+        "aspect_mean": 1.2347,
+        "aspect_var": 0.1697,
+        "zhonggong_mean": 0.463,
+        "zhonggong_var": 0.0111,
+        "kangjian_mean": -2.345,
+        "kangjian_var": 24.5577,
+        "stroke_count_mean": 12.3961,
+        "stroke_count_var": 9.9032,
+        "thick_thin_mean": 1.8684,
+        "thick_thin_var": 0.3384,
+        "ink_density_mean": 0.2646,
+        "ink_density_var": 0.0046,
+        "arch_mean": 0.0421,
+        "arch_var": 0.0008,
+        "ligature_mean": 0.2909,
+        "ligature_var": 0.0357,
+        "wobble_mean": 8.7824,
+        "wobble_var": 18.6554,
+        "stroke_radius_mean": 3.701,
+        "stroke_radius_var": 1.5625,
+        "stroke_len_mean": 191.2609,
+        "stroke_len_var": 2263.0305,
+        "glyph_count": 4719,
+        "work_count": 489,
+        "master_count": 48,
+        "observed_chars": 1608,
+        "weighting_mode": "page_balanced_mean_var",
+        "confidence": 0.949
+      },
+      "bank": {
+        "total_chars": 10200,
+        "gb2312_chars": 6763,
+        "observed": 487,
+        "mixed": 1087,
+        "chassis_prior": 8626,
+        "direct_observed_hits": 1574,
+        "mean_confidence": 0.3177,
+        "file": "/home/user/Doubao/chats/38461394314998274/mogu/os/v2/layer1_categories/corpus_stage3/clerical/full_charset.jsonl",
+        "category_confidence": 0.949
+      },
+      "bank_db": {
+        "total": 10200,
+        "observed_or_mixed": 1574,
+        "chassis_prior": 8626,
+        "mean_confidence": 0.3177
+      },
+      "master_assets": 48
+    },
+    "seal": {
+      "macro_metrics": {
+        "aspect_mean": 0.7848,
+        "aspect_var": 0.0745,
+        "zhonggong_mean": 0.4692,
+        "zhonggong_var": 0.0092,
+        "kangjian_mean": -2.6805,
+        "kangjian_var": 45.1443,
+        "stroke_count_mean": 12.5283,
+        "stroke_count_var": 10.5852,
+        "thick_thin_mean": 1.7531,
+        "thick_thin_var": 0.3584,
+        "ink_density_mean": 0.2318,
+        "ink_density_var": 0.0051,
+        "arch_mean": 0.0412,
+        "arch_var": 0.0009,
+        "ligature_mean": 0.2697,
+        "ligature_var": 0.0392,
+        "wobble_mean": 8.4844,
+        "wobble_var": 25.6864,
+        "stroke_radius_mean": 3.0877,
+        "stroke_radius_var": 2.064,
+        "stroke_len_mean": 185.1528,
+        "stroke_len_var": 1995.0922,
+        "glyph_count": 2931,
+        "work_count": 234,
+        "master_count": 38,
+        "observed_chars": 1223,
+        "weighting_mode": "page_balanced_mean_var",
+        "confidence": 0.923
+      },
+      "bank": {
+        "total_chars": 10200,
+        "gb2312_chars": 6763,
+        "observed": 305,
+        "mixed": 904,
+        "chassis_prior": 8991,
+        "direct_observed_hits": 1209,
+        "mean_confidence": 0.2997,
+        "file": "/home/user/Doubao/chats/38461394314998274/mogu/os/v2/layer1_categories/corpus_stage3/seal/full_charset.jsonl",
+        "category_confidence": 0.923
+      },
+      "bank_db": {
+        "total": 10200,
+        "observed_or_mixed": 1209,
+        "chassis_prior": 8991,
+        "mean_confidence": 0.2997
+      },
+      "master_assets": 38
+    }
+  },
+  "master_assets": {
+    "total": 606,
+    "distinct_calligraphers": 421,
+    "top_10": [
+      {
+        "master_key": "m_b08e31bc2a41_kai",
+        "calligrapher": "陈荆鸿",
+        "script_category": "kai",
+        "glyph_count": 2855,
+        "work_count": 11,
+        "support_chars": 871,
+        "confidence": 0.902
+      },
+      {
+        "master_key": "m_5ca99953101c_cursive",
+        "calligrapher": "于右任",
+        "script_category": "cursive",
+        "glyph_count": 1376,
+        "work_count": 94,
+        "support_chars": 689,
+        "confidence": 0.902
+      },
+      {
+        "master_key": "m_278f59168fef_cursive",
+        "calligrapher": "林散之",
+        "script_category": "cursive",
+        "glyph_count": 1179,
+        "work_count": 38,
+        "support_chars": 658,
+        "confidence": 0.902
+      },
+      {
+        "master_key": "m_9b1bba2f5a98_cursive",
+        "calligrapher": "沈鹏",
+        "script_category": "cursive",
+        "glyph_count": 1050,
+        "work_count": 28,
+        "support_chars": 586,
+        "confidence": 0.902
+      },
+      {
+        "master_key": "m_15217f3402f4_running",
+        "calligrapher": "启功",
+        "script_category": "running",
+        "glyph_count": 987,
+        "work_count": 32,
+        "support_chars": 571,
+        "confidence": 0.902
+      },
+      {
+        "master_key": "m_901b2dd84f78_running",
+        "calligrapher": "刘小晴",
+        "script_category": "running",
+        "glyph_count": 832,
+        "work_count": 2,
+        "support_chars": 577,
+        "confidence": 0.902
+      },
+      {
+        "master_key": "m_f149d691c5cb_running",
+        "calligrapher": "韩天衡",
+        "script_category": "running",
+        "glyph_count": 646,
+        "work_count": 2,
+        "support_chars": 351,
+        "confidence": 0.902
+      },
+      {
+        "master_key": "m_5703563e42ee_running",
+        "calligrapher": "沈尹默",
+        "script_category": "running",
+        "glyph_count": 627,
+        "work_count": 7,
+        "support_chars": 429,
+        "confidence": 0.902
+      },
+      {
+        "master_key": "m_37218c0a744f_running",
+        "calligrapher": "李可染",
+        "script_category": "running",
+        "glyph_count": 555,
+        "work_count": 19,
+        "support_chars": 388,
+        "confidence": 0.902
+      },
+      {
+        "master_key": "m_8b8bbdaa9132_running",
+        "calligrapher": "赵朴初",
+        "script_category": "running",
+        "glyph_count": 551,
+        "work_count": 11,
+        "support_chars": 320,
+        "confidence": 0.902
+      }
+    ]
+  }
+}

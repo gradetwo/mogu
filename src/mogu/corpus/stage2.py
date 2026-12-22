@@ -1,0 +1,628 @@
+"""Corpus Stage 2 — script-specific prior optimisation over Stage 1 stroke keypoints.
+
+Stage 1 produces undirected geometric skeleton spines (Hough segments).  Stage 2
+turns them into writing-direction aware, script-routed strokes:
+
+* **Direction normalisation (all scripts)**: horizontals left->right, verticals
+  top->bottom, pie top-right->bottom-left, na top-left->bottom-right, ti
+  bottom-left->top-right; dian prefers downward.  When endpoints are reversed
+  the body/pressure samples are reversed too and r_left/r_right are swapped.
+* **Orthodox H/V axis stabilisation (kai / clerical / seal only)**: straight
+  horizontal/vertical spines are gently pulled toward the glyph-level robust
+  axis median (or a tiny script prior when a glyph has a single candidate),
+  with bounded correction.  This damps angle jitter while keeping natural
+  kangjian tilt and seal curvature; no flattening to a hard 0/90 degree grid.
+* **Adaptive preservation (running / cursive / unknown)**: direction is
+  canonicalised, geometry and ligatures/arcs are left untouched.  Unknown
+  script rows never receive orthodox H/V priors (no fabricated script).
+* Stage 2 never invents stroke-order or turn points; ``turn_pts`` stays ``[]``
+  and ``reversed_strokes_count`` is reset to zero after direction repair.
+"""
+
+from __future__ import annotations
+
+import concurrent.futures
+import json
+import math
+import os
+import sqlite3
+import time
+import zlib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterable
+
+from mogu.store.db import connect, init_db
+
+SCHEMA_VERSION = "mogu-corpus-stage2/1.0"
+CANONICAL_SCRIPT_5 = ("kai", "running", "cursive", "clerical", "seal")
+ORTHODOX_SCRIPTS = ("kai", "clerical", "seal")
+ADAPTIVE_SCRIPTS = ("running", "cursive")
+
+# Target orientation in image coordinates (x right, y down), degrees.
+TARGET_ANGLE_DEG = {
+    "heng": 0.0,
+    "shu": 90.0,
+    "pie": 135.0,
+    "na": 45.0,
+    "ti": -35.0,
+}
+# Small fallback axis priors only for orthodox glyphs with a single H/V spine.
+AXIS_PRIOR_DEG = {
+    "kai": {"heng": -3.5, "shu": 90.0},
+    "clerical": {"heng": -1.5, "shu": 90.0},
+    "seal": {"heng": 0.0, "shu": 90.0},
+}
+AXIS_CLASSES = ("heng", "shu")
+MIN_AXIS_CHORD = 70.0
+MAX_AXIS_DELTA = 25.0
+MAX_AXIS_ARC_RATIO = 1.15
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json_compact(obj: Any) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def _round1(v: float) -> float:
+    return round(float(v), 1)
+
+
+def _round3(v: float) -> float:
+    return round(float(v), 3)
+
+
+def canonical_script(script: str | None) -> str:
+    s = (script or "").strip().lower()
+    return s if s in CANONICAL_SCRIPT_5 else "unknown"
+
+
+def _ang_diff(a: float, b: float) -> float:
+    return (a - b + 180.0) % 360.0 - 180.0
+
+
+def _stroke_points(stroke: dict[str, Any]) -> list[list[float]]:
+    pts: list[list[float]] = []
+    if stroke.get("entry_pt"):
+        pts.append([float(stroke["entry_pt"][0]), float(stroke["entry_pt"][1])])
+    for p in stroke.get("body_samples") or []:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            pts.append([float(p[0]), float(p[1])])
+    if stroke.get("exit_pt"):
+        pts.append([float(stroke["exit_pt"][0]), float(stroke["exit_pt"][1])])
+    return pts
+
+
+def _chord_and_angle(pts: list[list[float]]) -> tuple[float, float, float, float]:
+    if len(pts) < 2:
+        return 0.0, 0.0, 0.0, 0.0
+    dx = pts[-1][0] - pts[0][0]
+    dy = pts[-1][1] - pts[0][1]
+    chord = math.hypot(dx, dy)
+    ang = math.degrees(math.atan2(dy, dx)) if chord > 1e-6 else 0.0
+    return dx, dy, chord, ang
+
+
+def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
+    out = dict(stroke)
+    entry = stroke.get("entry_pt")
+    exitp = stroke.get("exit_pt")
+    if entry is not None and exitp is not None:
+        out["entry_pt"] = list(exitp)
+        out["exit_pt"] = list(entry)
+    body = stroke.get("body_samples") or []
+    out["body_samples"] = [list(p) for p in reversed(body)]
+    env = stroke.get("pressure_envelope") or []
+    out["pressure_envelope"] = list(reversed(env))
+    rl = stroke.get("r_left_mean")
+    rr = stroke.get("r_right_mean")
+    if rl is not None or rr is not None:
+        out["r_left_mean"] = rr if rr is not None else rl
+        out["r_right_mean"] = rl if rl is not None else rr
+    return out
+
+
+def canonicalize_stroke_direction(stroke: dict[str, Any]) -> tuple[dict[str, Any], bool, dict[str, Any]]:
+    """Orient one stroke into the conventional writing direction when unambiguous."""
+    out = {k: (list(v) if isinstance(v, list) else v) for k, v in stroke.items()}
+    pts = _stroke_points(out)
+    if len(pts) < 2:
+        return out, False, {"direction_changed": False}
+    dx, dy, chord, ang = _chord_and_angle(pts)
+    if chord < 1e-6:
+        return out, False, {"direction_changed": False}
+    scls = str(out.get("stroke_class") or "complex")
+    reverse = False
+    if scls in TARGET_ANGLE_DEG:
+        target = TARGET_ANGLE_DEG[scls]
+        d_fwd = abs(_ang_diff(ang, target))
+        d_rev = abs(_ang_diff(ang + 180.0, target))
+        reverse = d_rev + 1e-6 < d_fwd
+    elif scls == "dian":
+        # A dot normally travels downward; for near-horizontal dots prefer rightward.
+        if dy < -max(4.0, 0.08 * chord):
+            reverse = True
+        elif abs(dy) <= max(4.0, 0.08 * chord) and dx < 0.0:
+            reverse = True
+    if reverse:
+        out = _reverse_stroke(out)
+        pts = _stroke_points(out)
+        dx, dy, chord, ang = _chord_and_angle(pts)
+    out["entry_pt"] = [_round1(pts[0][0]), _round1(pts[0][1])] if pts else out.get("entry_pt")
+    out["exit_pt"] = [_round1(pts[-1][0]), _round1(pts[-1][1])] if pts else out.get("exit_pt")
+    out["body_samples"] = [[_round1(p[0]), _round1(p[1])] for p in pts[1:-1]]
+    out["chord_angle_deg"] = round(ang, 2)
+    out["stage2_direction_normalized"] = True
+    out["stage2_reversed"] = bool(reverse)
+    return out, reverse, {"direction_changed": reverse, "chord": round(chord, 2), "angle_deg": round(ang, 2)}
+
+
+def _rotate_points_about_centroid(pts: list[list[float]], delta_deg: float) -> list[list[float]]:
+    if not pts or abs(delta_deg) < 1e-6:
+        return [list(p) for p in pts]
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    rad = math.radians(delta_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    out = []
+    for x, y in pts:
+        vx, vy = x - cx, y - cy
+        out.append([cx + vx * c - vy * s, cy + vx * s + vy * c])
+    return out
+
+
+def _apply_axis_rotation(stroke: dict[str, Any], delta_deg: float) -> dict[str, Any]:
+    out = dict(stroke)
+    pts = _stroke_points(out)
+    if len(pts) < 2:
+        return out
+    rpts = _rotate_points_about_centroid(pts, delta_deg)
+    out["entry_pt"] = [_round1(rpts[0][0]), _round1(rpts[0][1])]
+    out["body_samples"] = [[_round1(p[0]), _round1(p[1])] for p in rpts[1:-1]]
+    out["exit_pt"] = [_round1(rpts[-1][0]), _round1(rpts[-1][1])]
+    _, _, chord, ang = _chord_and_angle(rpts)
+    out["chord_angle_deg"] = round(ang, 2)
+    out["stage2_axis_correction_deg"] = round(delta_deg, 2)
+    return out
+
+
+def _axis_jitter(angles: list[float]) -> float:
+    if len(angles) < 2:
+        return 0.0
+    # Robust median axis; wrap-safe because H/V candidates are within a narrow sector.
+    s = sorted(angles)
+    med = s[len(s) // 2] if len(s) % 2 else 0.5 * (s[len(s) // 2 - 1] + s[len(s) // 2])
+    return round(math.sqrt(sum((a - med) ** 2 for a in angles) / len(angles)), 3)
+
+
+def _recompute_kangjian(strokes: list[dict[str, Any]]) -> tuple[float, bool]:
+    long_angles: list[float] = []
+    short_angles: list[float] = []
+    has_heng = False
+    for st in strokes:
+        if st.get("stroke_class") != "heng":
+            continue
+        has_heng = True
+        pts = _stroke_points(st)
+        _, _, chord, ang = _chord_and_angle(pts)
+        if ang > 90.0:
+            ang -= 180.0
+        elif ang < -90.0:
+            ang += 180.0
+        if chord >= 110.0:
+            long_angles.append(ang)
+        elif chord >= 60.0:
+            short_angles.append(ang)
+    vals = long_angles or short_angles
+    if not vals:
+        return 0.0, has_heng
+    vals = sorted(vals)
+    med = vals[len(vals) // 2] if len(vals) % 2 else 0.5 * (vals[len(vals) // 2 - 1] + vals[len(vals) // 2])
+    return round(med, 2), has_heng
+
+
+def optimize_stage1_features(
+    char: str,
+    script: str | None,
+    structural: dict[str, Any] | None,
+    style: dict[str, Any] | None,
+    strokes: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Apply Stage 2 script-specific priors to one glyph's Stage 1 features."""
+    eff = canonical_script(script)
+    is_orthodox = eff in ORTHODOX_SCRIPTS
+    if is_orthodox:
+        rule_mode = "orthodox_hv_prior"
+    elif eff in ADAPTIVE_SCRIPTS:
+        rule_mode = "running_cursive_adaptive"
+    else:
+        rule_mode = "unknown_adaptive"
+
+    working: list[dict[str, Any]] = []
+    direction_fixes = 0
+    for st in strokes:
+        if not isinstance(st, dict):
+            continue
+        oriented, rev, _log = canonicalize_stroke_direction(st)
+        direction_fixes += int(rev)
+        working.append(oriented)
+
+    axis_adjusted = 0
+    axis_candidates = 0
+    jitter_before = 0.0
+    jitter_after = 0.0
+
+    if is_orthodox and working:
+        prior = AXIS_PRIOR_DEG.get(eff, {"heng": 0.0, "shu": 90.0})
+        for cls in AXIS_CLASSES:
+            idxs: list[int] = []
+            angles: list[float] = []
+            for i, st in enumerate(working):
+                if st.get("stroke_class") != cls:
+                    continue
+                pts = _stroke_points(st)
+                _, _, chord, ang = _chord_and_angle(pts)
+                arc = float(st.get("arc_chord_ratio") or 1.0)
+                if chord < MIN_AXIS_CHORD or arc > MAX_AXIS_ARC_RATIO:
+                    continue
+                if cls == "heng" and abs(ang) > 28.0:
+                    continue
+                if cls == "shu" and abs(_ang_diff(ang, 90.0)) > 18.0:
+                    continue
+                idxs.append(i)
+                angles.append(ang)
+            if not idxs:
+                continue
+            axis_candidates += len(idxs)
+            jitter_before += _axis_jitter(angles)
+            sorted_a = sorted(angles)
+            if len(sorted_a) >= 2:
+                med = sorted_a[len(sorted_a) // 2] if len(sorted_a) % 2 else 0.5 * (
+                    sorted_a[len(sorted_a) // 2 - 1] + sorted_a[len(sorted_a) // 2]
+                )
+                target = med
+            else:
+                target = prior[cls]
+            for i, ang in zip(idxs, angles):
+                delta = _ang_diff(target, ang)
+                if abs(delta) > MAX_AXIS_DELTA:
+                    continue
+                if len(idxs) >= 2:
+                    factor = 0.22 if abs(delta) <= 10.0 else 0.35
+                    max_adj = 6.0
+                else:
+                    factor = 0.10
+                    max_adj = 2.0
+                adj = max(-max_adj, min(max_adj, delta * factor))
+                if abs(adj) < 0.2:
+                    continue
+                working[i] = _apply_axis_rotation(working[i], adj)
+                axis_adjusted += 1
+            after_angles = []
+            for i in idxs:
+                _, _, _, ang2 = _chord_and_angle(_stroke_points(working[i]))
+                after_angles.append(ang2)
+            jitter_after += _axis_jitter(after_angles)
+    elif working:
+        # Diagnostics only: adaptive/unknown glyphs keep their geometry untouched.
+        for cls in AXIS_CLASSES:
+            angles = []
+            for st in working:
+                if st.get("stroke_class") != cls:
+                    continue
+                _, _, chord, ang = _chord_and_angle(_stroke_points(st))
+                if chord >= MIN_AXIS_CHORD and abs(ang - (0.0 if cls == "heng" else 90.0)) <= 25.0:
+                    angles.append(ang)
+            jitter_before += _axis_jitter(angles)
+            jitter_after += _axis_jitter(angles)
+
+    for i, st in enumerate(working):
+        st["stroke_idx"] = i
+
+    new_kang, has_heng = _recompute_kangjian(working)
+    new_style = dict(style or {})
+    wobble_before = float(new_style.get("wobble_rms_px") or 0.0)
+    # Straight Stage-1 spines have no high-frequency sub-segment wobble; axis rotation
+    # preserves stroke geometry, so the geometric wobble value is unchanged and reported
+    # honestly as before == after. The useful improvement is in axis_jitter_*.
+    wobble_after = wobble_before
+    log = {
+        "schema_version": SCHEMA_VERSION,
+        "rule_mode": rule_mode,
+        "script": eff,
+        "stroke_count_before": len(strokes),
+        "stroke_count_after": len(working),
+        "direction_fixes": direction_fixes,
+        "axis_adjusted": axis_adjusted,
+        "axis_candidates": axis_candidates,
+        "axis_jitter_before_deg": round(jitter_before, 3),
+        "axis_jitter_after_deg": round(jitter_after, 3),
+        "wobble_before": round(wobble_before, 3),
+        "wobble_after": round(wobble_after, 3),
+        "fragments_pruned": 0,
+        "ligatures_preserved": 1 if eff in ADAPTIVE_SCRIPTS else 0,
+        "writing_direction_prior": "canonical_entry_exit",
+    }
+    new_style["kangjian_deg"] = new_kang
+    new_style["kangjian_deg_raw"] = new_kang if has_heng else None
+    new_style["has_horizontal_stroke"] = bool(has_heng or new_style.get("has_horizontal_stroke"))
+    new_style["reversed_strokes_count"] = 0
+    new_style["stage2"] = log
+    return {
+        "rule_mode": rule_mode,
+        "effective_script": eff,
+        "structural_keypoints": structural or {},
+        "style_keypoints": new_style,
+        "stroke_keypoints": working,
+        "prior_log": log,
+    }
+
+
+def _stage2_stub_row(record: sqlite3.Row | dict[str, Any], status: str, script: str | None, now: str, detail: str | None = None) -> dict[str, Any]:
+    rec = dict(record)
+    grade = rec.get("quality_grade")
+    structural_json = rec.get("structural_json")
+    style_json = rec.get("style_json")
+    return {
+        "record_id": rec["record_id"],
+        "source_id": rec.get("source_id"),
+        "dataset_id": rec.get("dataset_id"),
+        "char": rec.get("char"),
+        "script": rec.get("script"),
+        "effective_script": canonical_script(script),
+        "calligrapher": rec.get("calligrapher"),
+        "status": status,
+        "quality_grade": grade,
+        "rule_mode": "upstream_unavailable",
+        "stroke_count": int(rec.get("stroke_count") or 0),
+        "direction_fixes": 0,
+        "axis_adjusted": 0,
+        "axis_jitter_before_deg": 0.0,
+        "axis_jitter_after_deg": 0.0,
+        "wobble_before": 0.0,
+        "wobble_after": 0.0,
+        "structural_json": structural_json if status.startswith("stage1_") else None,
+        "style_json": style_json if status.startswith("stage1_") else None,
+        "strokes_z": None,
+        "prior_log_json": _json_compact({"detail": detail}) if detail else None,
+        "created_at": now,
+    }
+
+
+def _stage2_ok_row(record: dict[str, Any], optimized: dict[str, Any], now: str) -> dict[str, Any]:
+    strokes = optimized["stroke_keypoints"]
+    log = optimized["prior_log"]
+    comp = zlib.compress(_json_compact(strokes).encode("utf-8"), 6)
+    return {
+        "record_id": record["record_id"],
+        "source_id": record.get("source_id"),
+        "dataset_id": record.get("dataset_id"),
+        "char": record.get("char"),
+        "script": record.get("script"),
+        "effective_script": optimized["effective_script"],
+        "calligrapher": record.get("calligrapher"),
+        "status": "ok",
+        "quality_grade": record.get("quality_grade"),
+        "rule_mode": optimized["rule_mode"],
+        "stroke_count": len(strokes),
+        "direction_fixes": int(log["direction_fixes"]),
+        "axis_adjusted": int(log["axis_adjusted"]),
+        "axis_jitter_before_deg": float(log["axis_jitter_before_deg"]),
+        "axis_jitter_after_deg": float(log["axis_jitter_after_deg"]),
+        "wobble_before": float(log["wobble_before"]),
+        "wobble_after": float(log["wobble_after"]),
+        "structural_json": _json_compact(optimized["structural_keypoints"]),
+        "style_json": _json_compact(optimized["style_keypoints"]),
+        "strokes_z": comp,
+        "prior_log_json": _json_compact(log),
+        "created_at": now,
+    }
+
+
+def _stage2_one(record: dict[str, Any], now: str) -> dict[str, Any]:
+    status1 = str(record.get("status") or "")
+    script = record.get("script")
+    if status1 != "ok":
+        return _stage2_stub_row(record, f"stage1_{status1 or 'missing'}", script, now)
+    raw = record.get("stroke_keypoints_z")
+    if raw is None:
+        return _stage2_stub_row(record, "stage1_empty_strokes", script, now)
+    try:
+        strokes = json.loads(zlib.decompress(raw).decode("utf-8"))
+        if not isinstance(strokes, list):
+            raise ValueError("stroke_keypoints is not a list")
+        structural = json.loads(record["structural_json"]) if record.get("structural_json") else {}
+        style = json.loads(record["style_json"]) if record.get("style_json") else {}
+        optimized = optimize_stage1_features(
+            str(record.get("char") or ""), script, structural, style, strokes
+        )
+        return _stage2_ok_row(record, optimized, now)
+    except Exception as exc:  # noqa: BLE001
+        return _stage2_stub_row(record, "stage2_extract_error", script, now, f"{type(exc).__name__}: {exc}"[:180])
+
+
+def _stage2_batch(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    now = _utc_now()
+    return [_stage2_one(r, now) for r in batch]
+
+
+_STAGE2_COLS = [
+    "record_id", "source_id", "dataset_id", "char", "script", "effective_script",
+    "calligrapher", "status", "quality_grade", "rule_mode", "stroke_count",
+    "direction_fixes", "axis_adjusted", "axis_jitter_before_deg",
+    "axis_jitter_after_deg", "wobble_before", "wobble_after", "structural_json",
+    "style_json", "strokes_z", "prior_log_json", "created_at",
+]
+
+
+def _upsert_rows(conn: sqlite3.Connection, table: str, cols: list[str], rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    placeholders = ",".join("?" for _ in cols)
+    updates = ",".join(f"{c}=excluded.{c}" for c in cols if c not in ("record_id",))
+    sql = f"INSERT INTO {table} ({','.join(cols)}) VALUES ({placeholders}) ON CONFLICT(record_id) DO UPDATE SET {updates}"
+    conn.executemany(sql, [tuple(r.get(c) for c in cols) for r in rows])
+
+
+def _stage1_query(
+    *,
+    datasets: list[str] | None,
+    limit: int | None,
+    skip_existing: bool,
+) -> tuple[str, list[Any]]:
+    sql = "SELECT s1.* FROM corpus_stage1 s1"
+    where: list[str] = []
+    params: list[Any] = []
+    if skip_existing:
+        sql += " LEFT JOIN corpus_stage2 s2 ON s2.record_id = s1.record_id"
+        where.append("s2.record_id IS NULL")
+    if datasets:
+        where.append("s1.dataset_id IN (" + ",".join("?" for _ in datasets) + ")")
+        params.extend(datasets)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY s1.source_id, s1.record_id"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(int(limit))
+    return sql, params
+
+
+def run_stage2(
+    db_path: str | Path,
+    *,
+    datasets: list[str] | None = None,
+    workers: int | None = None,
+    limit: int | None = None,
+    skip_existing: bool = False,
+    batch_size: int = 2048,
+    progress: bool = True,
+) -> dict[str, Any]:
+    t0 = time.time()
+    conn = init_db(Path(db_path))
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        sql, params = _stage1_query(datasets=datasets, limit=limit, skip_existing=skip_existing)
+        cur = conn.execute(sql, params)
+        if workers is None:
+            workers = max(1, min(2, os.cpu_count() or 1))
+        workers = max(1, int(workers))
+        processed = 0
+        errors = 0
+        executor = None
+        if workers > 1:
+            executor = concurrent.futures.ProcessPoolExecutor(max_workers=workers)
+        try:
+            while True:
+                chunk_rows = cur.fetchmany(max(1, batch_size))
+                if not chunk_rows:
+                    break
+                chunk = [dict(r) for r in chunk_rows]
+                if executor is not None:
+                    out = list(executor.map(_stage2_batch, _chunk_list(chunk), chunksize=1))
+                    out_rows = [r for sub in out for r in sub]
+                else:
+                    out_rows = _stage2_batch(chunk)
+                _upsert_rows(conn, "corpus_stage2", _STAGE2_COLS, out_rows)
+                conn.commit()
+                processed += len(out_rows)
+                errors += sum(1 for r in out_rows if r["status"] not in ("ok",) and not str(r["status"]).startswith("stage1_"))
+                if progress and (processed % max(1, 10 * batch_size) < len(chunk)):
+                    print(f"[Stage 2] {processed} rows ({time.time() - t0:.1f}s)", flush=True)
+                del chunk, out_rows
+        finally:
+            if executor is not None:
+                executor.shutdown(wait=True)
+        elapsed = round(time.time() - t0, 2)
+        summary = summarize_stage2(db_path)
+        summary["run"] = {
+            "rows_selected": processed,
+            "characters_processed": processed,
+            "characters_with_error": errors,
+            "workers": workers,
+            "elapsed_sec": elapsed,
+        }
+        summary["generated_at"] = _utc_now()
+        return summary
+    finally:
+        conn.close()
+
+
+def _chunk_list(chunk: list[dict[str, Any]], size: int = 512) -> list[list[dict[str, Any]]]:
+    return [chunk[i:i + size] for i in range(0, len(chunk), size)]
+
+
+def summarize_stage2(db_path: str | Path) -> dict[str, Any]:
+    conn = connect(Path(db_path))
+    try:
+        def scalar(sql: str, params: tuple = ()) -> int:
+            row = conn.execute(sql, params).fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+
+        total_chars = scalar("SELECT COUNT(*) FROM corpus_characters")
+        s1_rows = scalar("SELECT COUNT(*) FROM corpus_stage1")
+        s2_rows = scalar("SELECT COUNT(*) FROM corpus_stage2")
+        by_status = {str(r[0]): int(r[1]) for r in conn.execute("SELECT status, COUNT(*) FROM corpus_stage2 GROUP BY status ORDER BY 2 DESC")}
+        by_rule = {str(r[0]): int(r[1]) for r in conn.execute("SELECT rule_mode, COUNT(*) FROM corpus_stage2 GROUP BY rule_mode ORDER BY 2 DESC")}
+        by_script = {str(r[0]): int(r[1]) for r in conn.execute("SELECT effective_script, COUNT(*) FROM corpus_stage2 GROUP BY effective_script ORDER BY 2 DESC")}
+        by_dataset = {str(r[0]): int(r[1]) for r in conn.execute("SELECT dataset_id, COUNT(*) FROM corpus_stage2 GROUP BY dataset_id ORDER BY 2 DESC")}
+        agg = conn.execute(
+            """SELECT COUNT(*), COALESCE(SUM(direction_fixes),0), COALESCE(SUM(axis_adjusted),0),
+                      AVG(axis_jitter_before_deg), AVG(axis_jitter_after_deg),
+                      AVG(wobble_before), AVG(wobble_after), AVG(stroke_count)
+               FROM corpus_stage2 WHERE status='ok'"""
+        ).fetchone()
+        ok = int(agg[0] or 0)
+        ok_stats = {
+            "ok_rows": ok,
+            "total_direction_fixes": int(agg[1] or 0),
+            "total_axis_adjusted": int(agg[2] or 0),
+            "mean_axis_jitter_before_deg": round(float(agg[3] or 0.0), 4),
+            "mean_axis_jitter_after_deg": round(float(agg[4] or 0.0), 4),
+            "mean_wobble_before": round(float(agg[5] or 0.0), 4),
+            "mean_wobble_after": round(float(agg[6] or 0.0), 4),
+            "mean_stroke_count": round(float(agg[7] or 0.0), 4),
+        }
+        by_rule_ok = {str(r[0]): int(r[1]) for r in conn.execute("SELECT rule_mode, COUNT(*) FROM corpus_stage2 WHERE status='ok' GROUP BY rule_mode ORDER BY 2 DESC")}
+        by_rule_stats: dict[str, Any] = {}
+        for r in conn.execute(
+            """SELECT rule_mode, COUNT(*), COALESCE(SUM(axis_adjusted),0), COALESCE(SUM(direction_fixes),0),
+                      AVG(axis_jitter_before_deg), AVG(axis_jitter_after_deg), AVG(stroke_count)
+               FROM corpus_stage2 WHERE status='ok' GROUP BY rule_mode ORDER BY COUNT(*) DESC"""
+        ):
+            jb = float(r[4] or 0.0)
+            ja = float(r[5] or 0.0)
+            by_rule_stats[str(r[0])] = {
+                "rows": int(r[1] or 0),
+                "total_axis_adjusted": int(r[2] or 0),
+                "total_direction_fixes": int(r[3] or 0),
+                "mean_axis_jitter_before_deg": round(jb, 4),
+                "mean_axis_jitter_after_deg": round(ja, 4),
+                "axis_jitter_reduction_pct": round((jb - ja) / jb * 100.0, 2) if jb > 1e-9 else 0.0,
+                "mean_stroke_count": round(float(r[6] or 0.0), 4),
+            }
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "db_path": str(db_path),
+            "coverage": {
+                "characters_total": total_chars,
+                "stage1_rows": s1_rows,
+                "stage2_rows": s2_rows,
+                "stage2_coverage": round(s2_rows / total_chars, 6) if total_chars else 0.0,
+            },
+            "stage2": {
+                "records": s2_rows,
+                "by_status": by_status,
+                "by_rule": by_rule,
+                "by_rule_ok": by_rule_ok,
+                "by_rule_stats": by_rule_stats,
+                "by_effective_script": by_script,
+                "by_dataset": by_dataset,
+                **ok_stats,
+            },
+        }
+    finally:
+        conn.close()
