@@ -7,6 +7,7 @@ from typing import Any
 
 import pathops
 from shapely.geometry import MultiPolygon, Polygon
+from shapely.geometry.polygon import orient as orient_polygon
 
 
 class OutlineValidationError(ValueError):
@@ -56,7 +57,9 @@ def union_and_validate_polygons(
 
     builder = pathops.OpBuilder()
     added = 0
-    def _iter_valid_rings(pts_in: list[tuple[float, float]]) -> list[list[tuple[float, float]]]:
+    def _iter_valid_polys(
+        pts_in: list[tuple[float, float]],
+    ) -> list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]]:
         if len(pts_in) < 3:
             return []
         try:
@@ -66,25 +69,38 @@ def union_and_validate_polygons(
             if g.is_empty:
                 return []
             polys = list(g.geoms) if isinstance(g, MultiPolygon) else ([g] if isinstance(g, Polygon) else [])
-            rings: list[list[tuple[float, float]]] = []
+            out_polys: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
             for pg in polys:
                 if pg.is_empty or pg.area < 1.0:
                     continue
+                # Orient exterior CCW (+1) and interior holes CW (-1) so WINDING fill preserves closed-loop counters
+                pg = orient_polygon(pg, sign=1.0)
                 ext = [(float(x), float(y)) for x, y in list(pg.exterior.coords)[:-1]]
-                if len(ext) >= 3:
-                    rings.append(ext)
-            return rings or [pts_in]
+                if len(ext) < 3:
+                    continue
+                holes: list[list[tuple[float, float]]] = []
+                for interior in pg.interiors:
+                    h_pts = [(float(x), float(y)) for x, y in list(interior.coords)[:-1]]
+                    if len(h_pts) >= 3 and abs(_polygon_area(h_pts)) >= 1.0:
+                        holes.append(h_pts)
+                out_polys.append((ext, holes))
+            return out_polys or [(pts_in, [])]
         except Exception:  # noqa: BLE001
-            return [pts_in]
+            return [(pts_in, [])]
 
     for poly in polygons:
-        for clean_ring in _iter_valid_rings(poly):
+        for ext_ring, hole_rings in _iter_valid_polys(poly):
             sp = pathops.Path()
             sp.fillType = pathops.FillType.WINDING
-            sp.moveTo(clean_ring[0][0], clean_ring[0][1])
-            for x, y in clean_ring[1:]:
+            sp.moveTo(ext_ring[0][0], ext_ring[0][1])
+            for x, y in ext_ring[1:]:
                 sp.lineTo(x, y)
             sp.close()
+            for hole in hole_rings:
+                sp.moveTo(hole[0][0], hole[0][1])
+                for x, y in hole[1:]:
+                    sp.lineTo(x, y)
+                sp.close()
             builder.add(sp, pathops.PathOp.UNION)
             added += 1
 

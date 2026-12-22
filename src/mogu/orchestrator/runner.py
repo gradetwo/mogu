@@ -153,8 +153,9 @@ class YanshiFitRunner:
         has_yanshi_flags = "--image" in combined and any(
             flag in combined for flag in ("--out-ir", "--out-compare", "--out-json", "--constraints", "--work-size")
         )
-        has_v2_request_flags = "--request" in combined and "--out-dir" in combined
-        if has_yanshi_flags and not has_v2_request_flags:
+        # Real yanshi-fit v0.3+ supports both `--image/--out-ir/--work-size` AND `--request/--out-dir`
+        # (for style-fit/refine); treat any binary advertising yanshi-fit image CLI flags as `yanshi_cli`.
+        if has_yanshi_flags:
             self._detected_protocol = "yanshi_cli"
         else:
             self._detected_protocol = "v2_request"
@@ -197,6 +198,7 @@ class YanshiFitRunner:
                         "weight_map": _cap("weight_map", "weight_map", "--weight-map"),
                         "work_id": _cap("work_id", "work_id", "--work-id"),
                         "plate_id": _cap("plate_id", "plate_id", "--plate-id"),
+                        "style_strength": _cap("style_strength", "style_strength", "--style-strength"),
                     }
                     return dict(self._capabilities)
             except Exception:  # noqa: BLE001

@@ -371,7 +371,7 @@ def build_ttf_font(
         ir_hash_val = canonical_sha256(ir_doc)
         gid_val = str(ir_doc.get("glyph_id", gname_val))
         cache_key_val = hashlib.sha256(
-            f"{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}".encode("utf-8")
+            f"v2:{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}".encode("utf-8")
         ).hexdigest()[:24]
         return {
             "ir": ir_doc,

@@ -2058,3 +2058,70 @@ def test_fit_ingest_per_glyph_savepoint_isolation_sharded_vlm_cache_and_cli_gc(t
     sk_idx, sk_ver = load_skeleton_index(cfg, "kai")
     req_pre = build_style_fit_request(cfg, master_id="m", char="永", script="kai", skeleton_index=sk_idx, skeleton_version_override=sk_ver, style_pack_doc={})
     assert req_pre["text"] == "永" and req_pre["style_pack"] is None
+
+
+def test_yanshi_v032_dual_mode_cli_protocol_and_style_strength_capability(tmp_path: Path) -> None:
+    """Verify real yanshi-fit v0.3.2+ advertising both --image/--out-ir and --request/--out-dir is detected as yanshi_cli."""
+    fake_bin = tmp_path / "yanshi-fit-v032"
+    fake_bin.write_text(
+        rf"""#!{sys.executable}
+import json, sys
+args = sys.argv[1:]
+if args == ["--capabilities"]:
+    print(json.dumps({{
+        "name": "yanshi-fit",
+        "version": "0.3.2",
+        "fit_plate": True,
+        "fit_single": True,
+        "refine": True,
+        "style_fit": True,
+        "out_dir": True,
+        "weight_map": True,
+        "work_id": True,
+        "plate_id": True,
+        "options": {{"--out-ir": True, "--out-dir": True, "--style-strength": True}},
+    }}))
+    sys.exit(0)
+if "--help" in args:
+    print(
+        "yanshi-fit - 真迹逆向拟合 CLI\n"
+        "  yanshi-fit fit-plate --image <img> --text <t> --out-dir <dir> --out-ir <ir> --work-size <n>\n"
+        "  yanshi-fit fit-plate --request <req.json> --out-dir <dir>\n"
+        "  yanshi-fit style-fit --request <req.json> --out-dir <dir>\n"
+    )
+    sys.exit(0)
+sys.exit(1)
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="auto"))
+    assert runner.detect_protocol() == "yanshi_cli"
+    caps = runner.probe_capabilities()
+    assert caps["fit_plate"] is True
+    assert caps["style_fit"] is True
+    assert caps["refine"] is True
+    assert caps["style_strength"] is True
+
+
+def test_union_preserves_interior_hole_for_self_closing_loop_stroke() -> None:
+    """Verify self-closing loop strokes (e.g. seal-script 日 or 〇) preserve their interior white counter."""
+    import math
+    from mogu.font.outlines import stroke_ir_to_polygon
+    from mogu.font.union import union_and_validate_polygons
+
+    # Build a 360-degree oval loop stroke (start meets end) + short inner horizontal bar
+    pts = []
+    n = 32
+    for i in range(n + 1):
+        ang = 2.0 * math.pi * (i / n)
+        pts.append([500.0 + 260.0 * math.cos(ang), 500.0 + 340.0 * math.sin(ang)])
+    oval_stroke = {"centerline_em": pts, "widths_em": [70.0] * len(pts)}
+    bar_stroke = {"centerline_em": [[360.0, 500.0], [640.0, 500.0]], "widths_em": [55.0, 55.0]}
+
+    polys = [stroke_ir_to_polygon(oval_stroke), stroke_ir_to_polygon(bar_stroke)]
+    contours, stats = union_and_validate_polygons(polys)
+    # Must retain the outer ring AND the inner hole(s) (never collapsed into a solid filled egg!)
+    assert len(contours) >= 2, f"Expected outer + inner hole contours, got {len(contours)}"
+    assert stats["area_ratio"] < 0.35, f"Loop counter was filled solid (area_ratio={stats['area_ratio']:.3f})"
