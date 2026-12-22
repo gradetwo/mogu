@@ -157,7 +157,8 @@ def test_real_yanshi_fit_single_ingest_font_build_and_style_ab(tmp_path: Path) -
             glyph_irs=glyph_irs,
             outline_cache_dir=ws / "outline_cache",
         )
-        assert build_res.compiled_count == len(ingested_ids)
+        unique_chars = len({str(ir.get("char", "")) for ir in glyph_irs})
+        assert build_res.compiled_count == unique_chars
         assert build_res.failed_glyphs == []
 
         qa_dir = ws / "qa"
@@ -181,3 +182,54 @@ def test_real_yanshi_fit_single_ingest_font_build_and_style_ab(tmp_path: Path) -
         assert abs(ink_styled - ink_base) <= 0.25, f"excessive ink ratio drift: base={ink_base:.3f} styled={ink_styled:.3f}"
     finally:
         repo.close()
+
+
+@pytest.mark.real_yanshi
+def test_real_yanshi_warm_paper_and_tight_border_single_char_regressions(tmp_path: Path) -> None:
+    """Regression: warm sepia paper must not be stripped as red seal; single-char tight crop must keep edge strokes."""
+    ybin = _resolve_yanshi_bin()
+    if ybin is None:
+        pytest.skip("Compiled yanshi-fit binary not found (set YANSHI_FIT_BIN to enable)")
+
+    ws = tmp_path / "ws"
+    cfg = MoguConfig(
+        paths=PathsConfig(root=ws, os_v2=ws / "os_v2", runs=ws / "runs", plates=ws / "plates", legacy=ws / "legacy"),
+        yanshi=YanshiConfig(fit_bin=str(ybin), cli_protocol="auto", work_size=128, jobs=1, timeout_sec=120),
+    )
+    runner = YanshiFitRunner(cfg.yanshi, max_retries=0)
+
+    # 1) Warm sepia paper (similar to 《祭侄文稿》 paper tone) with dark ink "十"
+    warm_path = tmp_path / "warm_shi.png"
+    img = Image.new("RGB", (190, 170), (205, 165, 105))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([82, 15, 112, 150], fill=(22, 20, 18))
+    draw.rectangle([20, 70, 170, 100], fill=(22, 20, 18))
+    img.save(warm_path)
+
+    # 2) Dark rubbing with a border-touching top stroke and an interior bottom stroke ("二")
+    tight_path = tmp_path / "tight_er.png"
+    img2 = Image.new("RGB", (190, 160), (40, 40, 40))
+    draw2 = ImageDraw.Draw(img2)
+    draw2.rectangle([20, 0, 170, 22], fill=(235, 235, 230))
+    draw2.rectangle([40, 110, 150, 140], fill=(235, 235, 230))
+    img2.save(tight_path)
+
+    for idx, (img_path, ch, run_name) in enumerate(
+        [(warm_path, "十", "warm"), (tight_path, "二", "tight")]
+    ):
+        res = runner.fit_single_cli(
+            crop_image=img_path,
+            char=ch,
+            script="kaishu",
+            run_dir=ws / "runs" / f"{run_name}_{idx}",
+            work_size=128,
+            master="regression",
+            work_id="real_scene_regression",
+            plate_id=f"r{idx}",
+        )
+        assert res.returncode == 0, res.stderr_log.read_text(encoding="utf-8", errors="replace") if res.stderr_log.exists() else res.command
+        ir_doc = json.loads((res.out_dir / "plate_ir.json").read_text(encoding="utf-8"))
+        glyph = ir_doc["glyphs"][0]
+        metrics = glyph["quality"]["metrics"]
+        assert float(metrics.get("soft_iou", 0.0)) >= 0.45, f"{run_name}: soft_iou too low: {metrics}"
+        assert int(metrics.get("actual_strokes", 0)) == 2, f"{run_name}: expected 2 strokes, got {metrics}"

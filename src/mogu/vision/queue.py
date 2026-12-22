@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +17,11 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - non-Windows fallback
+    msvcrt = None  # type: ignore[assignment]
 
 from mogu.store.repository import Repository
 
@@ -42,17 +48,37 @@ class HumanReviewQueue:
 
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
-        """Acquire both intra-process threading lock and inter-process flock."""
+        """Acquire both intra-process threading lock and cross-process file lock (POSIX/Windows)."""
         with self._lock:
-            if fcntl is None:
-                yield
+            if fcntl is not None:
+                with self._lock_file.open("a+", encoding="utf-8") as lfh:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
                 return
-            with self._lock_file.open("a+", encoding="utf-8") as lfh:
-                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+            if msvcrt is not None:
+                with self._lock_file.open("a+b") as lfh:
+                    lfh.seek(0, os.SEEK_END)
+                    if lfh.tell() == 0:
+                        lfh.write(b"0")
+                        lfh.flush()
+                    lfh.seek(0)
+                    while True:
+                        try:
+                            msvcrt.locking(lfh.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except OSError:
+                            time.sleep(0.02)
+                    try:
+                        yield
+                    finally:
+                        lfh.seek(0)
+                        msvcrt.locking(lfh.fileno(), msvcrt.LK_UNLCK, 1)
+                return
+            # Last-resort fallback: intra-process lock only (platform lacks both file-lock APIs).
+            yield
 
     def _read_all(self) -> list[dict[str, Any]]:
         if not self.queue_path.exists():
@@ -184,36 +210,42 @@ class HumanReviewQueue:
             target: dict[str, Any] | None = None
             for item in items:
                 if item.get("item_id") == item_id:
-                    item["status"] = "resolved"
-                    item["human_verdict"] = verdict
-                    item["human_note"] = note
-                    item["resolved_at"] = datetime.now(timezone.utc).isoformat()
                     target = item
                     break
             if target is None:
                 raise KeyError(f"Review queue item not found: {item_id}")
-            self._write_all(items)
 
-        if repo is not None:
-            verdict_doc = {
-                "schema_version": "agent-verdict/1.0",
-                "verdict_id": f"vh_{uuid.uuid4().hex[:12]}",
-                "role": "human",
-                "task": {"glyph_id": target["glyph_id"], "round": 1, "review_item_id": item_id},
-                "inputs": {"panel_sha256": "human_review", "evidence_paths": target.get("evidence_paths", []), "model": "human", "prompt_version": "human_1.0"},
-                "checklist": {},
-                "hard_veto": [] if verdict == "pass" else ["human_rejected"],
-                "verdict": verdict,
-                "scores": {"overall": 100.0 if verdict == "pass" else 0.0},
-                "defects": [],
-                "needs_human": False,
-                "confidence": 1.0,
-                "rationale": note or f"Human review decision: {verdict}",
-            }
-            repo.set_verdict(verdict_doc)
-            if verdict == "pass":
-                repo.mark_accepted(target["glyph_id"], True, agent_review=verdict_doc)
-            elif verdict == "reject":
-                repo.mark_accepted(target["glyph_id"], False, agent_review=verdict_doc)
+            # Apply repository writeback BEFORE marking the queue item resolved.
+            # If the repo write fails, the queue stays pending and can be retried safely.
+            verdict_doc = None
+            if repo is not None:
+                verdict_doc = {
+                    "schema_version": "agent-verdict/1.0",
+                    "verdict_id": f"vh_{uuid.uuid4().hex[:12]}",
+                    "role": "human",
+                    "task": {"glyph_id": target["glyph_id"], "round": 1, "review_item_id": item_id},
+                    "inputs": {"panel_sha256": "human_review", "evidence_paths": target.get("evidence_paths", []), "model": "human", "prompt_version": "human_1.0"},
+                    "checklist": {},
+                    "hard_veto": [] if verdict == "pass" else ["human_rejected"],
+                    "verdict": verdict,
+                    "scores": {"overall": 100.0 if verdict == "pass" else 0.0},
+                    "defects": [],
+                    "needs_human": False,
+                    "confidence": 1.0,
+                    "rationale": note or f"Human review decision: {verdict}",
+                }
+                repo.set_verdict(verdict_doc)
+                if verdict == "pass":
+                    repo.mark_accepted(target["glyph_id"], True, agent_review=verdict_doc)
+                elif verdict == "reject":
+                    repo.mark_accepted(target["glyph_id"], False, agent_review=verdict_doc)
+
+            target["status"] = "resolved"
+            target["human_verdict"] = verdict
+            target["human_note"] = note
+            target["resolved_at"] = datetime.now(timezone.utc).isoformat()
+            if verdict_doc is not None:
+                target["verdict_id"] = verdict_doc["verdict_id"]
+            self._write_all(items)
 
         return target

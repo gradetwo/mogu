@@ -2220,3 +2220,107 @@ def test_human_review_queue_idempotent_dedup_and_ingest_warning_propagation(tmp_
         assert "disk_full" in summary["warnings"][0]
     finally:
         repo.close()
+
+
+def test_builder_selects_best_duplicate_glyph_and_reports_warning(tmp_path: Path) -> None:
+    """Duplicate chars must prefer approved/better-quality glyph instead of silent input-order first-seen."""
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    low = _make_sample_glyph_ir(glyph_id="m/w/永/low", char="永")
+    low["quality"] = {
+        "accepted": None,
+        "confidence": 0.30,
+        "metrics": {"soft_iou": 0.30, "total_loss": 0.90, "topology_ok": False, "topology_count_ok": False},
+    }
+    high = _make_sample_glyph_ir(glyph_id="m/w/永/high", char="永")
+    high["quality"] = {
+        "accepted": True,
+        "confidence": 0.95,
+        "metrics": {"soft_iou": 0.92, "total_loss": 0.10, "topology_ok": True, "topology_count_ok": True},
+    }
+    res = build_ttf_font(cfg, master_id="m", glyph_irs=[low, high], charset="永", build_id="b_dup_rank")
+    assert res.compiled_count == 1
+    assert res.duplicate_glyphs and res.duplicate_glyphs[0]["selected_glyph_id"] == "m/w/永/high"
+    assert res.duplicate_glyphs[0]["skipped_glyph_ids"] == ["m/w/永/low"]
+    assert any("duplicate char '永'" in w and "m/w/永/high" in w for w in res.warnings)
+    manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+    assert manifest["duplicate_glyphs"][0]["selected_glyph_id"] == "m/w/永/high"
+    assert manifest["warnings"] == res.warnings
+    # Raster QA must use the same quality-ranked chosen IR, not the lower-quality first input.
+    from mogu.font.render import verify_ttf_raster_ink
+
+    check = verify_ttf_raster_ink(res.ttf_path, chars=["永"], glyph_irs=[low, high])
+    assert check["passed"] is True and check["structural_issues"] == {}
+
+
+def test_review_queue_repo_failure_leaves_item_pending_and_windows_lock_path(tmp_path: Path, monkeypatch) -> None:
+    """Repo writeback failure must not resolve queue item; msvcrt fallback must lock/unlock."""
+    import mogu.vision.queue as queue_mod
+    from mogu.vision.queue import HumanReviewQueue
+
+    q = HumanReviewQueue(tmp_path / "queue.jsonl")
+    item = q.enqueue(glyph_id="unseen:m:天", reason="style_audit_rejected", evidence_paths=["/tmp/a.png"])
+
+    class FailingRepo:
+        def set_verdict(self, _doc):
+            raise RuntimeError("db is locked")
+
+        def mark_accepted(self, *args, **kwargs):
+            raise AssertionError("must not be called when set_verdict fails")
+
+    try:
+        q.apply_human_verdict(item["item_id"], verdict="pass", note="ok", repo=FailingRepo())
+        raise AssertionError("expected repo failure")
+    except RuntimeError as exc:
+        assert "db is locked" in str(exc)
+    pending = q.list_items(status="pending")
+    assert len(pending) == 1 and pending[0]["human_verdict"] is None
+
+    calls: list[int] = []
+
+    class FakeMsvcrt:
+        LK_NBLCK = 11
+        LK_UNLCK = 22
+
+        @staticmethod
+        def locking(_fd, mode, nbytes):
+            assert nbytes == 1
+            calls.append(mode)
+
+    monkeypatch.setattr(queue_mod, "fcntl", None)
+    monkeypatch.setattr(queue_mod, "msvcrt", FakeMsvcrt)
+    q.enqueue(glyph_id="unseen:m:地", reason="style_audit_rejected", evidence_paths=["/tmp/b.png"])
+    assert calls[:2] == [FakeMsvcrt.LK_NBLCK, FakeMsvcrt.LK_UNLCK]
+
+
+def test_probe_capabilities_fallback_includes_style_strength_key(tmp_path: Path) -> None:
+    """All capability discovery branches must expose the same key set (including style_strength)."""
+    import stat
+    from mogu.config import YanshiConfig
+    from mogu.orchestrator.runner import YanshiFitRunner
+
+    fake_bin = tmp_path / "legacy-yanshi-fit"
+    fake_bin.write_text(
+        rf"""#!{sys.executable}
+import sys
+args = sys.argv[1:]
+if args == ["--capabilities"]:
+    print("unknown flag")
+    sys.exit(1)
+if "--help" in args:
+    print("yanshi-fit fit-plate --image <img> --text <t> --out-dir <dir> --out-ir <ir> --work-size 128")
+    print("  yanshi-fit style-fit --request <req.json> --out-dir <dir>")
+    sys.exit(0)
+print("unknown subcommand")
+sys.exit(2)
+""",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(fake_bin.stat().st_mode | stat.S_IEXEC)
+    runner = YanshiFitRunner(YanshiConfig(fit_bin=str(fake_bin), cli_protocol="auto"))
+    caps = runner.probe_capabilities()
+    assert caps["style_fit"] is True
+    assert "style_strength" in caps and caps["style_strength"] is True

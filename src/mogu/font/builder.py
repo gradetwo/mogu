@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import multiprocessing
 import os
 import pickle
@@ -12,7 +13,7 @@ import time
 import unicodedata
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,44 @@ class FontBuildResult:
     woff2_sha256: str | None = None
     woff_path: Path | None = None
     woff_sha256: str | None = None
+    warnings: list[str] = field(default_factory=list)
+    duplicate_glyphs: list[dict[str, Any]] = field(default_factory=list)
+
+
+def _finite_float(value: Any, default: float) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return default
+    return out if math.isfinite(out) else default
+
+
+def glyph_quality_rank(ir_doc: dict[str, Any]) -> tuple[Any, ...]:
+    """Rank duplicate glyph candidates deterministically.
+
+    Explicitly approved glyphs win first; otherwise prefer topology-valid fits, higher
+    Soft-IoU/confidence, then unreviewed over explicitly rejected, then lower loss.
+    """
+    quality = ir_doc.get("quality") if isinstance(ir_doc.get("quality"), dict) else {}
+    metrics = quality.get("metrics") if isinstance(quality.get("metrics"), dict) else {}
+    accepted = quality.get("accepted")
+    approved = 1 if accepted is True else 0
+    not_rejected = 1 if accepted is not False else 0
+    topo_ok = 1 if metrics.get("topology_ok") else 0
+    count_ok = 1 if metrics.get("topology_count_ok", True) else 0
+    iou = round(_finite_float(metrics.get("soft_iou"), 0.0), 6)
+    confidence = round(_finite_float(quality.get("confidence"), 0.0), 6)
+    loss = round(_finite_float(metrics.get("total_loss"), 1e9), 6)
+    return (approved, count_ok, topo_ok, iou, confidence, not_rejected, -loss)
+
+
+def glyph_ir_is_better(cand: dict[str, Any], cur: dict[str, Any]) -> bool:
+    """Shared deterministic duplicate-precedence comparator for builder and raster QA."""
+    rc = glyph_quality_rank(cand)
+    rr = glyph_quality_rank(cur)
+    if rc != rr:
+        return rc > rr
+    return str(cand.get("glyph_id", "")) < str(cur.get("glyph_id", ""))
 
 
 
@@ -386,10 +425,17 @@ def build_ttf_font(
             "cache_file": cache_dir / f"{cache_key_val}.json",
             "contours": None,
             "error": None,
+            "rank": glyph_quality_rank(ir_doc),
         }
 
+    def _entry_is_better(cand: dict[str, Any], cur: dict[str, Any]) -> bool:
+        if cand["rank"] != cur["rank"]:
+            return cand["rank"] > cur["rank"]
+        return str(cand["gid"]) < str(cur["gid"])
+
     primary_entries: list[dict[str, Any]] = []
-    primary_cps: set[int] = set()
+    primary_index: dict[int, int] = {}
+    duplicate_groups: dict[int, list[dict[str, Any]]] = {}
     fallback_by_cp: dict[int, list[dict[str, Any]]] = {}
     for ir in glyph_irs:
         ch = str(ir.get("char", ""))
@@ -401,11 +447,21 @@ def build_ttf_font(
             continue
         cp = ord(ch)
         entry = _make_entry(ir, ch, cp)
-        if cp not in primary_cps:
-            primary_cps.add(cp)
+        if cp not in primary_index:
+            primary_index[cp] = len(primary_entries)
             primary_entries.append(entry)
+            duplicate_groups[cp] = [entry]
         else:
-            fallback_by_cp.setdefault(cp, []).append(entry)
+            duplicate_groups[cp].append(entry)
+            pi = primary_index[cp]
+            cur = primary_entries[pi]
+            if _entry_is_better(entry, cur):
+                fallback_by_cp.setdefault(cp, []).append(cur)
+                primary_entries[pi] = entry
+            else:
+                fallback_by_cp.setdefault(cp, []).append(entry)
+    for cp, lst in fallback_by_cp.items():
+        lst.sort(key=lambda e: e["rank"], reverse=True)
 
     cold_entries: list[dict[str, Any]] = []
     for entry in primary_entries:
@@ -449,6 +505,7 @@ def build_ttf_font(
 
     seen_codepoints: set[int] = set()
     compiled_contours: dict[str, list[list[tuple[float, float]]]] = {}
+    chosen_by_cp: dict[int, str] = {}
     for entry in primary_entries:
         candidates = [entry] + fallback_by_cp.get(entry["cp"], [])
         for cand_idx, cand in enumerate(candidates):
@@ -496,6 +553,7 @@ def build_ttf_font(
             ch = cand["char"]
             gname = cand["gname"]
             seen_codepoints.add(cp)
+            chosen_by_cp[cp] = str(cand["gid"])
             compiled_contours[ch] = contours
             glyph_order.append(gname)
             cmap[cp] = gname
@@ -506,6 +564,28 @@ def build_ttf_font(
             vmtx[gname] = (upm, tsb)
             source_ir_hashes.append(cand["ir_hash"])
             break
+
+    duplicate_glyphs: list[dict[str, Any]] = []
+    build_warnings: list[str] = []
+    for cp in sorted(duplicate_groups):
+        group = duplicate_groups[cp]
+        if len(group) <= 1:
+            continue
+        chosen_gid = chosen_by_cp.get(cp)
+        candidate_gids = [str(e["gid"]) for e in group]
+        rec = {
+            "char": chr(cp),
+            "selected_glyph_id": chosen_gid,
+            "candidate_glyph_ids": candidate_gids,
+            "skipped_glyph_ids": [g for g in candidate_gids if g != chosen_gid],
+            "policy": "accepted>topology>soft_iou>confidence>(-loss), tie-break glyph_id",
+        }
+        duplicate_glyphs.append(rec)
+        if chosen_gid is not None:
+            build_warnings.append(
+                f"duplicate char '{chr(cp)}': selected {chosen_gid}; skipped "
+                f"{len(candidate_gids) - 1} weaker variant(s)"
+            )
 
     # Vertical writing support: synthesize or reuse vertical presentation forms and
     # wire them through OpenType GSUB `vert` / `vrt2` substitutions.
@@ -617,6 +697,8 @@ def build_ttf_font(
         "compiled_glyph_count": len(seen_codepoints),
         "outline_cache_hits": cache_hits,
         "failed_glyphs": failed_glyphs,
+        "duplicate_glyphs": duplicate_glyphs,
+        "warnings": build_warnings,
         "source_ir_list_sha256": canonical_sha256(sorted(source_ir_hashes)),
         "capabilities": {
             "vertical_metrics_vmtx": True,
@@ -657,4 +739,6 @@ def build_ttf_font(
         woff2_sha256=woff2_sha,
         woff_path=woff_path,
         woff_sha256=woff_sha,
+        warnings=build_warnings,
+        duplicate_glyphs=duplicate_glyphs,
     )

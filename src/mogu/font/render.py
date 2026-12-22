@@ -71,10 +71,15 @@ def verify_ttf_raster_ink(
     bbox_ink_ratios: list[float] = []
     structural_issues: dict[str, list[str]] = {}
     ir_by_char: dict[str, dict[str, Any]] = {}
+    from mogu.font.builder import glyph_ir_is_better
+
     for _ir in glyph_irs or []:
         if isinstance(_ir, dict) and _ir.get("char"):
-            # Match build_ttf_font's first-seen precedence when multiple IRs share a character
-            ir_by_char.setdefault(str(_ir["char"]), _ir)
+            ch_key = str(_ir["char"])
+            prev = ir_by_char.get(ch_key)
+            # Match build_ttf_font's quality-ranked duplicate precedence (never input order)
+            if prev is None or glyph_ir_is_better(_ir, prev):
+                ir_by_char[ch_key] = _ir
     cell = max(size * 2, 96)
     grid_cols = 16
     grid_rows = 16

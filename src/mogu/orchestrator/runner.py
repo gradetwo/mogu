@@ -209,6 +209,7 @@ class YanshiFitRunner:
             self._capabilities = {
                 "fit_plate": True, "fit_single": True, "style_fit": True, "refine": True,
                 "out_dir": True, "weight_map": True, "work_id": True, "plate_id": True,
+                "style_strength": True,
             }
             return dict(self._capabilities)
 
@@ -224,6 +225,7 @@ class YanshiFitRunner:
             "weight_map": ("--weight-map" in combined_help),
             "work_id": ("--work-id" in combined_help),
             "plate_id": ("--plate-id" in combined_help),
+            "style_strength": False,
         }
         for key, subcmd in (("fit_single", "fit-single"), ("style_fit", "style-fit"), ("refine", "refine")):
             # If root usage explicitly lists the subcommand (outside an error echo), accept it
@@ -253,6 +255,8 @@ class YanshiFitRunner:
             elif "未知参数: --help" in sub_text or "未知参数:--help" in sub_text:
                 # Real yanshi-fit accepts valid subcommands and then rejects `--help` as an unknown flag
                 caps[key] = True
+        # yanshi-fit style-fit request accepts style_strength once style-fit itself is available.
+        caps["style_strength"] = bool(caps.get("style_fit")) or ("--style-strength" in combined_help)
         self._capabilities = caps
         return dict(caps)
 
