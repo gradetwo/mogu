@@ -10,12 +10,127 @@ from mogu.config import MoguConfig
 from mogu.retrieve.signatures import stroke_signature_similarity
 from mogu.stats.alignment import resample_centerline
 from mogu.compose.morphology_prior import morphology_similarity
+from mogu.ir.canonical import canonical_script
+
+_SLOT_NAMES: dict[str, list[str]] = {
+    "⿰": ["left", "right"],
+    "⿱": ["top", "bottom"],
+    "⿲": ["left", "middle", "right"],
+    "⿳": ["top", "middle", "bottom"],
+    "⿴": ["outer", "inner"],
+    "⿵": ["outer", "inner"],
+    "⿶": ["outer", "inner"],
+    "⿷": ["outer", "inner"],
+    "⿸": ["outer", "inner"],
+    "⿹": ["outer", "inner"],
+    "⿺": ["outer", "inner"],
+    "⿻": ["outer", "inner"],
+    "single": ["single"],
+}
 
 
 def _load_radical_bank(bank_path: Path) -> list[dict[str, Any]]:
     if not bank_path.exists():
         return []
     return [json.loads(line) for line in bank_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _normalize_target_components(chassis_rec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Accept both legacy dict components and Stage 3 string component lists."""
+    raw = chassis_rec.get("components") or []
+    slots = chassis_rec.get("component_slots") or []
+    op = str(chassis_rec.get("ids_operator") or "single")
+    names = _SLOT_NAMES.get(op) or _SLOT_NAMES["single"]
+    out: list[dict[str, Any]] = []
+    for i, c in enumerate(raw):
+        if isinstance(c, dict):
+            rad = str(c.get("radical") or c.get("char") or c.get("component") or "")
+            slot = c.get("slot", c.get("component_slot", names[min(i, len(names) - 1)] if len(raw) > 1 else "single"))
+            if rad:
+                out.append({"slot": slot, "radical": rad})
+            continue
+        rad = str(c)
+        slot: Any = names[min(i, len(names) - 1)] if len(raw) > 1 else "single"
+        if i < len(slots) and isinstance(slots[i], dict) and slots[i].get("slot") is not None:
+            slot = slots[i]["slot"]
+        out.append({"slot": slot, "radical": rad})
+    return out
+
+
+def _stage3_bank_prototypes(cfg: MoguConfig, master_id: str, script: str | None) -> list[dict[str, Any]]:
+    """Fallback to Stage 3 category/master exported radical banks (with geometry)."""
+    cats = [canonical_script(script)] if script else list(("kai", "running", "cursive", "clerical", "seal"))
+    l2_root = cfg.paths.layer2_dir / "corpus_stage3"
+    l1_root = cfg.paths.layer1_dir / "corpus_stage3"
+    banks: list[tuple[str, list[dict[str, Any]]]] = []
+    for cat in cats:
+        d = l2_root / cat
+        if not d.is_dir():
+            continue
+        direct = d / f"{master_id}.json"
+        candidates = [direct] if direct.is_file() else sorted(d.glob("*.json"))
+        for path in candidates:
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if str(doc.get("master_key") or master_id) != master_id and str(doc.get("calligrapher") or "") != master_id:
+                continue
+            bank = doc.get("radical_bank") or []
+            if isinstance(bank, list) and any(isinstance(e, dict) and e.get("strokes") for e in bank):
+                banks.append((cat, bank))
+    master_banks = list(banks)
+    category_banks: list[tuple[str, list[dict[str, Any]]]] = []
+    for cat in cats:
+        p = l1_root / cat / "master_skeleton.json"
+        if not p.is_file():
+            continue
+        try:
+            doc = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        bank = doc.get("radical_bank") or []
+        if isinstance(bank, list) and any(isinstance(e, dict) and e.get("strokes") for e in bank):
+            category_banks.append((cat, bank))
+    # Master prototypes always take priority; category prototypes only fill components
+    # absent from the (top-30) master bank, so a small master asset does not silence
+    # common radicals (e.g. 木/氵) that the category skeleton has already observed.
+    covered = {
+        str(e.get("component_id") or e.get("component") or "")
+        for _cat, bank in master_banks
+        for e in bank
+        if isinstance(e, dict) and e.get("strokes")
+    }
+    banks = master_banks + [
+        (f"{cat}:category_fallback", [e for e in bank if str(e.get("component_id") or e.get("component") or "") not in covered])
+        for cat, bank in category_banks
+    ]
+    prototypes: list[dict[str, Any]] = []
+    for cat_label, bank in banks:
+        cat = cat_label.split(":", 1)[0]
+        for e in bank:
+            if not isinstance(e, dict) or not e.get("strokes"):
+                continue
+            comp = str(e.get("component_id") or e.get("component") or "")
+            if not comp:
+                continue
+            prototypes.append({
+                "schema_version": "radical-proto/2.0",
+                "master_id": master_id,
+                "source_glyph_id": str(e.get("source_glyph_id") or e.get("source_record_id") or f"stage3:{cat}:{comp}"),
+                "component_id": comp,
+                "slot": e.get("slot", "single"),
+                "provenance_grade": str(e.get("provenance_grade") or "authentic"),
+                "confidence": float(e.get("confidence", 0.5) or 0.5),
+                "stroke_kind_signature": list(e.get("stroke_kind_signature") or []),
+                "bbox_em": e.get("bbox_em"),
+                "width_ratio": e.get("width_ratio"),
+                "height_ratio": e.get("height_ratio"),
+                "aspect_ratio": e.get("aspect_ratio"),
+                "strokes": e.get("strokes") or [],
+                "_stage3_category": cat,
+            })
+    return prototypes
 
 
 def retrieve_for_char(
@@ -27,12 +142,17 @@ def retrieve_for_char(
     allow_imitation: bool = False,
     allow_cross_slot: bool = True,
     morphology_prior: dict[str, Any] | None = None,
+    script: str | None = None,
 ) -> dict[str, Any]:
     """Retrieve top-k radical prototypes with explicit score breakdown and provenance flags."""
     bank_path = cfg.paths.layer2_dir / master_id / "radical_bank.jsonl"
     prototypes = _load_radical_bank(bank_path)
+    prototype_source = "style_pack_radical_bank"
+    if not prototypes:
+        prototypes = _stage3_bank_prototypes(cfg, master_id, script)
+        prototype_source = "corpus_stage3_radical_bank" if prototypes else "none"
 
-    target_comps = chassis_rec.get("components") or []
+    target_comps = _normalize_target_components(chassis_rec)
     target_sig = chassis_rec.get("stroke_order_priors") or []
 
     scored: list[dict[str, Any]] = []
@@ -138,4 +258,5 @@ def retrieve_for_char(
         "prototypes": top,
         "used_imitation": any(item["provenance_grade"] == "imitation_A" for item in top),
         "morphology_used": morphology_active,
+        "prototype_source": prototype_source,
     }

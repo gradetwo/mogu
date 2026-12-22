@@ -241,3 +241,134 @@ def test_font_manifest_and_vertical_sheet_use_layout_hints(tmp_cfg: MoguConfig) 
         assert img.height == 12 * 66 + 64
     # Default (no hints) stays at the original geometry.
     assert sheets["vertical_path"]
+
+
+def test_extended_morphology_proxy_variance_tolerance_and_ink_dimensions(tmp_cfg: MoguConfig) -> None:
+    proto = {
+        "component_id": "水",
+        "slot": "left",
+        "strokes": [
+            {"kind": "heng", "component_slot": 0,
+             "centerline_em": [[100, 100], [200, 110], [500, 100], [800, 105]],
+             "widths_em": [12, 18, 15, 12]},
+            {"kind": "shu", "component_slot": 0,
+             "centerline_em": [[500, 100], [505, 300], [500, 500], [495, 800]],
+             "widths_em": [12, 20, 18, 12]},
+            {"kind": "na", "component_slot": 1,
+             "centerline_em": [[500, 460], [650, 620], [780, 760], [880, 900]],
+             "widths_em": [14, 24, 20, 10]},
+        ],
+    }
+    feats = extract_prototype_morphology(proto)
+    # Newly added action-topology / curvature / main-stroke / component metrics.
+    for k in (
+        "transition_pair_count", "main_stroke_position", "main_stroke_y_norm",
+        "entry_angle_abs_mean_deg", "exit_angle_abs_mean_deg",
+        "curvature_deg_per_1000", "connected_pair_count", "ligature_length_mean",
+        "ligature_turn_angle_mean_deg", "turn_max_angle_mean_deg", "turn_mean_angle_deg",
+        "component_count", "component_area_entropy", "max_component_area_ratio",
+        "centroid_offset_x", "centroid_offset_y",
+    ):
+        assert k in feats, k
+    assert feats["component_count"] == 2.0
+    assert 0.0 <= feats["max_component_area_ratio"] <= 1.0
+
+    # Distribution-aware tolerance: a wide observed variance softens the same mean residual.
+    base_metric = {"mean": 0.60, "n": 50, "tolerance": 0.20, "weight": 0.9}
+    prior_narrow = {"metrics": {"entry_tip_ratio_mean": {**base_metric, "var": 0.0001}}}
+    prior_wide = {"metrics": {"entry_tip_ratio_mean": {**base_metric, "var": 0.40}}}
+    sim_narrow, _ = morphology_similarity(prior_narrow, proto)
+    sim_wide, _ = morphology_similarity(prior_wide, proto)
+    assert sim_wide > sim_narrow
+
+    # All seven ink-tone dimensions feed material hints (std/p10/p90 included).
+    l1 = tmp_cfg.paths.layer1_dir / "corpus_stage3" / "kai"
+    l1.mkdir(parents=True, exist_ok=True)
+    macro = _category_macro()
+    macro.update({
+        "ink_tone_std": _stats(0.25),
+        "ink_tone_p10": _stats(0.45),
+        "ink_tone_p90": _stats(0.95),
+    })
+    (l1 / "master_skeleton.json").write_text(json.dumps({"morphology_macro": macro}), encoding="utf-8")
+    p = build_morphology_prior(tmp_cfg, script="kai", char="", master_id="none")
+    assert p is not None
+    assert p["material_hints"]["dry_edge_crispness"] > 0.25
+    assert p["material_hints"]["tip_ink"] == pytest.approx(0.95, abs=0.001)
+
+
+def test_retrieval_falls_back_to_stage3_radical_geometry_without_l2_bank(tmp_cfg: MoguConfig) -> None:
+    l1 = tmp_cfg.paths.layer1_dir / "corpus_stage3" / "kai"
+    l1.mkdir(parents=True, exist_ok=True)
+    macro = _category_macro()
+    bank = [{
+        "component": "水",
+        "weight": 2.0,
+        "count": 2,
+        "exemplar_chars": ["永"],
+        "schema_version": "radical-proto/2.0",
+        "source_glyph_id": "stage3:kai:水",
+        "slot": "single",
+        "provenance_grade": "authentic",
+        "confidence": 0.7,
+        "stroke_kind_signature": ["heng", "shu", "na"],
+        "bbox_em": [100, 100, 850, 850],
+        "width_ratio": 0.75,
+        "height_ratio": 0.75,
+        "aspect_ratio": 1.0,
+        "strokes": [
+            {"kind": "heng", "centerline_em": [[100, 100], [500, 100]], "widths_em": [12, 30, 12]},
+            {"kind": "shu", "centerline_em": [[500, 100], [500, 500]], "widths_em": [12, 30, 12]},
+            {"kind": "na", "centerline_em": [[500, 400], [800, 600]], "widths_em": [12, 30, 12]},
+        ],
+    }]
+    (l1 / "master_skeleton.json").write_text(
+        json.dumps({"morphology_macro": macro, "radical_bank": bank}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    chassis = {"char": "澄", "ids_operator": "⿰",
+               "components": ["水", "登"], "stroke_order_priors": ["heng", "shu", "na"]}
+    res = retrieve_for_char(tmp_cfg, "no_l2_master", chassis, script="kai")
+    assert res["prototype_source"] == "corpus_stage3_radical_bank"
+    assert res["radical_available"] is True
+    assert res["prototypes"]
+    proto = res["prototypes"][0]
+    assert proto["component_id"] == "水"
+    assert proto["geometry"]["strokes"]
+    assert proto["breakdown"]["component_hit"] == pytest.approx(0.65)
+    # No geometry-less legacy bank is silently returned.
+    assert res["fallback_reason"] is None
+
+
+def test_retrieval_supplements_master_bank_with_missing_category_radicals(tmp_cfg: MoguConfig) -> None:
+    l1 = tmp_cfg.paths.layer1_dir / "corpus_stage3" / "kai"
+    l2 = tmp_cfg.paths.layer2_dir / "corpus_stage3" / "kai"
+    l1.mkdir(parents=True, exist_ok=True)
+    l2.mkdir(parents=True, exist_ok=True)
+    strokes = [
+        {"kind": "heng", "centerline_em": [[100, 200], [450, 200]], "widths_em": [12, 24, 12]},
+        {"kind": "shu", "centerline_em": [[280, 100], [280, 800]], "widths_em": [12, 24, 12]},
+    ]
+    def proto(comp: str, slot: str) -> dict:
+        return {
+            "component": comp, "weight": 1.0, "count": 1, "schema_version": "radical-proto/2.0",
+            "source_glyph_id": f"stage3:kai:{comp}", "slot": slot, "confidence": 0.7,
+            "stroke_kind_signature": ["heng", "shu"], "bbox_em": [100, 100, 450, 800],
+            "width_ratio": 0.35, "height_ratio": 0.7, "aspect_ratio": 0.5, "strokes": strokes,
+        }
+    (l1 / "master_skeleton.json").write_text(
+        json.dumps({"radical_bank": [proto("木", "left")]}, ensure_ascii=False), encoding="utf-8"
+    )
+    # Top-30 master bank only contains 亻; the category bank already observed 木.
+    (l2 / "master_abc.json").write_text(
+        json.dumps({"master_key": "master_abc", "radical_bank": [proto("亻", "left")]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    chassis = {"char": "松", "ids_operator": "⿰", "components": ["木", "公"],
+               "stroke_order_priors": ["heng", "shu"]}
+    res = retrieve_for_char(tmp_cfg, "master_abc", chassis, script="kai")
+    assert res["prototype_source"] == "corpus_stage3_radical_bank"
+    assert res["radical_available"] is True
+    assert res["prototypes"][0]["component_id"] == "木"
+    assert res["prototypes"][0]["slot"] == "left"
+    assert res["prototypes"][0]["breakdown"]["component_hit"] == pytest.approx(1.0)

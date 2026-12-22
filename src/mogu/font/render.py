@@ -258,11 +258,26 @@ def render_font_qa_sheets(
             return v if v == v and v > 0 else default
         except (TypeError, ValueError):
             return default
+    def _hint_opt(key: str) -> float | None:
+        try:
+            v = float(layout_hints.get(key))
+            return v if v == v and v >= 0 else None
+        except (TypeError, ValueError):
+            return None
+
     char_gap = _hint_float("char_gap_ratio", 0.23)
     line_pitch = _hint_float("line_pitch_ratio", 2.0)
+    char_pitch = _hint_opt("char_pitch_ratio")
+    col_sway = _hint_opt("line_axis_sway_norm")
+    col_slope = _hint_opt("line_axis_slope_abs_deg")
     vert_font_px = 44
-    row_step = max(48, min(68, int(round(vert_font_px * (1.18 + 0.35 * char_gap)))))
-    col_step = max(56, min(88, int(round(vert_font_px * (0.95 + 0.25 * line_pitch)))))
+    # Optional extra Stage 2B hints: intra-column pitch, column sway and axis tilt
+    # widen spacing slightly; absent hints keep the historical default geometry.
+    pitch_adj = 0.06 * max(-0.4, min(1.2, (char_pitch if char_pitch is not None else 1.0) - 1.0))
+    sway_adj = 0.10 * min(0.8, max(0.0, col_sway)) if col_sway is not None else 0.0
+    slope_adj = 0.015 * min(20.0, max(0.0, col_slope)) if col_slope is not None else 0.0
+    row_step = max(48, min(68, int(round(vert_font_px * (1.18 + 0.35 * char_gap + pitch_adj)))))
+    col_step = max(56, min(88, int(round(vert_font_px * (0.95 + 0.25 * line_pitch + sway_adj + slope_adj)))))
     vert_chars = specimen_chars[:max_specimen_chars]
     rows_per_col = 12
     n_cols = max(8, (len(vert_chars) + rows_per_col - 1) // rows_per_col)

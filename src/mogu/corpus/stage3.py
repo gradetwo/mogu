@@ -42,6 +42,21 @@ CANONICAL_SCRIPT_5 = ("kai", "running", "cursive", "clerical", "seal")
 STROKE_CLASSES = ("heng", "shu", "pie", "na", "dian", "ti")
 PRIOR_STRENGTH = 25.0
 CHAR_SHRINK_N = 6.0
+SLOT_NAMES = {
+    "⿰": ("left", "right"),
+    "⿱": ("top", "bottom"),
+    "⿲": ("left", "middle", "right"),
+    "⿳": ("top", "middle", "bottom"),
+    "⿴": ("outer", "inner"),
+    "⿵": ("outer", "inner"),
+    "⿶": ("outer", "inner"),
+    "⿷": ("outer", "inner"),
+    "⿸": ("outer", "inner"),
+    "⿹": ("outer", "inner"),
+    "⿺": ("outer", "inner"),
+    "⿻": ("outer", "inner"),
+    "single": ("single",),
+}
 
 SCRIPT_STROKE_RULES = {
     "kai": {"mean_scale": 1.00, "var_base": 0.12, "min_ratio": 0.90, "max_ratio": 1.15},
@@ -414,27 +429,253 @@ def _update_metrics(metrics: dict[str, WStat], values: dict[str, float | None], 
         metrics[k].add(v, w)
 
 
-def _radical_inc(container: dict[str, Any], comps: list[str], ch: str, w: float) -> None:
-    for c in comps:
-        item = container[c]
+def _resample_scalar_list(vals: list[float], k: int) -> list[float]:
+    if not vals:
+        return [1.0] * k
+    if len(vals) == 1:
+        return [vals[0]] * k
+    out: list[float] = []
+    n = len(vals)
+    for i in range(k):
+        pos = i * (n - 1) / max(1, k - 1)
+        lo = int(math.floor(pos))
+        hi = min(n - 1, lo + 1)
+        frac = pos - lo
+        out.append(vals[lo] * (1.0 - frac) + vals[hi] * frac)
+    return out
+
+
+def _semantic_slot_boxes(operator: str, components: list[str]) -> list[list[float]]:
+    boxes = OP_SLOT_LAYOUTS.get(operator, OP_SLOT_LAYOUTS["single"])
+    if not components:
+        return []
+    return [list(boxes[min(i, len(boxes) - 1)]) for i in range(len(components))]
+
+
+def _assign_strokes_to_semantic_slots(
+    strokes: list[dict[str, Any]],
+    slot_boxes: list[list[float]],
+    operator: str | None = None,
+) -> list[list[dict[str, Any]]]:
+    """Assign each stroke to one semantic IDS slot (left/right/top/bottom/outer/inner...).
+
+    Stage 2 strokes do not carry a component id.  For simple two-part left/right and
+    top/bottom operators the split boundary is adapted from the largest whitespace gap
+    in stroke midpoint coordinates (regularised toward the canonical OP_SLOT_LAYOUTS
+    boundary), because real exemplars shift/scale inside the template.  For other
+    operators the stroke midpoint is matched against the canonical slot boxes; when
+    enclosing boxes overlap, the smaller (inner) box wins and outer-frame strokes remain
+    in the outer slot.
+    """
+    assigned: list[list[dict[str, Any]]] = [[] for _ in slot_boxes]
+    if not slot_boxes:
+        return assigned
+    if len(slot_boxes) == 1:
+        return [list(strokes)]
+    stroke_info: list[tuple[dict[str, Any], float, float]] = []
+    for st in strokes:
+        if not isinstance(st, dict):
+            continue
+        pts: list[tuple[float, float]] = []
+        for key in ("entry_pt", "exit_pt"):
+            p = st.get(key)
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                pts.append((float(p[0]), float(p[1])))
+        for p in st.get("body_samples") or []:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                pts.append((float(p[0]), float(p[1])))
+        if not pts:
+            continue
+        cx = (min(p[0] for p in pts) + max(p[0] for p in pts)) * 0.5
+        cy = (min(p[1] for p in pts) + max(p[1] for p in pts)) * 0.5
+        stroke_info.append((st, cx, cy))
+    if len(slot_boxes) == 2 and operator in ("⿰", "⿱") and len(stroke_info) >= 2:
+        axis = 0 if operator == "⿰" else 1
+        coords = sorted((cx if axis == 0 else cy) for _st, cx, cy in stroke_info)
+        span = max(1.0, coords[-1] - coords[0])
+        b0, b1 = slot_boxes
+        if axis == 0:
+            canonical = 0.5 * ((b0[0] + b0[2]) * 0.5 + (b1[0] + b1[2]) * 0.5)
+        else:
+            canonical = 0.5 * ((b0[1] + b0[3]) * 0.5 + (b1[1] + b1[3]) * 0.5)
+        best_gap, best_boundary = -1.0, canonical
+        for a, b in zip(coords, coords[1:]):
+            gap = b - a
+            if gap <= 1e-6:
+                continue
+            boundary = (a + b) * 0.5
+            # Stay away from the extreme tails where an outlier stroke would dominate.
+            if boundary < coords[0] + 0.12 * span or boundary > coords[-1] - 0.12 * span:
+                continue
+            score = gap - 0.30 * abs(boundary - canonical)
+            if score > best_gap:
+                best_gap, best_boundary = score, boundary
+        if best_gap < 0.025 * span:
+            best_boundary = canonical
+        for st, cx, cy in stroke_info:
+            c = cx if axis == 0 else cy
+            assigned[0 if c <= best_boundary else 1].append(st)
+        if assigned[0] and assigned[1]:
+            return assigned
+        assigned = [[] for _ in slot_boxes]
+    expanded: list[tuple[float, float, float, float]] = []
+    for b in slot_boxes:
+        w, h = max(1.0, b[2] - b[0]), max(1.0, b[3] - b[1])
+        mx, my = max(45.0, 0.08 * w), max(45.0, 0.08 * h)
+        expanded.append((b[0] - mx, b[1] - my, b[2] + mx, b[3] + my))
+    areas = [max(1.0, (b[2] - b[0]) * (b[3] - b[1])) for b in slot_boxes]
+    for st, cx, cy in stroke_info:
+        inside = [
+            i for i, (x0, y0, x1, y1) in enumerate(expanded) if x0 <= cx <= x1 and y0 <= cy <= y1
+        ]
+        if inside:
+            # Prefer the most specific (smallest) slot box when boxes overlap (enclosure).
+            best = min(inside, key=lambda i: (areas[i], i))
+        else:
+            def _edge_dist(i: int) -> float:
+                x0, y0, x1, y1 = slot_boxes[i]
+                dx = x0 - cx if cx < x0 else (cx - x1 if cx > x1 else 0.0)
+                dy = y0 - cy if cy < y0 else (cy - y1 if cy > y1 else 0.0)
+                return math.hypot(dx, dy) / max(1.0, math.sqrt(areas[i]))
+            best = min(range(len(slot_boxes)), key=lambda i: (_edge_dist(i), i))
+        assigned[best].append(st)
+    return assigned
+
+
+def _stage3_radical_geometry(
+    strokes: list[dict[str, Any]],
+    structural: dict[str, Any],
+    *,
+    slot: str = "single",
+    slot_box: list[float] | None = None,
+) -> dict[str, Any] | None:
+    """Build compact 0..1000 vector geometry from the exemplar strokes of ONE radical.
+
+    Stage 3 previously stored only component weights/exemplar chars; this makes the
+    corpus skeleton itself usable by ``retrieve_for_char`` without requiring legacy L2
+    style-pack radical banks.  Callers pass the strokes assigned to a semantic slot so
+    the prototype is a real component (e.g. 木 on the left) rather than the whole glyph.
+    Coordinates stay in the full-glyph 0..1000 frame so morphology position metrics and
+    absolute placement remain meaningful; ``bbox_em``/ratios describe the component.
+    """
+    geom_strokes: list[dict[str, Any]] = []
+    sig: list[str] = []
+    for st in strokes:
+        if not isinstance(st, dict):
+            continue
+        pts: list[list[float]] = []
+        entry = st.get("entry_pt")
+        exitp = st.get("exit_pt")
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            pts.append([float(entry[0]), float(entry[1])])
+        for bp in st.get("body_samples") or []:
+            if isinstance(bp, (list, tuple)) and len(bp) >= 2:
+                pts.append([float(bp[0]), float(bp[1])])
+        if isinstance(exitp, (list, tuple)) and len(exitp) >= 2:
+            pts.append([float(exitp[0]), float(exitp[1])])
+        if len(pts) < 2:
+            continue
+        cls = str(st.get("stroke_class") or "dian")
+        env_raw = st.get("pressure_envelope")
+        env = [float(x) for x in env_raw] if isinstance(env_raw, list) and env_raw else [1.0] * 12
+        env = _resample_scalar_list(env, len(pts))
+        rl = _f(st.get("r_left_mean"))
+        rr = _f(st.get("r_right_mean"))
+        radii = [v for v in (rl, rr) if v is not None]
+        r_avg = (sum(radii) / len(radii)) if radii else 3.0
+        # Stage 1 pressure envelope is relative to mean skeleton radius; convert px on the
+        # 108-unit canvas into 0..1000 em-space width units.
+        base_width_em = max(4.0, 2.0 * max(0.5, r_avg) * (1000.0 / 108.0))
+        widths = [max(3.0, min(220.0, w * base_width_em)) for w in env]
+        geom_strokes.append({
+            "kind": cls,
+            "centerline_em": [[round(p[0], 1), round(p[1], 1)] for p in pts],
+            "widths_em": [round(w, 2) for w in widths],
+        })
+        sig.append(cls)
+    if not geom_strokes:
+        return None
+    xs = [p[0] for st in geom_strokes for p in st["centerline_em"]]
+    ys = [p[1] for st in geom_strokes for p in st["centerline_em"]]
+    b: list[float] = [min(xs), min(ys), max(xs), max(ys)]
+    bw = max(1.0, b[2] - b[0])
+    bh = max(1.0, b[3] - b[1])
+    return {
+        "strokes": geom_strokes,
+        "stroke_kind_signature": sig,
+        "stroke_count": len(geom_strokes),
+        "slot": slot,
+        "bbox_em": [round(v, 1) for v in b],
+        "width_ratio": round(bw / 1000.0, 4),
+        "height_ratio": round(bh / 1000.0, 4),
+        "aspect_ratio": round(bw / bh, 4),
+    }
+
+
+def _radical_inc(
+    container: dict[str, Any],
+    comps: list[str],
+    ch: str,
+    w: float,
+    *,
+    geometries: list[dict[str, Any] | None] | None = None,
+    geometry: dict[str, Any] | None = None,
+    slots: list[str] | None = None,
+    score: float = 0.0,
+    info: dict[str, Any] | None = None,
+) -> None:
+    for i, c in enumerate(comps):
+        slot = (slots[i] if slots and i < len(slots) else "single")
+        key = f"{c}\u0000{slot}"
+        item = container.setdefault(
+            key,
+            {"weight": 0.0, "count": 0, "chars": set(), "best_geometry": None,
+             "best_score": -1e9, "best_info": {}, "component": c, "slot": slot},
+        )
         item["weight"] += w
         item["count"] += 1
         if len(item["chars"]) < 6:
             item["chars"].add(ch)
+        g = geometries[i] if geometries is not None and i < len(geometries) else geometry
+        if g and (item.get("best_geometry") is None or score > float(item.get("best_score", -1e9))):
+            item["best_geometry"] = g
+            item["best_score"] = float(score)
+            item["best_info"] = dict(info or {})
+            item["slot"] = g.get("slot") or slot
 
 
-def _radical_list(container: dict[str, Any], limit: int) -> list[dict[str, Any]]:
+def _radical_list(container: dict[str, Any], limit: int, *, confidence: float = 0.5) -> list[dict[str, Any]]:
     items = sorted(container.items(), key=lambda kv: (-kv[1]["weight"], -kv[1]["count"], kv[0]))[:limit]
     out = []
-    for comp, d in items:
-        out.append(
-            {
-                "component": comp,
-                "weight": round(float(d["weight"]), 3),
-                "count": int(d["count"]),
-                "exemplar_chars": sorted(d["chars"])[:6],
-            }
-        )
+    for comp_key, d in items:
+        comp = str(d.get("component") or comp_key.split("\u0000", 1)[0])
+        entry: dict[str, Any] = {
+            "component": comp,
+            "weight": round(float(d["weight"]), 3),
+            "count": int(d["count"]),
+            "exemplar_chars": sorted(d["chars"])[:6],
+        }
+        geom = d.get("best_geometry")
+        if isinstance(geom, dict) and geom.get("strokes"):
+            info = d.get("best_info") or {}
+            entry.update({
+                "schema_version": "radical-proto/2.0",
+                "source_glyph_id": info.get("record_id") or f"stage3:{comp}",
+                "source_record_id": info.get("record_id"),
+                "calligrapher": info.get("calligrapher"),
+                "stroke_count": int(geom.get("stroke_count") or info.get("stroke_count") or 0),
+                "slot": str(geom.get("slot") or d.get("slot") or "single"),
+                "provenance_grade": "authentic",
+                "migrated": False,
+                "confidence": round(float(confidence), 3),
+                "stroke_kind_signature": list(geom.get("stroke_kind_signature") or []),
+                "bbox_em": geom.get("bbox_em"),
+                "width_ratio": geom.get("width_ratio"),
+                "height_ratio": geom.get("height_ratio"),
+                "aspect_ratio": geom.get("aspect_ratio"),
+                "strokes": geom.get("strokes"),
+            })
+        out.append(entry)
     return out
 
 
@@ -627,6 +868,7 @@ def _observed_char_record(
         "top_masters": top_masters,
         "exemplar_record_id": best.get("record_id"),
         "exemplar_source_id": best.get("source_id"),
+        "exemplar_strokes": list(best.get("exemplar_strokes") or []),
         "updated_at": now,
     }
 
@@ -699,6 +941,7 @@ def _unseen_char_record(
         "top_masters": [],
         "exemplar_record_id": None,
         "exemplar_source_id": None,
+        "exemplar_strokes": [],
         "updated_at": now,
     }
 
@@ -784,7 +1027,7 @@ def _build_category_master(
                 "n_eff": round(float(st.get("n_eff", 0.0) or 0.0), 4),
                 "availability": True,
             }
-    radical_bank = _radical_list(agg["radicals"], 50)
+    radical_bank = _radical_list(agg["radicals"], 50, confidence=conf)
     exemplars = []
     for ch, g in agg["by_char"].items():
         best = g.get("best") or {}
@@ -959,12 +1202,37 @@ def run_stage3(
                 "stroke_count": max(1, int(sc or 1)), "stroke_order_priors": [], "in_gb2312": _in_gb2312(ch),
             }
             score = _exemplar_score(chassis_row["stroke_count"], int(sc or 0), style, structural)
+            comps_row = list(chassis_row.get("components") or [])
+            op_row = str(chassis_row.get("ids_operator") or "single")
+            slot_boxes = _semantic_slot_boxes(op_row, comps_row)
+            slot_names_all = SLOT_NAMES.get(op_row, ("single",))
+            slots_row = [
+                slot_names_all[min(i, len(slot_names_all) - 1)] if len(comps_row) > 1 else "single"
+                for i in range(len(comps_row))
+            ]
+            assigned_strokes = _assign_strokes_to_semantic_slots(strokes, slot_boxes, operator=op_row)
+            comp_geoms = [
+                _stage3_radical_geometry(
+                    assigned_strokes[i], structural, slot=slots_row[i], slot_box=slot_boxes[i]
+                )
+                for i in range(len(comps_row))
+            ]
+            all_geom = _stage3_radical_geometry(strokes, structural)
             if cg["best"] is None or score > float(cg["best"].get("score", 0.0)):
                 cg["best"] = {
                     "record_id": r["record_id"], "source_id": src, "calligrapher": callig or None,
                     "char": ch, "stroke_count": int(sc or 0), "score": score,
+                    "exemplar_strokes": list((all_geom or {}).get("strokes") or []),
                 }
-            _radical_inc(agg["radicals"], chassis_row["components"], ch, w)
+            geom_info = {
+                "record_id": str(r["record_id"] or ""),
+                "calligrapher": callig or None,
+                "stroke_count": int(sc or 0),
+            }
+            _radical_inc(
+                agg["radicals"], comps_row, ch, w,
+                geometries=comp_geoms, slots=slots_row, score=score, info=geom_info,
+            )
 
             # master asset aggregation
             if callig:
@@ -979,7 +1247,10 @@ def run_stage3(
                 _update_metrics(mg["metrics"], vals, w)
                 if mvals:
                     _update_metrics(mg["morphology"], mvals, w)
-                _radical_inc(mg["radicals"], chassis_row["components"], ch, w)
+                _radical_inc(
+                    mg["radicals"], comps_row, ch, w,
+                    geometries=comp_geoms, slots=slots_row, score=score, info=geom_info,
+                )
                 _push_exemplar(
                     mg["exemplars"],
                     {
@@ -1202,7 +1473,7 @@ def run_stage3(
                 "morphology_macro": morph_macro,
                 "stroke_atoms": atoms,
                 "raw_stroke_atoms": raw_atoms,
-                "radical_bank": _radical_list(mg["radicals"], 30),
+                "radical_bank": _radical_list(mg["radicals"], 30, confidence=mconf),
                 "exemplars": mg["exemplars"][:8],
             }
             master_key = "m_" + hashlib.sha1(f"{callig}|{cat}".encode("utf-8")).hexdigest()[:12] + "_" + cat

@@ -46,6 +46,19 @@ MORPHOLOGY_TOLERANCES: dict[str, float] = {
     "max_component_area_ratio": 0.15,
     "centroid_offset_x": 0.08,
     "centroid_offset_y": 0.08,
+    # Extended action-topology / curvature metrics (Stage 2B -> Yanshi proxy energy).
+    "transition_pair_count": 2.0,
+    "main_stroke_position": 0.25,
+    "main_stroke_y_norm": 0.15,
+    "entry_angle_abs_mean_deg": 12.0,
+    "exit_angle_abs_mean_deg": 12.0,
+    "turn_max_angle_mean_deg": 18.0,
+    "turn_mean_angle_deg": 15.0,
+    "curvature_deg_per_1000": 30.0,
+    "connected_pair_count": 3.0,
+    "ligature_length_mean": 12.0,
+    "ligature_turn_angle_mean_deg": 15.0,
+    "component_count": 1.0,
 }
 
 # Relative importance of each vector-computable proxy inside the morphology energy.
@@ -74,6 +87,18 @@ MORPHOLOGY_METRIC_WEIGHTS: dict[str, float] = {
     "max_component_area_ratio": 0.5,
     "centroid_offset_x": 0.5,
     "centroid_offset_y": 0.5,
+    "transition_pair_count": 0.25,
+    "main_stroke_position": 0.35,
+    "main_stroke_y_norm": 0.35,
+    "entry_angle_abs_mean_deg": 0.5,
+    "exit_angle_abs_mean_deg": 0.5,
+    "turn_max_angle_mean_deg": 0.35,
+    "turn_mean_angle_deg": 0.4,
+    "curvature_deg_per_1000": 0.3,
+    "connected_pair_count": 0.3,
+    "ligature_length_mean": 0.35,
+    "ligature_turn_angle_mean_deg": 0.35,
+    "component_count": 0.3,
 }
 
 _LAYOUT_KEYS = (
@@ -228,25 +253,49 @@ def load_char_row(cfg: MoguConfig, script: str, char: str) -> dict[str, Any] | N
     return _load_charset_index(cfg, script).get(char)
 
 
+def effective_tolerance(tol: float, var: Any) -> float:
+    """Widen a metric's tolerance when its corpus distribution has larger variance.
+
+    Expert guidance: use distributions, not only point means.  A metric with a wide
+    observed spread should not force the generator to a single mean as rigidly as a
+    concentrated one; the effective tolerance grows with the standard deviation but
+    is capped to avoid disabling the term.
+    """
+    v = _finite(var) or 0.0
+    base = max(1e-6, float(tol))
+    return min(base * 2.5, base + 0.5 * math.sqrt(max(0.0, v)))
+
+
 def _derive_material_hints(metrics: dict[str, dict[str, Any]]) -> dict[str, float]:
     def mean(k: str) -> float | None:
         v = metrics.get(k)
         return _finite(v.get("mean")) if isinstance(v, dict) else None
 
     ink_mean = mean("ink_tone_mean")
+    ink_std = mean("ink_tone_std")
+    ink_p10 = mean("ink_tone_p10")
+    ink_p90 = mean("ink_tone_p90")
     contrast = mean("ink_tone_contrast")
     flying = mean("flying_white_ratio")
     dry = mean("dry_brush_ratio")
+    ink_range = max(0.0, (ink_p90 - ink_p10)) if (ink_p90 is not None and ink_p10 is not None) else 0.0
+    spread = max(0.0, ink_std or 0.0)
     hints: dict[str, float] = {}
-    if dry is not None or flying is not None:
+    if dry is not None or flying is not None or ink_std is not None or (ink_p10 is not None and ink_p90 is not None):
         dry_v = dry if dry is not None else 0.10
         fly_v = flying if flying is not None else 0.02
-        hints["dry_edge_crispness"] = round(_clamp(0.25 + 2.2 * fly_v + 1.4 * dry_v, 0.05, 0.95), 4)
-        hints["water_load"] = round(_clamp(0.55 - 1.2 * dry_v - 1.6 * fly_v, 0.15, 0.85), 4)
-    if contrast is not None:
-        hints["tip_ink"] = round(_clamp(0.68 + 0.35 * contrast, 0.55, 0.95), 4)
-    if ink_mean is not None:
-        hints["belly_ink"] = round(_clamp(0.55 + 0.35 * ink_mean, 0.55, 0.95), 4)
+        hints["dry_edge_crispness"] = round(
+            _clamp(0.25 + 2.2 * fly_v + 1.4 * dry_v + 0.30 * ink_range + 0.15 * spread, 0.05, 0.95), 4
+        )
+        hints["water_load"] = round(
+            _clamp(0.55 - 1.2 * dry_v - 1.6 * fly_v - 0.30 * spread - 0.25 * ink_range, 0.15, 0.85), 4
+        )
+    if contrast is not None or ink_p90 is not None:
+        p90_term = 0.12 * max(0.0, ink_p90 - 0.5) if ink_p90 is not None else 0.0
+        hints["tip_ink"] = round(_clamp(0.68 + 0.35 * (contrast or 0.0) + p90_term, 0.55, 0.95), 4)
+    if ink_mean is not None or ink_p10 is not None:
+        p10_term = 0.10 * ink_p10 if ink_p10 is not None else 0.0
+        hints["belly_ink"] = round(_clamp(0.55 + 0.35 * (ink_mean or 0.0) + p10_term, 0.55, 0.95), 4)
     return hints
 
 
@@ -364,12 +413,38 @@ def _abs_ang_diff_180(a: float, b: float) -> float:
     return min(d, 180.0 - d)
 
 
+def _turn_angles_deg(pts: list[tuple[float, float]]) -> list[float]:
+    out: list[float] = []
+    for i in range(1, len(pts) - 1):
+        ax, ay = pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]
+        bx, by = pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]
+        la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+        if la <= 1e-9 or lb <= 1e-9:
+            continue
+        cos_t = max(-1.0, min(1.0, (ax * bx + ay * by) / (la * lb)))
+        out.append(math.degrees(math.acos(cos_t)))
+    return out
+
+
+def _signed_angle_diff_deg(a: float, b: float) -> float:
+    return (a - b + 180.0) % 360.0 - 180.0
+
+
 def extract_prototype_morphology(proto: dict[str, Any]) -> dict[str, float]:
-    """Compute the vector-computable subset of morphology metrics from prototype geometry."""
-    strokes = [s for s in (proto.get("strokes") or []) if isinstance(s, dict)]
-    if not strokes:
+    """Compute the vector-computable morphology proxy set from prototype geometry.
+
+    Kept aligned with Yanshi ``callig_fit_morph::extract_morphology`` and the Stage 2B
+    definitions: 3-node (entry/mid/exit) connection graph with 40/1000 threshold,
+    chord-normalised entry/exit angles, polyline curvature, main-stroke position,
+    component slot distribution and centroid offset.  Page-level layout and image ink
+    tone are intentionally excluded (they are not glyph-vector computable).
+    """
+    # Preserve Stage-2B-style stroke order, ignoring strokes without a usable centreline.
+    raw_strokes = [s for s in (proto.get("strokes") or []) if isinstance(s, dict)]
+    if not raw_strokes:
         return {}
     class_counts: dict[str, int] = {}
+    class_seq: list[str] = []
     chords: list[float] = []
     entry_ratios: list[float] = []
     exit_ratios: list[float] = []
@@ -380,9 +455,25 @@ def extract_prototype_morphology(proto: dict[str, Any]) -> dict[str, float]:
     rises: list[float] = []
     asyms: list[float] = []
     angles: list[float] = []
-    endpoints: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    entry_angles: list[float] = []
+    exit_angles: list[float] = []
+    curvatures: list[float] = []
+    nodes: list[list[tuple[float, float]]] = []
+    stroke_ys: list[float] = []
+    main_len = -1.0
+    main_idx = 0
 
-    for st in strokes:
+    # Per-slot bbox accumulation for component-area distribution + global centroid.
+    slot_bbox: dict[str, list[float]] = {}
+    all_x0 = float("inf")
+    all_y0 = float("inf")
+    all_x1 = -float("inf")
+    all_y1 = -float("inf")
+    all_cx = 0.0
+    all_cy = 0.0
+    all_n = 0
+
+    for st in raw_strokes:
         cls = _kind_class(st.get("kind"))
         if cls:
             class_counts[cls] = class_counts.get(cls, 0) + 1
@@ -390,13 +481,56 @@ def extract_prototype_morphology(proto: dict[str, Any]) -> dict[str, float]:
         pts = [(float(p[0]), float(p[1])) for p in cl if isinstance(p, (list, tuple)) and len(p) >= 2]
         if len(pts) < 2:
             continue
-        c = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+        slot = st.get("component_slot")
+        if slot is None or slot == 255:
+            slot = "single"
+        slot_key = str(slot)
+        b = slot_bbox.get(slot_key)
+        if b is None:
+            b = [pts[0][0], pts[0][1], pts[0][0], pts[0][1]]
+            slot_bbox[slot_key] = b
+        for x, y in pts:
+            b[0] = min(b[0], x)
+            b[1] = min(b[1], y)
+            b[2] = max(b[2], x)
+            b[3] = max(b[3], y)
+            all_x0 = min(all_x0, x)
+            all_y0 = min(all_y0, y)
+            all_x1 = max(all_x1, x)
+            all_y1 = max(all_y1, y)
+            all_cx += x
+            all_cy += y
+            all_n += 1
+        if cls:
+            class_seq.append(cls)
+
+        dx = pts[-1][0] - pts[0][0]
+        dy = pts[-1][1] - pts[0][1]
+        c = math.hypot(dx, dy)
         if c <= 1e-9:
             continue
         chords.append(c)
-        ang = _angle_deg(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
-        angles.append(ang)
-        endpoints.append((pts[0], pts[-1]))
+        if c > main_len:
+            main_len = c
+            main_idx = len(chords) - 1
+        angles.append(_angle_deg(dx, dy))
+        mid = ((pts[0][0] + pts[-1][0]) * 0.5, (pts[0][1] + pts[-1][1]) * 0.5)
+        stroke_ys.append(mid[1])
+        nodes.append([pts[0], mid, pts[-1]])
+
+        chord_ang = math.degrees(math.atan2(dy, dx))
+        if len(pts) >= 3:
+            e_ang = math.degrees(math.atan2(pts[1][1] - pts[0][1], pts[1][0] - pts[0][0]))
+            x_ang = math.degrees(math.atan2(pts[-1][1] - pts[-2][1], pts[-1][0] - pts[-2][0]))
+            entry_angles.append(abs(_signed_angle_diff_deg(e_ang, chord_ang)))
+            exit_angles.append(abs(_signed_angle_diff_deg(x_ang, chord_ang)))
+        else:
+            entry_angles.append(0.0)
+            exit_angles.append(0.0)
+        turns = _turn_angles_deg(pts)
+        poly_len = sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
+        curvatures.append((sum(turns) / poly_len * 1000.0) if poly_len > 1e-9 else 0.0)
+
         ws = [float(w) for w in (st.get("widths_em") or []) if isinstance(w, (int, float))]
         if len(ws) >= 2:
             med = sorted(ws)[len(ws) // 2] or 1.0
@@ -433,10 +567,20 @@ def extract_prototype_morphology(proto: dict[str, Any]) -> dict[str, float]:
         else:
             ent = 0.0
         out["stroke_class_entropy"] = ent
+        out["transition_pair_count"] = float(max(0, len(class_seq) - 1))
         mean_c = sum(chords) / total
         var_c = sum((x - mean_c) ** 2 for x in chords) / total
         out["length_ratio_cv"] = math.sqrt(var_c) / mean_c if mean_c > 1e-9 else 0.0
         out["max_stroke_ratio"] = max(chords) / sum(chords) if sum(chords) > 1e-9 else 0.0
+        out["main_stroke_position"] = main_idx / max(1, total - 1)
+        if 0 <= main_idx < len(stroke_ys):
+            out["main_stroke_y_norm"] = stroke_ys[main_idx] / 1000.0
+    if entry_angles:
+        out["entry_angle_abs_mean_deg"] = sum(entry_angles) / len(entry_angles)
+    if exit_angles:
+        out["exit_angle_abs_mean_deg"] = sum(exit_angles) / len(exit_angles)
+    if curvatures:
+        out["curvature_deg_per_1000"] = sum(curvatures) / len(curvatures)
     if entry_ratios:
         out["entry_tip_ratio_mean"] = sum(entry_ratios) / len(entry_ratios)
     if exit_ratios:
@@ -449,29 +593,62 @@ def extract_prototype_morphology(proto: dict[str, Any]) -> dict[str, float]:
         out["pressure_rise_ratio_mean"] = sum(rises) / len(rises)
         out["pressure_asymmetry_mean"] = sum(asyms) / len(asyms)
 
-    # Connected stroke-pair graph and junction-derived square/round ratio.
+    # Connected stroke-pair graph (entry/mid/exit nodes, threshold 40 in 0..1000 units)
+    # and junction-derived turns.
     thresh = 40.0
-    n = len(endpoints)
+    n = len(nodes)
     degrees = [0] * n
-    turns: list[float] = []
+    edge_dists: list[float] = []
+    edge_turns_all: list[float] = []
+    turns_ge20: list[float] = []
     for i in range(n):
         for j in range(i + 1, n):
             d = min(
                 math.hypot(a[0] - b[0], a[1] - b[1])
-                for a in endpoints[i] for b in endpoints[j]
+                for a in nodes[i] for b in nodes[j]
             )
             if d <= thresh:
                 degrees[i] += 1
                 degrees[j] += 1
+                edge_dists.append(d)
                 t = _abs_ang_diff_180(angles[i], angles[j])
+                edge_turns_all.append(t)
                 if t >= 20.0:
-                    turns.append(t)
+                    turns_ge20.append(t)
     if n:
         out["mean_degree"] = sum(degrees) / n
         out["isolated_stroke_ratio"] = sum(1 for d in degrees if d == 0) / n
-    if turns:
-        out["square_turn_ratio"] = sum(1 for t in turns if t >= 45.0) / len(turns)
-        out["round_turn_ratio"] = sum(1 for t in turns if t < 45.0) / len(turns)
+        out["connected_pair_count"] = float(len(edge_dists))
+        out["component_count"] = float(max(1, len(slot_bbox))) if slot_bbox else 1.0
+    if edge_dists:
+        out["ligature_length_mean"] = sum(edge_dists) / len(edge_dists)
+        out["ligature_turn_angle_mean_deg"] = sum(edge_turns_all) / len(edge_turns_all)
+    if turns_ge20:
+        out["square_turn_ratio"] = sum(1 for t in turns_ge20 if t >= 45.0) / len(turns_ge20)
+        out["round_turn_ratio"] = sum(1 for t in turns_ge20 if t < 45.0) / len(turns_ge20)
+        out["turn_max_angle_mean_deg"] = max(turns_ge20)
+        out["turn_mean_angle_deg"] = sum(turns_ge20) / len(turns_ge20)
+
+    # Component slot area distribution (squared units are scale-consistent for entropy/ratio).
+    if slot_bbox:
+        areas = [max(1.0, (b[2] - b[0])) * max(1.0, (b[3] - b[1])) for b in slot_bbox.values()]
+        sum_a = sum(areas) or 1.0
+        out["max_component_area_ratio"] = max(areas) / sum_a
+        if len(areas) > 1:
+            ent = -sum((a / sum_a) * math.log(a / sum_a) for a in areas if a > 0) / math.log(len(areas))
+            out["component_area_entropy"] = max(0.0, ent)
+        else:
+            out["component_area_entropy"] = 0.0
+    if all_n > 0:
+        bw = max(1.0, all_x1 - all_x0)
+        bh = max(1.0, all_y1 - all_y0)
+        cx = all_cx / all_n
+        cy = all_cy / all_n
+        bx = 0.5 * (all_x0 + all_x1)
+        by = 0.5 * (all_y0 + all_y1)
+        span = max(bw, bh, 1.0)
+        out["centroid_offset_x"] = (cx - bx) / span
+        out["centroid_offset_y"] = (cy - by) / span
     return out
 
 
@@ -497,7 +674,8 @@ def morphology_similarity(
         if target is None:
             continue
         w = _finite(MORPHOLOGY_METRIC_WEIGHTS.get(k)) or 1.0
-        err = _clamp(abs(feats[k] - target) / max(1e-6, tol), 0.0, 1.0)
+        tol_eff = effective_tolerance(tol, v.get("var"))
+        err = _clamp(abs(feats[k] - target) / max(1e-6, tol_eff), 0.0, 1.0)
         residuals[k] = round(err, 4)
         num += w * err
         den += w
@@ -510,6 +688,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "MORPHOLOGY_TOLERANCES",
     "MORPHOLOGY_METRIC_WEIGHTS",
+    "effective_tolerance",
     "build_morphology_prior",
     "load_category_morphology",
     "load_master_morphology",

@@ -266,6 +266,22 @@ def test_stage3_bank_masters_and_schema(tmp_path: Path):
     assert len(master_files) == 2
     asset = json.loads(master_files[0].read_text(encoding="utf-8"))
     assert {"macro_metrics", "stroke_atoms", "radical_bank", "exemplars"} <= set(asset)
+    # Stage 3 radical bank now carries exemplar stroke geometry so downstream retrieval
+    # can operate without a legacy L2 style-pack radical_bank.jsonl.
+    assert any(e.get("strokes") and e.get("centerline_em", e["strokes"][0].get("centerline_em")) for e in asset["radical_bank"])
+    cm = json.loads((export / "layer1_categories" / "kai" / "master_skeleton.json").read_text(encoding="utf-8"))
+    assert any(e.get("strokes") for e in cm["radical_bank"])
+    assert all("schema_version" in e for e in cm["radical_bank"] if e.get("strokes"))
+    # Semantic slots are preserved and each radical carries only its own strokes
+    # (明 = ⿰日月 -> left/right, not two whole-glyph copies both labelled single).
+    run_assets = list((export / "layer2_masters").glob("running/*.json"))
+    assert run_assets
+    run_asset = json.loads(run_assets[0].read_text(encoding="utf-8"))
+    assert {e.get("slot") for e in run_asset["radical_bank"]} & {"left", "right"}
+    assert any(e.get("component") == "日" and e.get("slot") == "left" for e in run_asset["radical_bank"])
+    assert any(e.get("component") == "月" and e.get("slot") == "right" for e in run_asset["radical_bank"])
+    exported_rows = [json.loads(x) for x in bank_lines]
+    assert any(r.get("char") == "永" and r.get("exemplar_strokes") for r in exported_rows)
     con.close()
 
     s2 = summarize_stage3(db)

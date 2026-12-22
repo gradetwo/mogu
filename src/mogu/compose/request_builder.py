@@ -336,8 +336,13 @@ def build_style_fit_request(
                     "char", "ids", "ids_operator", "components", "component_slots",
                     "stroke_count_prior", "stroke_order_priors", "proportion_stats",
                     "stroke_stats", "morphology_stats", "script_category", "source",
+                    "exemplar_strokes",
                 )
             }
+            if skeleton_entry.get("exemplar_strokes"):
+                # Yanshi's base skeleton contract uses ``strokes``; Stage 3 stores the
+                # best exemplar's compact vector strokes under ``exemplar_strokes``.
+                skeleton_entry["strokes"] = list(skeleton_entry["exemplar_strokes"])
             skeleton_entry["version"] = str(stage3_row.get("schema_version") or "corpus-stage3/1.0")
     elif morphology_prior:
         skeleton_entry = dict(skeleton_entry)
@@ -357,6 +362,7 @@ def build_style_fit_request(
         top_k=5,
         allow_imitation=allow_imitation,
         morphology_prior=morphology_prior,
+        script=script,
     )
 
     sample_count = 0
@@ -400,18 +406,33 @@ def build_style_fit_request(
                     "max": round(med + 2.0 * mad, 4),
                 }
 
-    # Merge Stage 2B ink-tone / flying-white / dry-brush derived bounds into material_bounds;
-    # existing plate-fitted material bounds take precedence, morphology fills gaps.
+    # Merge Stage 2B ink-tone / flying-white / dry-brush derived bounds into material_bounds.
+    # When a plate-fitted bound exists, blend 65% plate + 35% morphology (bounded union)
+    # instead of ignoring morphology; when absent morphology provides the full bound.
     if morphology_prior:
         for k, v in (morphology_prior.get("material_hints") or {}).items():
             fv = float(v)
+            span = max(0.05, abs(fv) * 0.25)
+            m_min = round(max(0.0, fv - span), 4)
+            m_max = round(min(1.0, fv + span), 4)
             if k not in material_bounds:
-                span = max(0.05, abs(fv) * 0.25)
                 material_bounds[k] = {
                     "median": round(fv, 4),
-                    "min": round(max(0.0, fv - span), 4),
-                    "max": round(min(1.0, fv + span), 4),
+                    "min": m_min,
+                    "max": m_max,
                     "source": "morphology_prior",
+                }
+            else:
+                b = material_bounds[k]
+                plate_med = float(b.get("median", fv))
+                blended = 0.65 * plate_med + 0.35 * fv
+                material_bounds[k] = {
+                    "median": round(blended, 4),
+                    "min": round(min(float(b.get("min", plate_med)), m_min), 4),
+                    "max": round(max(float(b.get("max", plate_med)), m_max), 4),
+                    "plate_median": round(plate_med, 4),
+                    "morphology_median": round(fv, 4),
+                    "source": "blended_style_pack+morphology_prior",
                 }
 
     yanshi_style_pack = convert_mogu_style_pack_to_yanshi_ir(style_pack, master_id=master_id, script=script)
