@@ -49,9 +49,12 @@ Open-license calligraphy metadata, character ground truth, bounding boxes and pr
 harvested and registered into SQLite without committing or storing any image bytes:
 
 ```bash
-# Harvest ALL valid records from HCSU + CalliTrain (or use --limit 100000 for a subset)
+# Harvest ALL valid records from HCSU + CalliTrain + CalliBench (or use --limit 100000 for a subset)
 python -m mogu.cli corpus harvest --all --import-db \
   --out corpus/harvested/mogu_corpus_full.jsonl.gz
+
+# Query CalliBench VQA/region annotations (Author/Style/Layout/Bilingual/Intent/Region)
+python -m mogu.cli corpus annotations --config Author --limit 5
 
 # Re-import a snapshot (replaces previous corpus snapshot cleanly)
 python -m mogu.cli corpus import --path corpus/harvested/mogu_corpus_100k.jsonl.gz --replace
@@ -62,7 +65,7 @@ python -m mogu.cli corpus query --char 永 --script running --limit 5
 ```
 
 See `docs/CORPUS_DATA_GUIDE.md` for schema, license attribution, image-reference policy and the
-current 100k snapshot coverage report.
+current full snapshot coverage report ('HCSU + CalliTrain + CalliBench').
 
 ## License
 

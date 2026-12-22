@@ -568,6 +568,7 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             seed=int(args.seed),
             workers=int(args.workers),
             offline=bool(args.offline),
+            include_callibench=not bool(getattr(args, "skip_callibench", False)),
         )
         if args.import_db:
             store = CorpusStore(Path(args.db) if args.db else cfg.paths.db_path)
@@ -615,6 +616,23 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                 dynasty=args.dynasty,
                 dataset_id=args.dataset_id,
                 commercial_only=bool(args.commercial_only),
+                limit=int(args.limit),
+            )
+            _print_json(rows)
+        finally:
+            store.close()
+        return 0
+
+    if args.corpus_cmd == "annotations":
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        store = CorpusStore(db_path)
+        try:
+            rows = store.query_annotations(
+                config=args.config,
+                page_id=args.page_id,
+                source_id=args.source_id,
+                dataset_id=args.dataset_id,
+                target_label=args.target_label,
                 limit=int(args.limit),
             )
             _print_json(rows)
@@ -818,7 +836,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ch.add_argument("--out", default=None)
     p_ch.add_argument("--summary", default=None)
     p_ch.add_argument("--limit", type=int, default=100000)
-    p_ch.add_argument("--all", action="store_true", help="Harvest ALL valid records from HCSU + CalliTrain (ignores --limit)")
+    p_ch.add_argument("--all", action="store_true", help="Harvest ALL valid records from HCSU + CalliTrain + CalliBench (ignores --limit)")
+    p_ch.add_argument("--skip-callibench", action="store_true", help="Skip CalliBench configs (legacy HCSU + CalliTrain only)")
     p_ch.add_argument("--cache-dir", default=None)
     p_ch.add_argument("--seed", type=int, default=2026)
     p_ch.add_argument("--workers", type=int, default=8)
@@ -845,6 +864,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cq.add_argument("--limit", type=int, default=20)
     p_cq.add_argument("--db", default=None)
     p_cq.set_defaults(func=_cmd_corpus)
+
+    p_ca = corpus_sub.add_parser("annotations", help="Query benchmark annotation records (VQA/region)")
+    p_ca.add_argument("--config", default=None)
+    p_ca.add_argument("--page-id", default=None)
+    p_ca.add_argument("--source-id", default=None)
+    p_ca.add_argument("--dataset-id", default=None)
+    p_ca.add_argument("--target-label", default=None)
+    p_ca.add_argument("--limit", type=int, default=100)
+    p_ca.add_argument("--db", default=None)
+    p_ca.set_defaults(func=_cmd_corpus)
 
     p_ce = corpus_sub.add_parser("export", help="Export filtered records as JSON")
     for name in ("char", "calligrapher", "script", "dynasty", "dataset-id"):

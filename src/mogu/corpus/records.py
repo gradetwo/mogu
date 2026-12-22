@@ -435,6 +435,59 @@ def build_source_and_char_records(
     return source, chars
 
 
+def build_annotation_record(
+    *,
+    dataset_id: str,
+    dataset_url: str,
+    config: str,
+    page_id: str,
+    source_id: str | None,
+    question: str | None,
+    answer: str | None,
+    answer_raw: str | None,
+    target_label: str | None,
+    annotation_obj: Any,
+    image_url: str | None,
+    source_file_url: str | None,
+    source_path: str | None,
+    image_filename: str | None,
+    license_name: str,
+    license_url: str,
+    commercial_use_allowed: bool,
+    row_index: int | None = None,
+) -> dict[str, Any]:
+    """Create a non-character benchmark task record (VQA / region / reasoning).
+
+    These records preserve question, raw answer, normalized target and the full original
+    annotation object while pointing at the same metadata-only image provenance as the
+    corresponding page source record.
+    """
+    return {
+        "record_type": "annotation",
+        "schema_version": "mogu-corpus-annotation/1.0",
+        "annotation_id": sha1_short("annotation", dataset_id, config, row_index, page_id, question, answer_raw),
+        "source_id": source_id,
+        "dataset_id": dataset_id,
+        "dataset_url": dataset_url,
+        "config": config,
+        "page_id": page_id,
+        "question": question or None,
+        "answer": answer or None,
+        "answer_raw": answer_raw or None,
+        "target_label": target_label or None,
+        "annotation_json": annotation_obj,
+        "image_url": image_url,
+        "source_file_url": source_file_url,
+        "source_path": source_path,
+        "image_filename": image_filename,
+        "license": license_name,
+        "license_url": license_url,
+        "commercial_use_allowed": bool(commercial_use_allowed),
+        "source_row_index": row_index,
+        "created_at": utc_now(),
+    }
+
+
 def summarize_records(records: list[dict[str, Any]]) -> dict[str, Any]:
     from collections import Counter
 
@@ -442,10 +495,13 @@ def summarize_records(records: list[dict[str, Any]]) -> dict[str, Any]:
         r for r in records
         if r.get("record_type") == "character" or (r.get("record_type") is None and "char" in r)
     ]
+    annots = [r for r in records if r.get("record_type") == "annotation"]
     sources = {r.get("source_id") for r in records if r.get("source_id")}
     return {
         "character_records": len(chars),
         "source_records": len(sources),
+        "annotation_records": len(annots),
+        "annotation_configs": dict(Counter(str(r.get("config")) for r in annots)),
         "unique_chars": len({r.get("char") for r in chars}),
         "datasets": dict(Counter(str(r.get("dataset_id")) for r in chars)),
         "licenses": dict(Counter(str(r.get("license")) for r in chars)),

@@ -158,8 +158,35 @@ CREATE INDEX IF NOT EXISTS idx_corpus_chars_dynasty ON corpus_characters(dynasty
 CREATE INDEX IF NOT EXISTS idx_corpus_chars_script ON corpus_characters(script);
 CREATE INDEX IF NOT EXISTS idx_corpus_chars_license ON corpus_characters(license);
 CREATE INDEX IF NOT EXISTS idx_corpus_chars_safe ON corpus_characters(commercial_use_allowed);
+CREATE TABLE IF NOT EXISTS corpus_annotations (
+  annotation_id TEXT PRIMARY KEY,
+  source_id TEXT,
+  dataset_id TEXT,
+  config TEXT,
+  page_id TEXT,
+  question TEXT,
+  answer TEXT,
+  answer_raw TEXT,
+  target_label TEXT,
+  image_url TEXT,
+  source_file_url TEXT,
+  source_path TEXT,
+  image_filename TEXT,
+  license TEXT,
+  license_url TEXT,
+  commercial_use_allowed INTEGER,
+  annotation_json TEXT,
+  source_row_index INTEGER,
+  created_at TEXT,
+  FOREIGN KEY(source_id) REFERENCES corpus_sources(source_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_corpus_sources_dataset ON corpus_sources(dataset_id);
 CREATE INDEX IF NOT EXISTS idx_corpus_sources_author ON corpus_sources(calligrapher);
+CREATE INDEX IF NOT EXISTS idx_corpus_annotations_config ON corpus_annotations(config);
+CREATE INDEX IF NOT EXISTS idx_corpus_annotations_page ON corpus_annotations(page_id);
+CREATE INDEX IF NOT EXISTS idx_corpus_annotations_source ON corpus_annotations(source_id);
+CREATE INDEX IF NOT EXISTS idx_corpus_annotations_dataset ON corpus_annotations(dataset_id);
 """
 
 

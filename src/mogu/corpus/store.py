@@ -77,6 +77,28 @@ CHAR_COLUMNS = [
     "created_at",
 ]
 
+ANNOTATION_COLUMNS = [
+    "annotation_id",
+    "source_id",
+    "dataset_id",
+    "config",
+    "page_id",
+    "question",
+    "answer",
+    "answer_raw",
+    "target_label",
+    "image_url",
+    "source_file_url",
+    "source_path",
+    "image_filename",
+    "license",
+    "license_url",
+    "commercial_use_allowed",
+    "annotation_json",
+    "source_row_index",
+    "created_at",
+]
+
 
 def _json_dump(value: Any) -> str | None:
     if value is None:
@@ -223,6 +245,33 @@ class CorpusStore:
             created,
         )
 
+    def _annotation_row(self, rec: dict[str, Any]) -> tuple[Any, ...]:
+        created = rec.get("created_at") or datetime.now(timezone.utc).isoformat()
+        ann = rec.get("annotation_json")
+        if ann is None:
+            ann = rec.get("annotation")
+        return (
+            rec.get("annotation_id"),
+            rec.get("source_id"),
+            rec.get("dataset_id"),
+            rec.get("config"),
+            rec.get("page_id"),
+            rec.get("question"),
+            rec.get("answer"),
+            rec.get("answer_raw"),
+            rec.get("target_label"),
+            rec.get("image_url"),
+            rec.get("source_file_url"),
+            rec.get("source_path"),
+            rec.get("image_filename"),
+            rec.get("license"),
+            rec.get("license_url"),
+            int(bool(rec.get("commercial_use_allowed"))) if rec.get("commercial_use_allowed") is not None else None,
+            ann if isinstance(ann, str) else _json_dump(ann),
+            rec.get("source_row_index"),
+            created,
+        )
+
     def ingest_records(
         self, records: Iterable[dict[str, Any]], *, batch_size: int = 2000, replace: bool = False
     ) -> dict[str, int]:
@@ -232,6 +281,7 @@ class CorpusStore:
         replaces a prior snapshot rather than accumulating stale record_ids.
         """
         if replace:
+            self.conn.execute("DELETE FROM corpus_annotations")
             self.conn.execute("DELETE FROM corpus_characters")
             self.conn.execute("DELETE FROM corpus_sources")
             self.conn.commit()
@@ -243,9 +293,14 @@ class CorpusStore:
             f"INSERT OR REPLACE INTO corpus_characters ({','.join(CHAR_COLUMNS)}) "
             f"VALUES ({','.join(['?'] * len(CHAR_COLUMNS))})"
         )
+        ann_sql = (
+            f"INSERT OR REPLACE INTO corpus_annotations ({','.join(ANNOTATION_COLUMNS)}) "
+            f"VALUES ({','.join(['?'] * len(ANNOTATION_COLUMNS))})"
+        )
         sources_batch: list[tuple[Any, ...]] = []
         chars_batch: list[tuple[Any, ...]] = []
-        n_src = n_char = 0
+        anns_batch: list[tuple[Any, ...]] = []
+        n_src = n_char = n_ann = 0
         cur = self.conn.cursor()
         for rec in records:
             rtype = rec.get("record_type")
@@ -258,19 +313,31 @@ class CorpusStore:
                 if rtype is None and not rec.get("_skip_source_derive"):
                     sources_batch.append(self._source_row_from_char(rec))
                 n_char += 1
-            if len(chars_batch) >= batch_size or len(sources_batch) >= batch_size:
+            elif rtype == "annotation":
+                anns_batch.append(self._annotation_row(rec))
+                n_ann += 1
+            if len(chars_batch) >= batch_size or len(sources_batch) >= batch_size or len(anns_batch) >= batch_size:
                 if sources_batch:
                     cur.executemany(src_sql, sources_batch)
                     sources_batch.clear()
                 if chars_batch:
                     cur.executemany(char_sql, chars_batch)
                     chars_batch.clear()
+                if anns_batch:
+                    cur.executemany(ann_sql, anns_batch)
+                    anns_batch.clear()
         if sources_batch:
             cur.executemany(src_sql, sources_batch)
         if chars_batch:
             cur.executemany(char_sql, chars_batch)
+        if anns_batch:
+            cur.executemany(ann_sql, anns_batch)
         self.conn.commit()
-        return {"sources_ingested": n_src, "characters_ingested": n_char}
+        return {
+            "sources_ingested": n_src,
+            "characters_ingested": n_char,
+            "annotations_ingested": n_ann,
+        }
 
     def import_jsonl(self, path: str | Path, *, batch_size: int = 2000, replace: bool = False) -> dict[str, int]:
         path = Path(path)
@@ -283,23 +350,35 @@ class CorpusStore:
     def coverage(self) -> dict[str, Any]:
         cur = self.conn.execute("SELECT COUNT(*) FROM corpus_characters")
         total = int(cur.fetchone()[0])
-        if total == 0:
-            return {"characters": 0, "sources": 0}
 
         def scalar(sql: str, params: tuple[Any, ...] = ()) -> int:
             return int(self.conn.execute(sql, params).fetchone()[0] or 0)
 
-        def grouped(col: str, limit: int = 30) -> list[dict[str, Any]]:
+        def grouped(col: str, limit: int = 30, table: str = "corpus_characters") -> list[dict[str, Any]]:
             rows = self.conn.execute(
-                f"SELECT COALESCE(\"{col}\", 'unknown') AS k, COUNT(*) AS n FROM corpus_characters "
+                f"SELECT COALESCE(\"{col}\", 'unknown') AS k, COUNT(*) AS n FROM {table} "
                 f"GROUP BY k ORDER BY n DESC LIMIT ?",
                 (limit,),
             ).fetchall()
             return [{"value": r["k"], "count": int(r["n"])} for r in rows]
 
+        ann_total = scalar("SELECT COUNT(*) FROM corpus_annotations")
+        if total == 0:
+            return {
+                "characters": 0,
+                "sources": scalar("SELECT COUNT(*) FROM corpus_sources"),
+                "annotations": ann_total,
+                "annotation_configs": grouped("config", table="corpus_annotations"),
+            }
+
         return {
             "characters": total,
             "sources": scalar("SELECT COUNT(*) FROM corpus_sources"),
+            "annotations": ann_total,
+            "annotation_configs": grouped("config", table="corpus_annotations"),
+            "pages_with_annotations": scalar(
+                "SELECT COUNT(DISTINCT page_id) FROM corpus_annotations WHERE page_id IS NOT NULL AND page_id != ''"
+            ),
             "unique_chars": scalar("SELECT COUNT(DISTINCT char) FROM corpus_characters"),
             "with_bbox": scalar("SELECT COUNT(*) FROM corpus_characters WHERE bbox_norm_json IS NOT NULL"),
             "with_ground_truth_text": scalar(
@@ -356,5 +435,44 @@ class CorpusStore:
                         d[k.replace("_json", "")] = json.loads(d[k])
                     except json.JSONDecodeError:
                         pass
+            out.append(d)
+        return out
+
+    def query_annotations(
+        self,
+        *,
+        config: str | None = None,
+        page_id: str | None = None,
+        source_id: str | None = None,
+        dataset_id: str | None = None,
+        target_label: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        where: list[str] = []
+        params: list[Any] = []
+        for col, val in (
+            ("config", config),
+            ("page_id", page_id),
+            ("source_id", source_id),
+            ("dataset_id", dataset_id),
+            ("target_label", target_label),
+        ):
+            if val is not None:
+                where.append(f"{col} = ?")
+                params.append(val)
+        sql = "SELECT * FROM corpus_annotations"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY annotation_id LIMIT ?"
+        params.append(int(limit))
+        rows = self.conn.execute(sql, params).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            if d.get("annotation_json"):
+                try:
+                    d["annotation"] = json.loads(d["annotation_json"])
+                except json.JSONDecodeError:
+                    pass
             out.append(d)
         return out
