@@ -93,6 +93,7 @@ def ingest_fit_run(
     skipped_duplicates: list[str] = []
     low_confidence: list[str] = []
     failed_glyphs: list[dict[str, Any]] = []
+    warnings: list[str] = []
     instance_counter: dict[str, int] = {}
     seen_gids_in_run: set[str] = set()
     first_glyph_err: Exception | None = None
@@ -271,8 +272,8 @@ def ingest_fit_run(
                                         "run_dir": str(rdir),
                                     },
                                 )
-                            except Exception:  # noqa: BLE001
-                                pass
+                            except Exception as qexc:  # noqa: BLE001
+                                warnings.append(f"human_review_enqueue_failed:{ir.get('glyph_id') or ch}:{qexc}")
                         continue
                     try:
                         with repo.transaction():
@@ -362,4 +363,5 @@ def ingest_fit_run(
         "skipped_duplicates": skipped_duplicates,
         "low_confidence": low_confidence,
         "failed_glyphs": failed_glyphs,
+        "warnings": warnings,
     }

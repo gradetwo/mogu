@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
 import os
+import pickle
 import tempfile
 import time
 import unicodedata
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -427,12 +430,13 @@ def build_ttf_font(
             for e in cold_entries
         ]
         try:
-            with ProcessPoolExecutor(max_workers=workers) as pool:
+            mp_ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx) as pool:
                 results = list(pool.map(_compile_outline_worker, worker_args, chunksize=8))
             for entry, (ctrs, err) in zip(cold_entries, results):
                 entry["contours"] = ctrs
                 entry["error"] = err
-        except (OSError, PermissionError, RuntimeError):
+        except (BrokenProcessPool, pickle.PicklingError, TypeError, AttributeError, OSError, PermissionError, RuntimeError):
             for entry in cold_entries:
                 ctrs, err = _compile_outline(entry["ir"], entry["char"], entry["gid"], entry["ir_hash"], entry["cache_file"])
                 entry["contours"] = ctrs

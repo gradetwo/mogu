@@ -2125,3 +2125,98 @@ def test_union_preserves_interior_hole_for_self_closing_loop_stroke() -> None:
     # Must retain the outer ring AND the inner hole(s) (never collapsed into a solid filled egg!)
     assert len(contours) >= 2, f"Expected outer + inner hole contours, got {len(contours)}"
     assert stats["area_ratio"] < 0.35, f"Loop counter was filled solid (area_ratio={stats['area_ratio']:.3f})"
+
+
+def test_multithreaded_cold_font_build_uses_spawn_without_fork_warning(tmp_path: Path) -> None:
+    """Verify P1: cold build (>= 32 glyphs) invoked from a multi-threaded context uses spawn with zero fork warnings or deadlocks."""
+    import threading
+    import warnings
+    from mogu.font.builder import build_ttf_font
+
+    from mogu.config import MoguConfig, PathsConfig
+    cfg = MoguConfig(paths=PathsConfig(root=tmp_path, os_v2=tmp_path / 'os_v2', runs=tmp_path / 'runs', plates=tmp_path / 'plates', legacy=tmp_path / 'legacy'))
+    glyph_irs = [_make_sample_glyph_ir(glyph_id=f"m/w/{chr(0x4E00 + i)}/0", char=chr(0x4E00 + i)) for i in range(36)]
+
+    # Keep a live background thread running so os.fork() would trigger Python's multi-threaded fork DeprecationWarning
+    stop_evt = threading.Event()
+    bg = threading.Thread(target=lambda: stop_evt.wait(30.0), daemon=True)
+    bg.start()
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            res = build_ttf_font(
+                cfg,
+                master_id="mt_spawn_test",
+                glyph_irs=glyph_irs,
+                outline_cache_dir=tmp_path / "mt_cache",
+            )
+        fork_warns = [w for w in caught if "multi-threaded" in str(w.message) and "fork" in str(w.message)]
+        assert not fork_warns, f"Unexpected multi-threaded fork warning: {[str(w.message) for w in fork_warns]}"
+        assert res.compiled_count == 36
+        assert res.failed_glyphs == []
+    finally:
+        stop_evt.set()
+        bg.join(timeout=2.0)
+
+
+def test_human_review_queue_idempotent_dedup_and_ingest_warning_propagation(tmp_path: Path) -> None:
+    """Verify P3: HumanReviewQueue deduplicates pending (glyph_id, reason_code) and fit_ingest surfaces enqueue errors in warnings."""
+    from unittest.mock import patch
+    from mogu.ingest.fit_ingest import ingest_fit_run
+    from mogu.vision.queue import HumanReviewQueue
+
+    q_path = tmp_path / "review_queue.jsonl"
+    q = HumanReviewQueue(q_path)
+    first = q.enqueue(
+        glyph_id="unseen:m:天",
+        reason="blind_rank_provider_not_configured",
+        evidence_paths=["/tmp/a.png"],
+        metadata={"item_type": "blind_rank_missing_provider"},
+    )
+    second = q.enqueue(
+        glyph_id="unseen:m:天",
+        reason="blind_rank_provider_not_configured",
+        evidence_paths=["/tmp/b.png"],
+        metadata={"item_type": "blind_rank_missing_provider"},
+    )
+    assert second["item_id"] == first["item_id"]
+    pending = q.list_items(status="pending")
+    assert len(pending) == 1
+    assert pending[0]["evidence_paths"] == ["/tmp/a.png", "/tmp/b.png"]
+    assert pending[0]["duplicate_count"] == 1
+
+    # Different reason_code for same glyph_id creates a distinct pending item
+    other = q.enqueue(
+        glyph_id="unseen:m:天",
+        reason="style_audit_rejected",
+        evidence_paths=["/tmp/c.png"],
+        metadata={"item_type": "style_audit_rejection"},
+    )
+    assert other["item_id"] != first["item_id"]
+    assert len(q.list_items(status="pending")) == 2
+
+    # fit_ingest must surface HumanReviewQueue.enqueue failures in summary["warnings"] instead of silent pass
+    from mogu.config import MoguConfig, PathsConfig
+    cfg = MoguConfig(paths=PathsConfig(root=tmp_path, os_v2=tmp_path / 'os_v2', runs=tmp_path / 'runs', plates=tmp_path / 'plates', legacy=tmp_path / 'legacy'))
+    repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+    blobs = BlobStore(cfg.paths.blobs_dir)
+    run_dir = tmp_path / "topo_fail_run"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    bad_ir = _make_sample_glyph_ir(glyph_id="m/w/永/0", char="永")
+    bad_ir.setdefault("quality", {}).setdefault("metrics", {})["expected_strokes"] = 5
+    bad_ir["quality"]["metrics"]["actual_strokes"] = 2
+    bad_ir["quality"]["metrics"]["topology_count_ok"] = False
+    bad_ir["quality"]["metrics"]["topology_ok"] = False
+    (run_dir / "ir.json").write_text(json.dumps(bad_ir, ensure_ascii=False), encoding="utf-8")
+
+    try:
+        with patch.object(HumanReviewQueue, "enqueue", side_effect=OSError("disk_full")):
+            summary = ingest_fit_run(
+                cfg, repo, blobs, run_dir=run_dir, master_id="m", work_id="w", enqueue_topology_failures=True
+            )
+        assert len(summary["failed_glyphs"]) == 1
+        assert len(summary["warnings"]) == 1
+        assert "human_review_enqueue_failed" in summary["warnings"][0]
+        assert "disk_full" in summary["warnings"][0]
+    finally:
+        repo.close()

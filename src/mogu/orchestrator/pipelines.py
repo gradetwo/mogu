@@ -1293,6 +1293,9 @@ def run_unseen_pipeline(
                 # Missing provider/reference config cannot be fixed by retrying generation.
                 reason, ev_dir, vid = batch_error_escalation
                 for ch in pending_chars:
+                    if ch in non_retryable_chars:
+                        # Already escalated individually (e.g. missing BlindRank provider); avoid duplicate queue items.
+                        continue
                     _enqueue_escalation(ch, reason, ev_dir, vid, "style_audit_missing_provider" if "provider" in reason else "style_audit_missing_refs")
                     if ch in char_to_gid:
                         repo.mark_accepted(char_to_gid[ch], False, agent_review=None)

@@ -48,3 +48,6 @@ mogu = [
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-q"
+markers = [
+    "real_yanshi: end-to-end tests requiring a compiled yanshi-fit binary",
+]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import tempfile
@@ -9,7 +10,12 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from mogu.store.repository import Repository
 
@@ -32,6 +38,21 @@ class HumanReviewQueue:
         self.queue_path = queue_path
         self.queue_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = _get_queue_lock(self.queue_path)
+        self._lock_file = self.queue_path.with_name(f".{self.queue_path.name}.lock")
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Acquire both intra-process threading lock and inter-process flock."""
+        with self._lock:
+            if fcntl is None:
+                yield
+                return
+            with self._lock_file.open("a+", encoding="utf-8") as lfh:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
 
     def _read_all(self) -> list[dict[str, Any]]:
         if not self.queue_path.exists():
@@ -62,6 +83,12 @@ class HumanReviewQueue:
                 pass
             raise
 
+    @staticmethod
+    def _reason_code(reason: str, metadata: dict[str, Any] | None) -> str:
+        meta = metadata or {}
+        code = str(meta.get("reason_code") or meta.get("item_type") or "").strip()
+        return code or reason.strip()
+
     def enqueue(
         self,
         *,
@@ -71,33 +98,60 @@ class HumanReviewQueue:
         agent_verdict_id: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        item = {
-            "item_id": f"rev_{uuid.uuid4().hex[:10]}",
-            "glyph_id": glyph_id,
-            "reason": reason,
-            "evidence_paths": evidence_paths,
-            "agent_verdict_id": agent_verdict_id,
-            "metadata": metadata or {},
-            "status": "pending",
-            "human_verdict": None,
-            "human_note": "",
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "resolved_at": None,
-        }
-        with self._lock:
-            with self.queue_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
-        return item
+        meta = dict(metadata or {})
+        rcode = self._reason_code(reason, meta)
+        meta.setdefault("reason_code", rcode)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._locked():
+            items = self._read_all()
+            for existing in items:
+                if existing.get("status") != "pending":
+                    continue
+                if existing.get("glyph_id") != glyph_id:
+                    continue
+                ex_code = self._reason_code(str(existing.get("reason") or ""), existing.get("metadata") if isinstance(existing.get("metadata"), dict) else None)
+                if ex_code == rcode:
+                    # Idempotent dedup: merge evidence_paths & latest metadata in place
+                    merged_ev = list(dict.fromkeys([*(existing.get("evidence_paths") or []), *evidence_paths]))
+                    existing["evidence_paths"] = merged_ev
+                    existing["reason"] = reason
+                    if agent_verdict_id is not None:
+                        existing["agent_verdict_id"] = agent_verdict_id
+                    ex_meta = dict(existing.get("metadata") or {})
+                    ex_meta.update(meta)
+                    existing["metadata"] = ex_meta
+                    existing["updated_at"] = now_iso
+                    existing["duplicate_count"] = int(existing.get("duplicate_count") or 0) + 1
+                    self._write_all(items)
+                    return existing
+            item = {
+                "item_id": f"rev_{uuid.uuid4().hex[:10]}",
+                "glyph_id": glyph_id,
+                "reason": reason,
+                "reason_code": rcode,
+                "evidence_paths": list(dict.fromkeys(evidence_paths)),
+                "agent_verdict_id": agent_verdict_id,
+                "metadata": meta,
+                "status": "pending",
+                "human_verdict": None,
+                "human_note": "",
+                "created_at": now_iso,
+                "resolved_at": None,
+            }
+            items.append(item)
+            self._write_all(items)
+            return item
 
     def list_items(self, *, status: str | None = "pending") -> list[dict[str, Any]]:
-        items = self._read_all()
+        with self._locked():
+            items = self._read_all()
         if status is None:
             return items
         return [i for i in items if i.get("status") == status]
 
     def retry(self, item_id: str, *, note: str = "") -> dict[str, Any]:
         """Re-open a resolved queue item for another review/processing pass."""
-        with self._lock:
+        with self._locked():
             items = self._read_all()
             target: dict[str, Any] | None = None
             for item in items:
@@ -125,7 +179,7 @@ class HumanReviewQueue:
     ) -> dict[str, Any]:
         if verdict not in ("pass", "reject", "revise"):
             raise ValueError(f"Invalid human verdict: {verdict!r}")
-        with self._lock:
+        with self._locked():
             items = self._read_all()
             target: dict[str, Any] | None = None
             for item in items:
