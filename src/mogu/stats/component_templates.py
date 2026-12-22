@@ -1,0 +1,442 @@
+"""Chassis-driven component normalization and reusable radical stroke templates.
+
+Real plates often contain characters outside the deterministic built-in skeleton table.  The
+Rust fitter then falls back to medial-axis extraction, which historically emitted generic
+stroke kinds / slot 255.  This module repairs those statistics from observable geometry and
+L0 IDS chassis information, derives per-character component stroke templates, and replays
+those templates when assembling unseen characters in L1.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+# Kept local to avoid importing category.py (which imports this module).
+OP_SLOT_LAYOUTS: dict[str, list[list[float]]] = {
+    "single": [[120.0, 110.0, 880.0, 890.0]],
+    "⿰": [[95.0, 110.0, 465.0, 890.0], [495.0, 110.0, 905.0, 890.0]],
+    "⿱": [[120.0, 95.0, 880.0, 465.0], [120.0, 495.0, 880.0, 905.0]],
+    "⿲": [[80.0, 115.0, 340.0, 885.0], [365.0, 115.0, 635.0, 885.0], [660.0, 115.0, 920.0, 885.0]],
+    "⿳": [[120.0, 85.0, 880.0, 340.0], [120.0, 365.0, 880.0, 635.0], [120.0, 660.0, 880.0, 915.0]],
+    "⿴": [[100.0, 100.0, 900.0, 900.0], [260.0, 260.0, 740.0, 740.0]],
+    "⿵": [[100.0, 100.0, 900.0, 900.0], [250.0, 290.0, 750.0, 860.0]],
+    "⿶": [[100.0, 100.0, 900.0, 900.0], [250.0, 140.0, 750.0, 720.0]],
+    "⿷": [[100.0, 100.0, 900.0, 900.0], [290.0, 240.0, 860.0, 760.0]],
+    "⿸": [[100.0, 100.0, 900.0, 900.0], [310.0, 310.0, 870.0, 870.0]],
+    "⿹": [[100.0, 100.0, 900.0, 900.0], [130.0, 310.0, 690.0, 870.0]],
+    "⿺": [[100.0, 100.0, 900.0, 900.0], [320.0, 140.0, 870.0, 700.0]],
+    "⿻": [[120.0, 120.0, 880.0, 880.0], [180.0, 180.0, 820.0, 820.0]],
+}
+
+SLOT_FALLBACK_BOXES: dict[str, list[float]] = {
+    "left": [95.0, 110.0, 465.0, 890.0],
+    "right": [495.0, 110.0, 905.0, 890.0],
+    "top": [120.0, 95.0, 880.0, 465.0],
+    "bottom": [120.0, 495.0, 880.0, 905.0],
+    "middle": [365.0, 115.0, 635.0, 885.0],
+    "center": [260.0, 260.0, 740.0, 740.0],
+}
+
+
+def load_chassis_map(cfg: Any) -> dict[str, dict[str, Any]]:
+    """Load L0 chassis rows keyed by character (empty map if chassis is unavailable)."""
+    chassis_path = Path(cfg.paths.layer0_dir) / "chassis_10k.jsonl"
+    if not chassis_path.exists():
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    with chassis_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            ch = row.get("char")
+            if ch:
+                out[str(ch)] = row
+    return out
+
+
+def _stroke_points(stroke: dict[str, Any]) -> list[list[float]]:
+    pts = stroke.get("centerline_em") or []
+    out: list[list[float]] = []
+    for p in pts:
+        if isinstance(p, (list, tuple)) and len(p) >= 2:
+            try:
+                out.append([float(p[0]), float(p[1])])
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def infer_stroke_kind(centerline: list[list[float]]) -> str:
+    """Mirror the deterministic geometric stroke classifier used by yanshi.
+
+    Only used to repair obviously degenerate IRs (e.g. all strokes tagged ``heng`` from the
+    medial-axis fallback); well-formed IR stroke kinds are never overwritten.
+    """
+    pts = [np.asarray(p, dtype=np.float64) for p in centerline]
+    if len(pts) < 2:
+        return "dian"
+    seg = [pts[i + 1] - pts[i] for i in range(len(pts) - 1)]
+    seg_len = [float(np.hypot(s[0], s[1])) for s in seg]
+    total_len = float(sum(seg_len)) / 1000.0
+    dx = float(pts[-1][0] - pts[0][0])
+    dy = float(pts[-1][1] - pts[0][1])
+    chord = float(math.hypot(dx, dy)) / 1000.0
+    if total_len < 0.16:
+        return "ti" if dy < -20.0 and dx > 40.0 else "dian"
+
+    max_turn = 0.0
+    sharp_turns = 0
+    for i in range(len(seg) - 1):
+        a, b = seg[i], seg[i + 1]
+        la, lb = seg_len[i], seg_len[i + 1]
+        if la < 1e-3 or lb < 1e-3:
+            continue
+        cos_v = float(np.clip((a[0] * b[0] + a[1] * b[1]) / (la * lb), -1.0, 1.0))
+        turn = math.degrees(math.acos(cos_v))
+        max_turn = max(max_turn, turn)
+        if turn > 58.0:
+            sharp_turns += 1
+    if sharp_turns >= 1 and max_turn > 58.0:
+        if chord < total_len * 0.72 and dy > 150.0:
+            return "wan"
+        return "zhe"
+    angle = math.degrees(math.atan2(dy, dx))
+    if -38.0 <= angle <= -8.0 and dx > 60.0:
+        return "ti"
+    if -22.0 <= angle <= 22.0 and dx > 80.0:
+        return "heng"
+    if 68.0 <= angle <= 112.0 and dy > 80.0:
+        return "shu"
+    if 112.0 <= angle <= 168.0:
+        return "pie"
+    if 22.0 <= angle <= 68.0:
+        return "na"
+    if total_len < 0.24:
+        return "dian"
+    return "wan"
+
+
+def _box_distance(px: float, py: float, box: list[float]) -> float:
+    x0, y0, x1, y1 = box
+    dx = max(x0 - px, 0.0, px - x1)
+    dy = max(y0 - py, 0.0, py - y1)
+    return math.hypot(dx, dy)
+
+
+def _box_for_component(comps: list[dict[str, Any]], op: str, idx: int) -> list[float]:
+    layout = OP_SLOT_LAYOUTS.get(op)
+    if layout and idx < len(layout):
+        return layout[idx]
+    slot_name = str((comps[idx] or {}).get("slot", "")).lower()
+    if slot_name in SLOT_FALLBACK_BOXES:
+        return SLOT_FALLBACK_BOXES[slot_name]
+    n = max(1, len(comps))
+    if op in ("⿰", "⿲") or n in (2, 3) and slot_name in ("left", "right", "middle"):
+        x0 = 70.0 + idx * (860.0 / n)
+        x1 = 70.0 + (idx + 1) * (860.0 / n) - 25.0
+        return [x0, 110.0, x1, 890.0]
+    y0 = 80.0 + idx * (840.0 / n)
+    y1 = 80.0 + (idx + 1) * (840.0 / n) - 25.0
+    return [120.0, y0, 880.0, y1]
+
+
+def assign_component_indices(strokes: list[dict[str, Any]], comps: list[dict[str, Any]], op: str) -> list[int]:
+    """Assign each stroke to a chassis component from geometric compatibility.
+
+    Geometry is used instead of trusting IR component_slot because the medial-axis fallback
+    labels every stroke as slot 255 while IDS component order/boxes are stable.
+    """
+    n_comp = len(comps)
+    if n_comp <= 1:
+        return [0] * len(strokes)
+    boxes = [_box_for_component(comps, op, i) for i in range(n_comp)]
+    assigned: list[int] = []
+    for st in strokes:
+        pts = _stroke_points(st)
+        if not pts:
+            assigned.append(0)
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        cx, cy = float(np.mean(xs)), float(np.mean(ys))
+        # 1) Prefer the smallest component box that contains the stroke centroid: this keeps
+        # inner-counter strokes out of enclosing outer frames (⿴/⿵/⿸...).
+        containing = [
+            i for i, b in enumerate(boxes)
+            if b[0] <= cx <= b[2] and b[1] <= cy <= b[3]
+        ]
+        if containing:
+            best = min(
+                containing,
+                key=lambda i: (
+                    (boxes[i][2] - boxes[i][0]) * (boxes[i][3] - boxes[i][1]),
+                    _box_distance(cx, cy, boxes[i]),
+                ),
+            )
+            assigned.append(int(best))
+            continue
+        # 2) Otherwise nearest box by centroid distance (tie broken by bbox overlap).
+        def score(i: int) -> float:
+            b = boxes[i]
+            ix0, iy0 = max(min(xs), b[0]), max(min(ys), b[1])
+            ix1, iy1 = min(max(xs), b[2]), min(max(ys), b[3])
+            overlap = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+            return _box_distance(cx, cy, b) - overlap * 0.002
+        assigned.append(int(min(range(n_comp), key=score)))
+    return assigned
+
+
+def normalize_ir_for_components(ir: dict[str, Any], chassis_row: dict[str, Any] | None) -> dict[str, Any]:
+    """Return a stats-safe shallow copy of ``ir`` with repaired kinds and real component ids."""
+    out = copy.deepcopy(ir)
+    strokes = list(out.get("strokes") or [])
+    if not strokes:
+        return out
+    kinds = [str(st.get("kind") or "") for st in strokes]
+    # Repair degenerate kind collapse (all identical) from real centerline geometry.
+    if len(strokes) >= 2 and len(set(kinds)) == 1:
+        for st in strokes:
+            pts = _stroke_points(st)
+            if len(pts) >= 2:
+                st["kind"] = infer_stroke_kind(pts)
+
+    comps = list((chassis_row or {}).get("components") or [])
+    op = str((chassis_row or {}).get("structure_op") or (chassis_row or {}).get("ids_operator") or "single")
+    # Preserve explicit component metadata (legacy labels like "left"/"single" or already
+    # canonical numeric slots).  The chassis remap exists to repair missing / sentinel-255
+    # labels from medial-axis fallback, and must not rewrite well-labelled IRs because their
+    # style tokens and prototypes are keyed by the caller's existing slot labels.
+    existing_slots = [st.get("component_slot") for st in strokes]
+    explicit_valid = all(
+        slot not in (None, "", 255, "255")
+        and str(st.get("component_id") or "").strip()
+        for st, slot in zip(strokes, existing_slots)
+    )
+    if comps and not explicit_valid:
+        ci_list = assign_component_indices(strokes, comps, op)
+        for st, ci in zip(strokes, ci_list):
+            c = comps[ci] or {}
+            radical = str(c.get("radical") or c.get("component") or "")
+            slot_name = str(c.get("slot") or ("single" if len(comps) == 1 else ci))
+            st["component_index"] = int(ci)
+            st["component_id"] = radical or str(st.get("component_id") or "")
+            st["component_radical"] = radical
+            st["component_slot"] = int(ci)
+            st["component_slot_name"] = slot_name
+        out["_chassis_components"] = comps
+        out["_chassis_op"] = op
+    elif explicit_valid:
+        # Keep caller labels (possibly legacy strings) exactly as-is.
+        pass
+    else:
+        # No chassis and no valid explicit labels: at least canonicalize numeric slots.
+        for st in strokes:
+            try:
+                st["component_slot"] = int(st.get("component_slot", 0))
+            except (TypeError, ValueError):
+                st["component_slot"] = 0
+    out["strokes"] = strokes
+    return out
+
+
+def resample_points(points: list[list[float]], k: int = 9) -> list[list[float]]:
+    arr = np.asarray(points, dtype=np.float64)
+    if len(arr) == 0:
+        return []
+    if len(arr) == 1:
+        return [[round(float(arr[0, 0]), 2), round(float(arr[0, 1]), 2)] for _ in range(k)]
+    seg = np.diff(arr, axis=0)
+    d = np.hypot(seg[:, 0], seg[:, 1])
+    cum = np.concatenate([[0.0], np.cumsum(d)])
+    total = float(cum[-1])
+    if total <= 1e-6:
+        return [[round(float(arr[0, 0]), 2), round(float(arr[0, 1]), 2)] for _ in range(k)]
+    targets = np.linspace(0.0, total, k)
+    out: list[list[float]] = []
+    for t in targets:
+        idx = int(np.searchsorted(cum, t, side="right") - 1)
+        idx = max(0, min(idx, len(arr) - 2))
+        span = max(1e-9, float(cum[idx + 1] - cum[idx]))
+        u = (t - float(cum[idx])) / span
+        x = float(arr[idx, 0] * (1.0 - u) + arr[idx + 1, 0] * u)
+        y = float(arr[idx, 1] * (1.0 - u) + arr[idx + 1, 1] * u)
+        out.append([round(x, 2), round(y, 2)])
+    return out
+
+
+def extract_component_templates(
+    ir_norm: dict[str, Any],
+    chassis_row: dict[str, Any] | None,
+    *,
+    weight: float = 1.0,
+    confidence: float = 0.8,
+) -> list[dict[str, Any]]:
+    """Extract one reusable normalized template per observed component of a glyph."""
+    comps = list((chassis_row or {}).get("components") or [])
+    char = str(ir_norm.get("char") or "")
+    op = str((chassis_row or {}).get("structure_op") or (chassis_row or {}).get("ids_operator") or "single")
+    strokes = list(ir_norm.get("strokes") or [])
+    explicit_slots = [st.get("component_slot") for st in strokes]
+    # If chassis is absent, or explicit legacy labels were intentionally preserved, group
+    # strokes by their own (radical, slot) labels instead of requiring chassis components.
+    legacy_labels = (
+        not comps
+        or any(isinstance(sl, str) and not str(sl).isdigit() for sl in explicit_slots)
+    )
+    groups: list[tuple[Any, str, str, list[dict[str, Any]]]] = []
+    if legacy_labels:
+        grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        order: list[tuple[str, str]] = []
+        for st in strokes:
+            rad = str(st.get("component_id") or st.get("component_radical") or char)
+            raw_slot = st.get("component_slot", "single")
+            slot_label = str(st.get("component_slot_name") or raw_slot)
+            key = (rad, slot_label)
+            if key not in grouped:
+                grouped[key] = []
+                order.append(key)
+            grouped[key].append(st)
+        for idx, (rad, slot_label) in enumerate(order):
+            slot_val: Any = slot_label
+            try:
+                slot_val = int(slot_label)
+            except (TypeError, ValueError):
+                pass
+            groups.append((slot_val, slot_label, rad, grouped[(rad, slot_label)]))
+    else:
+        by_ci: dict[int, list[dict[str, Any]]] = defaultdict(list)
+        for st in strokes:
+            try:
+                ci = int(st.get("component_slot", 0))
+            except (TypeError, ValueError):
+                ci = 0
+            by_ci[min(max(0, ci), len(comps) - 1)].append(st)
+        for ci, cobj in enumerate(comps):
+            sts = by_ci.get(ci) or []
+            if not sts:
+                continue
+            rad = str((cobj or {}).get("radical") or (cobj or {}).get("component") or char)
+            slot_name = str((cobj or {}).get("slot") or ci)
+            groups.append((ci, slot_name, rad, sts))
+
+    templates: list[dict[str, Any]] = []
+    for slot_val, slot_label, radical, sts in groups:
+        if not sts:
+            continue
+        all_pts = [p for st in sts for p in _stroke_points(st)]
+        if not all_pts:
+            continue
+        xs = [p[0] for p in all_pts]
+        ys = [p[1] for p in all_pts]
+        x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+        bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
+        span = max(bw, bh)
+        centerlines_norm: list[list[list[float]]] = []
+        stroke_kinds: list[str] = []
+        widths_norm: list[float] = []
+        widths_em: list[float] = []
+        for st in sts:
+            pts = _stroke_points(st)
+            if len(pts) < 2:
+                continue
+            rs = resample_points(pts, k=9)
+            norm_pts = [
+                [round((p[0] - x0) / bw, 5), round((p[1] - y0) / bh, 5)]
+                for p in rs
+            ]
+            ws = [float(w) for w in (st.get("widths_em") or []) if isinstance(w, (int, float))]
+            wmean = float(np.mean(ws)) if ws else float(st.get("width_mean_em") or 32.0)
+            centerlines_norm.append(norm_pts)
+            stroke_kinds.append(str(st.get("kind") or "heng"))
+            widths_em.append(round(wmean, 2))
+            widths_norm.append(round(float(max(6.0, wmean)) / span, 5))
+        if not centerlines_norm:
+            continue
+        templates.append(
+            {
+                "char": char,
+                "radical": radical,
+                "component_slot": slot_val,
+                "component_slot_name": slot_label,
+                "structure_op": op,
+                "bbox_em": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+                "stroke_count": len(centerlines_norm),
+                "stroke_kinds": stroke_kinds,
+                "centerlines_norm": centerlines_norm,
+                "widths_norm": widths_norm,
+                "widths_em": widths_em,
+                "weight": round(float(weight), 4),
+                "confidence": round(float(confidence), 4),
+            }
+        )
+    return templates
+
+
+def select_component_template(
+    candidates: list[dict[str, Any]], *, slot_name: str, op: str
+) -> dict[str, Any] | None:
+    """Choose the most compatible observed template for a target component."""
+    if not candidates:
+        return None
+
+    def key(t: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            1 if str(t.get("component_slot_name")) == slot_name else 0,
+            1 if str(t.get("structure_op")) == op else 0,
+            float(t.get("weight", 1.0)) * float(t.get("confidence", 0.8)),
+            int(t.get("stroke_count", 0)),
+        )
+
+    return max(candidates, key=key)
+
+
+def map_template_to_box(
+    template: dict[str, Any], box: list[float], slot_index: int, width_mul: float = 1.0
+) -> list[dict[str, Any]]:
+    """Place a normalized component template into the target component bbox."""
+    x0, y0, x1, y1 = [float(v) for v in box]
+    bw, bh = max(8.0, x1 - x0), max(8.0, y1 - y0)
+    span = max(bw, bh)
+    out: list[dict[str, Any]] = []
+    for idx, (kind, cl, wnorm) in enumerate(
+        zip(
+            template.get("stroke_kinds") or [],
+            template.get("centerlines_norm") or [],
+            template.get("widths_norm") or [],
+        )
+    ):
+        pts = [
+            [
+                round(min(1000.0, max(0.0, x0 + float(p[0]) * bw)), 2),
+                round(min(1000.0, max(0.0, y0 + float(p[1]) * bh)), 2),
+            ]
+            for p in cl
+        ]
+        if len(pts) < 2:
+            continue
+        w_em = max(8.0, min(180.0, float(wnorm) * span * width_mul))
+        out.append(
+            {
+                "index": idx + 1,
+                "kind": str(kind),
+                "slot": int(slot_index),
+                "centerline_mean_em": pts,
+                "centerline_std_em": 6.0,
+                "width_mean_em": round(w_em, 2),
+                "_template_char": template.get("char"),
+                "_template_radical": template.get("radical"),
+            }
+        )
+    return out

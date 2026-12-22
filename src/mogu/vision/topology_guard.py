@@ -62,11 +62,85 @@ def _mask_from_path(path: Path, *, allow_inverted_rubbing: bool = False) -> np.n
     return gray < min(220.0, max(20.0, best_t))
 
 
+def _target_mask_from_path(path: Path) -> np.ndarray:
+    """Robust adaptive ink mask for real plate crops (dark-ground rubbing or ink-on-paper).
+
+    Uses global Otsu with median-luminance polarity and removes stone/paper speckles smaller
+    than 3.5% of the largest component; fixed thresholds fragment aged paper and create fake
+    counters that trigger false severe topology blocks.
+    """
+    gray = np.asarray(Image.open(path).convert("L"), dtype=np.uint8)
+    if gray.size == 0 or float(np.std(gray)) < 2.0:
+        return np.zeros(gray.shape, dtype=bool)
+    hist, _ = np.histogram(gray.ravel(), bins=256, range=(0, 256))
+    total = float(hist.sum())
+    if total <= 0:
+        return np.zeros(gray.shape, dtype=bool)
+    bins = np.arange(256, dtype=np.float64)
+    sum_all = float(np.dot(hist, bins))
+    w_b = sum_b = 0.0
+    otsu, max_var = 128.0, -1.0
+    for t in range(256):
+        w_b += float(hist[t])
+        if w_b <= 0 or w_b >= total:
+            continue
+        sum_b += t * float(hist[t])
+        m_b = sum_b / w_b
+        m_f = (sum_all - sum_b) / (total - w_b)
+        v = w_b * (total - w_b) * (m_b - m_f) ** 2
+        if v > max_var:
+            max_var, otsu = v, float(t)
+    med = float(np.median(gray))
+    if med < 110.0:
+        mask = gray > max(otsu, med + 45.0)
+    else:
+        mask = gray < min(220.0, max(20.0, otsu))
+    if not mask.any():
+        return mask
+    labels, n = label(mask.astype(np.uint8), structure=np.ones((3, 3), dtype=np.uint8))
+    if n <= 2:
+        return mask.astype(bool)
+    areas = np.bincount(labels.ravel())[1:]
+    keep_min = max(8, int(round(float(areas.max()) * 0.035)))
+    keep = np.zeros_like(mask, dtype=bool)
+    for cid in range(1, n + 1):
+        if int(areas[cid - 1]) >= keep_min:
+            keep[labels == cid] = True
+    return keep
+
+
+def _normalize_mask_for_topology(mask: np.ndarray, *, canvas: int = 160, fit: int = 120) -> np.ndarray:
+    """Crop ink bbox and map both target/render to one common scale before comparing topology.
+
+    Comparing a 28x58 rubbing crop directly with a 128x128 render makes tiny threshold cracks
+    look like counters and makes real counter gaps disappear.  Normalizing both masks to the
+    same 160 canvas (120 px fitted ink bbox) gives resolution-independent Betti numbers.
+    """
+    m = np.asarray(mask, dtype=bool)
+    ys, xs = np.where(m)
+    if len(xs) == 0:
+        return np.zeros((canvas, canvas), dtype=bool)
+    crop = m[ys.min():ys.max() + 1, xs.min():xs.max() + 1].astype(np.uint8) * 255
+    h, w = crop.shape
+    scale = min(fit / max(w, 1), fit / max(h, 1))
+    nw, nh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    rs = np.asarray(
+        Image.fromarray(crop).resize((nw, nh), Image.Resampling.BILINEAR),
+        dtype=np.uint8,
+    )
+    binary = rs >= 128
+    out = np.zeros((canvas, canvas), dtype=bool)
+    ox, oy = (canvas - nw) // 2, (canvas - nh) // 2
+    out[oy:oy + nh, ox:ox + nw] = binary
+    return out
+
+
 def analyze_binary_topology(
     mask: np.ndarray,
     *,
     min_component_px: int = 12,
     min_hole_px: int = 10,
+    min_hole_rel_ink: float = 0.0,
     connectivity: int = 8,
 ) -> dict[str, Any]:
     """Compute Betti-0/Betti-1 after denoising tiny components and holes."""
@@ -103,11 +177,14 @@ def analyze_binary_topology(
     bg_labels, bg_n = label(bg, structure=bg_struct)
     border_labels = set(int(v) for v in np.concatenate([bg_labels[0, :], bg_labels[-1, :], bg_labels[:, 0], bg_labels[:, -1]]) if v != 0)
     hole_areas: list[int] = []
+    ink_total = int(clean_mask.sum())
+    rel_floor = int(round(max(0.0, float(min_hole_rel_ink)) * max(1, ink_total)))
+    hole_floor = max(int(min_hole_px), rel_floor)
     for bid in range(1, int(bg_n) + 1):
         if bid in border_labels:
             continue
         area = int(np.sum(bg_labels == bid))
-        if area >= min_hole_px:
+        if area >= hole_floor:
             hole_areas.append(area)
     beta0 = len(comp_areas)
     beta1 = len(hole_areas)
@@ -235,12 +312,17 @@ def evaluate_topology_guard(
         r_gray = np.asarray(r_img, dtype=np.uint8)
         r_uniform = r_gray.size == 0 or float(np.std(r_gray)) < 2.0
         rm = _mask_from_path(Path(render_path), allow_inverted_rubbing=False)
-        # Scale minimum area with resolution (render may be 128..1024 px); denoise only tiny specks.
-        h, w = rm.shape
-        scale_px = max(1, int(round((min(h, w) / 64.0) ** 2)))
-        r_min_comp = min_component_px if min_component_px is not None else max(4, 10 * scale_px)
-        r_min_hole = min_hole_px if min_hole_px is not None else max(4, 8 * scale_px)
-        render_topo = analyze_binary_topology(rm, min_component_px=r_min_comp, min_hole_px=r_min_hole)
+        rm_norm = _normalize_mask_for_topology(rm)
+        r_min_comp = min_component_px if min_component_px is not None else 10
+        r_min_hole = min_hole_px if min_hole_px is not None else 12
+        render_topo = analyze_binary_topology(
+            rm_norm,
+            min_component_px=r_min_comp,
+            min_hole_px=r_min_hole,
+            min_hole_rel_ink=0.02,
+        )
+        render_topo["source_shape"] = [int(rm.shape[0]), int(rm.shape[1])]
+        render_topo["compared_on_normalized_canvas"] = True
         if r_uniform:
             # Uniform placeholder (e.g. solid test fixture) carries no topological evidence.
             findings.append({"code": "uninformative_render_image", "severity": "info", "detail": "uniform render image"})
@@ -251,14 +333,16 @@ def evaluate_topology_guard(
         elif render_topo["beta0"] > 6:
             findings.append({"code": "fragmented_render", "severity": "warning", "detail": f"beta0={render_topo['beta0']}"})
     if target_path is not None and Path(target_path).exists():
-        tm = _mask_from_path(Path(target_path), allow_inverted_rubbing=True)
-        th, tw = tm.shape
-        scale_t = max(1, int(round((min(th, tw) / 64.0) ** 2)))
+        tm = _target_mask_from_path(Path(target_path))
+        tm_norm = _normalize_mask_for_topology(tm)
         target_topo = analyze_binary_topology(
-            tm,
-            min_component_px=min_component_px if min_component_px is not None else max(8, 20 * scale_t),
-            min_hole_px=min_hole_px if min_hole_px is not None else max(8, 18 * scale_t),
+            tm_norm,
+            min_component_px=min_component_px if min_component_px is not None else 10,
+            min_hole_px=min_hole_px if min_hole_px is not None else 12,
+            min_hole_rel_ink=0.02,
         )
+        target_topo["source_shape"] = [int(tm.shape[0]), int(tm.shape[1])]
+        target_topo["compared_on_normalized_canvas"] = True
     ir_topo = analyze_ir_stroke_topology(ir_doc)
     reference_topo = analyze_ir_stroke_topology(reference_ir) if reference_ir is not None else None
 
@@ -273,11 +357,18 @@ def evaluate_topology_guard(
         if tb1 >= 2 and rb1 <= max(0, int(tb1 * 0.35)):
             findings.append({
                 "code": "holes_collapsed", "severity": "severe",
-                "detail": f"target beta1={tb1} vs render beta1={rb1}",
+                "detail": f"target beta1={tb1} vs render beta1={rb1} (normalized 160px, holes>=2% ink)",
             })
-        elif rb1 >= tb1 + 3 and rb1 >= max(4, int(tb1 * 2.0 + 2)):
+        elif rb1 >= tb1 + 3 and rb1 >= max(6, int(tb1 * 2.0 + 4)):
+            # Calligraphic real plates legitimately create a few white counters between crossing
+            # strokes (e.g. running-script 事/蘭); only a gross hole burst is a mechanical block.
             findings.append({
                 "code": "spurious_holes", "severity": "severe",
+                "detail": f"target beta1={tb1} vs render beta1={rb1} (normalized 160px, holes>=2% ink)",
+            })
+        elif rb1 >= tb1 + 2:
+            findings.append({
+                "code": "extra_holes", "severity": "warning",
                 "detail": f"target beta1={tb1} vs render beta1={rb1}",
             })
         elif tb1 >= 1 and rb1 < tb1:

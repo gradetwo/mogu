@@ -28,6 +28,13 @@ from mogu.stats.advanced import (
     ADVANCED_FEATURE_KEYS,
 )
 from mogu.stats.hierarchical import estimate_variance_components, shrink_covariance
+from mogu.stats.component_templates import (
+    extract_component_templates,
+    load_chassis_map,
+    map_template_to_box,
+    normalize_ir_for_components,
+    select_component_template,
+)
 from mogu.store.repository import Repository
 
 # Canonical slot bounding boxes in 1000x1000 em square for each IDS operator
@@ -127,6 +134,8 @@ def build_category_skeleton(
     advanced_obs_scales: list[tuple[float, float]] = []
     comp_pool: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     comp_any_slot: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    template_bank: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    chassis_map = load_chassis_map(cfg)
 
     for r in all_rows:
         if canonical_script(r["script"]) != cat:
@@ -137,6 +146,9 @@ def build_category_skeleton(
         if w <= 0.0:
             continue
         ir = repo.load_ir(r)
+        # Repair degenerate stroke kinds / slot 255 and map strokes to real L0 component
+        # radicals+slots before any L1 statistic sees them.
+        ir = normalize_ir_for_components(ir, chassis_map.get(str(ir.get("char") or "")))
         ir["_weight"] = w
         by_char[ir["char"]].append(ir)
         prov = ir.get("provenance") if isinstance(ir.get("provenance"), dict) else {}
@@ -160,8 +172,8 @@ def build_category_skeleton(
             for field_name in ("chord_angle_deg", "arc_chord_ratio", "thick_thin_ratio", "width_mean_em"):
                 if field_name in tok and tok[field_name] is not None:
                     stroke_groups[st["kind"]][field_name].append((group_key, float(tok[field_name])))
-            cid = st.get("component_id")
-            cslot = str(st.get("component_slot", "single"))
+            cid = st.get("component_radical") or st.get("component_id")
+            cslot = str(st.get("component_slot_name") or st.get("component_slot", "single"))
             if cid:
                 comp_pts[(str(cid), cslot)].extend(st.get("centerline_em") or [])
         for (cid, cslot), pts in comp_pts.items():
@@ -173,6 +185,12 @@ def build_category_skeleton(
             entry = {"bbox_em": bbox, "weight": w}
             comp_pool[(cid, cslot)].append(entry)
             comp_any_slot[cid].append(entry)
+        # Build reusable normalized component templates from real strokes (one per glyph).
+        conf_g = float(ir.get("quality", {}).get("confidence", 0.75))
+        for tpl in extract_component_templates(
+            ir, chassis_map.get(str(ir.get("char") or "")), weight=w, confidence=conf_g
+        ):
+            template_bank[tpl["radical"]].append(tpl)
 
     # 2. Aggregate stroke_stats.json & component_stats.json
     stroke_stats: dict[str, Any] = {}
@@ -253,6 +271,7 @@ def build_category_skeleton(
             slot_boxes = OP_SLOT_LAYOUTS.get(op, OP_SLOT_LAYOUTS["single"])
             comp_boxes = [slot_boxes[min(i, len(slot_boxes) - 1)] for i in range(len(comps))]
 
+            _template_hits: list[dict[str, Any]] = []
             if n_obs >= 2:
                 source = "observed"
                 backoff_levels = [0] * len(comps)
@@ -370,7 +389,7 @@ def build_category_skeleton(
                     sl = str(c_obj["slot"])
                     fallback_box = comp_boxes[idx_c]
                     if (rad, sl) in learned_comp_box:
-                        backoff_levels.append(1)
+                        backoff_levels.append(0)
                         comp_hits += 1
                         assembled_boxes.append(learned_comp_box[(rad, sl)])
                     elif rad in learned_comp_any_box:
@@ -389,33 +408,94 @@ def build_category_skeleton(
                     else:
                         backoff_levels.append(3)
                         assembled_boxes.append(fallback_box)
-                comp_boxes = assembled_boxes
+                # Prefer canonical IDS slot boxes for template placement; blend learned boxes
+                # is already explicit above, but clamp to valid canvas bounds.
+                comp_boxes = [
+                    [max(0.0, min(1000.0, float(v))) for v in b] for b in assembled_boxes
+                ]
 
-                out_strokes = []
+                # Reuse observed radical stroke templates whenever the radical exists in the
+                # training pool.  This is the core "部件复用" generalizer: actual centerlines,
+                # kinds and relative widths are transplanted into target component boxes.
+                out_strokes: list[dict[str, Any]] = []
                 total_st = max(1, len(priors))
-                for s_idx, kind in enumerate(priors):
-                    slot_i = min(len(comp_boxes) - 1, int(s_idx * len(comp_boxes) / total_st))
-                    st_stat = stroke_stats.get(kind, {})
-                    w_mean = float(st_stat.get("width_mean_em", {}).get("median", 24.0)) if st_stat else 24.0
-                    cl = _default_stroke_centerline(kind, comp_boxes[slot_i], s_idx, total_st)
-                    out_strokes.append({
-                        "index": s_idx + 1,
-                        "kind": kind,
-                        "slot": slot_i,
-                        "n": int(st_stat.get("n", 0)),
-                        "centerline_mean_em": cl,
-                        "centerline_std_em": 8.0,
-                        "width_mean_em": round(w_mean, 2),
-                        "pca_modes": [],
-                    })
+                template_hits: list[dict[str, Any]] = []
+                covered_components = 0
+                # Cursor over global chassis priors for uncovered components.
+                prior_cursor = 0
+                uncovered_left = sum(
+                    1 for c_obj in comps
+                    if select_component_template(
+                        template_bank.get(str(c_obj["radical"]), []),
+                        slot_name=str(c_obj["slot"]), op=op,
+                    ) is None
+                )
+                for idx_c, c_obj in enumerate(comps):
+                    rad = str(c_obj["radical"])
+                    sl = str(c_obj["slot"])
+                    tpl = select_component_template(
+                        template_bank.get(rad, []), slot_name=sl, op=op
+                    )
+                    if tpl is not None:
+                        mapped = map_template_to_box(tpl, comp_boxes[idx_c], idx_c)
+                        if mapped:
+                            out_strokes.extend(mapped)
+                            covered_components += 1
+                            template_hits.append({
+                                "radical": rad,
+                                "slot": sl,
+                                "source_char": tpl.get("char"),
+                                "stroke_count": len(mapped),
+                            })
+                            continue
+                    # Fallback: synthesize generic geometry from remaining chassis priors.
+                    if uncovered_left > 0:
+                        take_n = max(1, int(round((total_st - prior_cursor) / uncovered_left)))
+                    else:
+                        take_n = 1
+                    take_n = min(take_n, max(1, total_st - prior_cursor))
+                    for j in range(take_n):
+                        kind = str(priors[(prior_cursor + j) % len(priors)]) if priors else "heng"
+                        st_stat = stroke_stats.get(kind, {})
+                        w_mean = float(st_stat.get("width_mean_em", {}).get("median", 24.0)) if st_stat else 24.0
+                        cl = _default_stroke_centerline(kind, comp_boxes[idx_c], j, take_n)
+                        out_strokes.append({
+                            "index": len(out_strokes) + 1,
+                            "kind": kind,
+                            "slot": idx_c,
+                            "n": int(st_stat.get("n", 0)),
+                            "centerline_mean_em": cl,
+                            "centerline_std_em": 8.0,
+                            "width_mean_em": round(w_mean, 2),
+                            "pca_modes": [],
+                        })
+                    prior_cursor += take_n
+                    uncovered_left -= 1
+                for si_out, st_out in enumerate(out_strokes):
+                    st_out["index"] = si_out + 1
+
                 mean_backoff = float(np.mean(backoff_levels)) if backoff_levels else 3.0
-                hit_ratio = comp_hits / max(1, len(comps))
-                complexity_pen = min(0.12, 0.005 * max(0, total_st - 4))
+                hit_ratio = covered_components / max(1, len(comps))
+                template_bonus = 0.12 * hit_ratio if covered_components > 0 else 0.0
+                complexity_pen = min(0.12, 0.005 * max(0, len(out_strokes) - 4))
                 op_bonus = 0.03 if op != "single" else 0.0
                 confidence = round(
-                    max(0.18, min(0.64, 0.52 - 0.08 * (mean_backoff - 1.0) + 0.14 * hit_ratio + op_bonus - complexity_pen)),
+                    max(
+                        0.18,
+                        min(
+                            0.68,
+                            0.50
+                            - 0.08 * max(0.0, mean_backoff - 1.0)
+                            + 0.14 * hit_ratio
+                            + template_bonus
+                            + op_bonus
+                            - complexity_pen,
+                        ),
+                    ),
                     4,
                 )
+                # Store template provenance on evidence below.
+                _template_hits = template_hits
 
             counts[source] += 1
             rec = {
@@ -433,6 +513,7 @@ def build_category_skeleton(
                     "n_glyphs": n_obs,
                     "n_masters": n_masters,
                     "backoff_levels": backoff_levels,
+                    **({"template_hits": _template_hits} if source == "assembled" else {}),
                 },
                 "strokes": out_strokes,
                 "layout": {

@@ -16,6 +16,11 @@ from mogu.ir.canonical import atomic_write_json, canonical_script
 from mogu.ir.validate import validate_style_pack
 from mogu.stats.alignment import stroke_geometry_tokens
 from mogu.stats.robust import effective_sample_size, empirical_bayes_shrink, robust_summary, robust_z_scores
+from mogu.stats.component_templates import (
+    extract_component_templates,
+    load_chassis_map,
+    normalize_ir_for_components,
+)
 from mogu.stats.advanced import (
     ADVANCED_FEATURE_KEYS,
     aggregate_advanced_features,
@@ -184,6 +189,19 @@ def build_master_style_pack(
     if not kept:
         kept = [(r, ir, w, gm) for (r, ir, w), gm in zip(eligible, g_metrics)]
         outliers = []
+
+    # Normalize IRs with L0 chassis: repair degenerate fallback stroke kinds and map every
+    # stroke to its real component radical + numeric slot before token/model aggregation.
+    chassis_map = load_chassis_map(cfg)
+    kept = [
+        (
+            r,
+            normalize_ir_for_components(ir, chassis_map.get(str(ir.get("char") or ""))),
+            w,
+            gm,
+        )
+        for r, ir, w, gm in kept
+    ]
 
     scripts = sorted({canonical_script(r["script"]) for r, _, _, _ in kept})
     primary_script = scripts[0]
@@ -525,53 +543,59 @@ def build_master_style_pack(
             if isinstance(sc, (int, float)):
                 agent_scores.append(float(sc))
 
-    # Harvest geometric radical prototypes from high-confidence accepted IRs.
-    # These carry actual centerline/width geometry (not only scalar stats) so yanshi style-fit
-    # can use master-specific radical shapes when composing unseen characters.
-    proto_buckets: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    for row_k, ir_k, w_k, _gm_k in kept:
-        for st_k in ir_k.get("strokes") or []:
-            cid_k = str(st_k.get("component_id") or ir_k.get("char") or "")
-            slot_k = str(st_k.get("component_slot", "single"))
-            proto_buckets[(cid_k, slot_k)].append(st_k)
+    # Harvest per-glyph component stroke templates from normalized IRs.
+    # NEVER concatenate strokes from different glyphs into one fake prototype (the previous
+    # implementation pooled every slot_255 stroke into a 46-stroke blob that could never match).
+    # Each prototype represents one real observed component geometry of one glyph, keyed by its
+    # actual L0 radical and numeric slot, with aspect-preserving canonical coordinates.
     radical_prototypes: list[dict[str, Any]] = []
-    for (cid_k, slot_k), sts_k in sorted(proto_buckets.items()):
-        all_pts = [pt for st_k in sts_k for pt in (st_k.get("centerline_em") or []) if isinstance(pt, (list, tuple)) and len(pt) >= 2]
-        if not all_pts:
-            continue
-        xs_k = [float(pt[0]) for pt in all_pts]
-        ys_k = [float(pt[1]) for pt in all_pts]
-        x0_k, y0_k, x1_k, y1_k = min(xs_k), min(ys_k), max(xs_k), max(ys_k)
-        bw_k, bh_k = max(1.0, x1_k - x0_k), max(1.0, y1_k - y0_k)
-        scale_k = max(bw_k, bh_k)
-        cls_k: list[list[list[float]]] = []
-        cws_k: list[float] = []
-        kinds_k: list[str] = []
-        for st_k in sts_k:
-            cl_k = st_k.get("centerline_em") or []
-            if len(cl_k) < 2:
+    for row_k, ir_k, w_k, _gm_k in kept:
+        char_k = str(ir_k.get("char") or "")
+        cr = chassis_map.get(char_k)
+        conf_k = float((row_k or {}).get("confidence", 0.8))
+        tpls = extract_component_templates(ir_k, cr, weight=w_k, confidence=conf_k)
+        for tpl in tpls:
+            bx = tpl.get("bbox_em") or [0.0, 0.0, 1.0, 1.0]
+            bw_k = max(1.0, float(bx[2]) - float(bx[0]))
+            bh_k = max(1.0, float(bx[3]) - float(bx[1]))
+            span_k = max(bw_k, bh_k)
+            wr_k, hr_k = bw_k / span_k, bh_k / span_k
+            canonical_cls: list[list[list[float]]] = []
+            for cl in tpl.get("centerlines_norm") or []:
+                c_cl = [
+                    [round(float(p[0]) * wr_k * 1000.0, 3), round(float(p[1]) * hr_k * 1000.0, 3)]
+                    for p in cl
+                ]
+                if len(c_cl) >= 2:
+                    canonical_cls.append(c_cl)
+            if not canonical_cls:
                 continue
-            norm_cl = [
-                [round((float(pt[0]) - x0_k) / scale_k, 5), round((float(pt[1]) - y0_k) / scale_k, 5)]
-                for pt in cl_k
-            ]
-            cls_k.append(norm_cl)
-            ws_k = [float(w) for w in (st_k.get("widths_em") or []) if isinstance(w, (int, float))]
-            cws_k.append(round(float(np.mean(ws_k)), 2) if ws_k else 24.0)
-            kinds_k.append(str(st_k.get("kind") or "heng"))
-        if not cls_k:
-            continue
-        radical_prototypes.append({
-            "radical_key": cid_k,
-            "component_id": cid_k,
-            "component_slot": slot_k,
-            "sample_count": len(sts_k),
-            "n_eff": float(len(sts_k)),
-            "mean_iou": round(float(np.mean([float(x[0].get("confidence", 0.8)) for x in kept])) if kept else 0.8, 4),
-            "stroke_kinds": kinds_k,
-            "canonical_centerlines_em": cls_k,
-            "canonical_widths_em": cws_k,
-        })
+            raw_slot = tpl["component_slot"]
+            try:
+                proto_slot: Any = int(raw_slot)
+            except (TypeError, ValueError):
+                proto_slot = str(raw_slot)
+            radical_prototypes.append({
+                "radical_key": str(tpl["radical"]),
+                "component_id": str(tpl["radical"]),
+                "component_slot": proto_slot,
+                "component_slot_name": str(tpl.get("component_slot_name", "")),
+                "structure_op": str(tpl.get("structure_op", "single")),
+                "source_char": char_k,
+                "sample_count": 1,
+                "n_eff": round(float(w_k), 3),
+                "mean_iou": round(conf_k, 4),
+                "stroke_kinds": list(tpl.get("stroke_kinds") or []),
+                "canonical_centerlines_em": canonical_cls,
+                "canonical_widths_em": list(tpl.get("widths_em") or []),
+                "aspect_ratio": round(bh_k / bw_k, 4),
+                "width_ratio": round(bw_k / 1000.0, 4),
+                "height_ratio": round(bh_k / 1000.0, 4),
+            })
+    radical_prototypes.sort(
+        key=lambda p: (str(p.get("radical_key", "")), str(p.get("source_char", "")), str(p.get("component_slot", 0)))
+    )
+    radical_prototypes = radical_prototypes[:256]
 
     # Keep payload bounded: prefer well-supported component prototypes.
     radical_prototypes.sort(key=lambda p: (-int(p.get("sample_count", 0)), str(p.get("radical_key", ""))))
