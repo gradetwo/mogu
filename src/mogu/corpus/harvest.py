@@ -91,10 +91,12 @@ def _fetch_json(url: str, timeout: int = 90, retries: int = 10) -> Any:
                 retry_after = float(exc.headers.get("Retry-After") or 0)
             except (TypeError, ValueError):
                 retry_after = 0.0
+            if exc.code in (400, 401, 403, 404, 410):
+                raise RuntimeError(f"failed to fetch {url} (HTTP {exc.code}): {exc}") from exc
             if exc.code == 429:
                 time.sleep(max(retry_after, min(60.0, 4.0 * (attempt + 1))))
             else:
-                time.sleep(min(20.0, 2.0 * (attempt + 1)))
+                time.sleep(max(retry_after, min(20.0, 2.0 * (attempt + 1))))
         except Exception as exc:  # noqa: BLE001
             last = exc
             time.sleep(min(20.0, 2.0 * (attempt + 1)))
@@ -108,6 +110,16 @@ def _fetch_bytes(url: str, timeout: int = 120, retries: int = 5) -> bytes:
             req = urllib.request.Request(url, headers={"User-Agent": UA})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
+        except urllib.error.HTTPError as exc:
+            last = exc
+            if exc.code in (400, 401, 403, 404, 410):
+                raise RuntimeError(f"failed to fetch {url} (HTTP {exc.code}): {exc}") from exc
+            retry_after = 0.0
+            try:
+                retry_after = float(exc.headers.get("Retry-After") or 0)
+            except (TypeError, ValueError):
+                retry_after = 0.0
+            time.sleep(max(retry_after, 1.5 * (attempt + 1)))
         except Exception as exc:  # noqa: BLE001
             last = exc
             time.sleep(1.5 * (attempt + 1))

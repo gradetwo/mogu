@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from mogu.store.db import connect as _db_connect
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path

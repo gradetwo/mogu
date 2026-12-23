@@ -115,8 +115,12 @@ def run_blind_rank(
         )
         rev_verdict = dict(rev_resp.parsed_json)
         rev_winner_label = rev_verdict.get("winner")
+        rev_hard_veto = rev_verdict.get("hard_veto") or []
+        rev_needs_human = bool(rev_verdict.get("needs_human", False))
         consistent = (
-            str(rev_verdict.get("verdict")) == "pass"
+            not rev_hard_veto
+            and not rev_needs_human
+            and str(rev_verdict.get("verdict")) == "pass"
             and str(rev_winner_label) == str(winner_label)
         )
         verdict.setdefault("inputs", {})["swap_test"] = {

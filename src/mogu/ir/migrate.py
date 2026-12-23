@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +29,9 @@ def migrate_l0_chassis(src_jsonl: Path, dst_jsonl: Path) -> dict[str, Any]:
       - Populates deterministic `stroke_order_priors` from `stroke_roles`
     """
     dst_jsonl.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst_jsonl.with_suffix(".jsonl.tmp")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst_jsonl.name}.", suffix=".tmp", dir=str(dst_jsonl.parent))
+    os.close(fd)
+    tmp = Path(tmp_name)
     count = 0
     ops_seen: set[str] = set()
     with src_jsonl.open("r", encoding="utf-8") as fin, tmp.open("w", encoding="utf-8") as fout:

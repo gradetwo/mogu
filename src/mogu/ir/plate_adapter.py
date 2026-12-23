@@ -303,7 +303,20 @@ def split_plate_ir_to_glyph_irs(
         glyph_id = str(g.get("glyph_id") or make_glyph_id(master_id, work_id, ch, idx))
 
         g_prov = g.get("provenance") or {}
-        grade = str(g_prov.get("provenance_grade") or g_prov.get("grade") or default_provenance_grade)
+        raw_grade = str(
+            g.get("provenance_grade")
+            or g_prov.get("provenance_grade")
+            or g_prov.get("grade")
+            or plate_source.get("provenance_grade")
+            or default_provenance_grade
+        )
+        _VALID_GRADES = {"authentic", "tracing_copy", "later_copy", "imitation_A", "synthetic"}
+        if raw_grade == "unseen_style_fit":
+            grade = "synthetic"
+        elif raw_grade in _VALID_GRADES:
+            grade = raw_grade
+        else:
+            grade = default_provenance_grade
         g_quality = g.get("quality") or {}
         g_metrics = g_quality.get("metrics") or g.get("metrics") or {}
         g_geom = g.get("geometry") or {}

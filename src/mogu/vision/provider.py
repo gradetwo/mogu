@@ -72,11 +72,20 @@ def _extract_json_object(text: str) -> dict[str, Any]:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         raw = "\n".join(lines).strip()
-    start = raw.find("{")
-    end = raw.rfind("}")
-    if start == -1 or end == -1 or end <= start:
-        raise ValueError(f"VLM response does not contain a JSON object: {text[:200]!r}")
-    return json.loads(raw[start : end + 1])
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        start = raw.find("{", pos)
+        if start == -1:
+            break
+        try:
+            obj, _end = decoder.raw_decode(raw, start)
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+        pos = start + 1
+    raise ValueError(f"VLM response does not contain a valid JSON object: {text[:200]!r}")
 
 
 def compute_vlm_cache_key(
@@ -201,21 +210,32 @@ class VLMProvider(ABC):
         t0 = time.monotonic()
         last_exc: Exception | None = None
         raw_text = ""
+        parsed: dict[str, Any] | None = None
         for attempt in range(self.max_retries + 1):
             try:
                 raw_text = self._invoke(prompt, image_paths, temperature=temperature, seed=seed)
+                parsed = _extract_json_object(raw_text)
                 break
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
-                if attempt < self.max_retries:
-                    time.sleep(min(2.0 ** attempt, 8.0))
-                else:
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+                is_non_retryable_http = isinstance(status_code, int) and 400 <= status_code < 500 and status_code not in (408, 429)
+                is_missing_key = isinstance(exc, RuntimeError) and "API key" in str(exc)
+                if is_non_retryable_http or is_missing_key or attempt >= self.max_retries:
                     raise RuntimeError(
-                        f"VLM call failed after {self.max_retries + 1} attempts ({self.provider_name}/{self.model}): {exc}"
+                        f"VLM call failed after {attempt + 1} attempts ({self.provider_name}/{self.model}): {exc}"
                     ) from last_exc
+                retry_after = 0.0
+                headers = getattr(getattr(exc, "response", None), "headers", None)
+                if headers is not None:
+                    try:
+                        retry_after = float(headers.get("Retry-After") or headers.get("retry-after") or 0.0)
+                    except (TypeError, ValueError):
+                        retry_after = 0.0
+                time.sleep(max(retry_after, min(2.0 ** attempt, 8.0)))
+        assert parsed is not None
         elapsed_ms = int((time.monotonic() - t0) * 1000)
         self._record_raw_response(role, cache_key, raw_text, elapsed_ms, cache_hit=False)
-        parsed = _extract_json_object(raw_text)
         return VLMResponse(
             parsed_json=parsed,
             raw_text=raw_text,
@@ -434,7 +454,13 @@ class CachedVLMProvider(VLMProvider):
                 cached = None
         else:
             cached = None
-        if cached is not None:
+        if (
+            isinstance(cached, dict)
+            and isinstance(cached.get("parsed_json"), dict)
+            and isinstance(cached.get("raw_text"), str)
+            and isinstance(cached.get("model"), str)
+            and isinstance(cached.get("provider"), str)
+        ):
             self._record_raw_response(role, cache_key, cached["raw_text"], 0, cache_hit=True)
             return VLMResponse(
                 parsed_json=cached["parsed_json"],
@@ -446,6 +472,8 @@ class CachedVLMProvider(VLMProvider):
                 cache_key=cache_key,
                 input_image_sha256=img_hashes,
             )
+        elif read_path is not None and cached is not None:
+            read_path.unlink(missing_ok=True)
 
         resp = self.inner.complete_json(
             role=role,
@@ -559,7 +587,8 @@ def create_vlm_provider(
     endpoint = str(getattr(vlm_cfg, "endpoint", "") or "").strip()
     api_key_env = str(getattr(vlm_cfg, "api_key_env", "") or "").strip()
     timeout_seconds = int(getattr(vlm_cfg, "timeout_seconds", 120) or 120)
-    max_retries = int(getattr(vlm_cfg, "max_retries", 2) or 2)
+    raw_max_retries = getattr(vlm_cfg, "max_retries", None)
+    max_retries = 2 if raw_max_retries is None else int(raw_max_retries)
 
     if prov in ("openai", "openai_compatible", "local_http", "gemini_openai"):
         inner: VLMProvider = OpenAICompatibleVLMProvider(

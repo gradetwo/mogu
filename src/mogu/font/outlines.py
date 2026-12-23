@@ -42,7 +42,10 @@ def _densify_polyline(
 def _interpolate_widths(values: list[float] | None, n_pts: int, default_half: float = 28.0) -> np.ndarray:
     if not values:
         return np.full(n_pts, default_half, dtype=np.float64)
-    arr = np.asarray([max(2.0, float(v)) for v in values], dtype=np.float64)
+    clean_vals = [max(2.0, float(v)) for v in values if math.isfinite(float(v))]
+    if not clean_vals:
+        return np.full(n_pts, default_half, dtype=np.float64)
+    arr = np.asarray(clean_vals, dtype=np.float64)
     if len(arr) == n_pts:
         return arr
     if len(arr) == 1:

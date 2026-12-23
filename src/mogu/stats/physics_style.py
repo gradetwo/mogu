@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from mogu.store.db import connect as _db_connect
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -273,7 +274,7 @@ def _exemplar_records(db_path: Path, ids: list[str]) -> list[sqlite3.Row]:
     """Resolve exemplar ids (record_id or glyph_id) to corpus character + image rows."""
     if not ids:
         return []
-    conn = sqlite3.connect(str(db_path))
+    conn = _db_connect(Path(db_path))
     conn.row_factory = sqlite3.Row
     try:
         # First try direct corpus record IDs.

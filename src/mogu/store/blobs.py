@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import tempfile
 from pathlib import Path
 
 
@@ -17,9 +19,17 @@ class BlobStore:
         dest = self.root / digest[:2] / digest[2:4] / f"{digest}{ext}"
         dest.parent.mkdir(parents=True, exist_ok=True)
         if not dest.exists():
-            tmp = dest.with_name(f".{dest.name}.tmp")
-            tmp.write_bytes(data)
-            tmp.replace(dest)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                os.replace(tmp_name, dest)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
         return digest, dest
 
     def put_file(self, src: str | Path) -> tuple[str, Path]:

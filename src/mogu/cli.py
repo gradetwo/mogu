@@ -700,11 +700,7 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 charset=args.charset,
                 render_only=bool(args.render_only),
                 authentic_only=bool(args.authentic_only),
-                max_overview_pages=(
-            args.max_overview_pages
-            if args.max_overview_pages is None or args.max_overview_pages >= 1
-            else (_ for _ in ()).throw(ValueError("--max-overview-pages must be >= 1"))
-        ),
+                max_overview_pages=args.max_overview_pages,
             )
             _print_json(res)
             return 0 if (

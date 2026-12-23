@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from mogu.store.db import connect as _db_connect
 import time
 import zlib
 from collections import Counter, defaultdict
@@ -957,7 +958,7 @@ def _worker_init(db_path: str, cache_dir: str) -> None:
         cv2.setNumThreads(1)
     except Exception:
         pass
-    conn = sqlite3.connect(str(db_path))
+    conn = _db_connect(Path(db_path))
     conn.row_factory = sqlite3.Row
     _WORKER["db_path"] = str(db_path)
     _WORKER["cache_dir"] = Path(cache_dir)

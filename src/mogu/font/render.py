@@ -221,20 +221,23 @@ def render_font_qa_sheets(
 
     specimen_chars = base_chars[:max_specimen_chars] if base_chars else (chars[:max_specimen_chars] if chars else ["永"])
 
-    # 1. Multi-size horizontal sheet (wrapped lines so up to 200 chars are visible)
-    line_width = 24
-    sample_lines = ["".join(specimen_chars[i : i + line_width]) for i in range(0, min(len(specimen_chars), 72), line_width)]
-    if not sample_lines:
-        sample_lines = ["永"]
-    total_h = 40 + sum((sz + 14) * max(1, min(len(sample_lines), 2 if sz >= 48 else 3)) + 20 for sz in sizes)
-    multi_h = Image.new("RGB", (1400, max(520, total_h)), (252, 250, 245))
+    # 1. Multi-size horizontal sheet (dynamic per-size wrapping so large glyphs never clip off-canvas)
+    img_w = 1400
+    per_size_lines: dict[int, list[str]] = {}
+    for sz in sizes:
+        max_cols = max(1, (img_w - 104) // max(1, sz))
+        max_rows = 1 if sz >= 96 else (2 if sz >= 48 else 3)
+        chunk = specimen_chars[: max_cols * max_rows]
+        lines = ["".join(chunk[i : i + max_cols]) for i in range(0, len(chunk), max_cols)] or ["永"]
+        per_size_lines[sz] = lines[:max_rows]
+    total_h = 40 + sum((sz + 14) * len(per_size_lines[sz]) + 20 for sz in sizes)
+    multi_h = Image.new("RGB", (img_w, max(520, total_h)), (252, 250, 245))
     draw = ImageDraw.Draw(multi_h)
     y = 20
     for sz in sizes:
         fnt = ImageFont.truetype(str(ttf_path), size=sz)
         draw.text((20, y), f"{sz}px:", fill=(90, 90, 90))
-        lines_for_sz = sample_lines[: (1 if sz >= 96 else (2 if sz >= 48 else 3))]
-        for line in lines_for_sz:
+        for line in per_size_lines[sz]:
             draw.text((84, y), line, font=fnt, fill=(18, 18, 18))
             y += sz + 14
         y += 18

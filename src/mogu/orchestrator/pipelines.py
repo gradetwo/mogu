@@ -794,6 +794,8 @@ def run_plate_pipeline(
                                 agent_verdict_id=None,
                                 metadata={"item_type": "refine_ingest_failure", "run_id": run_id, "round": r_num + 1},
                             )
+                        if not refine_ingest.get("ingested"):
+                            break
                         # Reload exact glyph_id row so next round reviews the newly refined IR
                         exact_rows = [r for r in repo.query_glyphs(master_id=master_id, char=row["char"]) if r["glyph_id"] == gid]
                         if exact_rows:

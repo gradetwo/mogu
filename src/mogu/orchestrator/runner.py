@@ -20,6 +20,7 @@ import statistics
 
 from mogu.ir.canonical import make_glyph_id, sha256_file
 from mogu.ir.plate_adapter import _affine_to_2x3
+from mogu.orchestrator.yanshi_cli import yanshi_script_name
 from mogu.ir.validate import validate_ir_or_plate
 
 

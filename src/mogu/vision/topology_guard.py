@@ -327,9 +327,8 @@ def evaluate_topology_guard(
             # Uniform placeholder (e.g. solid test fixture) carries no topological evidence.
             findings.append({"code": "uninformative_render_image", "severity": "info", "detail": "uniform render image"})
         elif render_topo["ink_pixels"] == 0:
-            # No topology evidence in the render (blank / faint placeholder): do not hard-block here;
-            # empty renders are already caught by visual review and image metrics.
-            findings.append({"code": "empty_render", "severity": "warning", "detail": "rendered ink mask is empty after denoising; topology comparison skipped"})
+            # Escalated to severe below if target clearly contains ink; otherwise kept as warning.
+            findings.append({"code": "empty_render", "severity": "warning", "detail": "rendered ink mask is empty after denoising"})
         elif render_topo["beta0"] > 6:
             findings.append({"code": "fragmented_render", "severity": "warning", "detail": f"beta0={render_topo['beta0']}"})
     if target_path is not None and Path(target_path).exists():
@@ -343,6 +342,11 @@ def evaluate_topology_guard(
         )
         target_topo["source_shape"] = [int(tm.shape[0]), int(tm.shape[1])]
         target_topo["compared_on_normalized_canvas"] = True
+        if target_topo.get("ink_pixels", 0) > 0:
+            for _f in findings:
+                if _f.get("code") == "empty_render":
+                    _f["severity"] = "severe"
+                    _f["detail"] = "rendered ink mask is empty while target contains ink"
     ir_topo = analyze_ir_stroke_topology(ir_doc)
     reference_topo = analyze_ir_stroke_topology(reference_ir) if reference_ir is not None else None
 

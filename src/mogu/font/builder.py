@@ -149,15 +149,30 @@ def _resolve_charset_filter(charset: str | None) -> frozenset[str] | None:
 
 
 def _contours_to_ttglyph(contours: list[list[tuple[float, float]]], ascender: int) -> Any:
-    """Flip Y axis from IR (y-down) to TrueType (y-up) and draw into TTGlyphPen."""
+    """Flip Y axis from IR (y-down, CCW outer / CW hole) to TrueType (y-up, CW outer / CCW hole)."""
     pen = TTGlyphPen(None)
     for contour in contours:
         if len(contour) < 3:
             continue
-        # Flipping Y reverses winding; reverse contour order to preserve TrueType clockwise outer contours
-        flipped = [(int(round(x)), int(round(ascender - y))) for x, y in reversed(contour)]
-        pen.moveTo(flipped[0])
-        for pt in flipped[1:]:
+        # Input contours are CCW-outer (+area) / CW-hole (-area) in y-down IR space.
+        # Flipping Y alone converts +area -> -area (TrueType CW outer) and -area -> +area (TrueType CCW hole).
+        raw_pts = [(int(round(x)), int(round(ascender - y))) for x, y in contour]
+        dedup: list[tuple[int, int]] = []
+        for pt in raw_pts:
+            if not dedup or pt != dedup[-1]:
+                dedup.append(pt)
+        if len(dedup) > 1 and dedup[0] == dedup[-1]:
+            dedup.pop()
+        if len(dedup) < 3:
+            continue
+        area2 = sum(
+            dedup[i][0] * dedup[(i + 1) % len(dedup)][1] - dedup[(i + 1) % len(dedup)][0] * dedup[i][1]
+            for i in range(len(dedup))
+        )
+        if area2 == 0:
+            continue
+        pen.moveTo(dedup[0])
+        for pt in dedup[1:]:
             pen.lineTo(pt)
         pen.closePath()
     glyph = pen.glyph()
@@ -610,7 +625,14 @@ def build_ttf_font(
             dst_gname = f"uni{dst_cp:04X}"
             if dst_gname not in glyf_table:
                 alt_contours = _rotate_contours_for_vertical(compiled_contours.get(ch_src, []), upm, src_cp=src_cp)
-                alt_glyph = _contours_to_ttglyph(alt_contours, ascender=ascender)
+                if not alt_contours:
+                    continue
+                try:
+                    alt_glyph = _contours_to_ttglyph(alt_contours, ascender=ascender)
+                except Exception:  # noqa: BLE001
+                    continue
+                if getattr(alt_glyph, "numberOfContours", 0) <= 0:
+                    continue
                 glyph_order.append(dst_gname)
                 glyf_table[dst_gname] = alt_glyph
                 lsb = int(getattr(alt_glyph, "xMin", 0) or 0)
@@ -619,7 +641,8 @@ def build_ttf_font(
                 vmtx[dst_gname] = (upm, tsb)
                 cp_to_gname[dst_cp] = dst_gname
                 cmap[dst_cp] = dst_gname
-        vert_map[src_gname] = dst_gname
+        if dst_gname in glyf_table:
+            vert_map[src_gname] = dst_gname
     # Also keep the feature table present for pure-ideograph fonts (identity fallback).
     if not vert_map and len(glyph_order) > 2:
         vert_map[glyph_order[2]] = glyph_order[2]
@@ -643,13 +666,35 @@ def build_ttf_font(
             "licenseDescription": "MITNC-1.0",
         }
     )
+    _WEIGHT_CLASS_MAP = {
+        "thin": 100,
+        "extralight": 200,
+        "ultralight": 200,
+        "light": 300,
+        "regular": 400,
+        "normal": 400,
+        "medium": 500,
+        "semibold": 600,
+        "demibold": 600,
+        "bold": 700,
+        "extrabold": 800,
+        "ultrabold": 800,
+        "black": 900,
+        "heavy": 900,
+    }
+    win_ascent = max(
+        [ascender] + [int(getattr(g, "yMax", ascender) or ascender) for g in glyf_table.values() if getattr(g, "numberOfContours", 0) > 0]
+    )
+    win_descent = max(
+        [abs(descender)] + [abs(min(0, int(getattr(g, "yMin", descender) or descender))) for g in glyf_table.values() if getattr(g, "numberOfContours", 0) > 0]
+    )
     fb.setupOS2(
         sTypoAscender=ascender,
         sTypoDescender=descender,
         sTypoLineGap=line_gap,
-        usWinAscent=ascender,
-        usWinDescent=abs(descender),
-        usWeightClass=400 if weight.lower() == "regular" else 700,
+        usWinAscent=win_ascent,
+        usWinDescent=win_descent,
+        usWeightClass=_WEIGHT_CLASS_MAP.get(weight.strip().lower().replace(" ", "").replace("-", ""), 400),
         usWidthClass=5,
         achVendID="MOGU",
     )

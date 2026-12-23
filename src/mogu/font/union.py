@@ -50,6 +50,7 @@ def union_and_validate_polygons(
     max_area_ratio: float = 0.95,
     margin_em: float = 250.0,
     simplify_tol: float = 0.4,
+    upm: float = 1000.0,
 ) -> tuple[list[list[tuple[float, float]]], dict[str, Any]]:
     """Union stroke polygons via skia-pathops OpBuilder (non-zero winding) and validate geometry."""
     if not polygons:
@@ -84,9 +85,9 @@ def union_and_validate_polygons(
                     if len(h_pts) >= 3 and abs(_polygon_area(h_pts)) >= 1.0:
                         holes.append(h_pts)
                 out_polys.append((ext, holes))
-            return out_polys or [(pts_in, [])]
+            return out_polys
         except Exception:  # noqa: BLE001
-            return [(pts_in, [])]
+            return []
 
     for poly in polygons:
         for ext_ring, hole_rings in _iter_valid_polys(poly):
@@ -107,8 +108,11 @@ def union_and_validate_polygons(
     if added == 0:
         raise OutlineValidationError("No valid stroke polygons (>= 3 points) provided")
 
-    combined = builder.resolve()
-    combined.simplify(fix_winding=True)
+    try:
+        combined = builder.resolve()
+        combined.simplify(fix_winding=True)
+    except Exception as exc:  # noqa: BLE001
+        raise OutlineValidationError(f"pathops union failed: {exc}") from exc
 
     contours: list[list[tuple[float, float]]] = []
     for sub in combined.contours:
@@ -118,6 +122,27 @@ def union_and_validate_polygons(
                 pts.append((float(coords[0][0]), float(coords[0][1])))
             elif verb == pathops.PathVerb.LINE:
                 pts.append((float(coords[0][0]), float(coords[0][1])))
+            elif verb == pathops.PathVerb.QUAD and pts:
+                p0 = pts[-1]
+                p1 = (float(coords[0][0]), float(coords[0][1]))
+                p2 = (float(coords[1][0]), float(coords[1][1]))
+                for step in range(1, 5):
+                    t = step / 4.0
+                    u = 1.0 - t
+                    pts.append((u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+                                u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]))
+            elif verb == pathops.PathVerb.CUBIC and pts:
+                p0 = pts[-1]
+                p1 = (float(coords[0][0]), float(coords[0][1]))
+                p2 = (float(coords[1][0]), float(coords[1][1]))
+                p3 = (float(coords[2][0]), float(coords[2][1]))
+                for step in range(1, 7):
+                    t = step / 6.0
+                    u = 1.0 - t
+                    pts.append((
+                        u**3 * p0[0] + 3 * u**2 * t * p1[0] + 3 * u * t**2 * p2[0] + t**3 * p3[0],
+                        u**3 * p0[1] + 3 * u**2 * t * p1[1] + 3 * u * t**2 * p2[1] + t**3 * p3[1],
+                    ))
             elif verb in (pathops.PathVerb.QUAD, pathops.PathVerb.CUBIC):
                 pts.append((float(coords[-1][0]), float(coords[-1][1])))
         dedup: list[tuple[float, float]] = []
@@ -130,7 +155,8 @@ def union_and_validate_polygons(
     if not contours:
         raise OutlineValidationError("Boolean union produced zero non-degenerate contours")
 
-    lo, hi = -margin_em, 1000.0 + margin_em
+    upm_val = max(1.0, float(upm))
+    lo, hi = -margin_em, upm_val + margin_em
     for contour in contours:
         for x, y in contour:
             if not (math.isfinite(x) and math.isfinite(y)):
@@ -140,7 +166,7 @@ def union_and_validate_polygons(
 
     signed_areas = [_polygon_area(c) for c in contours]
     net_area = abs(sum(signed_areas))
-    area_ratio = net_area / 1_000_000.0
+    area_ratio = net_area / (upm_val * upm_val)
     if area_ratio < min_area_ratio or area_ratio > max_area_ratio:
         raise OutlineValidationError(
             f"Glyph ink area ratio {area_ratio:.4f} outside allowed [{min_area_ratio}, {max_area_ratio}]"
@@ -168,6 +194,13 @@ def union_and_validate_polygons(
                     coords.reverse()
                 validated_contours.append(coords)
                 valid_added = True
+                for interior in rp.interiors:
+                    h_coords = [(round(float(x), 2), round(float(y), 2)) for x, y in list(interior.coords)[:-1]]
+                    if len(h_coords) < 3 or abs(_polygon_area(h_coords)) < 1.0:
+                        continue
+                    if (_polygon_area(h_coords) >= 0) == (orig_sign >= 0):
+                        h_coords.reverse()
+                    validated_contours.append(h_coords)
             if not valid_added:
                 raise OutlineValidationError(f"Contour {idx} failed Shapely validity / self-intersection check")
         else:

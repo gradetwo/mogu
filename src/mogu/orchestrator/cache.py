@@ -44,7 +44,15 @@ class IdempotencyCache:
         path = self.cache_dir / f"{key}.json"
         if not path.exists():
             return None
-        return json.loads(path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            path.unlink(missing_ok=True)
+            return None
+        if not isinstance(data, dict):
+            path.unlink(missing_ok=True)
+            return None
+        return data
 
     def put(self, key: str, result: dict[str, Any], *, max_entries: int = 10000) -> Path:
         path = self.cache_dir / f"{key}.json"

@@ -331,14 +331,16 @@ def translate_constraints_for_yanshi(
                 dy = float(item["delta_em"][1])
                 hint["delta_em"] = [round(0.0 if dx == 0.0 else dx, 3), round(0.0 if dy == 0.0 else dy, 3)]
             elif "value" in item and item["value"] is not None:
-                hint["value"] = item["value"]
+                v = item["value"]
+                hint["value"] = ("true" if v else "false") if isinstance(v, bool) else str(v)
         else:
             if "delta_em" in item and isinstance(item["delta_em"], list) and len(item["delta_em"]) == 2:
                 hint["delta_em"] = [round(float(item["delta_em"][0]), 3), round(float(item["delta_em"][1]), 3)]
             if "scale" in item and item["scale"] is not None:
                 hint["ratio"] = round(float(item["scale"]), 4)
             if "value" in item and item["value"] is not None:
-                hint["value"] = item["value"]
+                v = item["value"]
+                hint["value"] = ("true" if v else "false") if isinstance(v, bool) else str(v)
 
         stroke_hints.append(hint)
 
@@ -360,10 +362,28 @@ def translate_constraints_for_yanshi(
         at_s = raw_topo.get("at_s", params.get("at_s", params.get("split_ratio")))
         if at_s is not None:
             t_out["at_s"] = round(float(at_s), 4)
+        comp_slot = raw_topo.get("component_slot", raw_topo.get("target_slot", params.get("component_slot", params.get("target_slot"))))
+        if comp_slot is not None:
+            try:
+                t_out["component_slot"] = int(comp_slot)
+            except (TypeError, ValueError):
+                dropped.append({"kind": "topology_action_fields", "action": act_name, "fields": {"component_slot": comp_slot}, "reason": "non_integer_component_slot"})
+        kind_val = raw_topo.get("kind", params.get("kind"))
+        if kind_val is not None:
+            t_out["kind"] = str(kind_val)
+        approx_poly = raw_topo.get("approx_polyline_em", params.get("approx_polyline_em"))
+        if isinstance(approx_poly, list) and approx_poly:
+            t_out["approx_polyline_em"] = [[round(float(pt[0]), 3), round(float(pt[1]), 3)] for pt in approx_poly if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+        order_val = raw_topo.get("order", params.get("order"))
+        if isinstance(order_val, list) and order_val:
+            t_out["order"] = [int(x) for x in order_val]
         extra_unsupported = {
             k: v
             for k, v in {**raw_topo, **params}.items()
-            if k not in ("action", "stroke_id", "other_stroke_id", "target_stroke_id", "at_s", "split_ratio", "params")
+            if k not in (
+                "action", "stroke_id", "other_stroke_id", "target_stroke_id", "at_s", "split_ratio",
+                "component_slot", "target_slot", "kind", "approx_polyline_em", "order", "params",
+            )
         }
         if extra_unsupported:
             dropped.append({"kind": "topology_action_fields", "action": act_name, "fields": extra_unsupported, "reason": "unsupported_by_yanshi"})
@@ -401,7 +421,7 @@ def translate_constraints_for_yanshi(
             else:
                 dropped.append({"kind": "global_hint", "raw": g_item, "reason": "missing_required_action"})
 
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": str(constraints_doc.get("schema_version", "agent-constraints/1.0")),
         "glyph_id": str(constraints_doc.get("glyph_id", "")),
         "round": int(constraints_doc.get("round", 1)),
@@ -411,6 +431,9 @@ def translate_constraints_for_yanshi(
         "topology_actions": topology_actions,
         "global_hints": global_hints_arr,
     }
+    verdict_id = constraints_doc.get("from_verdict_id") or constraints_doc.get("source_verdict_id")
+    if verdict_id:
+        payload["from_verdict_id"] = str(verdict_id)
     return payload, dropped
 
 

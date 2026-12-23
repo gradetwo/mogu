@@ -218,7 +218,10 @@ class Repository:
         if not row:
             raise KeyError(f"Unknown glyph_id: {glyph_id}")
         ir_path = Path(row["ir_path"])
-        ir = json.loads(ir_path.read_text(encoding="utf-8"))
+        old_bytes = ir_path.read_bytes() if ir_path.exists() else None
+        if self._tx_backups:
+            self._tx_backups[-1].append((ir_path, old_bytes))
+        ir = json.loads(old_bytes.decode("utf-8")) if old_bytes is not None else json.loads(ir_path.read_text(encoding="utf-8"))
         ir.setdefault("quality", {})["accepted"] = bool(accepted)
         if agent_review is not None:
             ir["quality"]["agent_review"] = agent_review
