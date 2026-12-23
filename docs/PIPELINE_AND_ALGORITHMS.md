@@ -13,7 +13,7 @@ Mogu（墨骨）已全面升级为 **“视觉 Agent 全链路硬门禁 + 数字
 | 阶段 | 核心脚本 | 视觉 Agent 门禁重点 | 放行与回流规则 |
 | :--- | :--- | :--- | :--- |
 | **Stage 0** 来源与临摹筛选 | `scripts/mogu_stage0_provenance.py` | 去除版权分级，按来源类型（`authentic` / `copy_A` / `copy_B` / `synthetic`）与质量等级（`A/B/C`）、清晰度、残损、临摹相似度与个人风格污染筛选 | `C` 级隔离入 `quarantined_C_grade.json`；`copy_B` 仅作参考；`authentic-A` 与 `copy_A` 准入生产 |
-| **Stage 1** 骨架与三层特征点 | `scripts/mogu_feature_points.py` | 显式提取结构/笔画/风格三层特征点（字面框、中宫、重心、起/折/收笔、压力包络、左右笔锋半径、扛肩角、连笔率、顿挫指数）并输出叠加图 | 特征点叠加图视觉复核通过后写入 `os/layer1/feature_points/` 与 `os/layer1/master_strokes/` |
+| **Stage 1** 骨架合并、简化与三层特征点 | `src/mogu/corpus/stage01.py` + `stroke_geometry.py` | 骨架图追踪、交叉点配对合并、chassis 笔画数规范化、RDP 简化与三次 Bézier 拟合；同时提取结构/笔画/风格三层特征点（字面框、中宫、重心、起/折/收笔、压力包络、宽度采样、扛肩角、连笔率、顿挫指数） | 写入 `corpus_stage1`，中心线约简为稀疏控制点并带 Bézier 分段 |
 | **Stage 2** 书体专用先验优化 | `scripts/mogu_feature_points.py` | 楷/隶/篆执行横平竖直稳态与方向先验；行/草启用自适应先验，严禁横平竖直硬拉平，保留合法连笔与气韵弧度 | 书体专用标准分流，优化前后对比图板视觉放行 |
 | **Stage 3** 五大书体全字集骨架与名家资产 | `scripts/mogu_build_category_skeletons.py` | 重划五大顶级书体（`kai`、`running`、`cursive`、`clerical`、`seal`）；瘦金剥离至 `substyles/shoujin_under_kai` 不污染楷书先验；按作品均衡加权输出均值、方差与置信度 | 5×10,200 全字集统计骨架库（含 6,763 GB2312 标记）+ 名家私有部首/笔画资产视觉通过入库 |
 | **Stage 4** 多候选迁移与 Pairwise 排序 | `scripts/mogu_os_engine.py`、`scripts/mogu_visual_agent_gate.py` | Tier-A 真迹先过视觉一致性校准；缺字生成 K=3 候选（名家私有部首+笔画、笔画语义 DTW 残差、Copy-A 临摹补丁/大类锚定），pairwise 排序选优并导出人工盲评表 | 视觉 Agent 排序选优 + 小样本 Weak-DNA（`N<=50`）与行草独立建模；不通过回流 Stage 3/4 |

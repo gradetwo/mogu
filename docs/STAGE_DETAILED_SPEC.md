@@ -19,7 +19,7 @@
         │  极性判定 → 墨迹 mask → 清晰度/对比度/连通域/裁切指标 → A/B/C 分级与准入
         ▼
 [Stage 1] 归一化与几何骨架特征  corpus_stage1
-        │  紧框缩放到 128 画布 108 内框 → 距离场 → 骨架化 → Hough 线段 → 三层特征点
+        │  紧框缩放到 128 画布 108 内框 → 距离场 → 骨架化 → 骨架图追踪/交点配对合并 → RDP 简化 + 三次 Bézier 拟合 → 三层特征点
         ▼
 [Stage 2] 书体先验与方向规范化  corpus_stage2
         │  笔画方向不变量 → 楷/隶/篆有界横竖轴阻尼；行/草/未知保持原始几何
@@ -162,19 +162,21 @@
    - `dist = cv2.distanceTransform(canvas, DIST_L2, 5)` 得到每个墨迹像素的笔宽半径场；
    - `skeletonize(canvas)`：优先 scikit-image，不可用时回退 OpenCV 3×3 十字形态学细化（最多 32 轮）；
    - 8 邻域计数得到端点数 `endpoints`（度=1）与分叉像素簇 `junctions`（度≥3 连通域数）。
-3. **线段提取（Hough + 去重 + 合并）**：
-   - `cv2.HoughLinesP(skeleton, rho=1, theta=π/180, threshold=7, minLineLength=8, maxLineGap=3)`，最多取前 120 条；
-   - 每条线段按主方向统一端点顺序（横→右、竖/其他→下），角度归一化到 `[-90°, 90°]`；
-   - 过滤长度 <7 的线段；
-   - 按长度为序，中心距离 <3.5 的视为重复线丢弃；
-   - 共线合并 `_merge_collinear_segments`：角度差 ≤15°、两端到基准直线垂直距离 ≤3.5、投影区间接近/重叠（间隔容差 8）时合并为更长线段；
-   - 按长度降序最多保留 `MAX_STROKES=16` 条。
-4. **逐笔画关键点**（坐标映射到 0..1000 归一空间，`chord_norm = length/108*1000`）：
-   - 弦角 `chord_angle_deg = atan2(dy,dx)` 归一；
-   - 在 12 个等距参数 `SAMPLE_TS = [0, 1/11, ..., 1]` 沿弦采样，读取 `dist` 得到 12 点 `pressure_envelope`，并除以均值做相对压力（`pressure = dist[sample] / mean_radius`）；
-   - `entry_pt`、`exit_pt`，8 个内点 `body_samples`（`BODY_TS=1/9..8/9`），`turn_pts=[]`（Stage 1 是直段骨架）；
-   - `r_left_mean = r_right_mean = mean(dist samples)`（图像骨架暂不区分左右锋，先用同一均值）；
-   - 弧弦代理：沿骨架取投影在弦 15%..85% 且垂距 ≤ max(3, 0.2*弦长) 的像素，`arch = P90(垂距)/弦长`，`arc_chord_ratio = 1 + arch`。
+3. **骨架图追踪、笔画合并与规范化**（`src/mogu/corpus/stroke_geometry.py`）：
+   - **图构建**：对细化骨架建立 8 邻域图，但对角线边仅在两个正交中间像素都不存在时保留，避免粗笔画拐角的三角捷径；度≠2 的像素聚类为端点/分叉节点；
+   - **分支追踪**：从节点边界像素沿度=2 链追踪到下一个节点，保留真实边界像素作为端点（不用分叉簇质心，避免“不”等交叉字横画被质心拉弯）；
+   - **交点簇收缩**：两个分叉节点之间长度 ≤8px 的短连接（粗交叉线细化后常产生多个相邻分叉）合并为一个 supernode；穿过 supernode 的连接两端先裁掉 2.5px 骨架扭曲段再桥接；
+   - **交点配对**：在每个分叉节点按延长切向（取分支 35% 长度、最多 14px 的稳定段，避开像素钩角）枚举配对，使横/竖/撇等直通方向延续；拐角不配对，保留为真实笔画端点；不同书体有不同配对角阈值（楷 72°、行 92°、草 105°）；
+   - **预期笔画数规范化**：用 chassis `stroke_count` 约束；先剔除刷毛碎屑/二值断片，再按“共享交点优先 + 小间隙直通”两轮贪心合并碎片（楷 5px、行 10px、草 14px 最大间隙）；楷/隶/篆若仍少于期望，在 ≥45° 最锐内部折角处拆分；行/草不拆连笔；
+   - **中心线简化**：先在归一 0..1000 em 空间做 2 次端点保持的 [0.25,0.5,0.25] 轻度平滑，再用 Ramer-Douglas-Peucker（楷/隶/篆 10em、行 11em、草 12em）；直笔保留至少 4 个弧长采样点以承载压力/宽度剖面；
+   - **曲线拟合**：在 ≥55° 且两腿 ≥18em 的折角处切分平滑段，每段用 Schneider 最小二乘三次 Bézier 拟合（迭代重参数化 + 最大误差递归分裂；楷/隶/篆误差 16em、行 18em、草 20em）；输出 `centerline_bezier` 分段控制点 `p0/c1/c2/p1` 与 `centerline_fit` 统计。
+4. **逐笔画关键点**（坐标映射到 0..1000 归一空间）：
+   - `entry_pt`、`exit_pt` 与 `body_samples` 来自简化后中心线（`body_samples = simplified[1:-1]`，点数随字形稀疏变化，不再固定 8 点）；
+   - 沿原始骨架路径弧长重采样 12 点读取 `dist` 得到 `pressure_envelope`（除以均值）；
+   - 沿简化中心线各点读取 `dist` 得到 `width_samples_em`（总宽，em），供桥接层保留提按宽度剖面；
+   - `r_left_mean = r_right_mean = mean(dist samples)`（暂不区分左右锋）；`turn_pts` 来自 Bézier 折角检测；
+   - `centerline_simplified`、`centerline_bezier`、`centerline_fit` 写入 stroke keypoints；`arc_chord_ratio = 简化中心线弧长 / 弦长`；弦角取首尾点；折角/弯曲较大时用拟合曲线保留形状；
+   - 若图追踪未得到任何路径，回退用骨架首尾生成一条 `dian` 笔画。
 5. **笔画类别分类**（角度 `|ang|`、`chord_norm`、方向）：
    - `|ang| ≤ 22°`：`chord_norm < 60 且 |ang| > 12` → `dian`，否则 `heng`；
    - `||ang|-90°| ≤ 20°` → `shu`；
@@ -206,10 +208,10 @@
 - `ink_bbox_json`、`stroke_count`；
 - `structural_json`：`ink_bbox / optical_centroid / zhonggong_ratio / aspect_ratio / lr_ratio / tb_ratio / ids_operator / component_slots / benchmark_stroke_count / stroke_count_delta` 等；
 - `style_json`：`kangjian_deg / arch_ratio / thick_thin_ratio / ligature_rate / corner_pause_index / ink_density / wobble_rms_px / wavy_strokes_count / has_horizontal_stroke` 等；
-- `stroke_keypoints_z`：zlib 压缩的 stroke keypoints JSON 数组（每条含 `stroke_idx, stroke_class, entry_pt, body_samples, turn_pts, exit_pt, pressure_envelope[12], r_left_mean, r_right_mean, chord_angle_deg, arc_chord_ratio`）。
+- `stroke_keypoints_z`：zlib 压缩的 stroke keypoints JSON 数组（每条含 `stroke_idx, stroke_class, entry_pt, body_samples, turn_pts, exit_pt, pressure_envelope[12], r_left_mean, r_right_mean, chord_angle_deg, arc_chord_ratio, width_samples_em, centerline_simplified, centerline_bezier, centerline_fit`）；`structural_json` 不含新字段，`skeleton_stats.stroke_geometry` 记录图节点/分支数、合并/拆分/删除数与拟合容差（在 Stage 1 返回对象的统计中，便于诊断）。
 
 ### 3.4 边界
-- 骨架/Hough 得到的是**无书写方向、无真实笔顺**的几何 spine；`stroke_count` 是折线段数而非规范笔顺笔画数，`stroke_count_delta` 只作基准参考。
+- 骨架图合并得到的是**无书写方向、无真实笔顺**的几何 spine；`stroke_count` 是合并后的几何笔画段数（已用 chassis `stroke_count` 规范化，但不等同于专家笔顺标注），`stroke_count_delta` 仍作基准参考。
 - 行草牵丝与楷书折笔在二值骨架中会粘连，`ligature_rate` 是分叉点簇数/段数的代理；复杂篆草需要更细的笔画分离模型。
 - 无原图或解码失败的字仍写 stub 行，保证 `corpus_stage0/1/2/...` 行数一一对齐。
 
@@ -241,20 +243,21 @@
 | `ti` | -35° | 左下 → 右上 |
 | `dian` | 向下为主 | 近水平点优先向右 |
 
-   对每条笔画比较当前方向与目标/反向的角差，若反向更接近则反转 `body_samples` 与 `pressure_envelope`，交换 `r_left_mean/r_right_mean`；写入 `stage2_direction_normalized=true` 与 `stage2_reversed`。
+   对每条笔画比较当前方向与目标/反向的角差，若反向更接近则反转 `body_samples`、`pressure_envelope`、`turn_pts`、`centerline_simplified` 与 `width_samples_em`，并反转/交换 `centerline_bezier` 各段控制点 `p0↔p1, c1↔c2`，交换 `r_left_mean/r_right_mean`；写入 `stage2_direction_normalized=true` 与 `stage2_reversed`。
 3. **楷/隶/篆横竖轴有界阻尼（`orthodox_hv_prior`）**：
    - 只选 `stroke_class in {heng, shu}`、弦长 `chord ≥ 70`、`arc_chord_ratio ≤ 1.15` 的候选；
    - 方向粗筛：横 `|ang| ≤ 28°`，竖 `|ang-90°| ≤ 18°`；
    - 若同字同类候选 ≥2：目标角取中位数；偏差 ≤10° 用系数 0.22，>10° 用 0.35，单次最大修正 6°；
    - 若只有 1 条候选：目标角用书体先验（楷 `-3.5°`、隶 `-1.5°`、篆 `0°`；竖统一 90°），系数 0.10，最大修正 2°；
-   - 仅当 `|delta| ≤ 25°` 且 `|adj| ≥ 0.2°` 才绕笔画质心旋转，保留扛肩角与篆书弧线，不硬拉平到 0°/90°。
+   - 仅当 `|delta| ≤ 25°` 且 `|adj| ≥ 0.2°` 才绕笔画质心旋转，同时旋转 `centerline_simplified/turn_pts/centerline_bezier` 控制点，保留扛肩角与篆书弧线，不硬拉平到 0°/90°。
 4. **行/草/未知书体自适应**：仅执行方向规范化，不做横竖轴旋转；记录与正交书体同样的 `axis_jitter_before = axis_jitter_after` 诊断值，保留连笔、弧线和原始几何，不伪造书体标签。
-5. **重算风格量**：重新计算 `kangjian_deg`（长横优先中位角，无长横用短横）、`has_horizontal_stroke`；`wobble_before = wobble_after`（直段旋转不改变弧率，诚实记录）；`prior_log` 记录 `direction_fixes / axis_adjusted / axis_candidates / axis_jitter_before_deg / axis_jitter_after_deg / rule_mode / ligatures_preserved` 等。
+5. **几何重拟合**：方向反转/轴旋转后，用 `simplify_and_fit_em` 对笔画重新执行 RDP 简化与三次 Bézier 拟合；若笔画已带 `centerline_simplified/centerline_fit`（新版 Stage 1）更新 `entry_pt/body_samples/exit_pt`，旧格式且未改动的行草样本保留原采样以兼容。`prior_log.geometry_fit` 记录 `beziers_fitted / cubic_segments / centerline_points_in / centerline_points_out`。
+6. **重算风格量**：重新计算 `kangjian_deg`（长横优先中位角，无长横用短横）、`has_horizontal_stroke`；`wobble_before = wobble_after`（直段旋转不改变弧率，诚实记录）；`prior_log` 记录 `direction_fixes / axis_adjusted / axis_candidates / axis_jitter_before_deg / axis_jitter_after_deg / rule_mode / ligatures_preserved` 等。
 
 ### 4.3 输出
 `corpus_stage2`：
 - `status`（`ok` 或 `stage1_<status>`），`stroke_count`；
-- `strokes_z`：zlib 压缩优化后笔画 JSON（含 `stage2_direction_normalized`、`stage2_reversed`、`stage2_axis_correction_deg`）；
+- `strokes_z`：zlib 压缩优化后笔画 JSON（含 `stage2_direction_normalized`、`stage2_reversed`、`stage2_axis_correction_deg`，以及重拟合后的 `centerline_simplified / centerline_bezier / centerline_fit / width_samples_em`）；
 - `structural_json`：透传 Stage 1 结构层；
 - `style_json`：更新后风格层，追加 `stage2` 日志；
 - `prior_log_json`：完整规则日志；
@@ -567,7 +570,7 @@
 L1 `stats build-category`、L2 `stats build-style` 与字体编译读取 `glyphs` 表 + GlyphIR 文件，而采集 Stage 0–3 的数据存放在 `corpus_*` 表。`corpus ingest-glyphs` 补上两条数据面之间的桥接：
 
 1. **输入过滤**：与 Stage 3 一致 `corpus_stage2.status='ok' AND corpus_stage0.production_eligible=1 AND effective_script IN (5 大书体)`；可按 `--scripts` / `--master`（Stage 3 `master_key` 或书家名）/ `--limit` 过滤。
-2. **逐条转换**：解压 `strokes_z`；`entry_pt + body_samples + exit_pt` 组成 0..1000 em 中心线并去除相邻重复点；`pressure_envelope` 重采样到点数后乘以 Stage 1 半径（`r_left_mean/r_right_mean × 1000/108`）得到 `width_left_em/width_right_em/widths_em`（限制 3..220 em）；`stroke_class → kind`；`copy_A → tracing_copy`，其余认证映射到 `provenance_grade`；`quality_grade A/B/C → confidence 0.92/0.84/0.72` 且 `accepted=true`。
+2. **逐条转换**：解压 `strokes_z`；优先用 `centerline_simplified`（无则 `entry_pt + body_samples + exit_pt`）组成 0..1000 em 中心线并去除相邻重复点；优先用 `width_samples_em`（无则 `pressure_envelope` 重采样后乘 Stage 1 半径）得到 `widths_em/width_left_em/width_right_em`（限制 3..220 em）；附带保留 `centerline_bezier`、`curve_fit`、`turn_points_em`；`stroke_class → kind`；`copy_A → tracing_copy`，其余认证映射到 `provenance_grade`；`quality_grade A/B/C → confidence 0.92/0.84/0.72` 且 `accepted=true`。
 3. **身份与溯源**：`master_id` 复用 Stage 3 的稳定键 `m_<sha1(calligrapher|script)[:12]>_<script>`（无书家记为 `unattributed_<script>`）；`work_id = source_id`，`source.plate_id = record_id`，`glyph_id = <master_id>/<source_id>/<char>/<record_id[:8]>`，并写入 dataset/source/record/calligrapher 以便回溯。
 4. **入库**：IR 紧凑 JSON 写入 `os/v2/glyphs/corpus/<script>/<record_id>.json`（已 gitignore），批量 `INSERT OR REPLACE INTO glyphs`；按确定性 `glyph_id` 幂等，`--force` 才重写。前 20 条与每 500 条抽样执行完整 JSON-Schema 校验，全部记录在转换器中强制检查笔画点数/宽度长度一致。
 5. **下游消费**：桥接后即可运行 `stats build-category --all-scripts --full-charset`、`stats build-style --all-corpus`、`pipeline unseen` 与 `pipeline font --render-only`。字体默认只包含该名家已观测到的字，GB2312 覆盖率按实际编译数记录；未观测字需走 `pipeline unseen`（需配置 VLM 审核）补齐后再编译。
@@ -588,7 +591,7 @@ L1 `stats build-category`、L2 `stats build-style` 与字体编译读取 `glyphs
    - 过滤非单字符；`charset` 可为 `all` / `gb2312` / 文件路径；
    - 同一个 Unicode 码点有多个 GlyphIR 时按质量排序选优：`glyph_quality_rank`（accepted > topology_ok > soft_iou > confidence > -loss），ties 按 `glyph_id` 字典序；其他变体存 `fallback_by_cp`，主候选编译失败可回退。
 2. **笔画轮廓生成**：
-   - `stroke_ir_to_polygon`：中心线按 `max_chord_em=8` 细分，宽度支持非对称 `width_left_em/width_right_em`（回退 `widths_em/2`），法向偏移得到左右边界，再按 `entry_style/exit_style` 生成端帽：尖锋（tapered/露锋/出锋/悬针/燕尾）收成一点，方切（square/chisel）延长切平，其余圆帽用 5 点圆弧近似。
+   - `stroke_ir_to_polygon`：若 StrokeIR 带 `centerline_bezier` 则按曲线弧长/弦长采样三次 Bézier 并按弧长比例插值宽度，否则按 `max_chord_em=8` 细分中心线；宽度支持非对称 `width_left_em/width_right_em`（回退 `widths_em/2`），法向偏移得到左右边界，再按 `entry_style/exit_style` 生成端帽：尖锋（tapered/露锋/出锋/悬针/燕尾）收成一点，方切（square/chisel）延长切平，其余圆帽用 5 点圆弧近似。
 3. **布尔并集与合法性校验 `union_and_validate_polygons`**：
    - 用 skia-pathops `OpBuilder` 非零绕数（WINDING）合并所有笔画多边形，保留内部闭合孔洞（如“口”中空）；
    - Shapely 简化（tol=0.4em）与合法性校验；面积比低于 `min_area_ratio`（默认 0.005，稀疏 1–2 笔汉字约 0.6%；标点符号放宽到 0.002）或高于 `max_area_ratio` 判为失败，写入 `failed_glyphs`。

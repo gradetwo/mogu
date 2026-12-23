@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from mogu.store.db import connect, init_db
+from mogu.corpus.stroke_geometry import simplify_and_fit_em
 
 SCHEMA_VERSION = "mogu-corpus-stage2/1.0"
 CANONICAL_SCRIPT_5 = ("kai", "running", "cursive", "clerical", "seal")
@@ -122,6 +123,26 @@ def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
     if rl is not None or rr is not None:
         out["r_left_mean"] = rr if rr is not None else rl
         out["r_right_mean"] = rl if rl is not None else rr
+    # Keep the simplified/Bezier fields consistent with stroke direction.
+    if isinstance(out.get("turn_pts"), list):
+        out["turn_pts"] = [list(p) for p in reversed(out["turn_pts"])]
+    if isinstance(out.get("centerline_simplified"), list):
+        out["centerline_simplified"] = [list(p) for p in reversed(out["centerline_simplified"])]
+    if isinstance(out.get("width_samples_em"), list):
+        out["width_samples_em"] = list(reversed(out["width_samples_em"]))
+    bez = out.get("centerline_bezier")
+    if isinstance(bez, list) and bez:
+        rev_bez = []
+        for seg in reversed(bez):
+            if not isinstance(seg, dict):
+                continue
+            rev_bez.append({
+                "p0": list(seg.get("p1") or []),
+                "c1": list(seg.get("c2") or []),
+                "c2": list(seg.get("c1") or []),
+                "p1": list(seg.get("p0") or []),
+            })
+        out["centerline_bezier"] = rev_bez
     return out
 
 
@@ -160,17 +181,15 @@ def canonicalize_stroke_direction(stroke: dict[str, Any]) -> tuple[dict[str, Any
     return out, reverse, {"direction_changed": reverse, "chord": round(chord, 2), "angle_deg": round(ang, 2)}
 
 
-def _rotate_points_about_centroid(pts: list[list[float]], delta_deg: float) -> list[list[float]]:
-    if not pts or abs(delta_deg) < 1e-6:
-        return [list(p) for p in pts]
-    cx = sum(p[0] for p in pts) / len(pts)
-    cy = sum(p[1] for p in pts) / len(pts)
+def _rotate_xy(points: list[list[float]], cx: float, cy: float, delta_deg: float) -> list[list[float]]:
+    if not points or abs(delta_deg) < 1e-6:
+        return [list(p) for p in points]
     rad = math.radians(delta_deg)
-    c, s = math.cos(rad), math.sin(rad)
+    c, sn = math.cos(rad), math.sin(rad)
     out = []
-    for x, y in pts:
-        vx, vy = x - cx, y - cy
-        out.append([cx + vx * c - vy * s, cy + vx * s + vy * c])
+    for p in points:
+        vx, vy = float(p[0]) - cx, float(p[1]) - cy
+        out.append([cx + vx * c - vy * sn, cy + vx * sn + vy * c])
     return out
 
 
@@ -179,13 +198,72 @@ def _apply_axis_rotation(stroke: dict[str, Any], delta_deg: float) -> dict[str, 
     pts = _stroke_points(out)
     if len(pts) < 2:
         return out
-    rpts = _rotate_points_about_centroid(pts, delta_deg)
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    rpts = _rotate_xy(pts, cx, cy, delta_deg)
     out["entry_pt"] = [_round1(rpts[0][0]), _round1(rpts[0][1])]
     out["body_samples"] = [[_round1(p[0]), _round1(p[1])] for p in rpts[1:-1]]
     out["exit_pt"] = [_round1(rpts[-1][0]), _round1(rpts[-1][1])]
     _, _, chord, ang = _chord_and_angle(rpts)
     out["chord_angle_deg"] = round(ang, 2)
     out["stage2_axis_correction_deg"] = round(delta_deg, 2)
+    if isinstance(out.get("centerline_simplified"), list):
+        out["centerline_simplified"] = [
+            [_round1(q[0]), _round1(q[1])] for q in _rotate_xy(out["centerline_simplified"], cx, cy, delta_deg)
+        ]
+    if isinstance(out.get("turn_pts"), list):
+        out["turn_pts"] = [
+            [_round1(q[0]), _round1(q[1])] for q in _rotate_xy(out["turn_pts"], cx, cy, delta_deg)
+        ]
+    bez = out.get("centerline_bezier")
+    if isinstance(bez, list):
+        new_bez = []
+        for seg in bez:
+            if not isinstance(seg, dict):
+                continue
+            ns = dict(seg)
+            for key in ("p0", "c1", "c2", "p1"):
+                if isinstance(seg.get(key), list) and len(seg[key]) >= 2:
+                    nx, ny = _rotate_xy([seg[key]], cx, cy, delta_deg)[0]
+                    ns[key] = [_round1(nx), _round1(ny)]
+            new_bez.append(ns)
+        out["centerline_bezier"] = new_bez
+    return out
+
+
+def _refit_stroke_geometry(
+    stroke: dict[str, Any],
+    script: str | None,
+    *,
+    update_samples: bool,
+) -> dict[str, Any]:
+    """Recompute simplified centreline + cubic Béziers after orientation/axis changes."""
+    out = dict(stroke)
+    pts = _stroke_points(out)
+    if len(pts) < 2:
+        return out
+    eff = canonical_script(script)
+    rdp_eps = {"kai": 10.0, "clerical": 10.0, "seal": 10.0, "running": 11.0, "cursive": 12.0}.get(eff, 10.0)
+    bez_err = {"kai": 16.0, "clerical": 16.0, "seal": 16.0, "running": 18.0, "cursive": 20.0}.get(eff, 16.0)
+    fit = simplify_and_fit_em(
+        [(float(p[0]), float(p[1])) for p in pts],
+        rdp_epsilon_em=rdp_eps,
+        bezier_error_em=bez_err,
+    )
+    simp = fit.get("points") or []
+    out["centerline_simplified"] = simp
+    out["centerline_bezier"] = fit.get("bezier") or []
+    out["centerline_fit"] = fit.get("fit") or {}
+    out["turn_pts"] = fit.get("turn_pts") or []
+    if update_samples and len(simp) >= 2:
+        out["entry_pt"] = [round(float(simp[0][0]), 1), round(float(simp[0][1]), 1)]
+        out["exit_pt"] = [round(float(simp[-1][0]), 1), round(float(simp[-1][1]), 1)]
+        out["body_samples"] = [
+            [round(float(q[0]), 1), round(float(q[1]), 1)] for q in simp[1:-1]
+        ]
+        _, _, chord, ang = _chord_and_angle(simp)
+        if chord > 1e-6:
+            out["chord_angle_deg"] = round(ang, 2)
     return out
 
 
@@ -242,6 +320,7 @@ def optimize_stage1_features(
         rule_mode = "unknown_adaptive"
 
     working: list[dict[str, Any]] = []
+    changed_flags: list[bool] = []
     direction_fixes = 0
     for st in strokes:
         if not isinstance(st, dict):
@@ -249,6 +328,7 @@ def optimize_stage1_features(
         oriented, rev, _log = canonicalize_stroke_direction(st)
         direction_fixes += int(rev)
         working.append(oriented)
+        changed_flags.append(bool(rev))
 
     axis_adjusted = 0
     axis_candidates = 0
@@ -300,6 +380,7 @@ def optimize_stage1_features(
                 if abs(adj) < 0.2:
                     continue
                 working[i] = _apply_axis_rotation(working[i], adj)
+                changed_flags[i] = True
                 axis_adjusted += 1
             after_angles = []
             for i in idxs:
@@ -319,8 +400,23 @@ def optimize_stage1_features(
             jitter_before += _axis_jitter(angles)
             jitter_after += _axis_jitter(angles)
 
+    # Re-simplify and re-fit geometry after orientation/axis changes.  Legacy strokes
+    # that already carry simplified geometry are always refreshed; untouched adaptive
+    # legacy samples keep their original dense samples for backward compatibility.
+    beziers_fitted = 0
+    cubic_segments = 0
+    points_in = 0
+    points_out = 0
     for i, st in enumerate(working):
+        points_in += len(_stroke_points(st))
+        update_samples = bool(changed_flags[i] or st.get("centerline_fit") or st.get("centerline_simplified"))
+        st = _refit_stroke_geometry(st, eff, update_samples=update_samples)
+        if st.get("centerline_bezier"):
+            beziers_fitted += 1
+            cubic_segments += len(st["centerline_bezier"])
+        points_out += len(st.get("centerline_simplified") or [])
         st["stroke_idx"] = i
+        working[i] = st
 
     new_kang, has_heng = _recompute_kangjian(working)
     new_style = dict(style or {})
@@ -345,6 +441,12 @@ def optimize_stage1_features(
         "fragments_pruned": 0,
         "ligatures_preserved": 1 if eff in ADAPTIVE_SCRIPTS else 0,
         "writing_direction_prior": "canonical_entry_exit",
+        "geometry_fit": {
+            "beziers_fitted": beziers_fitted,
+            "cubic_segments": cubic_segments,
+            "centerline_points_in": points_in,
+            "centerline_points_out": points_out,
+        },
     }
     new_style["kangjian_deg"] = new_kang
     new_style["kangjian_deg_raw"] = new_kang if has_heng else None

@@ -24,6 +24,8 @@ import zlib
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+
+import numpy as np
 from typing import Any, Iterable
 
 from mogu.config import MoguConfig
@@ -87,21 +89,65 @@ def _finite_xy(p: Any) -> tuple[float, float] | None:
 
 
 def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
-    """Convert one Stage 2 stroke feature dict into a canonical StrokeIR."""
+    """Convert one Stage 2 stroke feature dict into a canonical StrokeIR.
+
+    Uses the simplified centreline produced by Stage 1/2 when present, and the measured
+    per-point width samples (`width_samples_em`) so simplification does not flatten the
+    brush pressure profile.  Cubic Bézier segments travel alongside `centerline_em` for
+    smooth outline rendering and future editing.
+    """
+    simplified = stroke.get("centerline_simplified")
     raw_pts: list[list[float]] = []
-    for key in ("entry_pt",):
-        xy = _finite_xy(stroke.get(key))
+    if isinstance(simplified, list) and len(simplified) >= 2:
+        for p in simplified:
+            xy = _finite_xy(p)
+            if xy is not None:
+                raw_pts.append([xy[0], xy[1]])
+    if len(raw_pts) < 2:
+        for key in ("entry_pt",):
+            xy = _finite_xy(stroke.get(key))
+            if xy is not None:
+                raw_pts.append([xy[0], xy[1]])
+        for p in stroke.get("body_samples") or []:
+            xy = _finite_xy(p)
+            if xy is not None:
+                raw_pts.append([xy[0], xy[1]])
+        xy = _finite_xy(stroke.get("exit_pt"))
         if xy is not None:
             raw_pts.append([xy[0], xy[1]])
-    for p in stroke.get("body_samples") or []:
-        xy = _finite_xy(p)
-        if xy is not None:
-            raw_pts.append([xy[0], xy[1]])
-    xy = _finite_xy(stroke.get("exit_pt"))
-    if xy is not None:
-        raw_pts.append([xy[0], xy[1]])
     if len(raw_pts) < 2:
         return None
+
+    width_em_raw: list[float] = []
+    ws = stroke.get("width_samples_em")
+    if isinstance(ws, list):
+        for v in ws:
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(f) and f > 0.0:
+                width_em_raw.append(f)
+    width_em: list[float] = []
+    if len(width_em_raw) >= 2:
+        if len(width_em_raw) == len(raw_pts):
+            width_em = width_em_raw
+        elif len(width_em_raw) > len(raw_pts):
+            # Stage 2 may have simplified further after orientation: resample by arc fraction.
+            src = [i / max(1, len(width_em_raw) - 1) for i in range(len(width_em_raw))]
+            dst = [i / max(1, len(raw_pts) - 1) for i in range(len(raw_pts))]
+            width_em = [float(np.interp(t, src, width_em_raw)) for t in dst]
+        else:
+            src = [i / max(1, len(width_em_raw) - 1) for i in range(len(width_em_raw))]
+            dst = [i / max(1, len(raw_pts) - 1) for i in range(len(raw_pts))]
+            width_em = [float(np.interp(t, src, width_em_raw)) for t in dst]
+
+    def _pos_float(v: Any, default: float = 3.0) -> float:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return default
+        return f if math.isfinite(f) and f > 0.0 else default
 
     env_raw = stroke.get("pressure_envelope")
     env: list[float] = []
@@ -114,43 +160,52 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
             if math.isfinite(f):
                 env.append(f)
     presses = _resample(env or [1.0], len(raw_pts))
-
-    def _pos_float(v: Any, default: float = 3.0) -> float:
-        try:
-            f = float(v)
-        except (TypeError, ValueError):
-            return default
-        return f if math.isfinite(f) and f > 0.0 else default
-
     base_l = max(0.5, _pos_float(stroke.get("r_left_mean", stroke.get("r_right_mean")))) * (1000.0 / _INNER_CANVAS)
     base_r = max(0.5, _pos_float(stroke.get("r_right_mean", stroke.get("r_left_mean")))) * (1000.0 / _INNER_CANVAS)
 
     pts: list[list[float]] = []
     widths_l: list[float] = []
     widths_r: list[float] = []
-    for (x, y), pressure in zip(raw_pts, presses):
-        # Drop consecutive duplicate/near-duplicate points that would create a zero-length
-        # tangent segment during ribbon outlining (common at Stage 1 segment junctions).
+    for idx, ((x, y), pressure) in enumerate(zip(raw_pts, presses)):
         if pts and math.hypot(x - pts[-1][0], y - pts[-1][1]) < 0.25:
             continue
         p = max(0.25, min(2.5, float(pressure)))
-        wl = base_l * p
-        wr = base_r * p
-        total = wl + wr
-        if total < 3.0:
-            k = 3.0 / max(1e-6, total)
-            wl, wr = wl * k, wr * k
-        elif total > 220.0:
-            k = 220.0 / total
-            wl, wr = wl * k, wr * k
+        if width_em:
+            total = max(3.0, min(220.0, float(width_em[min(idx, len(width_em) - 1)])))
+            wl = wr = total * 0.5
+        else:
+            wl = base_l * p
+            wr = base_r * p
+            total = wl + wr
+            if total < 3.0:
+                k = 3.0 / max(1e-6, total)
+                wl, wr = wl * k, wr * k
+            elif total > 220.0:
+                k = 220.0 / max(1e-6, total)
+                wl, wr = wl * k, wr * k
         pts.append([round(x, 1), round(y, 1)])
         widths_l.append(round(wl, 2))
         widths_r.append(round(wr, 2))
     if len(pts) < 2:
         return None
 
+    bezier: list[dict[str, Any]] = []
+    for seg in stroke.get("centerline_bezier") or []:
+        if not isinstance(seg, dict):
+            continue
+        seg_ok = True
+        clean: dict[str, Any] = {}
+        for key in ("p0", "c1", "c2", "p1"):
+            xy = _finite_xy(seg.get(key))
+            if xy is None:
+                seg_ok = False
+                break
+            clean[key] = [round(xy[0], 1), round(xy[1], 1)]
+        if seg_ok:
+            bezier.append(clean)
+
     kind = str(stroke.get("stroke_class") or stroke.get("kind") or "dian").strip() or "dian"
-    return {
+    out = {
         "stroke_index": int(index),
         "kind": kind,
         "centerline_em": pts,
@@ -158,6 +213,19 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
         "width_left_em": widths_l,
         "width_right_em": widths_r,
     }
+    if bezier:
+        out["centerline_bezier"] = bezier
+    if isinstance(stroke.get("centerline_fit"), dict) and stroke["centerline_fit"]:
+        out["curve_fit"] = dict(stroke["centerline_fit"])
+    if stroke.get("turn_pts"):
+        turns = []
+        for p in stroke.get("turn_pts") or []:
+            xy = _finite_xy(p)
+            if xy is not None:
+                turns.append([round(xy[0], 1), round(xy[1], 1)])
+        if turns:
+            out["turn_points_em"] = turns
+    return out
 
 
 def stage2_row_to_glyph_ir(

@@ -27,6 +27,12 @@ import cv2
 import numpy as np
 
 from mogu.store.db import connect, init_db
+from mogu.corpus.stroke_geometry import (
+    _path_length,
+    _resample_polyline,
+    extract_merged_strokes,
+    simplify_and_fit_em,
+)
 
 try:  # pragma: no cover - optional dependency with deterministic OpenCV fallback
     from skimage.morphology import skeletonize as _skimage_skeletonize
@@ -503,13 +509,28 @@ def _merge_collinear_segments(segs: list[tuple[float, int, int, int, int, float]
     return out
 
 
+def _px_to_em(p: tuple[float, float]) -> tuple[float, float]:
+    return (
+        (float(p[0]) - PAD) / INNER * 1000.0,
+        (float(p[1]) - PAD) / INNER * 1000.0,
+    )
+
+
 def _extract_skeleton_strokes(
     canvas: np.ndarray,
     dist: np.ndarray,
     skeleton: np.ndarray,
-) -> tuple[list[dict[str, Any]], list[float], list[float], list[float], list[float], float, float, int, int]:
-    """Return stroke keypoints and style accumulators."""
-    sk_u8 = skeleton.astype(np.uint8) * 255
+    *,
+    expected_strokes: int | None = None,
+    script: str | None = None,
+) -> tuple[list[dict[str, Any]], list[float], list[float], list[float], list[float], float, float, int, int, dict[str, Any]]:
+    """Return merged/simplified stroke keypoints and style accumulators.
+
+    Primary path: trace the skeleton graph, pair branches at junctions by tangent
+    continuity, normalise against the chassis stroke count, then RDP-simplify and fit
+    piecewise cubic Béziers.  The Hough-only fallback below is retained for degenerate
+    masks where graph tracing cannot yield a stroke.
+    """
     p = np.pad(canvas, 1)
     n8 = (
         p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
@@ -521,37 +542,23 @@ def _extract_skeleton_strokes(
     junction_px = ((deg >= 3) & (canvas > 0)).astype(np.uint8)
     n_junc = int(cv2.connectedComponents(junction_px, 8)[0] - 1) if int(junction_px.sum()) else 0
 
-    lines = cv2.HoughLinesP(sk_u8, 1, np.pi / 180.0, threshold=7, minLineLength=8, maxLineGap=3)
-    segs: list[tuple[float, int, int, int, int, float]] = []
-    if lines is not None:
-        for l in lines[:120]:
-            x1, y1, x2, y2 = [int(v) for v in l[0]]
-            x1, y1, x2, y2, length, ang = _normalize_stroke_segment(x1, y1, x2, y2)
-            if length >= 7.0:
-                segs.append((length, x1, y1, x2, y2, ang))
-    segs.sort(key=lambda s: s[0], reverse=True)
-    kept: list[tuple[float, int, int, int, int, float]] = []
-    for seg in segs:
-        _, x1, y1, x2, y2, ang = seg
-        mx, my = (x1 + x2) * 0.5, (y1 + y2) * 0.5
-        duplicate = False
-        for k in kept:
-            kmx, kmy = (k[1] + k[3]) * 0.5, (k[2] + k[4]) * 0.5
-            if math.hypot(mx - kmx, my - kmy) < 3.5:
-                duplicate = True
-                break
-        if not duplicate:
-            kept.append(seg)
-        if len(kept) >= MAX_STROKES * 2:
-            break
-    kept = _merge_collinear_segments(kept)[:MAX_STROKES]
+    eff_script = (script or "kai").strip().lower()
+    rdp_eps = {"kai": 10.0, "clerical": 10.0, "seal": 10.0, "running": 11.0, "cursive": 12.0}.get(eff_script, 10.0)
+    bez_err = {"kai": 16.0, "clerical": 16.0, "seal": 16.0, "running": 18.0, "cursive": 20.0}.get(eff_script, 16.0)
 
-    sk_pts = np.argwhere(skeleton)
-    if sk_pts.size:
-        sk_x = sk_pts[:, 1].astype(np.float32)
-        sk_y = sk_pts[:, 0].astype(np.float32)
-    else:
-        sk_x = sk_y = None
+    paths_px, merge_meta = extract_merged_strokes(
+        skeleton,
+        expected_strokes=expected_strokes,
+        script=eff_script,
+    )
+    # Fallback: keep any skeleton path even if graph pruning was over-aggressive.
+    if not paths_px and int(skeleton.sum()) > 0:
+        coords = np.argwhere(skeleton)
+        if len(coords) >= 2:
+            i0 = int(np.argmin(coords[:, 0] + coords[:, 1]))
+            i1 = int(np.argmax(coords[:, 0] + coords[:, 1]))
+            paths_px = [[(float(coords[i0, 1]), float(coords[i0, 0])),
+                         (float(coords[i1, 1]), float(coords[i1, 0]))]]
 
     stroke_kps: list[dict[str, Any]] = []
     heng_angles: list[float] = []
@@ -559,65 +566,73 @@ def _extract_skeleton_strokes(
     arch_ratios: list[float] = []
     wobble_vals: list[float] = []
 
-    for idx, (length, x1, y1, x2, y2, ang) in enumerate(kept):
-        dx, dy = x2 - x1, y2 - y1
-        if length < 1e-3:
+    for path_px in paths_px:
+        if len(path_px) < 1:
             continue
-        chord_norm = length / INNER * 1000.0
-        xa = x1 + np.array(SAMPLE_TS, dtype=np.float32) * dx
-        ya = y1 + np.array(SAMPLE_TS, dtype=np.float32) * dy
-        xi = np.clip(xa.astype(np.int32), 0, CANVAS - 1)
-        yi = np.clip(ya.astype(np.int32), 0, CANVAS - 1)
-        rs = dist[yi, xi]
-        rmean = float(rs.mean()) if rs.size else 1.0
-        press = [round(float(v / max(1.0, rmean)), 3) for v in rs]
-        scls = _classify_stroke(ang, chord_norm, dy, dx)
+        pts_px = [(float(x), float(y)) for x, y in path_px]
+        pts_em = [_px_to_em(p) for p in pts_px]
+        fit = simplify_and_fit_em(
+            pts_em,
+            rdp_epsilon_em=rdp_eps,
+            bezier_error_em=bez_err,
+        )
+        simp = [(float(q[0]), float(q[1])) for q in fit.get("points") or []]
+        if len(simp) < 2:
+            if len(pts_em) >= 2:
+                simp = [pts_em[0], pts_em[-1]]
+            else:
+                continue
+        first, last = simp[0], simp[-1]
+        dx, dy = last[0] - first[0], last[1] - first[1]
+        chord = math.hypot(dx, dy)
+        if chord < 1e-3:
+            continue
+        ang = math.degrees(math.atan2(dy, dx))
+        arc_ratio = max(1.0, _path_length(simp) / chord)
+        scls = _classify_stroke(ang, chord, dy, dx)
 
-        arch = 0.0
-        if sk_x is not None and length >= 6.0:
-            ux, uy = dx / length, dy / length
-            vx = sk_x - x1
-            vy = sk_y - y1
-            proj = vx * ux + vy * uy
-            perp = np.abs(vx * uy - vy * ux)
-            near = (proj >= 0.15 * length) & (proj <= 0.85 * length) & (perp <= max(3.0, 0.20 * length))
-            if int(near.sum()) >= 2:
-                arch = float(np.percentile(perp[near], 90)) / length
-        arc_ratio = 1.0 + arch
+        # Sample brush radius along the original skeleton-trace centreline, then
+        # resample to 12 pressure stops (legacy feature contract) and per-point widths.
+        sample_px = _resample_polyline(pts_px, 12)
+        rs = []
+        for sx, sy in sample_px:
+            xi = int(round(float(np.clip(sx, 0, CANVAS - 1))))
+            yi = int(round(float(np.clip(sy, 0, CANVAS - 1))))
+            rs.append(float(dist[yi, xi]))
+        rmean = float(np.mean(rs)) if rs else 1.0
+        press = [round(float(v / max(1.0, rmean)), 3) for v in rs] if rs else [1.0] * 12
+        width_samples_em: list[float] = []
+        for ex, ey in simp:
+            px = float(np.clip(ex / 1000.0 * INNER + PAD, 0, CANVAS - 1))
+            py = float(np.clip(ey / 1000.0 * INNER + PAD, 0, CANVAS - 1))
+            r = float(dist[int(round(py)), int(round(px))])
+            width_samples_em.append(round(max(3.0, 2.0 * r / INNER * 1000.0), 2))
 
-        if scls == "heng" and chord_norm >= 110.0 and arc_ratio < 1.12:
+        if scls == "heng" and chord >= 110.0 and arc_ratio < 1.12:
             heng_angles.append(ang)
-            arch_ratios.append(arch)
-        elif -18.0 <= ang <= 16.0 and 60.0 <= chord_norm < 110.0 and arc_ratio < 1.12:
+            arch_ratios.append(max(0.0, arc_ratio - 1.0))
+        elif -18.0 <= ang <= 16.0 and 60.0 <= chord < 110.0 and arc_ratio < 1.12:
             short_heng_angles.append(ang)
-        if scls in ("heng", "shu") and chord_norm >= 75.0 and arc_ratio < 1.12:
-            wobble_vals.append(arch * chord_norm)
+        if scls in ("heng", "shu") and chord >= 75.0 and arc_ratio < 1.12:
+            wobble_vals.append(max(0.0, arc_ratio - 1.0) * chord)
 
-        def to_norm_x(v: float) -> float:
-            return (float(v) - PAD) / INNER * 1000.0
-
-        def to_norm_y(v: float) -> float:
-            return (float(v) - PAD) / INNER * 1000.0
-
-        entry = [round(to_norm_x(x1), 1), round(to_norm_y(y1), 1)]
-        exitp = [round(to_norm_x(x2), 1), round(to_norm_y(y2), 1)]
-        body = [
-            [round(to_norm_x(x1 + t * dx), 1), round(to_norm_y(y1 + t * dy), 1)]
-            for t in BODY_TS
-        ]
         stroke_kps.append(
             {
                 "stroke_idx": len(stroke_kps),
                 "stroke_class": scls,
-                "entry_pt": entry,
-                "body_samples": body,
-                "turn_pts": [],
-                "exit_pt": exitp,
+                "entry_pt": [round(first[0], 1), round(first[1], 1)],
+                "body_samples": [[round(x, 1), round(y, 1)] for x, y in simp[1:-1]],
+                "turn_pts": fit.get("turn_pts") or [],
+                "exit_pt": [round(last[0], 1), round(last[1], 1)],
                 "pressure_envelope": press,
                 "r_left_mean": round(rmean, 2),
                 "r_right_mean": round(rmean, 2),
+                "width_samples_em": width_samples_em,
                 "chord_angle_deg": round(ang, 2),
                 "arc_chord_ratio": round(arc_ratio, 3),
+                "centerline_simplified": fit.get("points") or [],
+                "centerline_bezier": fit.get("bezier") or [],
+                "centerline_fit": fit.get("fit") or {},
             }
         )
 
@@ -643,11 +658,32 @@ def _extract_skeleton_strokes(
                     "pressure_envelope": [1.0] * 12,
                     "r_left_mean": 1.0,
                     "r_right_mean": 1.0,
+                    "width_samples_em": [],
                     "chord_angle_deg": 0.0,
                     "arc_chord_ratio": 1.0,
+                    "centerline_simplified": [p0, p1],
+                    "centerline_bezier": [],
+                    "centerline_fit": {},
                 }
             )
-    return stroke_kps, heng_angles, short_heng_angles, arch_ratios, wobble_vals, deg_junction_ratio(n_junc, len(stroke_kps)), 0.0, n_end, n_junc
+    merge_meta = dict(merge_meta)
+    merge_meta.update({
+        "rdp_epsilon_em": rdp_eps,
+        "bezier_error_em": bez_err,
+        "input_points": int(skeleton.sum()),
+    })
+    return (
+        stroke_kps,
+        heng_angles,
+        short_heng_angles,
+        arch_ratios,
+        wobble_vals,
+        deg_junction_ratio(n_junc, len(stroke_kps)),
+        0.0,
+        n_end,
+        n_junc,
+        merge_meta,
+    )
 
 
 def deg_junction_ratio(n_junc: int, n_strokes: int) -> float:
@@ -671,7 +707,21 @@ def extract_stage1_from_mask(
     skeleton = _skeletonize(canvas > 0)
     if int(skeleton.sum()) == 0:
         return None
-    stroke_kps, heng_angles, short_heng_angles, arch_ratios, wobble_vals, ligature_proxy, _, n_end, n_junc = _extract_skeleton_strokes(canvas, dist, skeleton)
+    ref_sc_pre = int(chassis["stroke_count"]) if chassis and chassis.get("stroke_count") is not None else None
+    (
+        stroke_kps,
+        heng_angles,
+        short_heng_angles,
+        arch_ratios,
+        wobble_vals,
+        ligature_proxy,
+        _,
+        n_end,
+        n_junc,
+        merge_meta,
+    ) = _extract_skeleton_strokes(
+        canvas, dist, skeleton, expected_strokes=ref_sc_pre, script=script
+    )
 
     # structural features on normalised canvas
     ys_c, xs_c = np.nonzero(canvas)
@@ -778,7 +828,12 @@ def extract_stage1_from_mask(
         "structural_keypoints": structural,
         "stroke_keypoints": stroke_kps,
         "style_keypoints": style,
-        "skeleton_stats": {"endpoints": n_end, "junctions": n_junc, "normalized_mask_px": int(canvas.sum())},
+        "skeleton_stats": {
+            "endpoints": n_end,
+            "junctions": n_junc,
+            "normalized_mask_px": int(canvas.sum()),
+            "stroke_geometry": merge_meta,
+        },
     }
 
 

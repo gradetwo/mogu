@@ -109,6 +109,67 @@ def _cap_points(
     return arc_pts
 
 
+def _sample_bezier_centerline(
+    stroke: dict[str, Any],
+    raw_pts: np.ndarray,
+    w_left: np.ndarray,
+    w_right: np.ndarray,
+    max_chord_em: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """Sample stored cubic Bézier segments and carry width samples by arc fraction."""
+    bez = stroke.get("centerline_bezier")
+    if not isinstance(bez, list) or not bez or len(raw_pts) < 2:
+        return None
+    segs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    for seg in bez:
+        if not isinstance(seg, dict):
+            return None
+        try:
+            p0 = np.asarray(seg["p0"], dtype=np.float64)
+            c1 = np.asarray(seg["c1"], dtype=np.float64)
+            c2 = np.asarray(seg["c2"], dtype=np.float64)
+            p1 = np.asarray(seg["p1"], dtype=np.float64)
+        except Exception:
+            return None
+        if min(len(p0), len(c1), len(c2), len(p1)) < 2:
+            return None
+        segs.append((p0, c1, c2, p1))
+    if not segs:
+        return None
+
+    pts: list[np.ndarray] = []
+    for si, (p0, c1, c2, p1) in enumerate(segs):
+        approx_len = float(np.linalg.norm(c1 - p0) + np.linalg.norm(c2 - c1) + np.linalg.norm(p1 - c2))
+        steps = max(2, int(math.ceil(approx_len / max(2.0, max_chord_em))))
+        for k in range(steps + 1):
+            t = k / float(steps)
+            mt = 1.0 - t
+            q = (mt ** 3) * p0 + 3.0 * (mt ** 2) * t * c1 + 3.0 * mt * (t ** 2) * c2 + (t ** 3) * p1
+            if pts and float(np.linalg.norm(q - pts[-1])) < 1e-3:
+                continue
+            pts.append(q)
+    if len(pts) < 2:
+        return None
+    arr = np.asarray(pts, dtype=np.float64)
+
+    # Map cumulative arc fraction of the fitted curve onto the original control-point widths.
+    orig_len = [0.0]
+    for i in range(1, len(raw_pts)):
+        orig_len.append(orig_len[-1] + float(np.linalg.norm(raw_pts[i] - raw_pts[i - 1])))
+    total_orig = orig_len[-1] if orig_len[-1] > 1e-9 else 1.0
+    orig_u = np.asarray([v / total_orig for v in orig_len], dtype=np.float64)
+
+    cur_len = [0.0]
+    for i in range(1, len(arr)):
+        cur_len.append(cur_len[-1] + float(np.linalg.norm(arr[i] - arr[i - 1])))
+    total_cur = cur_len[-1] if cur_len[-1] > 1e-9 else 1.0
+    cur_u = np.asarray([v / total_cur for v in cur_len], dtype=np.float64)
+
+    wl = np.interp(cur_u, orig_u, w_left)
+    wr = np.interp(cur_u, orig_u, w_right)
+    return arr, wl, wr
+
+
 def stroke_ir_to_polygon(stroke: dict[str, Any], *, max_chord_em: float = 8.0) -> list[tuple[float, float]]:
     """Convert a single StrokeIR dictionary to a closed polygon in em-square coordinates.
 
@@ -124,7 +185,11 @@ def stroke_ir_to_polygon(stroke: dict[str, Any], *, max_chord_em: float = 8.0) -
     right_src = stroke.get("width_right_em") or stroke.get("width_right") or half_w
     w_left_raw = _interpolate_widths(left_src, len(raw_pts))
     w_right_raw = _interpolate_widths(right_src, len(raw_pts))
-    pts, wl, wr = _densify_polyline(raw_pts, w_left_raw, w_right_raw, max_chord_em=max_chord_em)
+    sampled = _sample_bezier_centerline(stroke, raw_pts, w_left_raw, w_right_raw, max_chord_em)
+    if sampled is not None:
+        pts, wl, wr = sampled
+    else:
+        pts, wl, wr = _densify_polyline(raw_pts, w_left_raw, w_right_raw, max_chord_em=max_chord_em)
 
     n = len(pts)
     tangents = np.zeros_like(pts)

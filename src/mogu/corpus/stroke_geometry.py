@@ -1,0 +1,998 @@
+"""Skeleton-graph stroke merging, centreline normalisation and Bézier fitting.
+
+This module turns a raw one-pixel skeleton into merged, simplified calligraphy strokes.
+It is deliberately independent of OpenCV/thresholding so Stage 1 and Stage 2 can share
+the same deterministic geometry path:
+
+* trace skeleton branches between endpoints / junction clusters;
+* pair branches at junctions by tangent continuity (straight-through continuation);
+* normalise the stroke count against the Layer-0 chassis when available;
+* simplify the centreline with Ramer-Douglas-Peucker and fit piecewise cubic Béziers.
+
+All coordinates in the low-level graph functions are pixels.  ``simplify_and_fit_em``
+operates on already normalised em-square points.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Iterable, Sequence
+
+import numpy as np
+
+
+Point = tuple[float, float]
+
+
+@dataclass
+class _Node:
+    node_id: int
+    pixels: list[tuple[int, int]]
+    cx: float
+    cy: float
+    is_junction: bool
+
+
+@dataclass
+class _Branch:
+    branch_id: int
+    a_node: int | None
+    b_node: int | None
+    points: list[Point]
+    length: float
+
+
+def _dist(a: Point, b: Point) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def _path_length(pts: Sequence[Point]) -> float:
+    if len(pts) < 2:
+        return 0.0
+    return float(sum(_dist(pts[i], pts[i + 1]) for i in range(len(pts) - 1)))
+
+
+def _dedupe_points(pts: Iterable[Point], eps: float = 1e-4) -> list[Point]:
+    out: list[Point] = []
+    for x, y in pts:
+        if not (math.isfinite(x) and math.isfinite(y)):
+            continue
+        if not out or math.hypot(x - out[-1][0], y - out[-1][1]) > eps:
+            out.append((float(x), float(y)))
+    return out
+
+
+def _resample_polyline(pts: Sequence[Point], n: int) -> list[Point]:
+    """Arc-length resample a polyline into exactly ``n`` points (endpoints retained)."""
+    if n <= 0:
+        return []
+    if not pts:
+        return []
+    if len(pts) == 1 or n == 1:
+        return [tuple(map(float, pts[0]))] * max(1, n)
+    seg = [0.0]
+    for i in range(1, len(pts)):
+        seg.append(seg[-1] + _dist(pts[i - 1], pts[i]))
+    total = seg[-1]
+    if total < 1e-9:
+        return [tuple(map(float, pts[0]))] * n
+    out: list[Point] = []
+    j = 0
+    for k in range(n):
+        target = total * k / (n - 1)
+        while j < len(seg) - 2 and seg[j + 1] < target:
+            j += 1
+        span = seg[j + 1] - seg[j]
+        f = 0.0 if span < 1e-12 else (target - seg[j]) / span
+        f = max(0.0, min(1.0, f))
+        out.append(
+            (
+                pts[j][0] + (pts[j + 1][0] - pts[j][0]) * f,
+                pts[j][1] + (pts[j + 1][1] - pts[j][1]) * f,
+            )
+        )
+    return out
+
+
+def _perp_distance(p: Point, a: Point, b: Point) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    denom = math.hypot(dx, dy)
+    if denom < 1e-12:
+        return _dist(p, a)
+    return abs((p[0] - a[0]) * dy - (p[1] - a[1]) * dx) / denom
+
+
+def _smooth_polyline(points: Sequence[Point], passes: int = 1) -> list[Point]:
+    """Light endpoint-preserving [0.25, 0.5, 0.25] smoothing for pixel staircases."""
+    pts = _dedupe_points(points, eps=1e-6)
+    if len(pts) < 3:
+        return pts
+    for _ in range(max(0, passes)):
+        nxt = [pts[0]]
+        for i in range(1, len(pts) - 1):
+            nxt.append((
+                0.25 * pts[i - 1][0] + 0.5 * pts[i][0] + 0.25 * pts[i + 1][0],
+                0.25 * pts[i - 1][1] + 0.5 * pts[i][1] + 0.25 * pts[i + 1][1],
+            ))
+        nxt.append(pts[-1])
+        pts = nxt
+    return pts
+
+
+def rdp_simplify(points: Sequence[Point], epsilon: float) -> list[Point]:
+    """Ramer-Douglas-Peucker simplification preserving endpoints."""
+    pts = _dedupe_points(points, eps=1e-7)
+    if len(pts) <= 2 or epsilon <= 0.0:
+        return pts
+    keep = [False] * len(pts)
+    keep[0] = keep[-1] = True
+    stack: list[tuple[int, int]] = [(0, len(pts) - 1)]
+    while stack:
+        lo, hi = stack.pop()
+        if hi <= lo + 1:
+            continue
+        a, b = pts[lo], pts[hi]
+        best_i, best_d = -1, -1.0
+        for i in range(lo + 1, hi):
+            d = _perp_distance(pts[i], a, b)
+            if d > best_d:
+                best_d, best_i = d, i
+        if best_d > epsilon and best_i > 0:
+            keep[best_i] = True
+            stack.append((lo, best_i))
+            stack.append((best_i, hi))
+    return [p for p, k in zip(pts, keep) if k]
+
+
+def _bezier_eval(ctrl: tuple[Point, Point, Point, Point], t: float) -> Point:
+    p0, c1, c2, p3 = ctrl
+    mt = 1.0 - t
+    b0, b1, b2, b3 = mt * mt * mt, 3.0 * mt * mt * t, 3.0 * mt * t * t, t * t * t
+    return (
+        b0 * p0[0] + b1 * c1[0] + b2 * c2[0] + b3 * p3[0],
+        b0 * p0[1] + b1 * c1[1] + b2 * c2[1] + b3 * p3[1],
+    )
+
+
+def _bezier_deriv(ctrl: tuple[Point, Point, Point, Point], t: float) -> Point:
+    p0, c1, c2, p3 = ctrl
+    mt = 1.0 - t
+    return (
+        3.0 * mt * mt * (c1[0] - p0[0]) + 6.0 * mt * t * (c2[0] - c1[0]) + 3.0 * t * t * (p3[0] - c2[0]),
+        3.0 * mt * mt * (c1[1] - p0[1]) + 6.0 * mt * t * (c2[1] - c1[1]) + 3.0 * t * t * (p3[1] - c2[1]),
+    )
+
+
+def _chord_parameters(points: Sequence[Point]) -> list[float]:
+    d = [0.0]
+    for i in range(1, len(points)):
+        d.append(d[-1] + _dist(points[i - 1], points[i]))
+    total = d[-1]
+    if total < 1e-12:
+        return [i / max(1, len(points) - 1) for i in range(len(points))]
+    return [v / total for v in d]
+
+
+def _unit(v: Point, fallback: Point = (1.0, 0.0)) -> Point:
+    n = math.hypot(v[0], v[1])
+    return fallback if n < 1e-12 else (v[0] / n, v[1] / n)
+
+
+def _generate_bezier(points: Sequence[Point], u: Sequence[float], t1: Point, t2: Point) -> tuple[Point, Point, Point, Point]:
+    p0, p3 = points[0], points[-1]
+    c_matrix = [[0.0, 0.0], [0.0, 0.0]]
+    x_vec = [0.0, 0.0]
+    for p, ui in zip(points, u):
+        mt = 1.0 - ui
+        b0, b1, b2, b3 = mt ** 3, 3.0 * mt * mt * ui, 3.0 * mt * ui * ui, ui ** 3
+        a1 = (b1 * t1[0], b1 * t1[1])
+        a2 = (b2 * t2[0], b2 * t2[1])
+        c_matrix[0][0] += a1[0] * a1[0] + a1[1] * a1[1]
+        c_matrix[0][1] += a1[0] * a2[0] + a1[1] * a2[1]
+        c_matrix[1][1] += a2[0] * a2[0] + a2[1] * a2[1]
+        # The fixed endpoint contribution of p0/p3 and tangent thirds.
+        base_x = b0 * p0[0] + b3 * p3[0]
+        base_y = b0 * p0[1] + b3 * p3[1]
+        tmp_x = p[0] - base_x
+        tmp_y = p[1] - base_y
+        x_vec[0] += a1[0] * tmp_x + a1[1] * tmp_y
+        x_vec[1] += a2[0] * tmp_x + a2[1] * tmp_y
+    c_matrix[1][0] = c_matrix[0][1]
+    det = c_matrix[0][0] * c_matrix[1][1] - c_matrix[0][1] * c_matrix[1][0]
+    if abs(det) < 1e-12:
+        alpha1 = alpha2 = 0.0
+    else:
+        alpha1 = (x_vec[0] * c_matrix[1][1] - x_vec[1] * c_matrix[0][1]) / det
+        alpha2 = (c_matrix[0][0] * x_vec[1] - c_matrix[1][0] * x_vec[0]) / det
+    # Keep control arms bounded and pointing forward; standard Schneider fallback.
+    seg_len = _dist(p0, p3)
+    limit = max(1.0, seg_len * 1.5)
+    for _ in range(2):
+        if alpha1 < 1e-6 or alpha2 < 1e-6 or alpha1 > limit or alpha2 > limit:
+            alpha1 = alpha2 = seg_len / 3.0
+            break
+    c1 = (p0[0] + t1[0] * alpha1, p0[1] + t1[1] * alpha1)
+    c2 = (p3[0] + t2[0] * alpha2, p3[1] + t2[1] * alpha2)
+    return p0, c1, c2, p3
+
+
+def _max_bezier_error(points: Sequence[Point], ctrl: tuple[Point, Point, Point, Point], u: Sequence[float]) -> tuple[float, int]:
+    best = -1.0
+    best_i = 1
+    for i, (p, t) in enumerate(zip(points, u)):
+        q = _bezier_eval(ctrl, t)
+        d = _dist(p, q)
+        if d > best:
+            best, best_i = d, i
+    return best, best_i
+
+
+def _reparameterize(points: Sequence[Point], ctrl: tuple[Point, Point, Point, Point], u: Sequence[float]) -> list[float]:
+    out: list[float] = []
+    for p, t in zip(points, u):
+        q = _bezier_eval(ctrl, t)
+        d1 = _bezier_deriv(ctrl, t)
+        # second derivative
+        p0, c1, c2, p3 = ctrl
+        d2x = 6.0 * (1.0 - t) * (c2[0] - 2.0 * c1[0] + p0[0]) + 6.0 * t * (p3[0] - 2.0 * c2[0] + c1[0])
+        d2y = 6.0 * (1.0 - t) * (c2[1] - 2.0 * c1[1] + p0[1]) + 6.0 * t * (p3[1] - 2.0 * c2[1] + c1[1])
+        num = (q[0] - p[0]) * d1[0] + (q[1] - p[1]) * d1[1]
+        den = d1[0] * d1[0] + d1[1] * d1[1] + (q[0] - p[0]) * d2x + (q[1] - p[1]) * d2y
+        nt = t - num / den if abs(den) > 1e-12 else t
+        out.append(max(0.0, min(1.0, nt)))
+    return out
+
+
+def _fit_cubic_recursive(
+    points: Sequence[Point],
+    t1: Point,
+    t2: Point,
+    max_error: float,
+    depth: int = 0,
+) -> list[tuple[Point, Point, Point, Point]]:
+    if len(points) <= 2:
+        p0, p3 = points[0], points[-1]
+        third = _dist(p0, p3) / 3.0
+        return [(p0, (p0[0] + t1[0] * third, p0[1] + t1[1] * third),
+                 (p3[0] + t2[0] * third, p3[1] + t2[1] * third), p3)]
+    u = _chord_parameters(points)
+    ctrl = _generate_bezier(points, u, t1, t2)
+    err, split_i = _max_bezier_error(points, ctrl, u)
+    if err <= max_error:
+        return [ctrl]
+    if err <= max_error * 4.0 and depth < 5:
+        for _ in range(3):
+            u2 = _reparameterize(points, ctrl, u)
+            ctrl = _generate_bezier(points, u2, t1, t2)
+            err, split_i = _max_bezier_error(points, ctrl, u2)
+            if err <= max_error:
+                return [ctrl]
+    if depth >= 12 or len(points) < 3:
+        return [ctrl]
+    split_i = max(1, min(len(points) - 2, split_i))
+    # Tangent at split; use central difference over a 1-2 point window.
+    p_prev = points[max(0, split_i - 1)]
+    p_next = points[min(len(points) - 1, split_i + 1)]
+    t_split = _unit((p_next[0] - p_prev[0], p_next[1] - p_prev[1]), t1)
+    left = _fit_cubic_recursive(points[: split_i + 1], t1, (-t_split[0], -t_split[1]), max_error, depth + 1)
+    right = _fit_cubic_recursive(points[split_i:], t_split, t2, max_error, depth + 1)
+    return left + right
+
+
+def fit_cubic_beziers(points: Sequence[Point], *, max_error: float = 12.0, corner_angle_deg: float = 55.0,
+                       min_corner_leg: float = 18.0) -> tuple[list[dict[str, Any]], list[int]]:
+    """Fit piecewise cubic Béziers, splitting at sharp corners first.
+
+    Returns ``(segments, corner_indices)``.  Each segment is a dict with ``p0``,
+    ``c1``, ``c2``, ``p1``.  Corner indices index into ``points``.
+    """
+    pts = _dedupe_points(points, eps=1e-6)
+    if len(pts) < 2:
+        return [], []
+    corners: list[int] = []
+    for i in range(1, len(pts) - 1):
+        a, b, c = pts[max(0, i - 1)], pts[i], pts[min(len(pts) - 1, i + 1)]
+        v1 = (b[0] - a[0], b[1] - a[1])
+        v2 = (c[0] - b[0], c[1] - b[1])
+        l1, l2 = math.hypot(*v1), math.hypot(*v2)
+        if l1 < min_corner_leg or l2 < min_corner_leg:
+            continue
+        cosang = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)))
+        # 180 deg = straight continuation; small angle means a sharp turn.
+        turn = math.degrees(math.acos(cosang))
+        if turn >= corner_angle_deg:
+            corners.append(i)
+    runs: list[list[int]] = []
+    start = 0
+    for ci in corners:
+        runs.append(list(range(start, ci + 1)))
+        start = ci
+    runs.append(list(range(start, len(pts))))
+    segments: list[dict[str, Any]] = []
+    for idxs in runs:
+        run = [pts[i] for i in idxs]
+        if len(run) < 2:
+            continue
+        if len(run) == 2:
+            p0, p3 = run
+            third = _dist(p0, p3) / 3.0
+            t1 = _unit((p3[0] - p0[0], p3[1] - p0[1]))
+            ctrl = (p0, (p0[0] + t1[0] * third, p0[1] + t1[1] * third),
+                    (p3[0] + t1[0] * third, p3[1] + t1[1] * third), p3)
+            fitted = [ctrl]
+        else:
+            t1 = _unit((run[1][0] - run[0][0], run[1][1] - run[0][1]))
+            t2 = _unit((run[-1][0] - run[-2][0], run[-1][1] - run[-2][1]))
+            # Schneider's t2 points backwards from the end point.
+            fitted = _fit_cubic_recursive(run, t1, (-t2[0], -t2[1]), max_error)
+        for ctrl in fitted:
+            segments.append(
+                {
+                    "p0": [round(ctrl[0][0], 2), round(ctrl[0][1], 2)],
+                    "c1": [round(ctrl[1][0], 2), round(ctrl[1][1], 2)],
+                    "c2": [round(ctrl[2][0], 2), round(ctrl[2][1], 2)],
+                    "p1": [round(ctrl[3][0], 2), round(ctrl[3][1], 2)],
+                }
+            )
+    return segments, corners
+
+
+def simplify_and_fit_em(
+    points_em: Sequence[Point],
+    *,
+    rdp_epsilon_em: float = 8.0,
+    bezier_error_em: float = 14.0,
+    min_points: int = 4,
+    corner_angle_deg: float = 55.0,
+    min_corner_leg_em: float = 18.0,
+) -> dict[str, Any]:
+    """Simplify an em-space centreline and fit piecewise cubic Béziers.
+
+    Returns a dict consumed by Stage 1/2 and GlyphIR bridging.
+    """
+    pts = _dedupe_points(points_em, eps=1e-5)
+    if len(pts) < 2:
+        return {
+            "points": [list(p) for p in pts],
+            "bezier": [],
+            "turn_pts": [],
+            "fit": {"n_input": len(pts), "n_simplified": len(pts), "n_cubic": 0,
+                    "rdp_epsilon_em": rdp_epsilon_em, "bezier_error_em": bezier_error_em,
+                    "max_error_em": 0.0},
+        }
+    # Remove one-pixel staircase jitter before RDP; sharp corners survive because
+    # smoothing is light and the subsequent RDP/corner detector works on the result.
+    smooth = _smooth_polyline(pts, passes=2)
+    simplified = rdp_simplify(smooth, rdp_epsilon_em)
+    length = _path_length(pts)
+    # A straight stroke collapses to its two endpoints; insert arc-length samples so
+    # downstream width/pressure profiles are not reduced to two end values.
+    target_min = min_points if length >= max(30.0, min_corner_leg_em) else min(2, min_points)
+    if len(simplified) == 2 and target_min > 2 and len(pts) > target_min:
+        simplified = _resample_polyline(smooth, target_min)
+    simplified = _dedupe_points(simplified, eps=1e-5)
+    if len(simplified) < 2:
+        simplified = [pts[0], pts[-1]]
+
+    # In em space, fit with a slightly larger tolerance than RDP so corners stay sparse.
+    bezier, corner_indices = fit_cubic_beziers(
+        simplified,
+        max_error=bezier_error_em,
+        corner_angle_deg=corner_angle_deg,
+        min_corner_leg=min_corner_leg_em,
+    )
+    # Measure fit residual against the simplified polyline (capped sampling for speed).
+    max_err = 0.0
+    if bezier:
+        samples = _resample_polyline(simplified, min(48, max(8, len(simplified) * 4)))
+        # For each simplified vertex evaluate nearest sampled curve point.
+        curve_pts: list[Point] = []
+        for seg in bezier:
+            ctrl = (tuple(seg["p0"]), tuple(seg["c1"]), tuple(seg["c2"]), tuple(seg["p1"]))
+            curve_pts.extend(_bezier_eval(ctrl, k / 12.0) for k in range(13))
+        if curve_pts:
+            for p in simplified:
+                max_err = max(max_err, min(_dist(p, q) for q in curve_pts))
+    turn_pts = [list(simplified[i]) for i in corner_indices if 0 < i < len(simplified) - 1]
+    return {
+        "points": [[round(x, 2), round(y, 2)] for x, y in simplified],
+        "bezier": bezier,
+        "turn_pts": [[round(p[0], 2), round(p[1], 2)] for p in turn_pts],
+        "fit": {
+            "n_input": len(pts),
+            "n_simplified": len(simplified),
+            "n_cubic": len(bezier),
+            "rdp_epsilon_em": float(rdp_epsilon_em),
+            "bezier_error_em": float(bezier_error_em),
+            "max_error_em": round(max_err, 3),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Skeleton graph tracing and junction-aware stroke merging
+# ---------------------------------------------------------------------------
+def _build_pixel_graph(skeleton: np.ndarray) -> tuple[set[tuple[int, int]], dict[tuple[int, int], list[tuple[int, int]]]]:
+    ys, xs = np.nonzero(skeleton)
+    pts = {(int(x), int(y)) for x, y in zip(xs, ys)}
+    adj: dict[tuple[int, int], list[tuple[int, int]]] = {p: [] for p in pts}
+    dirs = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))
+    for x, y in pts:
+        for dx, dy in dirs:
+            q = (x + dx, y + dy)
+            if q not in pts:
+                continue
+            if dx and dy:
+                # Avoid diagonal shortcuts around staircase corners: a diagonal edge is
+                # kept only when neither orthogonal intermediate pixel exists.
+                if (x + dx, y) in pts or (x, y + dy) in pts:
+                    continue
+            adj[(x, y)].append(q)
+    return pts, adj
+
+
+def _cluster_nodes(pts: set[tuple[int, int]], adj: dict[tuple[int, int], list[tuple[int, int]]]) -> tuple[list[_Node], dict[tuple[int, int], int]]:
+    node_pixels = {p for p in pts if len(adj[p]) != 2}
+    pix_to_node: dict[tuple[int, int], int] = {}
+    nodes: list[_Node] = []
+    seen: set[tuple[int, int]] = set()
+    for p in sorted(node_pixels):
+        if p in seen:
+            continue
+        # Cluster node pixels with direct 8-neighbour proximity, including nodes that
+        # are linked by a zero-length branch because of skeleton blockiness.
+        stack = [p]
+        seen.add(p)
+        cluster: list[tuple[int, int]] = []
+        while stack:
+            q = stack.pop()
+            cluster.append(q)
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    n = (q[0] + dx, q[1] + dy)
+                    if n in node_pixels and n not in seen:
+                        seen.add(n)
+                        stack.append(n)
+        nid = len(nodes)
+        cx = sum(q[0] for q in cluster) / len(cluster)
+        cy = sum(q[1] for q in cluster) / len(cluster)
+        is_junc = any(len(adj[q]) >= 3 for q in cluster)
+        nodes.append(_Node(nid, cluster, cx, cy, is_junc))
+        for q in cluster:
+            pix_to_node[q] = nid
+    return nodes, pix_to_node
+
+
+def _trace_branches(
+    nodes: list[_Node],
+    adj: dict[tuple[int, int], list[tuple[int, int]]],
+    pix_to_node: dict[tuple[int, int], int],
+) -> list[_Branch]:
+    branches: list[_Branch] = []
+    visited: set[tuple[int, int]] = set()
+    non_node = {p for p in adj if p not in pix_to_node}
+
+    def anchor(node_id: int, pixel: tuple[int, int] | None = None) -> Point:
+        node = nodes[node_id]
+        # Always prefer the actual skeleton boundary pixel.  Using a junction centroid
+        # for every branch creates a detour at asymmetric crossing clusters (e.g. the
+        # horizontal stroke of 不 bends toward a skew junction centroid).
+        if pixel is not None:
+            return (float(pixel[0]), float(pixel[1]))
+        return (node.cx, node.cy)
+
+    def walk(start_node_pixel: tuple[int, int], first: tuple[int, int]) -> tuple[int | None, tuple[int, int] | None, list[Point]]:
+        # Return (end_node, end_pixel, interior pixel coordinates) for one chain.
+        prev = start_node_pixel
+        cur = first
+        chain: list[tuple[int, int]] = []
+        while cur in non_node and cur not in visited:
+            visited.add(cur)
+            chain.append(cur)
+            nbrs = adj[cur]
+            if len(nbrs) != 2:
+                break
+            nxt = nbrs[0] if nbrs[1] == prev else nbrs[1]
+            prev, cur = cur, nxt
+            if cur in pix_to_node:
+                break
+        if cur in pix_to_node:
+            return pix_to_node[cur], cur, chain
+        return None, None, chain
+
+    # Start from each node pixel's non-node neighbours.
+    for nid, node in enumerate(nodes):
+        for p in node.pixels:
+            for q in adj[p]:
+                if q in pix_to_node:
+                    other = pix_to_node[q]
+                    if other != nid:
+                        pts = [anchor(nid, p), anchor(other, q)]
+                        branches.append(_Branch(len(branches), nid, other, pts, _path_length(pts)))
+                    continue
+                if q in visited:
+                    continue
+                end_node, end_pixel, chain = walk(p, q)
+                if len(chain) == 0 and end_node is None:
+                    continue
+                coords: list[Point] = [anchor(nid, p)] + [(float(x), float(y)) for x, y in chain]
+                if end_node is not None:
+                    coords.append(anchor(end_node, end_pixel))
+                coords = _dedupe_points(coords, eps=1e-4)
+                if len(coords) == 1:
+                    coords.append((coords[0][0] + 0.25, coords[0][1] + 0.25))
+                branches.append(_Branch(len(branches), nid, end_node, coords, _path_length(coords)))
+
+    # Remaining unvisited non-node pixels form closed loops without junction nodes.
+    remaining = sorted(non_node - visited)
+    for start in remaining:
+        if start in visited:
+            continue
+        stack = [start]
+        comp: list[tuple[int, int]] = []
+        visited.add(start)
+        while stack:
+            q = stack.pop()
+            comp.append(q)
+            for n in adj[q]:
+                if n in non_node and n not in visited:
+                    visited.add(n)
+                    stack.append(n)
+        comp_sorted = sorted(comp)
+        coords = [(float(x), float(y)) for x, y in comp_sorted]
+        if len(coords) >= 2:
+            branches.append(_Branch(len(branches), None, None, coords, _path_length(coords)))
+
+    # Isolated single-pixel nodes become tiny dot strokes rather than disappearing.
+    attached_nodes: set[int] = set()
+    for br in branches:
+        if br.a_node is not None:
+            attached_nodes.add(br.a_node)
+        if br.b_node is not None:
+            attached_nodes.add(br.b_node)
+    for node in nodes:
+        if node.node_id not in attached_nodes and not node.is_junction:
+            pts = [(node.cx, node.cy), (node.cx + 0.4, node.cy + 0.4)]
+            branches.append(_Branch(len(branches), node.node_id, None, pts, _path_length(pts)))
+    return branches
+
+
+def _prune_spurs(branches: list[_Branch], min_spur_len: float = 2.5) -> tuple[list[_Branch], int]:
+    incident: dict[int, int] = {}
+    for br in branches:
+        if br.a_node is not None:
+            incident[br.a_node] = incident.get(br.a_node, 0) + 1
+        if br.b_node is not None and br.b_node != br.a_node:
+            incident[br.b_node] = incident.get(br.b_node, 0) + 1
+    out: list[_Branch] = []
+    pruned = 0
+    for br in branches:
+        if br.length < min_spur_len:
+            ends_free = (br.a_node is not None and incident.get(br.a_node, 0) <= 1) or (
+                br.b_node is not None and incident.get(br.b_node, 0) <= 1
+            )
+            # Tiny isolated dots/components are kept; tiny spurs hanging from a stroke are removed.
+            if ends_free and br.a_node is not None and br.b_node is not None and br.a_node != br.b_node:
+                pruned += 1
+                continue
+            if br.a_node is not None and br.b_node is not None and br.a_node == br.b_node:
+                pruned += 1
+                continue
+        out.append(br)
+    return out, pruned
+
+
+def _direction_from_end(br: _Branch, side: int, span: float | None = None) -> Point:
+    pts = br.points if side == 0 else list(reversed(br.points))
+    p0 = pts[0]
+    # Sample beyond the pixel staircase / corner hook right at a junction; a short 6px
+    # span follows the diagonal hook and mis-estimates the true stroke tangent.
+    if span is None:
+        span = max(5.0, min(14.0, br.length * 0.35))
+    target = pts[-1]
+    acc = 0.0
+    for i in range(1, len(pts)):
+        acc += _dist(pts[i - 1], pts[i])
+        if acc >= span:
+            target = pts[i]
+            break
+    return _unit((target[0] - p0[0], target[1] - p0[1]))
+
+
+def _pair_cost(br_a: _Branch, side_a: int, br_b: _Branch, side_b: int) -> float:
+    da = _direction_from_end(br_a, side_a)
+    db = _direction_from_end(br_b, side_b)
+    # Straight continuation: outward dirs should be opposite.
+    dot = max(-1.0, min(1.0, -(da[0] * db[0] + da[1] * db[1])))
+    angle = math.degrees(math.acos(dot))
+    # Prefer pairing similarly sized branches; small penalty avoids joining a tiny spur to a long spine.
+    size_pen = abs(br_a.length - br_b.length) / max(1.0, br_a.length + br_b.length) * 6.0
+    return angle + size_pen
+
+
+def _pair_branches(
+    branches: list[_Branch],
+    nodes: list[_Node],
+    script: str | None,
+) -> tuple[dict[tuple[int, int], tuple[int, int]], list[tuple[int, int]]]:
+    max_angle = {
+        "kai": 72.0,
+        "clerical": 76.0,
+        "seal": 85.0,
+        "running": 92.0,
+        "cursive": 105.0,
+    }.get((script or "").lower(), 80.0)
+    incident: dict[int, list[tuple[int, int, _Branch]]] = {}
+    for br in branches:
+        if br.a_node is not None:
+            incident.setdefault(br.a_node, []).append((br.branch_id, 0, br))
+        if br.b_node is not None:
+            incident.setdefault(br.b_node, []).append((br.branch_id, 1, br))
+    connections: dict[tuple[int, int], tuple[int, int]] = {}
+    for nid, ends in incident.items():
+        if len(ends) < 2:
+            continue
+        # Enumerate all pair choices; selected pairs must be under max_angle.
+        n = len(ends)
+        candidate_pairs: list[tuple[float, int, int]] = []
+        for i in range(n):
+            for j in range(i + 1, n):
+                if ends[i][0] == ends[j][0]:
+                    continue
+                cost = _pair_cost(ends[i][2], ends[i][1], ends[j][2], ends[j][1])
+                if cost <= max_angle:
+                    candidate_pairs.append((cost, i, j))
+        candidate_pairs.sort()
+        used: set[int] = set()
+        for cost, i, j in candidate_pairs:
+            if i in used or j in used:
+                continue
+            used.add(i)
+            used.add(j)
+            bi, si, _ = ends[i]
+            bj, sj, _ = ends[j]
+            connections[(bi, si)] = (bj, sj)
+            connections[(bj, sj)] = (bi, si)
+    return connections, []
+
+
+def _trim_path_end(points: list[Point], at_start: bool, trim_px: float) -> list[Point]:
+    """Trim a short distorted segment near a junction, keeping at least two points."""
+    if len(points) <= 2 or trim_px <= 0.0:
+        return points
+    p = list(points) if at_start else list(reversed(points))
+    anchor = p[0]
+    cut = 0
+    while cut < len(p) - 2 and _dist(p[cut], anchor) < trim_px:
+        cut += 1
+    if cut <= 0:
+        return points
+    out = p[cut:]
+    return out if at_start else list(reversed(out))
+
+
+def _traverse_chains(branches: list[_Branch], connections: dict[tuple[int, int], tuple[int, int]]) -> list[dict[str, Any]]:
+    visited: set[int] = set()
+    by_id = {b.branch_id: b for b in branches}
+    chains: list[dict[str, Any]] = []
+    trim_px = 2.5
+
+    def trace(start_bid: int, entry_side: int) -> dict[str, Any]:
+        cur_bid, side = start_bid, entry_side
+        pieces: list[Point] = []
+        merged_from: list[int] = []
+        trim_entry = False
+        while True:
+            br = by_id[cur_bid]
+            if cur_bid in visited:
+                break
+            visited.add(cur_bid)
+            merged_from.append(cur_bid)
+            pts = br.points if side == 0 else list(reversed(br.points))
+            if trim_entry:
+                pts = _trim_path_end(pts, True, trim_px)
+            out_side = 1 - side
+            nxt = connections.get((cur_bid, out_side))
+            if nxt is not None:
+                # A paired through-junction connection should be a smooth continuation;
+                # remove the junction-confused skeleton pixels on both sides before bridging.
+                pts = _trim_path_end(pts, False, trim_px)
+            if pieces:
+                if _dist(pieces[-1], pts[0]) < 1e-4:
+                    pts = pts[1:]
+            pieces.extend(pts)
+            if nxt is None:
+                break
+            cur_bid, side = nxt
+            trim_entry = True
+            if cur_bid in visited:
+                break
+        pts2 = _dedupe_points(pieces, eps=1e-4)
+        return {
+            "points": pts2,
+            "length": _path_length(pts2),
+            "merged_from": merged_from,
+            "closed": len(pts2) > 2 and _dist(pts2[0], pts2[-1]) < 1.5,
+        }
+
+    # Start from unpaired ends first.
+    for br in branches:
+        for side in (0, 1):
+            if br.branch_id in visited:
+                continue
+            if (br.branch_id, side) not in connections:
+                ch = trace(br.branch_id, side)
+                if ch["points"]:
+                    chains.append(ch)
+    # Remaining branches are closed loops (all ends paired) or tiny isolated components.
+    for br in branches:
+        if br.branch_id not in visited:
+            ch = trace(br.branch_id, 0)
+            if ch["points"]:
+                chains.append(ch)
+    return chains
+
+
+def _end_direction(pts: Sequence[Point], side: int, span: float = 9.0) -> Point:
+    p = pts if side == 0 else list(reversed(pts))
+    p0 = p[0]
+    target = p[-1]
+    acc = 0.0
+    for i in range(1, len(p)):
+        acc += _dist(p[i - 1], p[i])
+        if acc >= span:
+            target = p[i]
+            break
+    return _unit((target[0] - p0[0], target[1] - p0[1]))
+
+
+def _merge_chain_pair(
+    a: dict[str, Any],
+    b: dict[str, Any],
+    da: int,
+    db: int,
+    *,
+    max_gap: float = 5.0,
+    max_angle: float = 55.0,
+    junction_angle: float = 95.0,
+) -> tuple[dict[str, Any] | None, float]:
+    """Merge chains ``a`` and ``b`` if end ``da`` of a meets end ``db`` of b."""
+    pa = list(a["points"]) if da == 1 else list(reversed(a["points"]))
+    pb = list(b["points"]) if db == 0 else list(reversed(b["points"]))
+    gap = _dist(pa[-1], pb[0])
+    if gap > max_gap:
+        return None, float("inf")
+    dir_a = _end_direction(pa, 1)
+    dir_b = _end_direction(pb, 0)
+    cosang = max(-1.0, min(1.0, -(dir_a[0] * dir_b[0] + dir_a[1] * dir_b[1])))
+    angle = math.degrees(math.acos(cosang))
+    threshold = junction_angle if gap <= 1.5 else max_angle
+    if angle > threshold:
+        return None, float("inf")
+    merged_pts = pa + (pb[1:] if gap < 1e-4 else pb)
+    merged_pts = _dedupe_points(merged_pts)
+    return {
+        "points": merged_pts,
+        "length": _path_length(merged_pts),
+        "merged_from": list(a.get("merged_from") or []) + list(b.get("merged_from") or []),
+        "closed": False,
+    }, gap * 6.0 + angle
+
+
+def _enforce_stroke_count(
+    chains: list[dict[str, Any]],
+    expected: int | None,
+    script: str | None,
+    *,
+    max_merge_rounds: int = 64,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    meta: dict[str, Any] = {
+        "expected_stroke_count": expected,
+        "chains_before_normalize": len(chains),
+        "merges": 0,
+        "splits": 0,
+        "drops": 0,
+    }
+    work = [c for c in chains if c["length"] >= 1.0]
+    meta["drops"] += len(chains) - len(work)
+
+    if expected is None or expected <= 0:
+        work.sort(key=lambda c: c["length"], reverse=True)
+        meta["chains_after_normalize"] = len(work)
+        return work, meta
+
+    eff = (script or "").lower()
+    strict = eff in ("kai", "clerical", "seal", "") or not eff
+    max_target = expected
+    gap_limit = {
+        "kai": 5.0,
+        "clerical": 6.0,
+        "seal": 7.0,
+        "running": 10.0,
+        "cursive": 14.0,
+    }.get(eff, 7.0)
+
+    # Drop brush flecks / disconnected binarisation fragments before merging.  A real
+    # dot stroke is normally much longer than 3 px on the 128px normalised canvas.
+    if len(work) > max_target:
+        work.sort(key=lambda c: c["length"], reverse=True)
+        while len(work) > max_target:
+            smallest = min(range(len(work)), key=lambda k: work[k]["length"])
+            tiny_limit = max(5.0, 0.035 * work[0]["length"])
+            if work[smallest]["length"] > tiny_limit:
+                break
+            work.pop(smallest)
+            meta["drops"] += 1
+
+    # Bound the pairwise merge search for extremely noisy masks.
+    cap = max(24, expected * 4)
+    if len(work) > cap:
+        work.sort(key=lambda c: c["length"], reverse=True)
+        meta["drops"] += len(work) - cap
+        work = work[:cap]
+
+    # Merge fragments at shared/near junction ends until the expected count is reached.
+    # Pass 1 is strict junction continuation, pass 2 relaxes the gap for dry-brush breaks.
+    for pass_idx, (mg, ma, ja) in enumerate(((4.5, 55.0, 95.0), (gap_limit, 38.0, 95.0))):
+        rounds = 0
+        while len(work) > max_target and rounds < max_merge_rounds:
+            rounds += 1
+            best = (float("inf"), -1, -1, 0, 0, None)
+            n = len(work)
+            for i in range(n):
+                if len(work[i]["points"]) < 1:
+                    continue
+                for j in range(i + 1, n):
+                    for di in (0, 1):
+                        for dj in (0, 1):
+                            merged, cost = _merge_chain_pair(
+                                work[i], work[j], di, dj,
+                                max_gap=mg, max_angle=ma, junction_angle=ja,
+                            )
+                            if merged is not None and cost < best[0]:
+                                best = (cost, i, j, di, dj, merged)
+            if best[5] is None:
+                break
+            _, i, j, _, _, merged = best
+            work = [c for k, c in enumerate(work) if k not in (i, j)] + [merged]
+            meta["merges"] += 1
+            work.sort(key=lambda c: c["length"], reverse=True)
+        if len(work) <= max_target:
+            break
+        if pass_idx == 0:
+            # Drop tiny residual fragments before trying the relaxed gap pass.
+            while len(work) > max_target:
+                smallest = min(range(len(work)), key=lambda k: work[k]["length"])
+                if work[smallest]["length"] > max(7.0, 0.05 * work[0]["length"]):
+                    break
+                work.pop(smallest)
+                meta["drops"] += 1
+
+    # Drop short residual fragments when nearby fragments still could not be joined.
+    if len(work) > max_target:
+        work.sort(key=lambda c: c["length"], reverse=True)
+        while len(work) > max_target and len(work) > 1:
+            smallest = min(range(len(work)), key=lambda k: work[k]["length"])
+            stop_len = max(12.0, 0.12 * work[0]["length"]) if strict else max(14.0, 0.12 * work[0]["length"])
+            if work[smallest]["length"] > stop_len:
+                break
+            work.pop(smallest)
+            meta["drops"] += 1
+
+    # If we have too few chains, split the sharpest interior corner of a long chain.
+    # Only orthodox scripts get this treatment; running/cursive ligatures are legitimate.
+    target = expected if strict else len(work)
+    if len(work) < target:
+        for _ in range(target - len(work)):
+            best_split: tuple[float, int, int, list[Point], list[Point]] | None = None
+            for ci, ch in enumerate(work):
+                pts = ch["points"]
+                if len(pts) < 3 or ch["length"] < 16.0:
+                    continue
+                # Find the sharpest turn among interior points with enough leg length.
+                for k in range(1, len(pts) - 1):
+                    left = pts[: k + 1]
+                    right = pts[k:]
+                    ll, rl = _path_length(left), _path_length(right)
+                    if ll < 7.0 or rl < 7.0:
+                        continue
+                    v1 = (pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1])
+                    v2 = (pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
+                    u1, u2 = _unit(v1), _unit(v2)
+                    cosang = max(-1.0, min(1.0, u1[0] * u2[0] + u1[1] * u2[1]))
+                    turn = math.degrees(math.acos(cosang))
+                    if turn < 45.0:
+                        continue
+                    score = turn + min(ll, rl) * 0.1
+                    if best_split is None or score < best_split[0]:
+                        best_split = (score, ci, k, left, right)
+            if best_split is None:
+                break
+            _, ci, _k, left, right = best_split
+            src_from = list(work[ci].get("merged_from") or [])
+            work = [c for idx, c in enumerate(work) if idx != ci]
+            work.append({"points": left, "length": _path_length(left),
+                         "merged_from": src_from, "closed": False})
+            work.append({"points": right, "length": _path_length(right),
+                         "merged_from": src_from, "closed": False})
+            meta["splits"] += 1
+
+    work.sort(key=lambda c: (c["points"][0][1], c["points"][0][0]) if c["points"] else (0.0, 0.0))
+    meta["chains_after_normalize"] = len(work)
+    return work, meta
+
+
+def _contract_junction_clusters(
+    branches: list[_Branch],
+    nodes: list[_Node],
+    max_contract_len: float = 8.0,
+) -> list[_Branch]:
+    """Collapse junction clusters that are split by short skeleton links.
+
+    Thick crossing strokes often skeletonise into two/three nearby junction pixels joined
+    by a 2-8px chain.  Treating them as separate junctions creates false turns and stroke
+    fragments; contracting those links lets the straight-through branch pairing see all
+    incident stroke directions at once.
+    """
+    parent = list(range(len(nodes)))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    for br in branches:
+        if br.a_node is None or br.b_node is None or br.a_node == br.b_node:
+            continue
+        if br.length <= max_contract_len and nodes[br.a_node].is_junction and nodes[br.b_node].is_junction:
+            union(br.a_node, br.b_node)
+
+    out: list[_Branch] = []
+    for br in branches:
+        a = find(br.a_node) if br.a_node is not None else None
+        b = find(br.b_node) if br.b_node is not None else None
+        if a is not None and b is not None and a == b and br.length <= max_contract_len:
+            # Internal link of a contracted junction cluster: remove it entirely.
+            continue
+        if a == br.a_node and b == br.b_node:
+            out.append(br)
+        else:
+            out.append(_Branch(br.branch_id, a, b, br.points, br.length))
+    return out
+
+
+def extract_merged_strokes(
+    skeleton: np.ndarray,
+    *,
+    expected_strokes: int | None = None,
+    script: str | None = None,
+    min_spur_len: float = 2.5,
+) -> tuple[list[list[Point]], dict[str, Any]]:
+    """Trace and merge a pixel skeleton into ordered stroke centrelines in pixel coords."""
+    pts, adj = _build_pixel_graph(skeleton > 0)
+    if not pts:
+        return [], {"branches": 0, "nodes": 0, "chains_before_normalize": 0, "chains_after_normalize": 0}
+    nodes, pix_to_node = _cluster_nodes(pts, adj)
+    branches = _trace_branches(nodes, adj, pix_to_node)
+    branches = _contract_junction_clusters(branches, nodes)
+    branches, pruned = _prune_spurs(branches, min_spur_len=min_spur_len)
+    connections, _ = _pair_branches(branches, nodes, script)
+    chains = _traverse_chains(branches, connections)
+    chains2, meta = _enforce_stroke_count(chains, expected_strokes, script)
+    out = [c["points"] for c in chains2 if len(c["points"]) >= 1]
+    meta.update({
+        "branches": len(branches),
+        "nodes": len(nodes),
+        "spurs_pruned": pruned,
+        "junctions": sum(1 for n in nodes if n.is_junction),
+    })
+    return out, meta

@@ -92,6 +92,24 @@
           "merged_from": {
             "type": "array",
             "items": { "type": "integer" }
+          },
+          "centerline_bezier": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["p0", "c1", "c2", "p1"],
+              "properties": {
+                "p0": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } },
+                "c1": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } },
+                "c2": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } },
+                "p1": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } }
+              }
+            }
+          },
+          "curve_fit": { "type": "object" },
+          "turn_points_em": {
+            "type": "array",
+            "items": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "number" } }
           }
         }
       }
