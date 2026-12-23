@@ -50,6 +50,26 @@ def _open_repo(cfg) -> Repository:
 
 
 
+def _cmd_select_exemplars(args: argparse.Namespace) -> int:
+    from mogu.corpus.active_select import select_golden_exemplars
+
+    cfg = _load_cfg(args)
+    chassis_path = Path(args.chassis) if args.chassis else (cfg.paths.layer0_dir / "chassis_10k.jsonl")
+    rows: list[dict[str, Any]] = []
+    if chassis_path.exists():
+        for line in chassis_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                rows.append(json.loads(line))
+    res = select_golden_exemplars(rows, k=int(args.k))
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    _print_json(res)
+    return 0
+
+
 def _cmd_export_skeleton_bank(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     repo = _open_repo(cfg)
@@ -1077,6 +1097,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mogu", description="Mogu Calligraphy Asset Platform v2 CLI")
     parser.add_argument("--config", default=None, help="Path to mogu.toml")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_sel = sub.add_parser("select-exemplars", help="Select golden few-shot exemplar characters (e.g. 64/108) via submodular set cover")
+    p_sel.add_argument("--k", type=int, default=64)
+    p_sel.add_argument("--chassis", default=None)
+    p_sel.add_argument("--out", default=None)
+    p_sel.set_defaults(func=_cmd_select_exemplars)
 
     p_exp = sub.add_parser("export-skeleton-bank", help="Export master glyphs as an L1-isomorphic target_style_skeleton.jsonl")
     p_exp.add_argument("--master", required=True)

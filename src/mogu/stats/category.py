@@ -14,6 +14,7 @@ from mogu.config import MoguConfig
 from mogu.ingest.provenance import is_allowed_in_category_skeleton, provenance_weight
 from mogu.ir.canonical import atomic_write_json, canonical_script, sha256_json
 from mogu.stats.alignment import (
+    align_strokes_curve_dtw,
     compute_pca_modes,
     match_strokes_hungarian,
     resample_centerline,
@@ -29,6 +30,7 @@ from mogu.stats.advanced import (
 )
 from mogu.stats.hierarchical import estimate_variance_components, shrink_covariance
 from mogu.stats.component_templates import (
+    adapt_component_cross_slot,
     extract_component_templates,
     load_chassis_map,
     map_template_to_box,
@@ -300,6 +302,9 @@ def build_category_skeleton(
                     ]
                     cand_curves = [c for c, _ in cand_resampled]
                     cand_kinds = [st["kind"] for st in cand_strokes]
+                    if cat in ("running", "cursive") and len(cand_strokes) != len(ref_strokes):
+                        _dtw = align_strokes_curve_dtw(ref_strokes, cand_strokes)
+                        ir["_curve_dtw_distance"] = _dtw.get("dtw_distance")
                     matches = match_strokes_hungarian(
                         ref_curves,
                         cand_curves,
@@ -437,7 +442,10 @@ def build_category_skeleton(
                         template_bank.get(rad, []), slot_name=sl, op=op
                     )
                     if tpl is not None:
-                        mapped = map_template_to_box(tpl, comp_boxes[idx_c], idx_c)
+                        eff_tpl = tpl
+                        if str(tpl.get("slot") or "single") != sl:
+                            eff_tpl = adapt_component_cross_slot(tpl, target_slot=sl)
+                        mapped = map_template_to_box(eff_tpl, comp_boxes[idx_c], idx_c)
                         if mapped:
                             out_strokes.extend(mapped)
                             covered_components += 1

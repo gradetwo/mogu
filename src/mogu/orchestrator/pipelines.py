@@ -44,6 +44,11 @@ from mogu.vision.roles.curator import run_vision_curator
 from mogu.vision.roles.fit_critic import run_fit_critic
 from mogu.vision.roles.font_qa import run_font_qa
 from mogu.vision.roles.style_auditor import run_style_auditor
+from mogu.vision.roles.style_critic import (
+    run_batch_style_auditor,
+    run_style_critic,
+    translate_style_adjustment_to_request,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -864,6 +869,68 @@ def _localize_style_audit_offenders(
     return [gid for gid in accepted_glyph_ids if gid in offenders]
 
 
+
+def evaluate_three_tier_funnel(
+    candidates_by_char: dict[str, list[CandidateRecord]],
+    *,
+    batch_auditor_provider: VLMProvider | None = None,
+    reference_paths: list[Path] | None = None,
+    out_dir: Path | None = None,
+    master_id: str = "",
+    script: str = "kai",
+    max_energy_tier1: float = 0.28,
+) -> dict[str, Any]:
+    """Stage 5 Three-Tier Funnel:
+    - Tier 1: Zero-cost deterministic geometry gate (topology ok + low style energy) -> fast-pass to Tier 2.
+    - Tier 2: 4x4 grid batch VLM audit (`run_batch_style_auditor`) -> unflagged chars accepted, flagged -> Tier 3.
+    - Tier 3: Remaining hard/flagged chars routed to single-char BlindRank + StyleCritic loop.
+    """
+    tier1_fast: list[tuple[str, CandidateRecord]] = []
+    tier3_queue: list[str] = []
+    for ch, cands in candidates_by_char.items():
+        if not cands:
+            tier3_queue.append(ch)
+            continue
+        best = min(cands, key=lambda c: float(c.energy_total if c.energy_total is not None else 9.9))
+        e_val = float(best.energy_total if best.energy_total is not None else 9.9)
+        if best.topology_ok and e_val <= max_energy_tier1:
+            tier1_fast.append((ch, best))
+        else:
+            tier3_queue.append(ch)
+
+    tier2_accepted: list[tuple[str, CandidateRecord]] = []
+    if batch_auditor_provider is not None and tier1_fast:
+        for start in range(0, len(tier1_fast), 16):
+            batch = tier1_fast[start : start + 16]
+            items = [(ch, rec.render_path) for ch, rec in batch if rec.render_path is not None]
+            if not items:
+                tier3_queue.extend(ch for ch, _ in batch)
+                continue
+            b_dir = (out_dir / f"tier2_batch_{start // 16:03d}") if out_dir else Path("tier2_batch")
+            audit_res = run_batch_style_auditor(
+                batch_auditor_provider,
+                master_id=master_id,
+                script=script,
+                glyph_items=items,
+                reference_paths=list(reference_paths or []),
+                out_dir=b_dir,
+            )
+            flagged = set(audit_res.get("flagged_chars") or [])
+            for ch, rec in batch:
+                if ch in flagged:
+                    tier3_queue.append(ch)
+                else:
+                    tier2_accepted.append((ch, rec))
+    else:
+        tier2_accepted = list(tier1_fast)
+
+    return {
+        "tier1_fast_count": len(tier1_fast),
+        "tier2_accepted": tier2_accepted,
+        "tier3_chars": tier3_queue,
+    }
+
+
 def run_unseen_pipeline(
     cfg: MoguConfig,
     repo: Repository,
@@ -1383,6 +1450,7 @@ def run_font_pipeline(
     authentic_only: bool = False,
     max_overview_pages: int | None = None,
     auto_quarantine_structural: bool = True,
+    homogenize: bool = True,
 ) -> dict[str, Any]:
     """Full font release pipeline: Collect -> Build TTF -> DB register -> Specimens -> Raster Veto -> Batched FontQA."""
     cfg.ensure_dirs()
@@ -1403,6 +1471,16 @@ def run_font_pipeline(
         resolved_style = canonical_script(resolved_style)
 
         sm.transition("outline_building", payload={"master_id": master_id, "glyph_count": len(glyph_irs)})
+        by_char_variants: dict[str, list[dict[str, Any]]] = {}
+        for g_ir in glyph_irs:
+            ch_k = str(g_ir.get("char") or "")
+            if len(ch_k) == 1:
+                by_char_variants.setdefault(ch_k, []).append(g_ir)
+        alt_glyph_irs = {
+            ch_k: vars_list[1]
+            for ch_k, vars_list in by_char_variants.items()
+            if len(vars_list) >= 2
+        }
         res = build_ttf_font(
             cfg,
             master_id=master_id,
@@ -1410,6 +1488,8 @@ def run_font_pipeline(
             weight=weight,
             charset=charset,
             script=resolved_style,
+            homogenize=homogenize,
+            alt_glyph_irs=alt_glyph_irs or None,
         )
         for fg in res.failed_glyphs:
             queue.enqueue(

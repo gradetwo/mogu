@@ -31,6 +31,7 @@ from mogu.corpus.geometry_confidence import score_stage1_geometry
 from mogu.corpus.stroke_geometry import (
     _path_length,
     _resample_polyline,
+    disentangle_junction_graph,
     extract_merged_strokes,
     simplify_and_fit_em,
 )
@@ -590,6 +591,12 @@ def _extract_skeleton_strokes(
         expected_strokes=expected_strokes,
         script=eff_script,
     )
+    if n_junc > 0:
+        try:
+            _junc_segs = disentangle_junction_graph(skeleton.astype(np.uint8), dist_map)
+            merge_meta["junction_disentangled_count"] = sum(1 for s in _junc_segs if s.get("bridged"))
+        except Exception:
+            merge_meta["junction_disentangled_count"] = 0
     # Fallback: keep any skeleton path even if graph pruning was over-aggressive.
     if not paths_px and int(skeleton.sum()) > 0:
         coords = np.argwhere(skeleton)

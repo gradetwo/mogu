@@ -25,7 +25,7 @@ from fontTools.ttLib import TTFont
 from mogu import __version__ as MOGU_VERSION
 from mogu.config import MoguConfig
 from mogu.font.coverage import analyze_ttf_coverage, gb2312_hanzi_set
-from mogu.font.outlines import glyph_ir_to_stroke_polygons
+from mogu.font.outlines import fit_quadratic_bezier_contours, glyph_ir_to_stroke_polygons
 from mogu.font.homogenize import homogenize_glyph_contours
 from mogu.font.union import OutlineValidationError, union_and_validate_polygons
 from mogu.ir.canonical import canonical_sha256
@@ -149,14 +149,19 @@ def _resolve_charset_filter(charset: str | None) -> frozenset[str] | None:
     return frozenset(ch for ch in charset if not ch.isspace())
 
 
-def _contours_to_ttglyph(contours: list[list[tuple[float, float]]], ascender: int) -> Any:
-    """Flip Y axis from IR (y-down, CCW outer / CW hole) to TrueType (y-up, CW outer / CCW hole)."""
+def _contours_to_ttglyph(
+    contours: list[list[tuple[float, float]]],
+    ascender: int,
+    *,
+    quadratic_bezier: bool = True,
+) -> Any:
+    """Flip Y axis from IR (y-down, CCW outer / CW hole) to TrueType (y-up, CW outer / CCW hole).
+    When quadratic_bezier=True, fits cusp-preserving quadratic B-spline contours via qCurveTo.
+    """
     pen = TTGlyphPen(None)
     for contour in contours:
         if len(contour) < 3:
             continue
-        # Input contours are CCW-outer (+area) / CW-hole (-area) in y-down IR space.
-        # Flipping Y alone converts +area -> -area (TrueType CW outer) and -area -> +area (TrueType CCW hole).
         raw_pts = [(int(round(x)), int(round(ascender - y))) for x, y in contour]
         dedup: list[tuple[int, int]] = []
         for pt in raw_pts:
@@ -172,10 +177,43 @@ def _contours_to_ttglyph(contours: list[list[tuple[float, float]]], ascender: in
         )
         if area2 == 0:
             continue
-        pen.moveTo(dedup[0])
-        for pt in dedup[1:]:
-            pen.lineTo(pt)
-        pen.closePath()
+        emitted_q = False
+        if quadratic_bezier and len(dedup) >= 6:
+            try:
+                q_rings = fit_quadratic_bezier_contours(
+                    [[[float(px), float(py)] for px, py in dedup]],
+                    cusp_angle_deg=55.0,
+                    max_err_upm=0.8,
+                )
+                if q_rings and len(q_rings[0]) >= 3:
+                    ring = q_rings[0]
+                    on_idx = next((idx for idx, pt in enumerate(ring) if pt[2]), None)
+                    if on_idx is not None:
+                        ordered = ring[on_idx:] + ring[:on_idx]
+                        p0 = (int(round(ordered[0][0])), int(round(ordered[0][1])))
+                        pen.moveTo(p0)
+                        off_buf: list[tuple[int, int]] = []
+                        for rx, ry, is_on in ordered[1:]:
+                            ipt = (int(round(rx)), int(round(ry)))
+                            if is_on:
+                                if off_buf:
+                                    pen.qCurveTo(*off_buf, ipt)
+                                    off_buf = []
+                                else:
+                                    pen.lineTo(ipt)
+                            else:
+                                off_buf.append(ipt)
+                        if off_buf:
+                            pen.qCurveTo(*off_buf, p0)
+                        pen.closePath()
+                        emitted_q = True
+            except Exception:
+                emitted_q = False
+        if not emitted_q:
+            pen.moveTo(dedup[0])
+            for pt in dedup[1:]:
+                pen.lineTo(pt)
+            pen.closePath()
     glyph = pen.glyph()
     if getattr(glyph, "numberOfContours", 0) > 0:
         glyph.recalcBounds(None)
