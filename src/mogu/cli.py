@@ -243,6 +243,31 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         finally:
             repo.close()
 
+    if args.stats_cmd == "build-physics-prior":
+        from mogu.stats.physics_style import build_physics_prior_for_style_pack
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        cache_dir = Path(args.cache_dir) if args.cache_dir else (Path.home() / ".cache" / "mogu_corpus_images")
+        res = build_physics_prior_for_style_pack(
+            cfg,
+            master_id=args.master,
+            db_path=db_path,
+            cache_dir=cache_dir,
+            limit=int(args.limit),
+            write_style_pack=bool(args.write_style_pack),
+            fit_bin=args.fit_bin,
+            work_size=int(args.work_size),
+            passes=int(args.passes),
+            run_dir=args.run_dir,
+            progress=not bool(args.quiet),
+        )
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(res)
+        return 0
+
     if args.stats_cmd == "refresh":
         repo = _open_repo(cfg)
         try:
@@ -473,6 +498,63 @@ def _cmd_font(args: argparse.Namespace) -> int:
 
         _print_json(verdict)
         return 0 if verdict.get("verdict") == "pass" else 2
+
+    if args.font_cmd == "yanshi-qa":
+        from mogu.font.yanshi_qa import attach_yanshi_qa_to_manifest, run_yanshi_font_qa
+
+        build_dir = cfg.paths.fonts_dir / args.build_id
+        manifest_path = build_dir / "manifest.json"
+        if not manifest_path.exists():
+            print(f"Manifest not found: {manifest_path}", file=sys.stderr)
+            return 2
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        ttf_path = Path(manifest["ttf_path"])
+        script = args.script or manifest.get("script") or manifest.get("style")
+        if not script:
+            mid = str(manifest.get("master_id") or "").lower()
+            script = next((s for s in ("running", "cursive", "clerical", "seal", "kai") if s in mid), "kai")
+        chars = [c for c in (args.chars or "") if c and not c.isspace()] or None
+        report = run_yanshi_font_qa(
+            ttf_path,
+            out_dir=build_dir / "yanshi_qa",
+            script=str(script),
+            chars=chars,
+            limit=int(args.limit),
+            fit_bin=args.fit_bin,
+            work_size=int(args.work_size),
+            passes=int(args.passes),
+            max_loss=float(args.max_loss),
+            min_iou=float(args.min_iou),
+            min_confidence=float(args.min_confidence),
+            max_width_err=float(args.max_width_err),
+            progress=not bool(args.quiet),
+        )
+        attach_yanshi_qa_to_manifest(build_dir, report)
+        if args.apply:
+            queue = HumanReviewQueue(cfg.paths.review_queue_path)
+            report_path = build_dir / "yanshi_qa" / "yanshi_qa.json"
+            for r in report.get("results") or []:
+                if not r.get("flagged"):
+                    continue
+                queue.enqueue(
+                    glyph_id=f"font_yanshi_qa:{args.build_id}:{r.get('char')}",
+                    reason="yanshi_qa_flagged:" + ",".join(r.get("flags") or []),
+                    evidence_paths=[str(report_path)],
+                    agent_verdict_id=None,
+                    metadata={
+                        "item_type": "font_yanshi_qa_flag",
+                        "build_id": args.build_id,
+                        "char": r.get("char"),
+                        "score": r.get("score"),
+                        "repair_hints": r.get("repair_hints") or [],
+                    },
+                )
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(report)
+        return 0 if report.get("passed") or args.apply else 2
 
     return 1
 
@@ -895,6 +977,37 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         _print_json(summary)
         return 0
+
+    if args.corpus_cmd == "yanshi-refine":
+        from mogu.corpus.yanshi_refine import run_refine_low_confidence
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        cache_dir = Path(args.cache_dir) if args.cache_dir else (Path.home() / ".cache" / "mogu_corpus_images")
+        chars = [c for c in (args.chars or "") if c and not c.isspace()] or None
+        datasets = [x.strip() for x in (args.datasets or "").split(",") if x.strip()] or None
+        summary = run_refine_low_confidence(
+            cfg,
+            db_path=db_path,
+            cache_dir=cache_dir,
+            threshold=float(args.threshold),
+            limit=int(args.limit),
+            chars=chars,
+            datasets=datasets,
+            calligrapher=args.calligrapher,
+            scan_limit=int(args.scan_limit),
+            write=bool(args.write),
+            fit_bin=args.fit_bin,
+            work_size=int(args.work_size),
+            passes=int(args.passes),
+            run_dir=args.run_dir,
+            progress=not bool(args.quiet),
+        )
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(summary)
+        return 0
     return 1
 
 
@@ -955,6 +1068,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_ss.add_argument("--out-version", default=None)
     p_ss.set_defaults(func=_cmd_stats)
 
+    p_sp = stats_sub.add_parser(
+        "build-physics-prior",
+        help="Sample master exemplars, run yanshi-fit fit-plate and build/embed L2 physics_prior",
+    )
+    p_sp.add_argument("--master", required=True)
+    p_sp.add_argument("--db", default=None)
+    p_sp.add_argument("--cache-dir", default=None, help="External original-image cache dir (default: ~/.cache/mogu_corpus_images)")
+    p_sp.add_argument("--limit", type=int, default=6, help="Number of exemplar glyphs to plate-fit")
+    p_sp.add_argument("--write-style-pack", action="store_true", help="Embed physics_prior into L2 style_pack.json")
+    p_sp.add_argument("--fit-bin", default=None)
+    p_sp.add_argument("--work-size", type=int, default=128)
+    p_sp.add_argument("--passes", type=int, default=4)
+    p_sp.add_argument("--run-dir", default=None)
+    p_sp.add_argument("--quiet", action="store_true")
+    p_sp.add_argument("--out", default=None)
+    p_sp.set_defaults(func=_cmd_stats)
+
     p_sr = stats_sub.add_parser("refresh")
     p_sr.add_argument("--since", default="")
     p_sr.add_argument("--scripts", default="kai,running,clerical,seal,cursive")
@@ -1008,6 +1138,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_fq.add_argument("--build-id", required=True)
     p_fq.add_argument("--render-only", action="store_true")
     p_fq.set_defaults(func=_cmd_font)
+
+    p_fyq = font_sub.add_parser(
+        "yanshi-qa",
+        help="Sample compiled TTF glyphs, fit them with yanshi-fit and flag structural/energy outliers",
+    )
+    p_fyq.add_argument("--build-id", required=True)
+    p_fyq.add_argument("--script", default=None, help="Optional script override (default: manifest style)")
+    p_fyq.add_argument("--chars", default=None, help="Optional explicit characters to sample")
+    p_fyq.add_argument("--limit", type=int, default=8, help="Deterministic sample size across compiled charset")
+    p_fyq.add_argument("--fit-bin", default=None)
+    p_fyq.add_argument("--work-size", type=int, default=160)
+    p_fyq.add_argument("--passes", type=int, default=4)
+    p_fyq.add_argument("--max-loss", type=float, default=0.38)
+    p_fyq.add_argument("--min-iou", type=float, default=0.78)
+    p_fyq.add_argument("--min-confidence", type=float, default=0.62)
+    p_fyq.add_argument("--max-width-err", type=float, default=0.45)
+    p_fyq.add_argument("--apply", action="store_true", help="Write manifest flag and enqueue flagged glyphs for human review")
+    p_fyq.add_argument("--quiet", action="store_true")
+    p_fyq.add_argument("--out", default=None)
+    p_fyq.set_defaults(func=_cmd_font)
 
     p_rev = sub.add_parser("review", help="Human review queue")
     rev_sub = p_rev.add_subparsers(dest="review_cmd", required=True)
@@ -1193,6 +1343,27 @@ def build_parser() -> argparse.ArgumentParser:
         p_s3.add_argument("--out", default=None)
         p_s3.add_argument("--db", default=None)
         p_s3.set_defaults(func=_cmd_corpus)
+
+    p_yr = corpus_sub.add_parser(
+        "yanshi-refine",
+        help="Route low-confidence Stage 1 skeletons through yanshi-fit fit-single and map refined strokes back",
+    )
+    p_yr.add_argument("--cache-dir", default=None, help="External original-image cache dir (default: ~/.cache/mogu_corpus_images)")
+    p_yr.add_argument("--db", default=None)
+    p_yr.add_argument("--chars", default=None, help="Optional character filter, e.g. 不 or 永字")
+    p_yr.add_argument("--datasets", default=None, help="Comma-separated dataset_id filter")
+    p_yr.add_argument("--calligrapher", default=None)
+    p_yr.add_argument("--threshold", type=float, default=0.58, help="Select rows with geometry confidence below this score")
+    p_yr.add_argument("--limit", type=int, default=8, help="Maximum low-confidence rows to refine")
+    p_yr.add_argument("--scan-limit", type=int, default=20000, help="Maximum Stage 1 rows to scan for ranking")
+    p_yr.add_argument("--write", action="store_true", help="Write accepted refined strokes back to corpus_stage1")
+    p_yr.add_argument("--fit-bin", default=None)
+    p_yr.add_argument("--work-size", type=int, default=128)
+    p_yr.add_argument("--passes", type=int, default=4)
+    p_yr.add_argument("--run-dir", default=None)
+    p_yr.add_argument("--quiet", action="store_true")
+    p_yr.add_argument("--out", default=None)
+    p_yr.set_defaults(func=_cmd_corpus)
 
     p_s2s = corpus_sub.add_parser("stage2-summary", help="Print Stage 2 coverage and statistics summary from SQLite")
     p_s2s.add_argument("--db", default=None)

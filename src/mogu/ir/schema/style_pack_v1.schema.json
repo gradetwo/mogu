@@ -60,6 +60,8 @@
     "radical_bank_ref": { "type": "string" },
     "retrieval_weights": { "type": "object" },
     "outliers": { "type": "array", "items": { "type": "object" } },
-    "quality_summary": { "type": "object" }
+    "quality_summary": { "type": "object" },
+    "physics_prior": { "type": "object" },
+    "physics_prior_ref": { "type": "string" }
   }
 }

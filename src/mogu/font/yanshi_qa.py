@@ -1,0 +1,246 @@
+"""Post-build font QA with yanshi-fit structure/energy scoring.
+
+For a deterministic sample of compiled TTF glyphs this module:
+1. rasterises each glyph from the final TTF at a fixed size;
+2. runs ``yanshi-fit fit-single`` on that raster;
+3. consumes yanshi's fit quality metrics (total loss, soft IoU, confidence, topology,
+   width error) as a structural/energy veto;
+4. writes ``yanshi_qa.json`` with per-glyph scores, flags and repair hints, optionally
+   attaching the report to the font build manifest and human-review queue.
+
+This catches broken outlines / bad topology in the *compiled* font that may differ from
+the source GlyphIR (bad boolean union, missing contour, wrong metrics, etc.).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+from typing import Any, Iterable
+
+from PIL import Image, ImageDraw, ImageFont
+from fontTools.ttLib import TTFont
+
+from mogu.orchestrator.yanshi_cli import YanshiFitError, run_fit_single
+
+DEFAULT_MAX_LOSS = 0.38
+DEFAULT_MIN_IOU = 0.78
+DEFAULT_MIN_CONFIDENCE = 0.62
+DEFAULT_MAX_WIDTH_ERR = 0.45
+
+
+def render_ttf_glyph_image(ttf_path: str | Path, char: str, out_path: str | Path, *, size: int = 192, pad: int = 24) -> Path:
+    """Render one glyph from the compiled TTF as black ink on white background."""
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    font = ImageFont.truetype(str(ttf_path), size=int(size))
+    canvas = Image.new("L", (int(size) + 2 * int(pad), int(size) + 2 * int(pad)), 255)
+    draw = ImageDraw.Draw(canvas)
+    try:
+        bbox = draw.textbbox((0, 0), char, font=font)
+    except Exception:
+        bbox = (0, 0, int(size), int(size))
+    w, h = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
+    # Scale down only if the glyph exceeds the canvas; otherwise preserve bearing for fidelity.
+    target = int(size)
+    if w > target or h > target:
+        scale = min(target / w, target / h)
+        font = ImageFont.truetype(str(ttf_path), size=max(8, int(size * scale)))
+        bbox = draw.textbbox((0, 0), char, font=font)
+        w, h = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
+    x = (canvas.width - w) // 2 - bbox[0]
+    y = (canvas.height - h) // 2 - bbox[1]
+    draw.text((x, y), char, font=font, fill=0)
+    canvas.convert("RGB").save(out_path)
+    return out_path
+
+
+def _select_chars(ttf_path: Path, chars: Iterable[str] | None, limit: int) -> list[str]:
+    if chars:
+        return [c for c in chars if str(c)][: max(1, int(limit))]
+    tt = TTFont(str(ttf_path))
+    try:
+        cmap = tt.getBestCmap() or {}
+    finally:
+        tt.close()
+    all_chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20]
+    if not all_chars:
+        return ["永"]
+    n = max(1, int(limit))
+    if len(all_chars) <= n:
+        return all_chars
+    # Even deterministic coverage across the compiled charset.
+    idxs = sorted({int(round(i * (len(all_chars) - 1) / max(1, n - 1))) for i in range(n)})
+    return [all_chars[i] for i in idxs]
+
+
+def _evaluate_quality(
+    quality: dict[str, Any],
+    *,
+    max_loss: float,
+    min_iou: float,
+    min_confidence: float,
+    max_width_err: float,
+) -> dict[str, Any]:
+    metrics = quality.get("metrics") if isinstance(quality.get("metrics"), dict) else {}
+    loss = float(metrics.get("total_loss", 0.0) or 0.0)
+    iou = float(metrics.get("soft_iou", 1.0) or 0.0)
+    conf = float(quality.get("confidence", 0.0) or 0.0)
+    width_err = float(metrics.get("width_rel_err", 0.0) or 0.0)
+    topo_ok = bool(metrics.get("topology_ok", True))
+    count_ok = bool(metrics.get("topology_count_ok", True))
+    flags: list[str] = []
+    if not topo_ok:
+        flags.append("topology_not_ok")
+    if not count_ok:
+        flags.append("topology_count_mismatch")
+    if loss > max_loss:
+        flags.append(f"high_total_loss:{loss:.3f}")
+    if iou < min_iou:
+        flags.append(f"low_soft_iou:{iou:.3f}")
+    if conf < min_confidence:
+        flags.append(f"low_confidence:{conf:.3f}")
+    if width_err > max_width_err:
+        flags.append(f"high_width_error:{width_err:.3f}")
+    # Composite structural/energy score: higher is better, bounded [0, 1].
+    energy_term = max(0.0, 1.0 - min(1.5, loss) / 1.5)
+    struct_term = 1.0 if topo_ok and count_ok else 0.5
+    score = max(0.0, min(1.0, 0.45 * iou + 0.25 * energy_term + 0.20 * conf + 0.10 * struct_term))
+    hints: list[str] = []
+    exp_s = int(metrics.get("expected_strokes") or 0)
+    act_s = int(metrics.get("actual_strokes") or 0)
+    if not count_ok and exp_s and act_s:
+        hints.append("stroke_count_mismatch: rebuild glyph from source IR or constrain stroke count")
+    if not topo_ok:
+        hints.append("topology_or_union_issue: inspect outline self-intersection / disconnected contour")
+    if width_err > max_width_err:
+        hints.append("width_profile_drift: re-check outline widths vs fitted stroke widths")
+    if loss > max_loss or iou < min_iou:
+        hints.append("render_fit_energy_high: re-generate glyph via style-fit / refine with constraints")
+    return {
+        "score": round(float(score), 4),
+        "flagged": bool(flags),
+        "flags": flags,
+        "repair_hints": hints,
+        "metrics": {
+            "total_loss": round(loss, 6),
+            "soft_iou": round(iou, 6),
+            "confidence": round(conf, 6),
+            "width_rel_err": round(width_err, 6),
+            "expected_strokes": exp_s,
+            "actual_strokes": act_s,
+            "topology_ok": topo_ok,
+            "topology_count_ok": count_ok,
+        },
+    }
+
+
+def run_yanshi_font_qa(
+    ttf_path: str | Path,
+    *,
+    out_dir: str | Path,
+    script: str = "kai",
+    chars: Iterable[str] | None = None,
+    limit: int = 8,
+    fit_bin: str = "yanshi-fit",
+    work_size: int = 160,
+    passes: int | None = 4,
+    max_loss: float = DEFAULT_MAX_LOSS,
+    min_iou: float = DEFAULT_MIN_IOU,
+    min_confidence: float = DEFAULT_MIN_CONFIDENCE,
+    max_width_err: float = DEFAULT_MAX_WIDTH_ERR,
+    progress: bool = True,
+) -> dict[str, Any]:
+    """Score sampled compiled TTF glyphs with yanshi-fit and return a QA report."""
+    ttf = Path(ttf_path)
+    if not ttf.exists():
+        raise FileNotFoundError(f"TTF not found: {ttf}")
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    selected = _select_chars(ttf, chars, limit)
+    results: list[dict[str, Any]] = []
+    for ch in selected:
+        rec: dict[str, Any] = {"char": ch, "status": "skipped"}
+        cp = ord(ch)
+        rdir = out / f"yanshi_fit_{cp:04X}"
+        img = out / f"glyph_{cp:04X}.png"
+        try:
+            render_ttf_glyph_image(ttf, ch, img)
+            if progress:
+                print(f"[font-yanshi-qa] {ch} U+{cp:04X}", flush=True)
+            ir_doc = run_fit_single(
+                img,
+                ch,
+                script,
+                rdir,
+                fit_bin=fit_bin,
+                work_size=work_size,
+                passes=passes,
+            )
+            glyphs = ir_doc.get("glyphs") if isinstance(ir_doc, dict) else None
+            g = glyphs[0] if isinstance(glyphs, list) and glyphs else {}
+            quality = g.get("quality") or {}
+            ev = _evaluate_quality(
+                quality,
+                max_loss=max_loss,
+                min_iou=min_iou,
+                min_confidence=min_confidence,
+                max_width_err=max_width_err,
+            )
+            rec.update({
+                "status": "scored",
+                "codepoint": f"U+{cp:04X}",
+                "render_path": str(img),
+                "ir_path": str(rdir / "ir.json"),
+                "quality": quality,
+                **ev,
+            })
+        except (YanshiFitError, Exception) as exc:
+            rec.update({"status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]})
+        results.append(rec)
+    flagged = [r for r in results if r.get("flagged")]
+    scored = [r for r in results if r.get("status") == "scored"]
+    report = {
+        "schema_version": "font-yanshi-qa/1.0",
+        "ttf_path": str(ttf),
+        "script": script,
+        "thresholds": {
+            "max_total_loss": max_loss,
+            "min_soft_iou": min_iou,
+            "min_confidence": min_confidence,
+            "max_width_rel_err": max_width_err,
+        },
+        "sampled_count": len(selected),
+        "scored_count": len(scored),
+        "error_count": sum(1 for r in results if r.get("status") == "error"),
+        "flagged_count": len(flagged),
+        "passed": len(flagged) == 0 and len(scored) > 0,
+        "mean_score": round(sum(float(r.get("score", 0.0)) for r in scored) / max(1, len(scored)), 4),
+        "results": results,
+    }
+    (out / "yanshi_qa.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    return report
+
+
+def attach_yanshi_qa_to_manifest(build_dir: str | Path, report: dict[str, Any]) -> dict[str, Any]:
+    """Persist the yanshi QA summary into ``manifest.json`` without clobbering VLM fields."""
+    bd = Path(build_dir)
+    mp = bd / "manifest.json"
+    if not mp.exists():
+        raise FileNotFoundError(f"manifest not found: {mp}")
+    manifest = json.loads(mp.read_text(encoding="utf-8"))
+    manifest["yanshi_qa"] = {
+        "schema_version": report.get("schema_version"),
+        "passed": report.get("passed"),
+        "sampled_count": report.get("sampled_count"),
+        "scored_count": report.get("scored_count"),
+        "flagged_count": report.get("flagged_count"),
+        "mean_score": report.get("mean_score"),
+        "flagged_chars": [r.get("char") for r in (report.get("results") or []) if r.get("flagged")],
+        "report_path": str(bd / "yanshi_qa" / "yanshi_qa.json"),
+        "thresholds": report.get("thresholds"),
+    }
+    manifest["yanshi_qa_status"] = "passed" if report.get("passed") else "flagged"
+    mp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest

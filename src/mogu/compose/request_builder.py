@@ -435,6 +435,35 @@ def build_style_fit_request(
                     "source": "blended_style_pack+morphology_prior",
                 }
 
+    # Physics prior from real yanshi-fit plate runs on master exemplars.  It reuses the
+    # existing yanshi `material_bounds` channel (no private request fields) and records a
+    # compact summary in retrieval provenance for BlindRank / auditing.
+    physics_prior = style_pack.get("physics_prior") if isinstance(style_pack, dict) else None
+    if isinstance(physics_prior, dict):
+        for k, v in (physics_prior.get("material_hints") or {}).items():
+            fv = float(v)
+            span = max(0.05, abs(fv) * 0.20)
+            p_min = round(max(0.0, fv - span), 4)
+            p_max = round(min(1.0 if k != "size_scale" else 2.5, fv + span), 4)
+            if k not in material_bounds:
+                material_bounds[k] = {
+                    "median": round(fv, 4),
+                    "min": p_min,
+                    "max": p_max,
+                    "source": "physics_prior",
+                }
+            else:
+                b = material_bounds[k]
+                base_med = float(b.get("median", fv))
+                blended = 0.60 * base_med + 0.40 * fv
+                material_bounds[k] = {
+                    "median": round(blended, 4),
+                    "min": round(min(float(b.get("min", base_med)), p_min), 4),
+                    "max": round(max(float(b.get("max", base_med)), p_max), 4),
+                    "physics_median": round(fv, 4),
+                    "source": "blended_physics_prior",
+                }
+
     yanshi_style_pack = convert_mogu_style_pack_to_yanshi_ir(style_pack, master_id=master_id, script=script)
     payload: dict[str, Any] = {
         "schema_version": "style-fit-request/1.0",
@@ -458,6 +487,19 @@ def build_style_fit_request(
         "material_bounds": material_bounds,
         "retrieval": retrieval,
     }
+    if isinstance(physics_prior, dict):
+        phys_summary = {
+            "schema_version": physics_prior.get("schema_version"),
+            "source": (physics_prior.get("sources") or {}).get("method"),
+            "sample_count": (physics_prior.get("sources") or {}).get("sample_count"),
+            "material_hints": physics_prior.get("material_hints") or {},
+            "nib_angle_deg": ((physics_prior.get("material") or {}).get("nib_angle_deg") or {}),
+            "nib_ar": ((physics_prior.get("material") or {}).get("nib_ar") or {}),
+            "pressure": ((physics_prior.get("kinematics") or {}).get("pressure") or {}),
+            "speed_em_s": ((physics_prior.get("kinematics") or {}).get("speed_em_s") or {}),
+        }
+        if isinstance(payload.get("retrieval"), dict):
+            payload["retrieval"]["physics_prior"] = phys_summary
     if morphology_prior:
         payload["morphology_prior"] = morphology_prior
     if seed is not None:

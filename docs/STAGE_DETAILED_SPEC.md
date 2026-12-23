@@ -709,3 +709,40 @@ yanshi-fit style-fit --request style_request.json --out-dir out_style_fit/
 4. **极性/骨架对模糊拓本**：Stage 0 的阈值与 Otsu 极性对低对比拓本/朱墨可能需重标；Stage 1 的骨架对粗重笔画会生成多段碎片，可结合笔宽场回归/细化优化。
 5. **书体覆盖**：Stage 3 只统计五大书体显式标注样本，约 29.8 万条未标书体准入行被跳过；这些行的 `script_source/字体` 字段为空，不能无依据填造，可用书家/作品元数据或视觉分类器补标后重跑 Stage 3。
 6. **评估闭环**：当前 style-fit 输出 `accepted=null`，需视觉/专家盲评或留字交叉验证（按部件覆盖度划分）来校准能量权重与 morphology 容差。
+
+---
+
+## 14. yanshi-fit 增强闭环（低置信精修 / L2 物理先验 / 字体 QA）
+
+`yanshi-fit` 不替代 Stage 1–3 的批量几何/统计主路径，而是在三个明确缺口处选择性接入：
+
+### 14.1 Stage 1 低置信 / 交叉歧义样本精修
+- **置信度**：`geometry_confidence.score_stage1_geometry` 从笔画数偏差、合并纪律、曲线拟合残差、碎片丢弃比例、旧版稠密几何标记计算 0–1 分数（高 ≥0.78，中 ≥0.58，低 <0.58），写入 Stage 1 `structural_json.geometry_confidence`。
+- **路由**：`corpus yanshi-refine` 扫描 `corpus_stage1`，仅对低于阈值的样本调用 `yanshi-fit fit-single`，将返回 IR 的 `centerline.knots`、`width_left/right_em`、`pressure` 映射回 Stage 1 笔画 schema，重新拟合 RDP/三次 Bézier，并仅在置信度提升时接受（`--write` 才回写 `corpus_stage1`）。
+- **保留可追溯**：被精修行写入 `structural_json.yanshi_refine`（来源、IR 路径、前后置信度、yanshi quality metrics），笔画带 `yanshi_refined: true`。
+
+```bash
+# 只评估不回写
+PYTHONPATH=src python -m mogu.cli corpus yanshi-refine --chars 不 --threshold 0.58 --limit 8
+# 接受提升结果并回写 corpus_stage1
+PYTHONPATH=src python -m mogu.cli corpus yanshi-refine --threshold 0.58 --limit 20 --write
+```
+
+### 14.2 L2 名家风格包物理先验增强
+- **采样拟合**：`stats build-physics-prior --master <master_key>` 从 L2 `exemplars.jsonl` 取代表字（默认 6 个），还原原始 crop 后调用 `yanshi-fit fit-plate`。
+- **聚合维度**：笔锋角 `nib_angle_deg`、笔尖长宽比 `nib_ar`、侧锋比例 `side_brush_ratio`、水墨/枯边/笔尖/笔肚/尺寸材质参数、压力/速度/驻留/滚转/提按宽度不对称分布、起收笔/转折/连接风格分布，以及拟合质量（soft IoU、total loss、width error、topology_ok_ratio）。统计均用 robust summary（median/MAD/q10/q90），写入 `physics_prior.json`。
+- **下游消费**：`--write-style-pack` 将 `physics_prior` 嵌入 L2 `style_pack.json`；`build_style_fit_request` 将其 `material_hints` 以 60/40 与既有材质边界融合进 `material_bounds`，供 yanshi-fit 的材质求解消费，并把笔锋角/压力/速度摘要写入 `retrieval.physics_prior` 供候选排序与审计。
+
+```bash
+PYTHONPATH=src python -m mogu.cli stats build-physics-prior --master m_b08e31bc2a41_kai \
+  --limit 6 --write-style-pack
+```
+
+### 14.3 字体编译后 yanshi 能量/结构 QA
+- **流程**：`font yanshi-qa --build-id <id>` 对编译后的 TTF 采样字形（默认 8 字，按 cmap 均匀覆盖；可用 `--chars` 指定），渲染成 192px 单字图后调用 `yanshi-fit fit-single`。
+- **门禁**：消费 yanshi 质量字段 `total_loss / soft_iou / confidence / width_rel_err / topology_ok / topology_count_ok`，综合成 0–1 `score`；任一越阈值即 `flagged`，附 `repair_hints`（拓扑/轮廓合并、笔画数、宽度或重生成约束）。
+- **落盘与回流**：报告写 `yanshi_qa/yanshi_qa.json`；`attach_yanshi_qa_to_manifest` 在字体 `manifest.json` 写 `yanshi_qa` 摘要与 `yanshi_qa_status`；`--apply` 将 flagged 字形加入 `HumanReviewQueue` 并带修字提示。
+
+```bash
+PYTHONPATH=src python -m mogu.cli font yanshi-qa --build-id <build_id> --limit 8 --apply
+```

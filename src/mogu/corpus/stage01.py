@@ -27,6 +27,7 @@ import cv2
 import numpy as np
 
 from mogu.store.db import connect, init_db
+from mogu.corpus.geometry_confidence import score_stage1_geometry
 from mogu.corpus.stroke_geometry import (
     _path_length,
     _resample_polyline,
@@ -855,9 +856,13 @@ def _stage1_ok_row(
     features: dict[str, Any],
     now: str,
 ) -> dict[str, Any]:
-    sk = features["structural_keypoints"]
+    sk = dict(features["structural_keypoints"])
     sz = features["style_keypoints"]
     strokes = features["stroke_keypoints"]
+    if "geometry_confidence" not in sk:
+        sk["geometry_confidence"] = score_stage1_geometry(
+            strokes, sk, skeleton_stats=features.get("skeleton_stats")
+        )
     comp = zlib.compress(json.dumps(strokes, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 6)
     return {
         "record_id": record["record_id"],
