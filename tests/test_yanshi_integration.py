@@ -237,3 +237,38 @@ def test_font_yanshi_qa_flags_and_manifest(tmp_cfg: MoguConfig, monkeypatch) -> 
     flags = report_bad["results"][0]["flags"]
     assert "topology_not_ok" in flags and "topology_count_mismatch" in flags
     assert report_bad["results"][0]["repair_hints"]
+
+def test_refine_rejects_worse_stroke_count_even_if_score_rises(tmp_path: Path, tmp_cfg: MoguConfig, monkeypatch) -> None:
+    db = tmp_path / "test_reject.sqlite"
+    _make_minimal_stage1_db(db)
+    cfg = tmp_cfg
+    monkeypatch.setattr(yanshi_refine, "load_gray_image", lambda p: np.zeros((64, 64), dtype=np.uint8))
+    monkeypatch.setattr(yanshi_refine, "crop_with_bbox", lambda gray, bbox: (np.zeros((64, 64), dtype=np.uint8), (0, 0, 64, 64), {}))
+    # 3 strokes vs expected 4 is closer than 8; here old=8, new=4 IS better. Use 11 new strokes
+    # so the stroke count becomes strictly worse while the mocked quality score improves.
+    bad_new = [
+        {"stroke_class": "dian", "centerline_simplified": [[0, 0], [10, 0]], "yanshi_refined": True}
+        for _ in range(11)
+    ]
+    monkeypatch.setattr(
+        yanshi_refine,
+        "refine_stage1_with_yanshi",
+        lambda old, **kwargs: {
+            "strokes": bad_new,
+            "ir_doc": {"glyphs": []},
+            "quality": {"metrics": {"topology_ok": False, "actual_strokes": 11}},
+            "ir_path": str(Path(kwargs["out_dir"]) / "ir.json"),
+        },
+    )
+    summary = yanshi_refine.run_refine_low_confidence(
+        cfg, db_path=db, cache_dir=tmp_path, threshold=0.6, limit=2,
+        write=True, run_dir=tmp_path / "refine_reject", progress=False,
+    )
+    assert summary["refined"] == 0 and summary["rejected"] == 1
+    res = summary["results"][0]
+    assert res["status"] == "rejected_no_gain"
+    assert res["rejected_reason"].startswith("stroke_count_worse:8->11")
+    conn = sqlite3.connect(str(db))
+    row = conn.execute("SELECT stroke_count, stroke_keypoints_z FROM corpus_stage1 WHERE record_id='r1'").fetchone()
+    conn.close()
+    assert row[0] == 8 and len(json.loads(zlib.decompress(row[1]).decode())) == 8

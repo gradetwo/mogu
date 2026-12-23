@@ -271,6 +271,12 @@
 
 ---
 
+### 4.5 缺失书体标签的保守回填（`corpus infer-scripts`）
+
+部分采集数据集（CalliTrain / CalliBench 的若干导出）缺少 `script` 字段，Stage 2 会将其归入 `unknown` 自适应规则，Stage 3 统计时计入 `unlabeled_skipped`。`corpus infer-scripts` 按名家（`calligrapher`）聚合其**已有标注**样本，仅当主书体支持数 ≥ `--min-support`（默认 3）且纯度 ≥ `--purity`（默认 0.8）时，才把该名家其余未标注样本回填为该主书体，来源记为 `script_source=inferred_calligrapher_majority(k/n)`；证据不足的名家与匿名样本保持未标注。
+
+默认仅只读演练并输出可回填行数；加 `--write` 会同时更新 `corpus_characters.script` 与 `corpus_stage1.script`（便于 Stage 2 直接读取），**随后必须重跑 `corpus stage2`**（Stage 2 会按书体先验重新优化笔画并写入 `corpus_stage2.effective_script`），再运行 Stage 3 及下游。全库只读演练（2026-12-23）：312 位有名家样本的名家中 171 位可回填，覆盖 47,112 行，其余 321,714 行保持不变。
+
 ## 5. Stage 2B：专家维度形态层
 
 **代码位置**：`src/mogu/corpus/morphology.py`（`extract_stroke_morphology`、`extract_page_layout`、`extract_ink_tone_from_crop`、`assemble_morphology`）  

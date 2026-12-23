@@ -590,6 +590,12 @@ def build_ttf_font(
                 f"{len(candidate_gids) - 1} weaker variant(s)"
             )
 
+    if not seen_codepoints:
+        build_warnings.append(
+            "no_compiled_glyphs: every input glyph was skipped by charset/filter or failed "
+            "validation; the generated TTF contains no usable CJK glyphs"
+        )
+
     # Vertical writing support: synthesize or reuse vertical presentation forms and
     # wire them through OpenType GSUB `vert` / `vrt2` substitutions.
     cp_to_gname = dict(cmap)

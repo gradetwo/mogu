@@ -372,7 +372,19 @@ def run_refine_low_confidence(
             }
             if "benchmark_stroke_count" in structural_new and structural_new.get("benchmark_stroke_count") is not None:
                 structural_new["stroke_count_delta"] = len(new_strokes) - int(structural_new["benchmark_stroke_count"])
-            accept = bool(new_strokes) and float(conf_new.get("score", 0.0)) > float(row["confidence"].get("score", 0.0)) + 1e-4
+            exp_n = conf_new.get("expected_strokes") or row["confidence"].get("expected_strokes")
+            old_err = abs(len(row["strokes"]) - int(exp_n)) if exp_n else 0
+            new_err = abs(len(new_strokes) - int(exp_n)) if exp_n else 0
+            count_not_worse = new_err <= old_err
+            score_improved = float(conf_new.get("score", 0.0)) > float(row["confidence"].get("score", 0.0)) + 1e-4
+            accept = bool(new_strokes) and score_improved and count_not_worse
+            rejected_reason = None
+            if not accept:
+                rejected_reason = (
+                    f"stroke_count_worse:{len(row['strokes'])}->{len(new_strokes)} vs expected {exp_n}"
+                    if not count_not_worse else "no_confidence_gain"
+                )
+                structural_new.setdefault("yanshi_refine", {})["rejected_reason"] = rejected_reason
             entry.update({
                 "status": "refined" if accept else "rejected_no_gain",
                 "confidence_after": conf_new,
@@ -380,6 +392,8 @@ def run_refine_low_confidence(
                 "ir_path": refined["ir_path"],
                 "quality": (refined.get("quality") or {}).get("metrics") or {},
             })
+            if rejected_reason:
+                entry["rejected_reason"] = rejected_reason
             if accept:
                 entry["_new_row"] = {
                     "record_id": rec,

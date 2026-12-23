@@ -873,6 +873,54 @@ def _observed_char_record(
     }
 
 
+def _build_unseen_template(
+    cat: str,
+    cat_prior: dict[str, float],
+    cat_conf: float,
+    rule: dict[str, float],
+    morph_prior: dict[str, dict[str, float]] | None,
+    now: str,
+) -> dict[str, Any]:
+    """Category-constant parts of chassis-prior records, built once per script.
+
+    Most of the 51k full-charset bank rows are unseen chassis priors; previously every row
+    re-rounded ~50 morphology dimensions and re-serialized identical stats columns.  Sharing
+    the template cuts millions of round() calls and ~4 JSON dumps per row.
+    """
+    prop_stats = {
+        "aspect_mean": cat_prior["aspect_mean"], "aspect_var": cat_prior["aspect_var"],
+        "kangjian_mean": cat_prior["kangjian_mean"], "kangjian_var": cat_prior["kangjian_var"],
+        "zhonggong_mean": cat_prior["zhonggong_mean"], "zhonggong_var": cat_prior["zhonggong_var"],
+    }
+    stroke_stats = {
+        "thick_thin_mean": cat_prior["thick_thin_mean"], "thick_thin_var": cat_prior["thick_thin_var"],
+        "ink_density_mean": cat_prior["ink_density_mean"], "ink_density_var": cat_prior["ink_density_var"],
+        "arch_mean": cat_prior["arch_mean"], "arch_var": cat_prior["arch_var"],
+        "ligature_mean": cat_prior["ligature_mean"], "ligature_var": cat_prior["ligature_var"],
+        "wobble_mean": cat_prior["wobble_mean"], "wobble_var": cat_prior["wobble_var"],
+        "stroke_radius_mean": cat_prior["stroke_radius_mean"], "stroke_radius_var": cat_prior["stroke_radius_var"],
+        "stroke_len_mean": cat_prior["stroke_len_mean"], "stroke_len_var": cat_prior["stroke_len_var"],
+    }
+    morph_stats = {
+        k: {"mean": round(float(v["mean"]), 4), "var": round(float(v["var"]), 4), "n": 0, "source": "category_prior"}
+        for k, v in (morph_prior or {}).items()
+        if "mean" in v and "var" in v
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "script_category": cat,
+        "proportion_stats": prop_stats,
+        "stroke_stats": stroke_stats,
+        "morphology_stats": morph_stats,
+        "confidence": round(0.30 * cat_conf, 3),
+        "weighting_mode": "page_balanced_mean_var",
+        "updated_at": now,
+        "_prop_json": _json_compact(prop_stats),
+        "_stroke_json": _json_compact(stroke_stats),
+        "_sc_json_by_count": {},
+    }
+
+
 def _unseen_char_record(
     cat: str,
     chassis: dict[str, Any],
@@ -881,7 +929,11 @@ def _unseen_char_record(
     rule: dict[str, float],
     now: str,
     morph_prior: dict[str, dict[str, float]] | None = None,
+    *,
+    template: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if template is None:
+        template = _build_unseen_template(cat, cat_prior, cat_conf, rule, morph_prior, now)
     sc_mean = max(1.0, chassis["stroke_count"] * float(rule["mean_scale"]))
     sc_var = float(rule["var_base"])
     sc_prior = {
@@ -891,17 +943,25 @@ def _unseen_char_record(
         "max_allowed": max(1, int(math.ceil(sc_mean * float(rule["max_ratio"])))),
     }
     sc_prior["max_allowed"] = max(sc_prior["min_allowed"], sc_prior["max_allowed"])
-    boxes = OP_SLOT_LAYOUTS.get(chassis["ids_operator"], OP_SLOT_LAYOUTS["single"])
-    comp_slots = [
-        {
-            "component": comp,
-            "box_mean": [round(float(x), 1) for x in boxes[min(i, len(boxes) - 1)]],
-            "box_var": [42.0] * 4,
-        }
-        for i, comp in enumerate(chassis["components"])
-    ]
+    # The stroke-count prior depends only on (script rule, chassis stroke_count); cache its
+    # serialized form on the template so 51k rows share a few hundred JSON strings.
+    sc_json = template.get("_sc_json_by_count")
+    if sc_json is not None:
+        sc_json[str(chassis["char"])] = _json_compact(sc_prior)
+    comp_slots = chassis.get("_unseen_component_slots")
+    if comp_slots is None:
+        boxes = OP_SLOT_LAYOUTS.get(chassis["ids_operator"], OP_SLOT_LAYOUTS["single"])
+        comp_slots = [
+            {
+                "component": comp,
+                "box_mean": [round(float(x), 1) for x in boxes[min(i, len(boxes) - 1)]],
+                "box_var": [42.0] * 4,
+            }
+            for i, comp in enumerate(chassis["components"])
+        ]
+        chassis["_unseen_component_slots"] = comp_slots
     return {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": template["schema_version"],
         "char": chassis["char"],
         "script_category": cat,
         "in_gb2312": bool(chassis["in_gb2312"]),
@@ -911,38 +971,22 @@ def _unseen_char_record(
         "component_slots": comp_slots,
         "stroke_count_prior": sc_prior,
         "stroke_order_priors": list(chassis["stroke_order_priors"]),
-        "proportion_stats": {
-            "aspect_mean": cat_prior["aspect_mean"], "aspect_var": cat_prior["aspect_var"],
-            "kangjian_mean": cat_prior["kangjian_mean"], "kangjian_var": cat_prior["kangjian_var"],
-            "zhonggong_mean": cat_prior["zhonggong_mean"], "zhonggong_var": cat_prior["zhonggong_var"],
-        },
-        "stroke_stats": {
-            "thick_thin_mean": cat_prior["thick_thin_mean"], "thick_thin_var": cat_prior["thick_thin_var"],
-            "ink_density_mean": cat_prior["ink_density_mean"], "ink_density_var": cat_prior["ink_density_var"],
-            "arch_mean": cat_prior["arch_mean"], "arch_var": cat_prior["arch_var"],
-            "ligature_mean": cat_prior["ligature_mean"], "ligature_var": cat_prior["ligature_var"],
-            "wobble_mean": cat_prior["wobble_mean"], "wobble_var": cat_prior["wobble_var"],
-            "stroke_radius_mean": cat_prior["stroke_radius_mean"], "stroke_radius_var": cat_prior["stroke_radius_var"],
-            "stroke_len_mean": cat_prior["stroke_len_mean"], "stroke_len_var": cat_prior["stroke_len_var"],
-        },
-        "morphology_stats": {
-            k: {"mean": round(float(v["mean"]), 4), "var": round(float(v["var"]), 4), "n": 0, "source": "category_prior"}
-            for k, v in (morph_prior or {}).items()
-            if "mean" in v and "var" in v
-        },
+        "proportion_stats": template["proportion_stats"],
+        "stroke_stats": template["stroke_stats"],
+        "morphology_stats": template["morphology_stats"],
         "exemplar_support_count": 0,
         "work_count": 0,
         "master_count": 0,
         "n_eff": 0.0,
         "shrink_weight": 0.0,
         "source": "chassis_prior",
-        "confidence": round(0.30 * cat_conf, 3),
-        "weighting_mode": "page_balanced_mean_var",
+        "confidence": template["confidence"],
+        "weighting_mode": template["weighting_mode"],
         "top_masters": [],
         "exemplar_record_id": None,
         "exemplar_source_id": None,
         "exemplar_strokes": [],
-        "updated_at": now,
+        "updated_at": template["updated_at"],
     }
 
 
@@ -1335,6 +1379,9 @@ def run_stage3(
             conf = cat_confs[cat]
             rule = SCRIPT_STROKE_RULES[cat]
             char_groups = cat_aggs[cat]["by_char"]
+            unseen_template = _build_unseen_template(
+                cat, prior, conf, rule, cat_morph_priors.get(cat), now
+            )
             bank_rows: list[dict[str, Any]] = []
             counts = Counter()
             conf_sum = 0.0
@@ -1354,11 +1401,37 @@ def run_stage3(
                         rec = _unseen_char_record(
                             cat, chassis, prior, conf, rule, now,
                             morph_prior=cat_morph_priors.get(cat),
+                            template=unseen_template,
                         )
+                    is_unseen = rec["source"] == "chassis_prior"
+                    prop_json = unseen_template["_prop_json"] if is_unseen else _json_compact(rec["proportion_stats"])
+                    stroke_json = unseen_template["_stroke_json"] if is_unseen else _json_compact(rec["stroke_stats"])
+                    rec_json = _json_compact(rec)
                     counts[rec["source"]] += 1
                     total_by_source[rec["source"]] += 1
                     conf_sum += float(rec["confidence"])
-                    fh.write(_json_compact(rec) + "\n")
+                    fh.write(rec_json + "\n")
+                    if is_unseen:
+                        cj = chassis.get("_components_json")
+                        if cj is None:
+                            cj = _json_compact(rec["components"])
+                            chassis["_components_json"] = cj
+                        slots_j = chassis.get("_unseen_component_slots_json")
+                        if slots_j is None:
+                            slots_j = _json_compact(rec["component_slots"])
+                            chassis["_unseen_component_slots_json"] = slots_j
+                        order_j = chassis.get("_stroke_order_priors_json")
+                        if order_j is None:
+                            order_j = _json_compact(rec["stroke_order_priors"])
+                            chassis["_stroke_order_priors_json"] = order_j
+                        sc_json = unseen_template["_sc_json_by_count"][ch]
+                        top_json = "[]"
+                    else:
+                        cj = _json_compact(rec["components"])
+                        slots_j = _json_compact(rec["component_slots"])
+                        order_j = _json_compact(rec["stroke_order_priors"])
+                        sc_json = _json_compact(rec["stroke_count_prior"])
+                        top_json = _json_compact(rec["top_masters"])
                     bank_rows.append(
                         {
                             "script_category": cat,
@@ -1366,19 +1439,19 @@ def run_stage3(
                             "in_gb2312": 1 if chassis["in_gb2312"] else 0,
                             "ids": rec["ids"],
                             "ids_operator": rec["ids_operator"],
-                            "components_json": _json_compact(rec["components"]),
+                            "components_json": cj,
                             "source": rec["source"],
                             "support_count": int(rec["exemplar_support_count"]),
                             "work_count": int(rec["work_count"]),
                             "master_count": int(rec["master_count"]),
                             "confidence": float(rec["confidence"]),
-                            "stroke_count_prior_json": _json_compact(rec["stroke_count_prior"]),
-                            "proportion_stats_json": _json_compact(rec["proportion_stats"]),
-                            "component_slots_json": _json_compact(rec["component_slots"]),
-                            "stroke_order_priors_json": _json_compact(rec["stroke_order_priors"]),
-                            "stroke_stats_json": _json_compact(rec["stroke_stats"]),
-                            "top_masters_json": _json_compact(rec["top_masters"]),
-                            "record_json": _json_compact(rec),
+                            "stroke_count_prior_json": sc_json,
+                            "proportion_stats_json": prop_json,
+                            "component_slots_json": slots_j,
+                            "stroke_order_priors_json": order_j,
+                            "stroke_stats_json": stroke_json,
+                            "top_masters_json": top_json,
+                            "record_json": rec_json,
                             "updated_at": now,
                         }
                     )

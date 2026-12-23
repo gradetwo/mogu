@@ -1,0 +1,133 @@
+"""Conservative, provenance-preserving script inference for unlabeled corpus rows.
+
+The corpus contains a large fraction of rows whose source metadata has no script label
+(e.g. OCR exports from CalliTrain/CalliBench).  We must not guess randomly.  This module
+only propagates a script from a calligrapher's *well-supported, dominant* labeled script
+when the evidence is consistent; ambiguous masters and rows without a calligrapher stay
+unlabeled and continue to be counted as ``unlabeled_skipped`` downstream.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections import defaultdict
+from typing import Any
+
+CANONICAL = ("kai", "running", "cursive", "clerical", "seal")
+
+
+def infer_script_candidates(
+    conn: sqlite3.Connection,
+    *,
+    min_support: int = 3,
+    purity: float = 0.8,
+    masters: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Return inferred ``{calligrapher, script, support, total, purity, rows}`` records."""
+    conn.row_factory = sqlite3.Row
+    where = ["script IS NOT NULL", "script != ''", "calligrapher IS NOT NULL", "calligrapher != ''"]
+    params: list[Any] = []
+    if masters:
+        where.append("calligrapher IN (%s)" % ",".join("?" for _ in masters))
+        params.extend(masters)
+    counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for r in conn.execute(
+        "SELECT calligrapher, script, COUNT(*) n FROM corpus_characters WHERE "
+        + " AND ".join(where)
+        + " GROUP BY calligrapher, script",
+        params,
+    ):
+        sc = str(r["script"]).strip().lower()
+        if sc in CANONICAL:
+            counts[str(r["calligrapher"])][sc] += int(r["n"])
+    out: list[dict[str, Any]] = []
+    for callig, by_script in counts.items():
+        total = sum(by_script.values())
+        if total < int(min_support):
+            continue
+        best, best_n = max(by_script.items(), key=lambda kv: (kv[1], kv[0]))
+        ratio = best_n / max(1, total)
+        if best_n >= int(min_support) and ratio >= float(purity):
+            out.append({
+                "calligrapher": callig,
+                "script": best,
+                "support": int(best_n),
+                "total": int(total),
+                "purity": round(ratio, 4),
+                "distribution": dict(sorted(by_script.items())),
+            })
+    out.sort(key=lambda x: (-x["support"], x["calligrapher"]))
+    return out
+
+
+def infer_and_apply_scripts(
+    conn: sqlite3.Connection,
+    *,
+    min_support: int = 3,
+    purity: float = 0.8,
+    masters: list[str] | None = None,
+    write: bool = False,
+) -> dict[str, Any]:
+    """Find unlabeled rows whose master has a dominant script; optionally UPDATE DB."""
+    candidates = infer_script_candidates(conn, min_support=min_support, purity=purity, masters=masters)
+    conn.row_factory = sqlite3.Row
+    has_stage1 = bool(conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='corpus_stage1'"
+    ).fetchone())
+    details: list[dict[str, Any]] = []
+    total_rows = 0
+    stage1_rows = 0
+    for cand in candidates:
+        n = int(conn.execute(
+            "SELECT COUNT(*) FROM corpus_characters "
+            "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
+            (cand["calligrapher"],),
+        ).fetchone()[0] or 0)
+        if n <= 0:
+            continue
+        cand["unlabeled_rows"] = n
+        if has_stage1:
+            # Stage 1 copied the missing label when it ran; propagate it so a Stage 2 rerun
+            # selects the script-specific prior instead of the unknown/adaptive rule.
+            n1 = int(conn.execute(
+                "SELECT COUNT(*) FROM corpus_stage1 "
+                "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
+                (cand["calligrapher"],),
+            ).fetchone()[0] or 0)
+            cand["stage1_unlabeled_rows"] = n1
+            stage1_rows += n1
+        total_rows += n
+        details.append(cand)
+    # Also expose how many unlabeled rows remain impossible to infer.
+    remaining = int(conn.execute(
+        "SELECT COUNT(*) FROM corpus_characters WHERE script IS NULL OR script = ''"
+    ).fetchone()[0] or 0)
+    if write:
+        for d in details:
+            source = f"inferred_calligrapher_majority({d['support']}/{d['total']})"
+            conn.execute(
+                "UPDATE corpus_characters SET script = ?, script_source = ? "
+                "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
+                (d["script"], source, d["calligrapher"]),
+            )
+            if has_stage1:
+                conn.execute(
+                    "UPDATE corpus_stage1 SET script = ? "
+                    "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
+                    (d["script"], d["calligrapher"]),
+                )
+        conn.commit()
+    return {
+        "schema_version": "script-inference/1.0",
+        "write": bool(write),
+        "min_support": int(min_support),
+        "purity": float(purity),
+        "masters_evaluated": len(candidates),
+        "masters_with_unlabeled": len(details),
+        "rows_inferred": total_rows,
+        "stage1_rows_backfilled": stage1_rows if write else 0,
+        "stage1_rows_to_backfill": stage1_rows,
+        "stage2_requires_rerun": bool(total_rows > 0),
+        "unlabeled_remaining": remaining - total_rows if write else remaining,
+        "details": details[:100],
+    }

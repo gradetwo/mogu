@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -351,11 +352,35 @@ def _cmd_stats(args: argparse.Namespace) -> int:
     return 1
 
 
+def _infer_master_script(cfg: Any, master_id: str) -> str:
+    """Resolve a master's canonical script from its L2 style pack or master_id suffix."""
+    sp = Path(cfg.paths.layer2_dir) / str(master_id) / "style_pack.json"
+    if sp.exists():
+        try:
+            doc = json.loads(sp.read_text(encoding="utf-8"))
+            scripts = doc.get("scripts")
+            if isinstance(scripts, list) and scripts:
+                cand = str(scripts[0]).strip().lower()
+                if cand in ("kai", "running", "cursive", "clerical", "seal"):
+                    return cand
+            cand = str(doc.get("script") or "").strip().lower()
+            if cand in ("kai", "running", "cursive", "clerical", "seal"):
+                return cand
+        except Exception:
+            pass
+    mid = str(master_id).lower()
+    for cand in ("running", "cursive", "clerical", "seal", "kai"):
+        if cand in mid:
+            return cand
+    return "kai"
+
+
 def _cmd_compose(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     cfg.ensure_dirs()
     if args.comp_cmd == "unseen":
         chars = list(args.chars)
+        script = args.script or _infer_master_script(cfg, args.master)
         out_dir = Path(args.out_dir) if args.out_dir else (cfg.paths.runs / f"compose_{args.master}")
         out_dir.mkdir(parents=True, exist_ok=True)
         requests_out = []
@@ -364,14 +389,14 @@ def _cmd_compose(args: argparse.Namespace) -> int:
                 cfg,
                 master_id=args.master,
                 char=ch,
-                script=args.script,
+                script=script,
                 num_candidates=args.candidates,
                 allow_imitation=args.allow_imitation,
             )
             req_file = out_dir / f"style_fit_{ord(ch):04X}.json"
             req_file.write_text(json.dumps(req, ensure_ascii=False, indent=2), encoding="utf-8")
             requests_out.append({"char": ch, "request_path": str(req_file), "request_sha256": req["request_sha256"]})
-        _print_json({"master": args.master, "script": args.script, "requests": requests_out})
+        _print_json({"master": args.master, "script": script, "requests": requests_out})
         return 0
 
     if args.comp_cmd == "blind-rank":
@@ -394,10 +419,11 @@ def _cmd_compose(args: argparse.Namespace) -> int:
         provider = create_vlm_provider(
             cfg.vision, role="blind_rank", cache_dir=cfg.vision.cache_dir, raw_log_dir=out_dir / "vlm_raw"
         )
+        script = args.script or _infer_master_script(cfg, args.master)
         verdict, winner_id, label_map = run_blind_rank(
             provider,
             char=args.char,
-            script=args.script,
+            script=script,
             master_id=args.master,
             candidates=candidates,
             reference_paths=refs,
@@ -520,7 +546,7 @@ def _cmd_font(args: argparse.Namespace) -> int:
             script=str(script),
             chars=chars,
             limit=int(args.limit),
-            fit_bin=args.fit_bin,
+            fit_bin=args.fit_bin or cfg.yanshi.fit_bin,
             work_size=int(args.work_size),
             passes=int(args.passes),
             max_loss=float(args.max_loss),
@@ -978,6 +1004,29 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
         _print_json(summary)
         return 0
 
+    if args.corpus_cmd == "infer-scripts":
+        from mogu.corpus.script_infer import infer_and_apply_scripts
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        conn = sqlite3.connect(str(db_path))
+        try:
+            masters = [x.strip() for x in (args.masters or "").split(",") if x.strip()] or None
+            summary = infer_and_apply_scripts(
+                conn,
+                min_support=int(args.min_support),
+                purity=float(args.purity),
+                masters=masters,
+                write=bool(args.write),
+            )
+        finally:
+            conn.close()
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(summary)
+        return 0
+
     if args.corpus_cmd == "yanshi-refine":
         from mogu.corpus.yanshi_refine import run_refine_low_confidence
 
@@ -1109,7 +1158,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cu = comp_sub.add_parser("unseen")
     p_cu.add_argument("--master", required=True)
     p_cu.add_argument("--chars", required=True)
-    p_cu.add_argument("--script", default="kai")
+    p_cu.add_argument("--script", default=None, help="Optional script override (default: infer from master style pack/id)")
     p_cu.add_argument("--candidates", type=int, default=3)
     p_cu.add_argument("--allow-imitation", action="store_true")
     p_cu.add_argument("--out-dir", default=None)
@@ -1118,7 +1167,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cbr = comp_sub.add_parser("blind-rank")
     p_cbr.add_argument("--master", required=True)
     p_cbr.add_argument("--char", required=True)
-    p_cbr.add_argument("--script", default="kai")
+    p_cbr.add_argument("--script", default=None, help="Optional script override (default: infer from master style pack/id)")
     p_cbr.add_argument("--candidates-dir", required=True)
     p_cbr.add_argument("--refs-dir", default=None)
     p_cbr.add_argument("--out-dir", default=None)
@@ -1343,6 +1392,18 @@ def build_parser() -> argparse.ArgumentParser:
         p_s3.add_argument("--out", default=None)
         p_s3.add_argument("--db", default=None)
         p_s3.set_defaults(func=_cmd_corpus)
+
+    p_is = corpus_sub.add_parser(
+        "infer-scripts",
+        help="Conservatively infer missing script labels from each calligrapher's dominant labeled script",
+    )
+    p_is.add_argument("--db", default=None)
+    p_is.add_argument("--min-support", type=int, default=3)
+    p_is.add_argument("--purity", type=float, default=0.8)
+    p_is.add_argument("--masters", default=None, help="Optional comma-separated calligrapher filter")
+    p_is.add_argument("--write", action="store_true", help="Update corpus_characters.script/script_source")
+    p_is.add_argument("--out", default=None)
+    p_is.set_defaults(func=_cmd_corpus)
 
     p_yr = corpus_sub.add_parser(
         "yanshi-refine",

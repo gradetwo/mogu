@@ -66,7 +66,9 @@ def _select_chars(ttf_path: Path, chars: Iterable[str] | None, limit: int) -> li
         tt.close()
     all_chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20]
     if not all_chars:
-        return ["永"]
+        # Never fabricate a sample for an empty font: fitting a missing glyph would
+        # produce a bogus score/topology verdict unrelated to the compiled charset.
+        return []
     n = max(1, int(limit))
     if len(all_chars) <= n:
         return all_chars
@@ -143,7 +145,7 @@ def run_yanshi_font_qa(
     script: str = "kai",
     chars: Iterable[str] | None = None,
     limit: int = 8,
-    fit_bin: str = "yanshi-fit",
+    fit_bin: str | None = "yanshi-fit",
     work_size: int = 160,
     passes: int | None = 4,
     max_loss: float = DEFAULT_MAX_LOSS,
@@ -153,6 +155,7 @@ def run_yanshi_font_qa(
     progress: bool = True,
 ) -> dict[str, Any]:
     """Score sampled compiled TTF glyphs with yanshi-fit and return a QA report."""
+    fit_bin = fit_bin or "yanshi-fit"
     ttf = Path(ttf_path)
     if not ttf.exists():
         raise FileNotFoundError(f"TTF not found: {ttf}")
@@ -201,10 +204,12 @@ def run_yanshi_font_qa(
         results.append(rec)
     flagged = [r for r in results if r.get("flagged")]
     scored = [r for r in results if r.get("status") == "scored"]
+    failure_reason = None if selected else "no_mapped_glyphs_in_ttf"
     report = {
         "schema_version": "font-yanshi-qa/1.0",
         "ttf_path": str(ttf),
         "script": script,
+        "failure_reason": failure_reason,
         "thresholds": {
             "max_total_loss": max_loss,
             "min_soft_iou": min_iou,
