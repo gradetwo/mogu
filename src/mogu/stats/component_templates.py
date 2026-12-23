@@ -402,19 +402,161 @@ def select_component_template(
     return max(candidates, key=key)
 
 
+# Radicals whose bottom horizontal lifts into a rising `ti` when adapted into `@left` slot.
+LEFT_SLOT_HENG_TO_TI_RADICALS: frozenset[str] = frozenset(
+    "土王耳车牛木禾米火又示衣足舌舟月贝见马鱼鸟金食言子工止山石田目口日白田豆酉"
+)
+# Radicals whose right-falling `na` compresses into a `dian` when adapted into `@left` slot.
+LEFT_SLOT_NA_TO_DIAN_RADICALS: frozenset[str] = frozenset(
+    "木禾米火又人入大丈天夫太史吏更文交父支攴攵欠止足走走金食"
+)
+
+
+def _tps_kernel(r2: np.ndarray) -> np.ndarray:
+    out = np.zeros_like(r2, dtype=np.float64)
+    mask = r2 > 1e-12
+    out[mask] = r2[mask] * np.log(r2[mask])
+    return out
+
+
+def tps_warp_points(
+    pts: list[list[float]],
+    src_ctrl: np.ndarray,
+    dst_ctrl: np.ndarray,
+    *,
+    reg: float = 1e-4,
+) -> list[list[float]]:
+    """2D Thin-Plate Spline warp mapping normalized points via 9-point control cage."""
+    if not pts or len(src_ctrl) < 3 or len(src_ctrl) != len(dst_ctrl):
+        return pts
+    k = len(src_ctrl)
+    diff = src_ctrl[:, None, :] - src_ctrl[None, :, :]
+    r2 = np.sum(diff * diff, axis=-1)
+    K = _tps_kernel(r2) + np.eye(k) * reg
+    P = np.hstack([np.ones((k, 1)), src_ctrl])
+    L = np.zeros((k + 3, k + 3), dtype=np.float64)
+    L[:k, :k] = K
+    L[:k, k:] = P
+    L[k:, :k] = P.T
+    Y = np.vstack([dst_ctrl, np.zeros((3, 2), dtype=np.float64)])
+    try:
+        W = np.linalg.solve(L, Y)
+    except np.linalg.LinAlgError:
+        W = np.linalg.lstsq(L, Y, rcond=None)[0]
+
+    q = np.asarray(pts, dtype=np.float64)
+    qdiff = q[:, None, :] - src_ctrl[None, :, :]
+    qr2 = np.sum(qdiff * qdiff, axis=-1)
+    U = _tps_kernel(qr2)
+    Q_aff = np.hstack([np.ones((len(q), 1)), q])
+    mapped = U @ W[:k] + Q_aff @ W[k:]
+    return [[round(float(p[0]), 5), round(float(p[1]), 5)] for p in mapped]
+
+
+def adapt_component_cross_slot(
+    template: dict[str, Any],
+    *,
+    target_slot_name: str,
+) -> dict[str, Any]:
+    """Apply deterministic calligraphic yielding rules + 9-point TPS cage warp for cross-slot transfer.
+
+    Only warps normalized centerlines; stroke widths remain decoupled and conserved.
+    """
+    src_slot = str(template.get("component_slot_name") or "single").lower()
+    tgt_slot = str(target_slot_name or "single").lower()
+    if src_slot == tgt_slot:
+        return template
+
+    out = copy.deepcopy(template)
+    radical = str(out.get("radical") or "")
+    kinds = list(out.get("stroke_kinds") or [])
+    cls_norm = [list(cl) for cl in (out.get("centerlines_norm") or [])]
+
+    # 9-point unit grid control cage
+    grid = np.asarray(
+        [[u, v] for v in (0.0, 0.5, 1.0) for u in (0.0, 0.5, 1.0)],
+        dtype=np.float64,
+    )
+    dst_grid = grid.copy()
+
+    if tgt_slot == "left":
+        # Left-slot calligraphic yielding: spine shifts right (~0.62), right edge yields inward
+        dst_grid[:, 0] = np.where(
+            np.isclose(grid[:, 0], 0.5),
+            0.62,
+            np.where(np.isclose(grid[:, 0], 1.0), 0.92, grid[:, 0]),
+        )
+        # Apply topological yielding rules
+        heng_indices = [i for i, k in enumerate(kinds) if k == "heng"]
+        bottom_heng = max(heng_indices, key=lambda i: max(p[1] for p in cls_norm[i])) if heng_indices else None
+        for i, (k, cl) in enumerate(zip(kinds, cls_norm)):
+            if k == "na" and (radical in LEFT_SLOT_NA_TO_DIAN_RADICALS or len(kinds) >= 3):
+                # Compress right-falling na into compact yielding dian
+                p0 = cl[0]
+                p_end = cl[-1]
+                dx = (p_end[0] - p0[0]) * 0.45
+                dy = (p_end[1] - p0[1]) * 0.45
+                cls_norm[i] = [
+                    [round(p0[0] + dx * (t / max(1, len(cl) - 1)), 5), round(p0[1] + dy * (t / max(1, len(cl) - 1)), 5)]
+                    for t in range(len(cl))
+                ]
+                kinds[i] = "dian"
+            elif i == bottom_heng and radical in LEFT_SLOT_HENG_TO_TI_RADICALS:
+                # Lift bottom horizontal into rising `ti` (+20 deg counterclockwise)
+                p0 = cl[0]
+                p_end = cl[-1]
+                lift = 0.22 * max(0.15, abs(p_end[0] - p0[0]))
+                n_pts = max(2, len(cl))
+                cls_norm[i] = [
+                    [
+                        round(float(p[0]), 5),
+                        round(max(0.02, float(p[1]) - lift * (t / (n_pts - 1))), 5),
+                    ]
+                    for t, p in enumerate(cl)
+                ]
+                kinds[i] = "ti"
+    elif tgt_slot == "top":
+        # Top slot widens slightly and compresses vertically
+        dst_grid[:, 1] = grid[:, 1] * 0.92 + 0.04
+
+    warped_cls = [tps_warp_points(cl, grid, dst_grid) for cl in cls_norm]
+    out["stroke_kinds"] = kinds
+    out["centerlines_norm"] = warped_cls
+    out["component_slot_name"] = tgt_slot
+    out["_cross_slot_adapted"] = f"{src_slot}->{tgt_slot}"
+    return out
+
+
 def map_template_to_box(
-    template: dict[str, Any], box: list[float], slot_index: int, width_mul: float = 1.0
+    template: dict[str, Any],
+    box: list[float],
+    slot_index: int,
+    width_mul: float = 1.0,
+    *,
+    target_slot_name: str | None = None,
+    min_clearance_em: float = 18.0,
 ) -> list[dict[str, Any]]:
-    """Place a normalized component template into the target component bbox."""
+    """Place a normalized component template into the target bbox with radius conservation.
+
+    Centerlines are warped to the target slot (with cross-slot TPS adaptation when requested),
+    while stroke widths stay decoupled from the spatial Jacobian and are gently reduced only
+    when adjacent parallel strokes would drop below ``min_clearance_em``.
+    """
+    tpl = (
+        adapt_component_cross_slot(template, target_slot_name=target_slot_name)
+        if target_slot_name
+        else template
+    )
     x0, y0, x1, y1 = [float(v) for v in box]
     bw, bh = max(8.0, x1 - x0), max(8.0, y1 - y0)
     span = max(bw, bh)
+    widths_em_raw = list(tpl.get("widths_em") or [])
+    widths_norm_raw = list(tpl.get("widths_norm") or [])
     out: list[dict[str, Any]] = []
-    for idx, (kind, cl, wnorm) in enumerate(
+    for idx, (kind, cl) in enumerate(
         zip(
-            template.get("stroke_kinds") or [],
-            template.get("centerlines_norm") or [],
-            template.get("widths_norm") or [],
+            tpl.get("stroke_kinds") or [],
+            tpl.get("centerlines_norm") or [],
         )
     ):
         pts = [
@@ -426,7 +568,14 @@ def map_template_to_box(
         ]
         if len(pts) < 2:
             continue
-        w_em = max(8.0, min(180.0, float(wnorm) * span * width_mul))
+        # Radius conservation: prefer original observed em width instead of scaling by box Jacobian
+        if idx < len(widths_em_raw) and float(widths_em_raw[idx]) > 0.0:
+            base_w = float(widths_em_raw[idx]) * width_mul
+        elif idx < len(widths_norm_raw):
+            base_w = float(widths_norm_raw[idx]) * span * width_mul
+        else:
+            base_w = 32.0 * width_mul
+        w_em = max(8.0, min(180.0, base_w))
         out.append(
             {
                 "index": idx + 1,
@@ -435,8 +584,32 @@ def map_template_to_box(
                 "centerline_mean_em": pts,
                 "centerline_std_em": 6.0,
                 "width_mean_em": round(w_em, 2),
-                "_template_char": template.get("char"),
-                "_template_radical": template.get("radical"),
+                "_template_char": tpl.get("char"),
+                "_template_radical": tpl.get("radical"),
             }
         )
+
+    # Anti-choking clearance guard: if parallel strokes in a tight slot would collide (< min_clearance_em),
+    # scale widths down gently as a uniform ratio.
+    if len(out) >= 2 and min_clearance_em > 0.0:
+        min_center_dist = float("inf")
+        max_pair_w = 0.0
+        for i in range(len(out)):
+            ci = out[i]["centerline_mean_em"]
+            mi = ci[len(ci) // 2]
+            for j in range(i + 1, len(out)):
+                if out[i]["kind"] != out[j]["kind"]:
+                    continue
+                cj = out[j]["centerline_mean_em"]
+                mj = cj[len(cj) // 2]
+                d = math.hypot(mi[0] - mj[0], mi[1] - mj[1])
+                if d > 4.0 and d < min_center_dist:
+                    min_center_dist = d
+                    max_pair_w = 0.5 * (out[i]["width_mean_em"] + out[j]["width_mean_em"])
+        if math.isfinite(min_center_dist) and max_pair_w > 0.0:
+            avail = min_center_dist - min_clearance_em
+            if avail < max_pair_w:
+                ratio = max(0.55, avail / max(1.0, max_pair_w))
+                for item in out:
+                    item["width_mean_em"] = round(max(8.0, item["width_mean_em"] * ratio), 2)
     return out

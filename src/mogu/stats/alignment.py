@@ -156,3 +156,102 @@ def stroke_geometry_tokens(stroke: dict[str, Any]) -> dict[str, float]:
         "exit_width_ratio": round(float(ws[-1]) / mean_w, 4),
         "width_mean_em": round(mean_w, 3),
     }
+
+
+# Deterministic cursive / running-script radical ligature topologies (Stroke-Group Hypergraph)
+ALLOGRAPH_LIGATURE_RULES: dict[str, list[list[str]]] = {
+    "氵": [["dian", "dian", "ti"], ["dian", "wan"], ["wan"]],
+    "言": [["dian", "heng", "heng", "heng", "shu", "zhe", "heng"], ["dian", "zhe", "wan"]],
+    "讠": [["dian", "zhe"], ["wan"]],
+    "辶": [["dian", "zhe", "na"], ["dian", "wan"]],
+    "門": [["shu", "zhe", "heng", "heng", "shu", "zhe", "heng", "heng"], ["shu", "wan", "gou"]],
+    "糸": [["zhe", "zhe", "dian", "shu", "pie", "dian"], ["wan", "ti"]],
+    "口": [["shu", "zhe", "heng"], ["shu", "wan"], ["wan"]],
+    "心": [["dian", "wan", "dian", "dian"], ["dian", "wan"]],
+    "艹": [["heng", "shu", "shu"], ["heng", "wan"], ["wan"]],
+    "木": [["heng", "shu", "pie", "na"], ["heng", "shu", "wan"]],
+    "日": [["shu", "zhe", "heng", "heng"], ["shu", "zhe", "wan"]],
+    "月": [["pie", "zhe", "heng", "heng"], ["pie", "zhe", "wan"]],
+}
+
+
+def strokes_to_continuous_trajectory(
+    strokes: list[dict[str, Any]],
+    *,
+    points_per_stroke: int = 8,
+    air_points: int = 2,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Concatenate strokes + airborne transitions into continuous Gamma(t) with pen-down mask m(t)."""
+    coords: list[list[float]] = []
+    pen_down: list[float] = []
+    prev_end: list[float] | None = None
+
+    for st in strokes:
+        raw = st.get("centerline_em") or st.get("centerline_mean_em") or []
+        if len(raw) < 2:
+            continue
+        rs, _ = resample_centerline(raw, k=points_per_stroke)
+        if prev_end is not None and air_points > 0:
+            for k in range(1, air_points + 1):
+                t = k / (air_points + 1)
+                coords.append([
+                    prev_end[0] * (1.0 - t) + rs[0][0] * t,
+                    prev_end[1] * (1.0 - t) + rs[0][1] * t,
+                ])
+                pen_down.append(0.0)
+        for p in rs:
+            coords.append([float(p[0]), float(p[1])])
+            pen_down.append(1.0)
+        prev_end = [float(rs[-1][0]), float(rs[-1][1])]
+
+    if not coords:
+        return np.zeros((0, 2), dtype=np.float64), np.zeros(0, dtype=np.float64)
+    return np.asarray(coords, dtype=np.float64), np.asarray(pen_down, dtype=np.float64)
+
+
+def align_strokes_curve_dtw(
+    strokes_a: list[dict[str, Any]],
+    strokes_b: list[dict[str, Any]],
+    *,
+    pen_penalty: float = 120.0,
+) -> dict[str, Any]:
+    """Many-to-one 2D Curve-DTW alignment with pen-down mask penalty for running/cursive scripts."""
+    ga, ma = strokes_to_continuous_trajectory(strokes_a)
+    gb, mb = strokes_to_continuous_trajectory(strokes_b)
+    na, nb = len(ga), len(gb)
+    if na == 0 or nb == 0:
+        return {"distance": float("inf"), "path": [], "consensus_points": [], "consensus_pen_down": []}
+
+    dp = np.full((na + 1, nb + 1), float("inf"), dtype=np.float64)
+    dp[0, 0] = 0.0
+    for i in range(1, na + 1):
+        for j in range(1, nb + 1):
+            d_xy = float(math.hypot(ga[i - 1, 0] - gb[j - 1, 0], ga[i - 1, 1] - gb[j - 1, 1]))
+            d_pen = pen_penalty * abs(float(ma[i - 1] - mb[j - 1]))
+            cost = d_xy + d_pen
+            dp[i, j] = cost + min(dp[i - 1, j], dp[i, j - 1], dp[i - 1, j - 1])
+
+    # Backtrack warping path
+    path: list[tuple[int, int]] = []
+    i, j = na, nb
+    while i > 0 and j > 0:
+        path.append((i - 1, j - 1))
+        prev = min(
+            (dp[i - 1, j - 1], i - 1, j - 1),
+            (dp[i - 1, j], i - 1, j),
+            (dp[i, j - 1], i, j - 1),
+            key=lambda x: x[0],
+        )
+        i, j = prev[1], prev[2]
+    path.reverse()
+
+    consensus_pts = [[round(float(0.5 * (ga[ia, 0] + gb[ib, 0])), 2), round(float(0.5 * (ga[ia, 1] + gb[ib, 1])), 2)] for ia, ib in path]
+    consensus_pen = [1 if (ma[ia] + mb[ib]) >= 1.0 else 0 for ia, ib in path]
+    norm_dist = float(dp[na, nb] / max(1, len(path)))
+    return {
+        "distance": round(norm_dist, 3),
+        "path_length": len(path),
+        "path": path,
+        "consensus_points": consensus_pts,
+        "consensus_pen_down": consensus_pen,
+    }

@@ -27,6 +27,7 @@ from mogu.ir.validate import validate_ir_or_plate
 from mogu.orchestrator.pipelines import run_font_pipeline, run_plate_pipeline, run_unseen_pipeline
 from mogu.stats.category import audit_category_skeleton, build_category_skeleton
 from mogu.stats.master_style import build_master_style_pack
+from mogu.stats.skeleton_export import export_target_skeleton_bank
 from mogu.store.blobs import BlobStore
 from mogu.store.repository import Repository
 from mogu.vision.provider import create_vlm_provider
@@ -45,6 +46,22 @@ def _print_json(data: Any) -> None:
 def _open_repo(cfg) -> Repository:
     cfg.ensure_dirs()
     return Repository(cfg.paths.db_path, cfg.paths.os_v2)
+
+
+
+
+def _cmd_export_skeleton_bank(args: argparse.Namespace) -> int:
+    cfg = load_config(args.config)
+    repo = _open_repo(cfg)
+    try:
+        rows = repo.query_glyphs(master_id=args.master, accepted=True if not args.include_unaccepted else None)
+        irs = [repo.load_ir(r) for r in rows]
+        out_path = Path(args.out) if args.out else (cfg.paths.layer2_dir / args.master / "target_style_skeleton.jsonl")
+        summary = export_target_skeleton_bank(irs, out_path, master_id=args.master, script=args.script)
+        _print_json(summary)
+        return 0
+    finally:
+        repo.close()
 
 
 def _cmd_migrate(args: argparse.Namespace) -> int:
@@ -1060,6 +1077,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mogu", description="Mogu Calligraphy Asset Platform v2 CLI")
     parser.add_argument("--config", default=None, help="Path to mogu.toml")
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_exp = sub.add_parser("export-skeleton-bank", help="Export master glyphs as an L1-isomorphic target_style_skeleton.jsonl")
+    p_exp.add_argument("--master", required=True)
+    p_exp.add_argument("--script", default="kai")
+    p_exp.add_argument("--out", default=None)
+    p_exp.add_argument("--include-unaccepted", action="store_true")
+    p_exp.set_defaults(func=_cmd_export_skeleton_bank)
 
     p_mig = sub.add_parser("migrate", help="Migrate legacy L0 chassis to v2")
     p_mig.add_argument("target", choices=["l0"])

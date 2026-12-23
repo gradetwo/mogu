@@ -277,6 +277,59 @@ def convert_mogu_style_pack_to_yanshi_ir(
             }
         )
 
+    stroke_role_distributions: dict[str, Any] = {}
+    raw_role_dists = sp.get("stroke_role_distributions")
+    if isinstance(raw_role_dists, dict):
+        for rkey, raw in raw_role_dists.items():
+            if not isinstance(raw, dict):
+                continue
+            stroke_role_distributions[str(rkey)] = {
+                "kind": str(raw.get("kind") or str(rkey).split(":", 1)[0]),
+                "role": str(raw.get("role") or (str(rkey).split(":", 1)[1] if ":" in str(rkey) else "secondary")),
+                "width_em": _robust_stat(raw.get("width_em")),
+                "width_ratio": _robust_stat(raw.get("width_ratio")),
+                "overhang_ratio": _robust_stat(raw.get("overhang_ratio")),
+                "chord_angle_deg": _robust_stat(raw.get("chord_angle_deg")),
+                "length_em": _robust_stat(raw.get("length_em")),
+            }
+
+    organ_prototypes: list[dict[str, Any]] = []
+    for raw in sp.get("organ_bank") or sp.get("organ_prototypes") or []:
+        if not isinstance(raw, dict):
+            continue
+        duv = raw.get("delta_uv") or []
+        if not isinstance(duv, list) or not duv:
+            continue
+        organ_prototypes.append(
+            {
+                "organ_class": str(raw.get("organ_class") or "entry"),
+                "stroke_kind": str(raw.get("stroke_kind") or "heng"),
+                "style_label": str(raw.get("style_label") or "round"),
+                "delta_uv": [[float(p[0]), float(p[1])] for p in duv if isinstance(p, (list, tuple)) and len(p) >= 2],
+                "width_left_ratio": [float(x) for x in (raw.get("width_left_ratio") or [])],
+                "width_right_ratio": [float(x) for x in (raw.get("width_right_ratio") or [])],
+                "nib_angle_deg": float(raw.get("nib_angle_deg") or 45.0),
+                "sample_count": int(raw.get("sample_count") or 1),
+            }
+        )
+
+    arch_bowing_raw = sp.get("arch_bowing_coeff")
+    arch_bowing_coeff = _robust_stat(arch_bowing_raw) if isinstance(arch_bowing_raw, dict) else None
+
+    posture_cage_raw = sp.get("posture_cage")
+    posture_cage = None
+    if isinstance(posture_cage_raw, dict) and all(k in posture_cage_raw for k in ("tl", "tr", "br", "bl")):
+        posture_cage = {
+            "tl": [float(posture_cage_raw["tl"][0]), float(posture_cage_raw["tl"][1])],
+            "tr": [float(posture_cage_raw["tr"][0]), float(posture_cage_raw["tr"][1])],
+            "br": [float(posture_cage_raw["br"][0]), float(posture_cage_raw["br"][1])],
+            "bl": [float(posture_cage_raw["bl"][0]), float(posture_cage_raw["bl"][1])],
+            "top_bottom_ratio": float(posture_cage_raw.get("top_bottom_ratio", 1.0)),
+            "left_right_taper": float(posture_cage_raw.get("left_right_taper", 1.0)),
+            "global_tilt_deg": float(posture_cage_raw.get("global_tilt_deg", 0.0)),
+            "sample_count": int(posture_cage_raw.get("sample_count", 0)),
+        }
+
     n_eff = float(mat_n_eff or 0.0)
     return {
         "schema_version": "callig-style-pack/2.0",
@@ -295,6 +348,10 @@ def convert_mogu_style_pack_to_yanshi_ir(
         "stroke_kind_distributions": stroke_kind_distributions,
         "slot_distributions": slot_distributions,
         "radical_prototypes": radical_prototypes,
+        "stroke_role_distributions": stroke_role_distributions,
+        "organ_prototypes": organ_prototypes,
+        "arch_bowing_coeff": arch_bowing_coeff,
+        "posture_cage": posture_cage,
         "warnings": [str(w) for w in (sp.get("warnings") or [])],
         "created_at": sp.get("created_at"),
         "input_files": [str(f) for f in (sp.get("input_files") or []) if f],

@@ -996,3 +996,153 @@ def extract_merged_strokes(
         "junctions": sum(1 for n in nodes if n.is_junction),
     })
     return out, meta
+
+
+def disentangle_junction_graph(
+    skel_mask: np.ndarray,
+    edt_map: np.ndarray,
+    *,
+    junction_radius_scale: float = 1.3,
+    pass_cost_threshold: float = 1.35,
+) -> list[dict[str, Any]]:
+    """Disentangle Y/X/T skeleton junction artifacts via junction-zone masking + Hermite bridging.
+
+    1. Masks pixels within ``1.3 * EDT(v)`` around every skeleton node with 8-connected degree >= 3.
+    2. Extracts clean exterior stroke segments with endpoint tangent angle and mean radius.
+    3. Pairs pass-through segments minimizing
+       C_pass(i, j) = w_theta * |pi - |theta_i - theta_j|| + w_col * d_perp / (r_i + r_j) + w_r * |r_i - r_j| / max(r_i, r_j)
+       and bridges them with a cubic Hermite spline + linearly interpolated radius (eliminating
+       junction ink-blob radius spikes).
+    """
+    import cv2
+
+    skel = (skel_mask > 0).astype(np.uint8)
+    h, w = skel.shape[:2]
+    if int(np.sum(skel)) < 4:
+        return []
+
+    # Compute 8-connected neighbor count for every skeleton pixel
+    kernel = np.array([[1, 1, 1], [1, 0, 1], [1, 1, 1]], dtype=np.uint8)
+    deg = cv2.filter2D(skel, cv2.CV_16S, kernel, borderType=cv2.BORDER_CONSTANT) * skel
+    j_ys, j_xs = np.where(deg >= 3)
+
+    # Mask out junction zones of radius 1.3 * EDT(v)
+    clean_mask = skel.copy()
+    for jy, jx in zip(j_ys.tolist(), j_xs.tolist()):
+        rad = max(2, int(round(float(edt_map[jy, jx]) * junction_radius_scale)))
+        cv2.circle(clean_mask, (jx, jy), rad, 0, -1)
+
+    num_labels, labels = cv2.connectedComponents(clean_mask, connectivity=8)
+    segments: list[dict[str, Any]] = []
+    for lbl in range(1, num_labels):
+        ys, xs = np.where(labels == lbl)
+        if len(xs) < 3:
+            continue
+        pts = np.stack([xs.astype(np.float64), ys.astype(np.float64)], axis=1)
+        # Order pixels along principal axis
+        mean = pts.mean(axis=0)
+        centered = pts - mean
+        _, _, vh = np.linalg.svd(centered, full_matrices=False)
+        proj = centered @ vh[0]
+        order = np.argsort(proj)
+        ordered = pts[order]
+        radii = [float(edt_map[int(p[1]), int(p[0])]) for p in ordered]
+        mean_r = max(1.0, float(np.median(radii)))
+
+        # Compute entry and exit unit tangents pointing OUTWARD from segment ends
+        k_tan = min(4, len(ordered) - 1)
+        t_start = ordered[0] - ordered[k_tan]
+        l_s = float(math.hypot(t_start[0], t_start[1])) or 1.0
+        t_start = t_start / l_s
+        t_end = ordered[-1] - ordered[-1 - k_tan]
+        l_e = float(math.hypot(t_end[0], t_end[1])) or 1.0
+        t_end = t_end / l_e
+
+        segments.append({
+            "points": ordered.tolist(),
+            "radii": radii,
+            "mean_r": mean_r,
+            "ends": [
+                (ordered[0].copy(), t_start, float(np.median(radii[: max(1, k_tan)]))),
+                (ordered[-1].copy(), t_end, float(np.median(radii[-max(1, k_tan) :]))),
+            ],
+        })
+
+    if len(segments) <= 1:
+        return [{"points": s["points"], "radii": s["radii"]} for s in segments]
+
+    # Greedy minimum-cost pass-through pairing across junction zones
+    candidates: list[tuple[float, int, int, int, int]] = []
+    for i in range(len(segments)):
+        for ei in (0, 1):
+            pi, ti, ri = segments[i]["ends"][ei]
+            ang_i = math.atan2(ti[1], ti[0])
+            for j in range(i + 1, len(segments)):
+                for ej in (0, 1):
+                    pj, tj, rj = segments[j]["ends"][ej]
+                    dist = float(math.hypot(pj[0] - pi[0], pj[1] - pi[1]))
+                    max_bridge = max(6.0, 4.5 * (ri + rj))
+                    if dist > max_bridge:
+                        continue
+                    ang_j = math.atan2(tj[1], tj[0])
+                    # Opposing outward tangents mean |ang_i - ang_j| ~ pi
+                    ang_diff = abs(((ang_i - ang_j + math.pi) % (2 * math.pi)) - math.pi)
+                    c_theta = abs(math.pi - ang_diff) / (math.pi * 0.5)
+                    # Perpendicular collinearity distance
+                    vec = pj - pi
+                    d_perp = abs(float(vec[0] * (-ti[1]) + vec[1] * ti[0]))
+                    c_col = d_perp / max(2.0, ri + rj)
+                    c_rad = abs(ri - rj) / max(1.0, max(ri, rj))
+                    cost = 0.55 * c_theta + 0.30 * c_col + 0.15 * c_rad
+                    if cost < pass_cost_threshold:
+                        candidates.append((cost, i, ei, j, ej))
+
+    candidates.sort(key=lambda x: x[0])
+    used_ends: set[tuple[int, int]] = set()
+    merged_flags = [False] * len(segments)
+    output: list[dict[str, Any]] = []
+
+    for cost, i, ei, j, ej in candidates:
+        if (i, ei) in used_ends or (j, ej) in used_ends or merged_flags[i] or merged_flags[j]:
+            continue
+        used_ends.add((i, ei))
+        used_ends.add((j, ej))
+        merged_flags[i] = True
+        merged_flags[j] = True
+
+        pts_i = segments[i]["points"] if ei == 1 else list(reversed(segments[i]["points"]))
+        rad_i = segments[i]["radii"] if ei == 1 else list(reversed(segments[i]["radii"]))
+        pts_j = segments[j]["points"] if ej == 0 else list(reversed(segments[j]["points"]))
+        rad_j = segments[j]["radii"] if ej == 0 else list(reversed(segments[j]["radii"]))
+
+        # Cubic Hermite bridge across the masked junction zone with linearly interpolated radius
+        p0 = np.asarray(pts_i[-1], dtype=np.float64)
+        p1 = np.asarray(pts_j[0], dtype=np.float64)
+        chord = float(math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+        m0 = segments[i]["ends"][ei][1] * chord
+        m1 = -segments[j]["ends"][ej][1] * chord
+        r0 = segments[i]["ends"][ei][2]
+        r1 = segments[j]["ends"][ej][2]
+        bridge_pts: list[list[float]] = []
+        bridge_rad: list[float] = []
+        steps = max(3, int(round(chord / 2.0)))
+        for s_idx in range(1, steps):
+            t = s_idx / steps
+            h00 = 2 * t**3 - 3 * t**2 + 1
+            h10 = t**3 - 2 * t**2 + t
+            h01 = -2 * t**3 + 3 * t**2
+            h11 = t**3 - t**2
+            bp = h00 * p0 + h10 * m0 + h01 * p1 + h11 * m1
+            bridge_pts.append([round(float(bp[0]), 2), round(float(bp[1]), 2)])
+            bridge_rad.append(round(float(r0 * (1.0 - t) + r1 * t), 3))
+
+        output.append({
+            "points": pts_i + bridge_pts + pts_j,
+            "radii": rad_i + bridge_rad + rad_j,
+            "bridged": True,
+        })
+
+    for idx, seg in enumerate(segments):
+        if not merged_flags[idx]:
+            output.append({"points": seg["points"], "radii": seg["radii"], "bridged": False})
+    return output

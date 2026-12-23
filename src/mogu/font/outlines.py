@@ -260,3 +260,121 @@ def glyph_ir_to_stroke_polygons(ir_doc: dict[str, Any], *, max_chord_em: float =
         if len(poly) >= 3:
             polys.append(poly)
     return polys
+
+
+def _point_to_seg_dist(pt: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    l2 = dx * dx + dy * dy
+    if l2 <= 1e-12:
+        return math.hypot(pt[0] - a[0], pt[1] - a[1])
+    t = max(0.0, min(1.0, ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / l2))
+    return math.hypot(pt[0] - (a[0] + t * dx), pt[1] - (a[1] + t * dy))
+
+
+def fit_quadratic_bezier_contours(
+    contours: list[list[list[float]]],
+    *,
+    cusp_angle_deg: float = 55.0,
+    max_err_upm: float = 0.8,
+) -> list[list[tuple[float, float, bool]]]:
+    """Convert dense polygon contours into cusp-preserving TrueType quadratic B-spline points.
+
+    Returns contours of ``(x, y, on_curve)`` tuples. Sharp corners / brush tips (> cusp_angle_deg)
+    are locked as on-curve anchor knots; smooth interior runs are fitted with quadratic control
+    points within ``max_err_upm``.
+    """
+    fitted: list[list[tuple[float, float, bool]]] = []
+    for ring in contours:
+        pts = [(float(p[0]), float(p[1])) for p in ring if isinstance(p, (list, tuple)) and len(p) >= 2]
+        if len(pts) < 3:
+            continue
+        # Remove consecutive duplicates
+        dedup: list[tuple[float, float]] = [pts[0]]
+        for p in pts[1:]:
+            if math.hypot(p[0] - dedup[-1][0], p[1] - dedup[-1][1]) > 0.25:
+                dedup.append(p)
+        if len(dedup) >= 2 and math.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) <= 0.25:
+            dedup.pop()
+        n = len(dedup)
+        if n < 3:
+            continue
+
+        # 1. Detect cusp / sharp corner knots (and local X/Y extrema for hinting)
+        corners: list[int] = []
+        for i in range(n):
+            prev_p = dedup[(i - 1) % n]
+            cur_p = dedup[i]
+            next_p = dedup[(i + 1) % n]
+            v1 = (cur_p[0] - prev_p[0], cur_p[1] - prev_p[1])
+            v2 = (next_p[0] - cur_p[0], next_p[1] - cur_p[1])
+            l1 = math.hypot(v1[0], v1[1])
+            l2 = math.hypot(v2[0], v2[1])
+            if l1 < 1e-6 or l2 < 1e-6:
+                continue
+            cos_a = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)))
+            turn = math.degrees(math.acos(cos_a))
+            is_extrema = (
+                (cur_p[0] > prev_p[0] and cur_p[0] >= next_p[0])
+                or (cur_p[0] < prev_p[0] and cur_p[0] <= next_p[0])
+                or (cur_p[1] > prev_p[1] and cur_p[1] >= next_p[1])
+                or (cur_p[1] < prev_p[1] and cur_p[1] <= next_p[1])
+            )
+            if turn >= cusp_angle_deg or is_extrema:
+                corners.append(i)
+        if not corners:
+            corners = [0, n // 3, (2 * n) // 3]
+
+        # 2. Fit each span between consecutive anchor knots with quadratic off-curve control points
+        out_ring: list[tuple[float, float, bool]] = []
+        m = len(corners)
+        for ci in range(m):
+            i0 = corners[ci]
+            i1 = corners[(ci + 1) % m]
+            span: list[tuple[float, float]] = [dedup[i0]]
+            idx = (i0 + 1) % n
+            while idx != i1:
+                span.append(dedup[idx])
+                idx = (idx + 1) % n
+            span.append(dedup[i1])
+
+            out_ring.append((round(span[0][0], 2), round(span[0][1], 2), True))
+            if len(span) <= 2:
+                continue
+
+            # Recursive midpoint quadratic fit
+            stack = [span]
+            while stack:
+                seg = stack.pop()
+                if len(seg) <= 2:
+                    continue
+                p0, p2 = seg[0], seg[-1]
+                mid = seg[len(seg) // 2]
+                # Quadratic Bezier passing through mid at t=0.5 has control point C = 2*mid - 0.5*(p0+p2)
+                cx = 2.0 * mid[0] - 0.5 * (p0[0] + p2[0])
+                cy = 2.0 * mid[1] - 0.5 * (p0[1] + p2[1])
+                # Measure max deviation along seg
+                max_err = 0.0
+                worst_k = len(seg) // 2
+                s_len = len(seg) - 1
+                for k in range(1, s_len):
+                    t = k / s_len
+                    bx = (1 - t) * (1 - t) * p0[0] + 2 * (1 - t) * t * cx + t * t * p2[0]
+                    by = (1 - t) * (1 - t) * p0[1] + 2 * (1 - t) * t * cy + t * t * p2[1]
+                    err = math.hypot(seg[k][0] - bx, seg[k][1] - by)
+                    if err > max_err:
+                        max_err = err
+                        worst_k = k
+                if max_err <= max_err_upm or len(seg) <= 3:
+                    # Emit off-curve control point (skip if collinear)
+                    if _point_to_seg_dist((cx, cy), p0, p2) > 0.35:
+                        out_ring.append((round(cx, 2), round(cy, 2), False))
+                    if p2 != span[-1]:
+                        out_ring.append((round(p2[0], 2), round(p2[1], 2), True))
+                else:
+                    # Subdivide at worst_k (push right half first so left half pops first)
+                    stack.append(seg[worst_k:])
+                    stack.append(seg[: worst_k + 1])
+
+        if len(out_ring) >= 3:
+            fitted.append(out_ring)
+    return fitted

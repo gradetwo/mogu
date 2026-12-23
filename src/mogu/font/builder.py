@@ -26,6 +26,7 @@ from mogu import __version__ as MOGU_VERSION
 from mogu.config import MoguConfig
 from mogu.font.coverage import analyze_ttf_coverage, gb2312_hanzi_set
 from mogu.font.outlines import glyph_ir_to_stroke_polygons
+from mogu.font.homogenize import homogenize_glyph_contours
 from mogu.font.union import OutlineValidationError, union_and_validate_polygons
 from mogu.ir.canonical import canonical_sha256
 
@@ -344,6 +345,30 @@ def _compile_outline_worker(
         return None, str(exc)
 
 
+
+
+def _build_calt_repeat_gsub_feature(fb: FontBuilder, calt_pairs: list[tuple[str, str]]) -> bool:
+    """Compile real Top-2 alternate candidates into OpenType GSUB `calt` for repeated characters."""
+    if not calt_pairs:
+        return False
+    try:
+        from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
+
+        base_names = " ".join(b for b, _ in calt_pairs)
+        alt_names = " ".join(a for _, a in calt_pairs)
+        fea = (
+            f"@REPEAT_CHARS = [{base_names}];\n"
+            f"@REPEAT_CHARS_ALT1 = [{alt_names}];\n"
+            "feature calt {\n"
+            "    sub @REPEAT_CHARS @REPEAT_CHARS' by @REPEAT_CHARS_ALT1;\n"
+            "} calt;\n"
+        )
+        addOpenTypeFeaturesFromString(fb.font, fea)
+        return True
+    except Exception:
+        return False
+
+
 def build_ttf_font(
     cfg: MoguConfig,
     *,
@@ -358,6 +383,10 @@ def build_ttf_font(
     max_area_ratio: float = 0.95,
     outline_cache_dir: Path | None = None,
     script: str | None = None,
+    homogenize: bool = False,
+    exemplar_taming: float = 0.45,
+    synth_rhythm: float = 0.35,
+    alt_glyph_irs: dict[str, dict[str, Any]] | None = None,
 ) -> FontBuildResult:
     """Compile accepted GlyphIR records into a real TTF with vhea/vmtx and manifest.json.
 
@@ -648,6 +677,34 @@ def build_ttf_font(
         vert_map[glyph_order[2]] = glyph_order[2]
 
     fb = FontBuilder(upm, isTTF=True)
+    calt_pairs: list[tuple[str, str]] = []
+    if alt_glyph_irs:
+        for alt_ch, alt_ir in alt_glyph_irs.items():
+            if not alt_ch or len(alt_ch) != 1:
+                continue
+            base_cp = ord(alt_ch)
+            base_gname = cmap.get(base_cp)
+            if not base_gname:
+                continue
+            try:
+                alt_polys = glyph_ir_to_stroke_polygons(alt_ir)
+                alt_contours, _ = union_and_validate_polygons(
+                    alt_polys,
+                    min_area_ratio=min_area_ratio,
+                    max_area_ratio=max_area_ratio,
+                    upm=float(upm),
+                )
+                alt_tt = _contours_to_ttglyph(alt_contours, ascender=ascender)
+                if getattr(alt_tt, "numberOfContours", 0) > 0:
+                    alt_gname = f"{base_gname}.alt1"
+                    if alt_gname not in glyf_table:
+                        glyph_order.append(alt_gname)
+                        glyf_table[alt_gname] = alt_tt
+                        hmtx[alt_gname] = hmtx.get(base_gname, (upm, 0))
+                        vmtx[alt_gname] = vmtx.get(base_gname, (upm, 0))
+                        calt_pairs.append((base_gname, alt_gname))
+            except Exception:
+                continue
     fb.setupGlyphOrder(glyph_order)
     fb.setupCharacterMap(cmap)
     fb.setupGlyf(glyf_table)
@@ -700,6 +757,7 @@ def build_ttf_font(
     )
     fb.setupPost()
     vertical_gsub_features = _build_vertical_gsub_features(fb, vert_map)
+    _calt_enabled = _build_calt_repeat_gsub_feature(fb, calt_pairs)
 
     ttf_path = out_dir / f"{master_id}_{weight}.ttf"
     fb.save(str(ttf_path))

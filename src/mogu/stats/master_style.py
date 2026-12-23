@@ -15,6 +15,12 @@ from mogu.ingest.provenance import ProvenanceGrade, is_allowed_in_style_pack, pr
 from mogu.ir.canonical import atomic_write_json, canonical_script
 from mogu.ir.validate import validate_style_pack
 from mogu.stats.alignment import stroke_geometry_tokens
+from mogu.stats.organs import (
+    compute_arch_bowing_coeff,
+    compute_posture_cage,
+    extract_organ_bank,
+    extract_role_conditioned_distributions,
+)
 from mogu.stats.robust import effective_sample_size, empirical_bayes_shrink, robust_summary, robust_z_scores
 from mogu.stats.component_templates import (
     extract_component_templates,
@@ -640,6 +646,15 @@ def build_master_style_pack(
     )
     radical_prototypes = radical_prototypes[:128]
 
+    kept_irs = [ir_k for _, ir_k, _, _ in kept]
+    kept_wts = [w_k for _, _, w_k, _ in kept]
+    organ_bank = extract_organ_bank(kept_irs, kept_wts)
+    stroke_role_distributions = extract_role_conditioned_distributions(
+        kept_irs, kept_wts, chassis_map=chassis_map
+    )
+    arch_bowing_coeff = compute_arch_bowing_coeff(kept_irs, kept_wts)
+    posture_cage = compute_posture_cage(kept_irs, kept_wts)
+
     style_pack = {
         "schema_version": "1.0",
         "master_id": master_id,
@@ -669,6 +684,10 @@ def build_master_style_pack(
         },
         "shrinkage_to_category": shrinkage_report,
         "radical_prototypes": radical_prototypes,
+        "organ_bank": organ_bank,
+        "stroke_role_distributions": stroke_role_distributions,
+        "arch_bowing_coeff": arch_bowing_coeff,
+        "posture_cage": posture_cage,
         "radical_bank_ref": "radical_bank.jsonl" if (cfg.paths.layer2_dir / master_id / "radical_bank.jsonl").exists() else "",
         "retrieval_weights": {
             "kind_sequence": 1.0,
