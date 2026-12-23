@@ -250,6 +250,7 @@ def align_strokes_curve_dtw(
     norm_dist = float(dp[na, nb] / max(1, len(path)))
     return {
         "distance": round(norm_dist, 3),
+        "dtw_distance": round(norm_dist, 3),
         "path_length": len(path),
         "path": path,
         "consensus_points": consensus_pts,

@@ -1544,6 +1544,12 @@ def run_font_pipeline(
             if 0 < len(q_chars) <= max_q and len(glyph_irs) > len(q_chars):
                 q_set = set(q_chars)
                 kept_irs = [ir for ir in glyph_irs if str(ir.get("char") or "") not in q_set]
+                kept_by_char: dict[str, list[dict[str, Any]]] = {}
+                for g_ir in kept_irs:
+                    ch_k = str(g_ir.get("char") or "")
+                    if len(ch_k) == 1:
+                        kept_by_char.setdefault(ch_k, []).append(g_ir)
+                kept_alts = {ch_k: vs[1] for ch_k, vs in kept_by_char.items() if len(vs) >= 2}
                 rebuilt = build_ttf_font(
                     cfg,
                     master_id=master_id,
@@ -1552,6 +1558,8 @@ def run_font_pipeline(
                     weight=weight,
                     charset=charset,
                     script=resolved_style,
+                    homogenize=homogenize,
+                    alt_glyph_irs=kept_alts or None,
                 )
                 glyph_irs = kept_irs
                 res = rebuilt

@@ -333,23 +333,39 @@ def _rotate_contours_for_vertical(
 def _build_vertical_gsub_features(
     fb: FontBuilder,
     vert_map: dict[str, str],
+    calt_pairs: list[tuple[str, str]] | None = None,
 ) -> list[str]:
-    """Attach real OpenType GSUB `vert` and `vrt2` features to the font builder."""
+    """Attach real OpenType GSUB `vert`, `vrt2` and optional `calt` features in one FEA compile.
+
+    FeaLib's addOpenTypeFeaturesFromString replaces the whole GSUB table, so vertical and
+    calt features must be compiled together or the later call silently drops `vert`/`vrt2`.
+    """
     from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
 
-    if not vert_map:
-        return []
     lines = ["languagesystem DFLT dflt;", "languagesystem hani dflt;"]
-    rules = [f"sub {src} by {dst};" for src, dst in vert_map.items() if src != dst]
-    if not rules:
-        # Keep a valid GSUB table with a harmless identity rule when a font only contains ideographs.
-        src = next(iter(vert_map))
-        rules = [f"sub {src} by {src};"]
-    body = " ".join(rules)
-    lines.append(f"feature vert {{ {body} }} vert;")
-    lines.append(f"feature vrt2 {{ {body} }} vrt2;")
+    has_vert = False
+    if vert_map:
+        has_vert = True
+        rules = [f"sub {src} by {dst};" for src, dst in vert_map.items() if src != dst]
+        if not rules:
+            # Keep a valid GSUB table with a harmless identity rule when a font only contains ideographs.
+            src = next(iter(vert_map))
+            rules = [f"sub {src} by {src};"]
+        body = " ".join(rules)
+        lines.append(f"feature vert {{ {body} }} vert;")
+        lines.append(f"feature vrt2 {{ {body} }} vrt2;")
+    if calt_pairs:
+        base_names = " ".join(b for b, _ in calt_pairs)
+        alt_names = " ".join(a for _, a in calt_pairs)
+        lines.append(f"@REPEAT_CHARS = [{base_names}];")
+        lines.append(f"@REPEAT_CHARS_ALT1 = [{alt_names}];")
+        lines.append("feature calt {")
+        lines.append("    sub @REPEAT_CHARS @REPEAT_CHARS' by @REPEAT_CHARS_ALT1;")
+        lines.append("} calt;")
+    if not has_vert and not calt_pairs:
+        return []
     addOpenTypeFeaturesFromString(fb.font, "\n".join(lines))
-    return ["vert", "vrt2"]
+    return ["vert", "vrt2"] if has_vert else []
 
 
 
@@ -384,27 +400,6 @@ def _compile_outline_worker(
 
 
 
-
-def _build_calt_repeat_gsub_feature(fb: FontBuilder, calt_pairs: list[tuple[str, str]]) -> bool:
-    """Compile real Top-2 alternate candidates into OpenType GSUB `calt` for repeated characters."""
-    if not calt_pairs:
-        return False
-    try:
-        from fontTools.feaLib.builder import addOpenTypeFeaturesFromString
-
-        base_names = " ".join(b for b, _ in calt_pairs)
-        alt_names = " ".join(a for _, a in calt_pairs)
-        fea = (
-            f"@REPEAT_CHARS = [{base_names}];\n"
-            f"@REPEAT_CHARS_ALT1 = [{alt_names}];\n"
-            "feature calt {\n"
-            "    sub @REPEAT_CHARS @REPEAT_CHARS' by @REPEAT_CHARS_ALT1;\n"
-            "} calt;\n"
-        )
-        addOpenTypeFeaturesFromString(fb.font, fea)
-        return True
-    except Exception:
-        return False
 
 
 def build_ttf_font(
@@ -622,6 +617,19 @@ def build_ttf_font(
                 )
                 continue
             try:
+                if homogenize and contours:
+                    prov = cand.get("ir", {}).get("provenance") or {}
+                    is_auth = str(prov.get("provenance_grade") or "authentic") in ("authentic", "tracing_copy")
+                    n_strokes = len(cand.get("ir", {}).get("strokes") or []) or 8
+                    hom_c = homogenize_glyph_contours(
+                        [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in contours],
+                        char=str(cand.get("char") or ""),
+                        stroke_count=n_strokes,
+                        is_authentic=is_auth,
+                        target_centroid=(float(upm) * 0.5, float(upm) * 0.5),
+                        upm=float(upm),
+                    )
+                    contours = [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in hom_c]
                 ttg = _contours_to_ttglyph(contours, ascender=ascender)
             except OutlineValidationError as exc:
                 failed_glyphs.append(
@@ -732,6 +740,18 @@ def build_ttf_font(
                     max_area_ratio=max_area_ratio,
                     upm=float(upm),
                 )
+                if homogenize and alt_contours:
+                    alt_prov = alt_ir.get("provenance") or {}
+                    alt_auth = str(alt_prov.get("provenance_grade") or "authentic") in ("authentic", "tracing_copy")
+                    alt_contours_h = homogenize_glyph_contours(
+                        [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in alt_contours],
+                        char=str(alt_ch),
+                        stroke_count=len(alt_ir.get("strokes") or []) or 8,
+                        is_authentic=alt_auth,
+                        target_centroid=(float(upm) * 0.5, float(upm) * 0.5),
+                        upm=float(upm),
+                    )
+                    alt_contours = [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in alt_contours_h]
                 alt_tt = _contours_to_ttglyph(alt_contours, ascender=ascender)
                 if getattr(alt_tt, "numberOfContours", 0) > 0:
                     alt_gname = f"{base_gname}.alt1"
@@ -794,8 +814,7 @@ def build_ttf_font(
         achVendID="MOGU",
     )
     fb.setupPost()
-    vertical_gsub_features = _build_vertical_gsub_features(fb, vert_map)
-    _calt_enabled = _build_calt_repeat_gsub_feature(fb, calt_pairs)
+    vertical_gsub_features = _build_vertical_gsub_features(fb, vert_map, calt_pairs)
 
     ttf_path = out_dir / f"{master_id}_{weight}.ttf"
     fb.save(str(ttf_path))
@@ -874,6 +893,7 @@ def build_ttf_font(
             "vertical_gsub_supported": bool(vertical_gsub_features),
             "vertical_gsub_features": vertical_gsub_features,
             "vertical_gsub_substitutions": len(vert_map),
+            "repeat_calt_supported": bool(calt_pairs),
             "web_woff2_export": woff2_path is not None,
             "web_woff_export": woff_path is not None,
         },

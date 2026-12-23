@@ -237,8 +237,8 @@ def test_p2_optical_homogenization_bezier_and_calt_ttf_build(tmp_path: Path) -> 
     assert res.ttf_path.exists()
     tt = TTFont(str(res.ttf_path))
     assert "GSUB" in tt
-    tags = [fr.FeatureTag for fr in tt["GSUB"].table.FeatureList.FeatureRecord]
-    assert "calt" in tags
+    tags = {fr.FeatureTag for fr in tt["GSUB"].table.FeatureList.FeatureRecord}
+    assert {"calt", "vert", "vrt2"} <= tags
     assert any(g.endswith(".alt1") for g in tt.getGlyphOrder())
 
 
@@ -267,6 +267,7 @@ def test_p2_junction_disentanglement_and_curve_dtw() -> None:
     ]
     aligned = align_strokes_curve_dtw(kai_shui, cursive_shui)
     assert aligned["distance"] < 120.0
+    assert aligned["dtw_distance"] == aligned["distance"]
     assert len(aligned["consensus_points"]) > 10
 
 

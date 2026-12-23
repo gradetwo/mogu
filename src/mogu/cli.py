@@ -53,7 +53,7 @@ def _open_repo(cfg) -> Repository:
 def _cmd_select_exemplars(args: argparse.Namespace) -> int:
     from mogu.corpus.active_select import select_golden_exemplars
 
-    cfg = _load_cfg(args)
+    cfg = load_config(args.config)
     chassis_path = Path(args.chassis) if args.chassis else (cfg.paths.layer0_dir / "chassis_10k.jsonl")
     rows: list[dict[str, Any]] = []
     if chassis_path.exists():

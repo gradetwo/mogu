@@ -14,7 +14,6 @@ from mogu.config import MoguConfig
 from mogu.ingest.provenance import is_allowed_in_category_skeleton, provenance_weight
 from mogu.ir.canonical import atomic_write_json, canonical_script, sha256_json
 from mogu.stats.alignment import (
-    align_strokes_curve_dtw,
     compute_pca_modes,
     match_strokes_hungarian,
     resample_centerline,
@@ -136,7 +135,7 @@ def build_category_skeleton(
     advanced_obs_scales: list[tuple[float, float]] = []
     comp_pool: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
     comp_any_slot: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    template_bank: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    template_best: dict[tuple[str, str, str], tuple[tuple[float, int], dict[str, Any]]] = {}
     chassis_map = load_chassis_map(cfg)
 
     for r in all_rows:
@@ -152,7 +151,6 @@ def build_category_skeleton(
         # radicals+slots before any L1 statistic sees them.
         ir = normalize_ir_for_components(ir, chassis_map.get(str(ir.get("char") or "")))
         ir["_weight"] = w
-        by_char[ir["char"]].append(ir)
         prov = ir.get("provenance") if isinstance(ir.get("provenance"), dict) else {}
         src = ir.get("source") if isinstance(ir.get("source"), dict) else {}
         group_key = (
@@ -192,7 +190,46 @@ def build_category_skeleton(
         for tpl in extract_component_templates(
             ir, chassis_map.get(str(ir.get("char") or "")), weight=w, confidence=conf_g
         ):
-            template_bank[tpl["radical"]].append(tpl)
+            tkey = (
+                str(tpl.get("radical") or ""),
+                str(tpl.get("component_slot_name") or "single"),
+                str(tpl.get("structure_op") or "single"),
+            )
+            tscore = (
+                float(tpl.get("weight", 1.0)) * float(tpl.get("confidence", 0.8)),
+                int(tpl.get("stroke_count", 0)),
+            )
+            prev_tpl = template_best.get(tkey)
+            if prev_tpl is None or tscore > prev_tpl[0]:
+                template_best[tkey] = (tscore, tpl)
+        # Keep only the minimal fields consumed by the observed/mixed skeleton builders;
+        # full GlyphIR documents carry large evidence/morphology blobs that caused >3.4 GB
+        # peak RSS on the 51k-glyph running script under a 4 GB box.
+        compact_strokes = [
+            {
+                "kind": st.get("kind"),
+                "centerline_em": st.get("centerline_em") or [],
+                "widths_em": st.get("widths_em") or [],
+                "component_slot": st.get("component_slot", 0),
+            }
+            for st in ir.get("strokes") or []
+        ]
+        by_char[ir["char"]].append(
+            {
+                "char": ir["char"],
+                "provenance": {"master_id": prov.get("master_id", "")},
+                "quality": {"confidence": conf_g},
+                "_weight": w,
+                "strokes": compact_strokes,
+            }
+        )
+
+    # One best template per (radical, slot, structure_op) is sufficient: select_component_template()
+    # is an argmax over those exact attributes, so pruning the bank is output-equivalent.
+    template_bank: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for (rad, _slot, _op), (_score, tpl) in template_best.items():
+        template_bank[rad].append(tpl)
+    del template_best
 
     # 2. Aggregate stroke_stats.json & component_stats.json
     stroke_stats: dict[str, Any] = {}
@@ -302,9 +339,6 @@ def build_category_skeleton(
                     ]
                     cand_curves = [c for c, _ in cand_resampled]
                     cand_kinds = [st["kind"] for st in cand_strokes]
-                    if cat in ("running", "cursive") and len(cand_strokes) != len(ref_strokes):
-                        _dtw = align_strokes_curve_dtw(ref_strokes, cand_strokes)
-                        ir["_curve_dtw_distance"] = _dtw.get("dtw_distance")
                     matches = match_strokes_hungarian(
                         ref_curves,
                         cand_curves,
@@ -443,8 +477,8 @@ def build_category_skeleton(
                     )
                     if tpl is not None:
                         eff_tpl = tpl
-                        if str(tpl.get("slot") or "single") != sl:
-                            eff_tpl = adapt_component_cross_slot(tpl, target_slot=sl)
+                        if str(tpl.get("component_slot_name") or "single").lower() != sl.lower():
+                            eff_tpl = adapt_component_cross_slot(tpl, target_slot_name=sl)
                         mapped = map_template_to_box(eff_tpl, comp_boxes[idx_c], idx_c)
                         if mapped:
                             out_strokes.extend(mapped)
