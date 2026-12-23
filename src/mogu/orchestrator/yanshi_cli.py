@@ -46,7 +46,7 @@ def _find_ir(out_dir: Path, explicit: Path | None = None) -> Path | None:
             doc = json.loads(p.read_text(encoding="utf-8"))
         except Exception:
             continue
-        if isinstance(doc, dict) and ("glyphs" in doc or doc.get("ir_version") or doc.get("kind")):
+        if isinstance(doc, dict) and isinstance(doc.get("glyphs"), list) and (doc.get("ir_version") or doc.get("kind")):
             return p
     return None
 
@@ -62,6 +62,7 @@ def _run_fit_command(
     work_size: int = 128,
     passes: int | None = None,
     timeout_sec: int = 180,
+    evidence_level: str = "none",
     extra_args: list[str] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -82,7 +83,7 @@ def _run_fit_command(
         "--out-ir",
         str(out_ir),
         "--evidence-level",
-        "none",
+        str(evidence_level or "none"),
     ]
     if subcommand == "fit-single":
         cmd.extend(["--layout", "single_char"])
@@ -125,6 +126,7 @@ def run_fit_single(
     work_size: int = 128,
     passes: int | None = None,
     timeout_sec: int = 180,
+    evidence_level: str = "none",
 ) -> dict[str, Any]:
     """Run ``yanshi-fit fit-single`` and return the parsed IR document."""
     _, doc = _run_fit_command(
@@ -137,6 +139,7 @@ def run_fit_single(
         work_size=work_size,
         passes=passes,
         timeout_sec=timeout_sec,
+        evidence_level=evidence_level,
     )
     return doc
 
@@ -152,6 +155,7 @@ def run_fit_plate(
     passes: int | None = None,
     timeout_sec: int = 180,
     master: str | None = None,
+    evidence_level: str = "none",
 ) -> dict[str, Any]:
     """Run ``yanshi-fit fit-plate`` and return the parsed IR document."""
     extra = ["--master", str(master)] if master else None
@@ -165,6 +169,7 @@ def run_fit_plate(
         work_size=work_size,
         passes=passes,
         timeout_sec=timeout_sec,
+        evidence_level=evidence_level,
         extra_args=extra,
     )
     return doc

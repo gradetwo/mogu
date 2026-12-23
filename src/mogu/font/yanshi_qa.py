@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -86,13 +87,36 @@ def _evaluate_quality(
     max_width_err: float,
 ) -> dict[str, Any]:
     metrics = quality.get("metrics") if isinstance(quality.get("metrics"), dict) else {}
-    loss = float(metrics.get("total_loss", 0.0) or 0.0)
-    iou = float(metrics.get("soft_iou", 1.0) or 0.0)
-    conf = float(quality.get("confidence", 0.0) or 0.0)
-    width_err = float(metrics.get("width_rel_err", 0.0) or 0.0)
-    topo_ok = bool(metrics.get("topology_ok", True))
-    count_ok = bool(metrics.get("topology_count_ok", True))
     flags: list[str] = []
+
+    def _req_float(src: dict[str, Any], key: str, fail_default: float) -> float:
+        raw = src.get(key)
+        if raw is None:
+            flags.append(f"missing_metric:{key}")
+            return fail_default
+        try:
+            v = float(raw)
+        except (TypeError, ValueError):
+            flags.append(f"invalid_metric:{key}")
+            return fail_default
+        if not math.isfinite(v):
+            flags.append(f"non_finite_metric:{key}")
+            return fail_default
+        return v
+
+    def _req_bool(src: dict[str, Any], key: str) -> bool:
+        raw = src.get(key)
+        if raw is None:
+            flags.append(f"missing_metric:{key}")
+            return False
+        return bool(raw)
+
+    loss = _req_float(metrics, "total_loss", 1.5)
+    iou = _req_float(metrics, "soft_iou", 0.0)
+    conf = _req_float(quality, "confidence", 0.0)
+    width_err = _req_float(metrics, "width_rel_err", 1.0)
+    topo_ok = _req_bool(metrics, "topology_ok")
+    count_ok = _req_bool(metrics, "topology_count_ok")
     if not topo_ok:
         flags.append("topology_not_ok")
     if not count_ok:
@@ -153,6 +177,7 @@ def run_yanshi_font_qa(
     min_confidence: float = DEFAULT_MIN_CONFIDENCE,
     max_width_err: float = DEFAULT_MAX_WIDTH_ERR,
     progress: bool = True,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Score sampled compiled TTF glyphs with yanshi-fit and return a QA report."""
     fit_bin = fit_bin or "yanshi-fit"
@@ -162,8 +187,8 @@ def run_yanshi_font_qa(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     selected = _select_chars(ttf, chars, limit)
-    results: list[dict[str, Any]] = []
-    for ch in selected:
+
+    def _eval_one(ch: str) -> dict[str, Any]:
         rec: dict[str, Any] = {"char": ch, "status": "skipped"}
         cp = ord(ch)
         rdir = out / f"yanshi_fit_{cp:04X}"
@@ -201,15 +226,39 @@ def run_yanshi_font_qa(
             })
         except (YanshiFitError, Exception) as exc:
             rec.update({"status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]})
-        results.append(rec)
+        return rec
+
+    n_workers = max(1, int(workers or 1))
+    if n_workers > 1 and len(selected) > 1:
+        with ThreadPoolExecutor(max_workers=min(n_workers, len(selected))) as pool:
+            results = list(pool.map(_eval_one, selected))
+    else:
+        results = [_eval_one(ch) for ch in selected]
+
     flagged = [r for r in results if r.get("flagged")]
     scored = [r for r in results if r.get("status") == "scored"]
-    failure_reason = None if selected else "no_mapped_glyphs_in_ttf"
+    error_count = sum(1 for r in results if r.get("status") == "error")
+    passed = len(selected) > 0 and error_count == 0 and len(flagged) == 0 and len(scored) == len(selected)
+    if not selected:
+        failure_reason = "no_mapped_glyphs_in_ttf"
+        status = "no_mapped_glyphs"
+    elif error_count > 0:
+        failure_reason = f"yanshi_fit_errors:{error_count}"
+        status = "error"
+    elif flagged:
+        failure_reason = f"flagged_glyphs:{len(flagged)}"
+        status = "flagged"
+    else:
+        failure_reason = None
+        status = "passed"
+    report_file = out / "yanshi_qa.json"
     report = {
         "schema_version": "font-yanshi-qa/1.0",
         "ttf_path": str(ttf),
         "script": script,
+        "status": status,
         "failure_reason": failure_reason,
+        "report_path": str(report_file),
         "thresholds": {
             "max_total_loss": max_loss,
             "min_soft_iou": min_iou,
@@ -218,34 +267,53 @@ def run_yanshi_font_qa(
         },
         "sampled_count": len(selected),
         "scored_count": len(scored),
-        "error_count": sum(1 for r in results if r.get("status") == "error"),
+        "error_count": error_count,
         "flagged_count": len(flagged),
-        "passed": len(flagged) == 0 and len(scored) > 0,
+        "passed": passed,
         "mean_score": round(sum(float(r.get("score", 0.0)) for r in scored) / max(1, len(scored)), 4),
         "results": results,
     }
-    (out / "yanshi_qa.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    report_file.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report
 
 
-def attach_yanshi_qa_to_manifest(build_dir: str | Path, report: dict[str, Any]) -> dict[str, Any]:
-    """Persist the yanshi QA summary into ``manifest.json`` without clobbering VLM fields."""
+def attach_yanshi_qa_to_manifest(
+    build_dir: str | Path,
+    report: dict[str, Any],
+    *,
+    report_path: str | Path | None = None,
+    repo: Any = None,
+    font_id: str | None = None,
+) -> dict[str, Any]:
+    """Persist the yanshi QA summary into ``manifest.json`` (and optionally SQLite fonts table)."""
     bd = Path(build_dir)
     mp = bd / "manifest.json"
     if not mp.exists():
         raise FileNotFoundError(f"manifest not found: {mp}")
     manifest = json.loads(mp.read_text(encoding="utf-8"))
+    resolved_report_path = str(report_path or report.get("report_path") or (bd / "yanshi_qa" / "yanshi_qa.json"))
+    qa_status = str(report.get("status") or ("passed" if report.get("passed") else ("error" if int(report.get("error_count") or 0) > 0 else "flagged")))
     manifest["yanshi_qa"] = {
         "schema_version": report.get("schema_version"),
-        "passed": report.get("passed"),
+        "status": qa_status,
+        "passed": bool(report.get("passed")),
+        "failure_reason": report.get("failure_reason"),
         "sampled_count": report.get("sampled_count"),
         "scored_count": report.get("scored_count"),
+        "error_count": report.get("error_count", 0),
         "flagged_count": report.get("flagged_count"),
         "mean_score": report.get("mean_score"),
         "flagged_chars": [r.get("char") for r in (report.get("results") or []) if r.get("flagged")],
-        "report_path": str(bd / "yanshi_qa" / "yanshi_qa.json"),
+        "report_path": resolved_report_path,
         "thresholds": report.get("thresholds"),
     }
-    manifest["yanshi_qa_status"] = "passed" if report.get("passed") else "flagged"
+    manifest["yanshi_qa_status"] = qa_status
     mp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    fid = font_id or manifest.get("font_id")
+    if repo is not None and fid and hasattr(repo, "conn"):
+        try:
+            repo.conn.execute("UPDATE fonts SET qa_status = ? WHERE font_id = ?", (qa_status, str(fid)))
+            repo.conn.commit()
+        except Exception:  # noqa: BLE001
+            pass
     return manifest

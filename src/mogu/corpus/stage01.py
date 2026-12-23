@@ -392,18 +392,56 @@ def compute_stage0_from_crop(
 # Stage 1 skeleton + keypoints
 # ---------------------------------------------------------------------------
 def _skeletonize_fallback(mask: np.ndarray) -> np.ndarray:
-    img = mask.astype(np.uint8) * 255
-    skel = np.zeros_like(img)
-    k = cv2.getStructuringElement(cv2.MORPH_CROSS, (3, 3))
-    temp = img.copy()
-    for _ in range(32):
-        er = cv2.erode(temp, k)
-        op = cv2.dilate(er, k)
-        skel = cv2.bitwise_or(skel, cv2.subtract(temp, op))
-        temp = er
-        if cv2.countNonZero(temp) == 0:
+    """Topology-preserving Zhang-Suen thinning fallback when scikit-image is absent."""
+    img = (mask > 0).astype(np.uint8)
+    padded = np.pad(img, 1, mode="constant", constant_values=0)
+    for _ in range(128):
+        changed = False
+        for step in (0, 1):
+            p2 = padded[:-2, 1:-1]
+            p3 = padded[:-2, 2:]
+            p4 = padded[1:-1, 2:]
+            p5 = padded[2:, 2:]
+            p6 = padded[2:, 1:-1]
+            p7 = padded[2:, :-2]
+            p8 = padded[1:-1, :-2]
+            p9 = padded[:-2, :-2]
+            c = padded[1:-1, 1:-1]
+            neighbors = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9
+            transitions = (
+                ((p2 == 0) & (p3 == 1)).astype(np.uint8)
+                + ((p3 == 0) & (p4 == 1)).astype(np.uint8)
+                + ((p4 == 0) & (p5 == 1)).astype(np.uint8)
+                + ((p5 == 0) & (p6 == 1)).astype(np.uint8)
+                + ((p6 == 0) & (p7 == 1)).astype(np.uint8)
+                + ((p7 == 0) & (p8 == 1)).astype(np.uint8)
+                + ((p8 == 0) & (p9 == 1)).astype(np.uint8)
+                + ((p9 == 0) & (p2 == 1)).astype(np.uint8)
+            )
+            if step == 0:
+                cond = (
+                    (c == 1)
+                    & (neighbors >= 2)
+                    & (neighbors <= 6)
+                    & (transitions == 1)
+                    & ((p2 * p4 * p6) == 0)
+                    & ((p4 * p6 * p8) == 0)
+                )
+            else:
+                cond = (
+                    (c == 1)
+                    & (neighbors >= 2)
+                    & (neighbors <= 6)
+                    & (transitions == 1)
+                    & ((p2 * p4 * p8) == 0)
+                    & ((p2 * p6 * p8) == 0)
+                )
+            if np.any(cond):
+                padded[1:-1, 1:-1][cond] = 0
+                changed = True
+        if not changed:
             break
-    return skel > 0
+    return padded[1:-1, 1:-1] > 0
 
 
 def _skeletonize(mask: np.ndarray) -> np.ndarray:

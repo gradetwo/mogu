@@ -413,7 +413,7 @@ def _fetch_hcsu(
                 stats["failed"] += sum(1 for r in missing if str(r["source_id"]).startswith(f"hcsu:{subset}:"))
                 continue
             zpath = zip_dir / f"{subset}.zip"
-            if not zpath.exists() or zpath.stat().st_size < 1024:
+            if not zpath.exists() or not zipfile.is_zipfile(zpath):
                 try:
                     _download_file(client, url, zpath)
                 except Exception as exc:  # noqa: BLE001

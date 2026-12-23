@@ -34,20 +34,25 @@ def load_skeleton_index(cfg: MoguConfig, script: str) -> tuple[dict[str, dict[st
     return index, version
 
 
+_SKELETON_INDEX_CACHE: dict[Path, tuple[int, int, dict[str, dict[str, Any]], str]] = {}
+
+
 def _find_skeleton_entry(cfg: MoguConfig, script: str, char: str) -> tuple[dict[str, Any] | None, str]:
     cat = canonical_script(script)
     jsonl = cfg.paths.layer1_dir / cat / "skeleton.jsonl"
     if not jsonl.exists():
         return None, "missing"
-    with jsonl.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            row = json.loads(line)
-            if row.get("char") == char:
-                return row, str(row.get("version", "2.0.0"))
-    return None, "2.0.0"
+    st = jsonl.stat()
+    cached = _SKELETON_INDEX_CACHE.get(jsonl)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        idx, ver = cached[2], cached[3]
+    else:
+        idx, ver = load_skeleton_index(cfg, script)
+        _SKELETON_INDEX_CACHE[jsonl] = (st.st_mtime_ns, st.st_size, idx, ver)
+    row = idx.get(char)
+    if row is not None:
+        return row, str(row.get("version", ver))
+    return None, ver
 
 
 def _load_style_pack(cfg: MoguConfig, master_id: str) -> dict[str, Any] | None:
@@ -166,8 +171,8 @@ def convert_mogu_style_pack_to_yanshi_ir(
         return None
     sp = style_pack
     created = sp.get("created_from") or {}
-    total_glyphs = int(created.get("glyph_count", 0) or 0)
-    accepted_glyphs = total_glyphs
+    total_glyphs = int(created.get("total_glyphs", created.get("glyph_count", 0)) or 0)
+    accepted_glyphs = int(created.get("accepted_glyphs", created.get("glyph_count", total_glyphs)) or 0)
     mat_section = sp.get("material") if isinstance(sp.get("material"), dict) else {}
     mat_med = mat_section.get("median") if isinstance(mat_section.get("median"), dict) else {}
     mat_dist = mat_section.get("distribution") if isinstance(mat_section.get("distribution"), dict) else {}
@@ -188,7 +193,7 @@ def convert_mogu_style_pack_to_yanshi_ir(
             "paper_kind": paper_kind,
             "water_load": min(0.90, max(0.15, _mf("water_load", 0.45))),
             "dry_edge_crispness": min(1.0, max(0.0, _mf("dry_edge_crispness", 0.35))),
-            "ink_floor_luma": 0.0,
+            "ink_floor_luma": min(1.0, max(0.0, _mf("ink_floor_luma", 0.0))),
             "tip_ink": min(1.0, max(0.25, _mf("tip_ink", 0.88))),
             "belly_ink": min(0.95, max(0.20, _mf("belly_ink", 0.72))),
             "size_scale": min(2.2, max(0.5, _mf("size_scale", 1.0))),
@@ -199,7 +204,7 @@ def convert_mogu_style_pack_to_yanshi_ir(
         "fitted_nib_ar": float(mat_med["fitted_nib_ar"])
         if mat_med.get("fitted_nib_ar") is not None
         else None,
-        "side_brush_ratio": 0.0,
+        "side_brush_ratio": min(1.0, max(0.0, _mf("side_brush_ratio", 0.0))),
         "confidence": min(1.0, max(0.0, mat_n_eff / (mat_n_eff + 3.0))) if mat_n_eff > 0 else 0.0,
     }
 
@@ -290,9 +295,9 @@ def convert_mogu_style_pack_to_yanshi_ir(
         "stroke_kind_distributions": stroke_kind_distributions,
         "slot_distributions": slot_distributions,
         "radical_prototypes": radical_prototypes,
-        "warnings": [],
-        "created_at": None,
-        "input_files": [],
+        "warnings": [str(w) for w in (sp.get("warnings") or [])],
+        "created_at": sp.get("created_at"),
+        "input_files": [str(f) for f in (sp.get("input_files") or []) if f],
     }
 
 
@@ -406,63 +411,46 @@ def build_style_fit_request(
                     "max": round(med + 2.0 * mad, 4),
                 }
 
-    # Merge Stage 2B ink-tone / flying-white / dry-brush derived bounds into material_bounds.
-    # When a plate-fitted bound exists, blend 65% plate + 35% morphology (bounded union)
-    # instead of ignoring morphology; when absent morphology provides the full bound.
-    if morphology_prior:
-        for k, v in (morphology_prior.get("material_hints") or {}).items():
-            fv = float(v)
-            span = max(0.05, abs(fv) * 0.25)
-            m_min = round(max(0.0, fv - span), 4)
-            m_max = round(min(1.0, fv + span), 4)
-            if k not in material_bounds:
-                material_bounds[k] = {
-                    "median": round(fv, 4),
-                    "min": m_min,
-                    "max": m_max,
-                    "source": "morphology_prior",
-                }
-            else:
-                b = material_bounds[k]
-                plate_med = float(b.get("median", fv))
-                blended = 0.65 * plate_med + 0.35 * fv
-                material_bounds[k] = {
-                    "median": round(blended, 4),
-                    "min": round(min(float(b.get("min", plate_med)), m_min), 4),
-                    "max": round(max(float(b.get("max", plate_med)), m_max), 4),
-                    "plate_median": round(plate_med, 4),
-                    "morphology_median": round(fv, 4),
-                    "source": "blended_style_pack+morphology_prior",
-                }
-
-    # Physics prior from real yanshi-fit plate runs on master exemplars.  It reuses the
-    # existing yanshi `material_bounds` channel (no private request fields) and records a
-    # compact summary in retrieval provenance for BlindRank / auditing.
+    # Explicit normalized multi-source prior blending (style_pack=0.45, morphology=0.25, physics=0.30).
     physics_prior = style_pack.get("physics_prior") if isinstance(style_pack, dict) else None
-    if isinstance(physics_prior, dict):
-        for k, v in (physics_prior.get("material_hints") or {}).items():
-            fv = float(v)
+    morph_hints = (morphology_prior.get("material_hints") or {}) if isinstance(morphology_prior, dict) else {}
+    phys_hints = (physics_prior.get("material_hints") or {}) if isinstance(physics_prior, dict) else {}
+    all_mat_keys = list(dict.fromkeys([*material_bounds.keys(), *morph_hints.keys(), *phys_hints.keys()]))
+    for k in all_mat_keys:
+        hi_cap = 2.5 if k == "size_scale" else 1.0
+        entries: list[tuple[str, float, float, float, float]] = []
+        if k in material_bounds:
+            b = material_bounds[k]
+            pm = float(b.get("median", 0.0))
+            entries.append(("style_pack", 0.45, pm, float(b.get("min", pm)), float(b.get("max", pm))))
+        if k in morph_hints:
+            fv = float(morph_hints[k])
+            span = max(0.05, abs(fv) * 0.25)
+            entries.append(("morphology_prior", 0.25, fv, max(0.0, fv - span), min(hi_cap, fv + span)))
+        if k in phys_hints:
+            fv = float(phys_hints[k])
             span = max(0.05, abs(fv) * 0.20)
-            p_min = round(max(0.0, fv - span), 4)
-            p_max = round(min(1.0 if k != "size_scale" else 2.5, fv + span), 4)
-            if k not in material_bounds:
-                material_bounds[k] = {
-                    "median": round(fv, 4),
-                    "min": p_min,
-                    "max": p_max,
-                    "source": "physics_prior",
-                }
-            else:
-                b = material_bounds[k]
-                base_med = float(b.get("median", fv))
-                blended = 0.60 * base_med + 0.40 * fv
-                material_bounds[k] = {
-                    "median": round(blended, 4),
-                    "min": round(min(float(b.get("min", base_med)), p_min), 4),
-                    "max": round(max(float(b.get("max", base_med)), p_max), 4),
-                    "physics_median": round(fv, 4),
-                    "source": "blended_physics_prior",
-                }
+            entries.append(("physics_prior", 0.30, fv, max(0.0, fv - span), min(hi_cap, fv + span)))
+        if not entries:
+            continue
+        w_sum = sum(w for _, w, _, _, _ in entries)
+        blended_med = sum(w * med for _, w, med, _, _ in entries) / w_sum
+        blended_min = sum(w * lo for _, w, _, lo, _ in entries) / w_sum
+        blended_max = sum(w * hi for _, w, _, _, hi in entries) / w_sum
+        merged: dict[str, Any] = {
+            "median": round(blended_med, 4),
+            "min": round(min(blended_med, blended_min), 4),
+            "max": round(max(blended_med, blended_max), 4),
+            "source": entries[0][0] if len(entries) == 1 else ("blended_physics_prior" if any(s == "physics_prior" for s, _, _, _, _ in entries) else "blended_" + "+".join(s for s, _, _, _, _ in entries)),
+        }
+        for src_name, _, med, _, _ in entries:
+            if src_name == "style_pack" and len(entries) > 1:
+                merged["plate_median"] = round(med, 4)
+            elif src_name == "morphology_prior" and len(entries) > 1:
+                merged["morphology_median"] = round(med, 4)
+            elif src_name == "physics_prior" and len(entries) > 1:
+                merged["physics_median"] = round(med, 4)
+        material_bounds[k] = merged
 
     yanshi_style_pack = convert_mogu_style_pack_to_yanshi_ir(style_pack, master_id=master_id, script=script)
     payload: dict[str, Any] = {

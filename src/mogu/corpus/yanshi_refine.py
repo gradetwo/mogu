@@ -20,6 +20,7 @@ import numpy as np
 from PIL import Image
 
 from mogu.config import MoguConfig
+from mogu.corpus.bridge import safe_filename
 from mogu.corpus.geometry_confidence import score_stage1_geometry
 from mogu.corpus.stage01 import crop_with_bbox, load_gray_image
 from mogu.corpus.stroke_geometry import simplify_and_fit_em
@@ -239,13 +240,19 @@ def select_low_confidence_rows(
     candidates: list[dict[str, Any]] = []
     for row in conn.execute(sql, params):
         try:
-            strokes = json.loads(zlib.decompress(row["stroke_keypoints_z"]).decode("utf-8"))
             structural = json.loads(row["structural_json"]) if row["structural_json"] else {}
+        except Exception:
+            continue
+        conf = structural.get("geometry_confidence") if isinstance(structural, dict) else None
+        if isinstance(conf, dict) and "score" in conf:
+            if float(conf.get("score", 0.0)) >= float(threshold):
+                continue
+        try:
+            strokes = json.loads(zlib.decompress(row["stroke_keypoints_z"]).decode("utf-8"))
         except Exception:
             continue
         if not isinstance(strokes, list) or not strokes:
             continue
-        conf = structural.get("geometry_confidence") if isinstance(structural, dict) else None
         if not isinstance(conf, dict) or "score" not in conf:
             conf = score_stage1_geometry(strokes, structural)
         score = float(conf.get("score", 0.0))
@@ -330,9 +337,9 @@ def run_refine_low_confidence(
                 entry["error"] = "crop_invalid"
                 results.append(entry)
                 continue
-            crop_path = out_root / f"{rec}_crop.png"
+            crop_path = out_root / f"{safe_filename(str(rec))}_crop.png"
             Image.fromarray(crop).convert("RGB").save(crop_path)
-            rdir = out_root / rec
+            rdir = out_root / safe_filename(str(rec))
             try:
                 refined = refine_stage1_with_yanshi(
                     row["strokes"],
@@ -376,7 +383,20 @@ def run_refine_low_confidence(
             old_err = abs(len(row["strokes"]) - int(exp_n)) if exp_n else 0
             new_err = abs(len(new_strokes) - int(exp_n)) if exp_n else 0
             count_not_worse = new_err <= old_err
-            score_improved = float(conf_new.get("score", 0.0)) > float(row["confidence"].get("score", 0.0)) + 1e-4
+            # Compare apples-to-apples using neutral merge/drop baseline on both before and after
+            # so yanshi-fit does not get an artificial +0.30 bonus from zeroed merge/drop counters.
+            conf_before_neutral = score_stage1_geometry(
+                row["strokes"],
+                row["structural"],
+                skeleton_stats={"stroke_geometry": {
+                    "expected_stroke_count": row["confidence"].get("expected_strokes"),
+                    "chains_before_normalize": len(row["strokes"]),
+                    "merges": 0,
+                    "drops": 0,
+                    "spurs_pruned": 0,
+                }},
+            )
+            score_improved = float(conf_new.get("score", 0.0)) > float(conf_before_neutral.get("score", 0.0)) + 1e-4
             accept = bool(new_strokes) and score_improved and count_not_worse
             rejected_reason = None
             if not accept:

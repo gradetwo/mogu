@@ -84,6 +84,8 @@ def _filter_constraints_for_crop(
         return constraints_doc
     global_only: dict[str, Any] = {}
     for key in ("global_hints", "hard_veto", "weight_map_path", "weight_map", "schema_version"):
+        if key == "weight_map" and "weight_map_path" in global_only:
+            continue
         if key in constraints_doc and constraints_doc[key]:
             global_only[key] = constraints_doc[key]
     if global_only:
@@ -147,9 +149,13 @@ class YanshiFitRunner:
             return proto
         if self._detected_protocol is not None:
             return self._detected_protocol
-        _, fp_help = self._run_help(["fit-plate", "--help"])
-        _, root_help = self._run_help(["--help"])
-        combined = fp_help + "\n" + root_help
+        rc_fp, fp_help = self._run_help(["fit-plate", "--help"])
+        rc_root, root_help = self._run_help(["--help"])
+        combined = (fp_help + "\n" + root_help).strip()
+        if rc_fp == -1 and rc_root == -1 and not combined:
+            # Binary is missing, non-executable, or crashed: fail closed instead of pretending v2_request works.
+            self._detected_protocol = "unavailable"
+            return self._detected_protocol
         has_yanshi_flags = "--image" in combined and any(
             flag in combined for flag in ("--out-ir", "--out-compare", "--out-json", "--constraints", "--work-size")
         )
@@ -205,6 +211,13 @@ class YanshiFitRunner:
                 pass
 
         proto = self.detect_protocol()
+        if proto == "unavailable":
+            self._capabilities = {
+                "fit_plate": False, "fit_single": False, "style_fit": False, "refine": False,
+                "out_dir": False, "weight_map": False, "work_id": False, "plate_id": False,
+                "style_strength": False,
+            }
+            return dict(self._capabilities)
         if proto == "v2_request":
             self._capabilities = {
                 "fit_plate": True, "fit_single": True, "style_fit": True, "refine": True,
@@ -785,7 +798,7 @@ class YanshiFitRunner:
                     json.dumps(crops_index, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
 
-                merged_doc = dict(base_envelope or {"ir_version": "callig-ir/2.0", "kind": "plate"})
+                merged_doc = dict(base_envelope or {"ir_version": "2.0", "kind": "plate_fit"})
                 merged_source = dict(merged_doc.get("source") or {}) if isinstance(merged_doc.get("source"), dict) else {}
                 merged_source.update(
                     {

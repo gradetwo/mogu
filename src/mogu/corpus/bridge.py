@@ -17,6 +17,18 @@ strokes or style values are invented.
 from __future__ import annotations
 
 import hashlib
+import re
+
+
+def safe_filename(raw: str, max_len: int = 96) -> str:
+    """Convert an arbitrary record_id into a deterministic, path-safe filename stem."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "")).strip("._")
+    digest = hashlib.sha1(str(raw or "").encode("utf-8")).hexdigest()[:12]
+    if not cleaned:
+        return digest
+    if len(cleaned) > max_len or cleaned != str(raw):
+        return f"{cleaned[:max_len]}_{digest}"
+    return cleaned
 import json
 import math
 import time
@@ -132,12 +144,8 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
     if len(width_em_raw) >= 2:
         if len(width_em_raw) == len(raw_pts):
             width_em = width_em_raw
-        elif len(width_em_raw) > len(raw_pts):
-            # Stage 2 may have simplified further after orientation: resample by arc fraction.
-            src = [i / max(1, len(width_em_raw) - 1) for i in range(len(width_em_raw))]
-            dst = [i / max(1, len(raw_pts) - 1) for i in range(len(raw_pts))]
-            width_em = [float(np.interp(t, src, width_em_raw)) for t in dst]
         else:
+            # Resample width profile by arc fraction when point counts differ.
             src = [i / max(1, len(width_em_raw) - 1) for i in range(len(width_em_raw))]
             dst = [i / max(1, len(raw_pts) - 1) for i in range(len(raw_pts))]
             width_em = [float(np.interp(t, src, width_em_raw)) for t in dst]
@@ -287,7 +295,8 @@ def stage2_row_to_glyph_ir(
     except Exception:
         structural, prior_log = {}, {}
 
-    glyph_id = f"{master_id}/{source_id}/{ch}/{record_id[:8]}"
+    rec_key = hashlib.sha1(record_id.encode("utf-8")).hexdigest()[:16]
+    glyph_id = f"{master_id}/{source_id}/{ch}/{rec_key}"
     ir: dict[str, Any] = {
         "schema_version": "callig-ir/2.0",
         "glyph_id": glyph_id,
@@ -299,7 +308,7 @@ def stage2_row_to_glyph_ir(
         "source_to_em": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
         "source": {
             "plate_id": record_id,
-            "crop_sha256": hashlib.sha1(record_id.encode("utf-8")).hexdigest(),
+            "crop_sha256": str(row.get("crop_sha256") or row.get("image_sha256") or hashlib.sha256(record_id.encode("utf-8")).hexdigest()),
             "dataset_id": str(row.get("dataset_id") or ""),
             "source_id": source_id,
             "record_id": record_id,
@@ -448,7 +457,8 @@ def ingest_stage2_glyphs(
                 callig = str(row.get("calligrapher") or "").strip()
                 master_id = master_key_for(callig, script) if callig else f"unattributed_{script}"
                 if len(ch) == 1:
-                    gid = f"{master_id}/{str(row.get('source_id') or 'unknown_source')}/{ch}/{str(row.get('record_id') or '')[:8]}"
+                    _rk = hashlib.sha1(str(row.get('record_id') or '').encode('utf-8')).hexdigest()[:16]
+                    gid = f"{master_id}/{str(row.get('source_id') or 'unknown_source')}/{ch}/{_rk}"
                     if not force and gid in existing_ids:
                         counts["skipped_existing"] += 1
                         continue
@@ -463,7 +473,7 @@ def ingest_stage2_glyphs(
                     failed_reasons[str(reason or "unknown")] += 1
                     continue
                 script = str(ir["script"])
-                ir_path = cfg.paths.glyphs_dir / "corpus" / script / f"{row['record_id']}.json"
+                ir_path = cfg.paths.glyphs_dir / "corpus" / script / f"{safe_filename(str(row['record_id']))}.json"
                 pending.append((ir, ir_path))
 
             if pending:
@@ -472,9 +482,12 @@ def ingest_stage2_glyphs(
                 created = _utc_now()
                 db_rows: list[tuple[Any, ...]] = []
                 written_paths: list[Path] = []
+                ensured_dirs: set[Path] = set()
                 for ir, ir_path in pending:
                     data = json.dumps(ir, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                    ir_path.parent.mkdir(parents=True, exist_ok=True)
+                    if ir_path.parent not in ensured_dirs:
+                        ir_path.parent.mkdir(parents=True, exist_ok=True)
+                        ensured_dirs.add(ir_path.parent)
                     ir_path.write_bytes(data)
                     written_paths.append(ir_path)
                     ir_sha = hashlib.sha256(data).hexdigest()

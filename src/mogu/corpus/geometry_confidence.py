@@ -33,11 +33,11 @@ def score_stage1_geometry(
     """Return ``{score, level, expected_strokes, actual_strokes, components, reasons}``.
 
     Components (weights sum to 1.0):
-      - stroke_count_fit (0.45): deviation from chassis expected stroke count;
+      - stroke_count_fit (0.40): deviation from chassis expected stroke count;
       - merge_discipline (0.15): how aggressively the graph had to merge chains;
       - curve_fit (0.15): max Bezier residual relative to the script tolerance;
       - fragment_drop (0.15): fraction of raw branches dropped as noise;
-      - legacy_geometry (0.10): penalty when sparse centerline/Bezier fields are absent.
+      - legacy_geometry (0.15): penalty when sparse centerline/Bezier fields are absent.
     """
     structural = structural_keypoints or {}
     if expected_strokes is None:
@@ -48,9 +48,24 @@ def score_stage1_geometry(
             expected_strokes = None
     strokes = list(stroke_keypoints or [])
     actual = len(strokes)
+    if actual == 0:
+        return {
+            "score": 0.0,
+            "level": "low",
+            "expected_strokes": expected_strokes,
+            "actual_strokes": 0,
+            "components": {
+                "stroke_count_fit": 0.0,
+                "merge_discipline": 0.0,
+                "curve_fit": 0.0,
+                "fragment_drop": 0.0,
+                "geometry_completeness": 0.0,
+            },
+            "reasons": ["no_strokes_extracted"],
+        }
     geom = dict((skeleton_stats or {}).get("stroke_geometry") or {})
 
-    # 1) Stroke count agreement. Missing chassis expectation is neutral (0.5), not a fail.
+    # 1) Stroke count agreement. Missing chassis expectation carries a moderate penalty (0.35).
     if expected_strokes and expected_strokes > 0:
         count_pen = _clamp(abs(actual - expected_strokes) / max(1.0, float(expected_strokes)))
     else:

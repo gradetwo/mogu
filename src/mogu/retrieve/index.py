@@ -57,6 +57,27 @@ def _normalize_target_components(chassis_rec: dict[str, Any]) -> list[dict[str, 
     return out
 
 
+_STAGE3_JSON_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
+
+
+def _load_json_cached(path: Path) -> dict[str, Any] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    cached = _STAGE3_JSON_CACHE.get(path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    _STAGE3_JSON_CACHE[path] = (st.st_mtime_ns, st.st_size, doc)
+    return doc
+
+
 def _stage3_bank_prototypes(cfg: MoguConfig, master_id: str, script: str | None) -> list[dict[str, Any]]:
     """Fallback to Stage 3 category/master exported radical banks (with geometry)."""
     cats = [canonical_script(script)] if script else list(("kai", "running", "cursive", "clerical", "seal"))
@@ -70,9 +91,8 @@ def _stage3_bank_prototypes(cfg: MoguConfig, master_id: str, script: str | None)
         direct = d / f"{master_id}.json"
         candidates = [direct] if direct.is_file() else sorted(d.glob("*.json"))
         for path in candidates:
-            try:
-                doc = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            doc = _load_json_cached(path)
+            if doc is None:
                 continue
             if str(doc.get("master_key") or master_id) != master_id and str(doc.get("calligrapher") or "") != master_id:
                 continue
@@ -85,9 +105,8 @@ def _stage3_bank_prototypes(cfg: MoguConfig, master_id: str, script: str | None)
         p = l1_root / cat / "master_skeleton.json"
         if not p.is_file():
             continue
-        try:
-            doc = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        doc = _load_json_cached(p)
+        if doc is None:
             continue
         bank = doc.get("radical_bank") or []
         if isinstance(bank, list) and any(isinstance(e, dict) and e.get("strokes") for e in bank):

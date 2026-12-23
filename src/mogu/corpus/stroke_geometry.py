@@ -319,7 +319,7 @@ def fit_cubic_beziers(points: Sequence[Point], *, max_error: float = 12.0, corne
             third = _dist(p0, p3) / 3.0
             t1 = _unit((p3[0] - p0[0], p3[1] - p0[1]))
             ctrl = (p0, (p0[0] + t1[0] * third, p0[1] + t1[1] * third),
-                    (p3[0] + t1[0] * third, p3[1] + t1[1] * third), p3)
+                    (p3[0] - t1[0] * third, p3[1] - t1[1] * third), p3)
             fitted = [ctrl]
         else:
             t1 = _unit((run[1][0] - run[0][0], run[1][1] - run[0][1]))
@@ -907,7 +907,7 @@ def _enforce_stroke_count(
                     if turn < 45.0:
                         continue
                     score = turn + min(ll, rl) * 0.1
-                    if best_split is None or score < best_split[0]:
+                    if best_split is None or score > best_split[0]:
                         best_split = (score, ci, k, left, right)
             if best_split is None:
                 break

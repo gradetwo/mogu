@@ -227,6 +227,13 @@ YANSHI_SUPPORTED_STROKE_ACTIONS: frozenset[str] = frozenset({
     "adjust_arch",
     "rotate_nib",
     "adjust_nib",
+    "fix_stroke",
+    "extend",
+    "shorten",
+    "shift",
+    "widen",
+    "curve",
+    "set_nib",
 })
 
 _MOGU_TO_YANSHI_ACTION: dict[str, str] = {

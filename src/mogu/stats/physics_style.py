@@ -82,11 +82,12 @@ def extract_physics_observation(ir_doc: dict[str, Any], *, char: str = "", recor
         gm = g.get("material") if isinstance(g, dict) else None
         if isinstance(gm, dict):
             mat_sources.append(gm)
-    material_out: dict[str, float] = {}
+    material_out: dict[str, list[float]] = {}
     brush_names: Counter = Counter()
     for m in mat_sources:
-        fm = m.get("fitted_material") if isinstance(m.get("fitted_material"), dict) else m
-        for src in (m, fm):
+        fm = m.get("fitted_material") if isinstance(m.get("fitted_material"), dict) else None
+        sources = (m, fm) if (fm is not None and fm is not m) else (m,)
+        for src in sources:
             if not isinstance(src, dict):
                 continue
             for key, dst in (
@@ -125,6 +126,10 @@ def extract_physics_observation(ir_doc: dict[str, Any], *, char: str = "", recor
             if not isinstance(st, dict):
                 continue
             total_strokes += 1
+            for skey, dkey in (("opacity", "stroke_opacity"), ("water", "stroke_water"), ("dry_brush", "stroke_dry_brush")):
+                sval = _finite(st.get(skey))
+                if sval is not None:
+                    material_out.setdefault(dkey, []).append(sval)
             _bump(entry_c, st.get("entry_style"))
             _bump(exit_c, st.get("exit_style"))
             _bump(corner_c, st.get("corner_style"))
@@ -358,9 +363,9 @@ def build_physics_prior_for_style_pack(
             entry["error"] = "crop_invalid"
             run_summaries.append(entry)
             continue
-        crop_path = out_root / f"{rec}_crop.png"
+        crop_path = out_root / f"{safe_filename(str(rec))}_crop.png"
         Image.fromarray(crop).convert("RGB").save(crop_path)
-        rdir = out_root / rec
+        rdir = out_root / safe_filename(str(rec))
         if progress:
             print(f"[physics-prior] {master_id} {rec} {r['char']} ({r['script']})", flush=True)
         try:

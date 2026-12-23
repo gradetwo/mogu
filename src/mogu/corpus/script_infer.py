@@ -74,49 +74,61 @@ def infer_and_apply_scripts(
     has_stage1 = bool(conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='corpus_stage1'"
     ).fetchone())
+    unlabeled_char_counts = {
+        str(r[0]): int(r[1] or 0)
+        for r in conn.execute(
+            "SELECT calligrapher, COUNT(*) FROM corpus_characters "
+            "WHERE script IS NULL OR script = '' GROUP BY calligrapher"
+        )
+        if r[0] is not None
+    }
+    unlabeled_s1_counts = (
+        {
+            str(r[0]): int(r[1] or 0)
+            for r in conn.execute(
+                "SELECT calligrapher, COUNT(*) FROM corpus_stage1 "
+                "WHERE script IS NULL OR script = '' GROUP BY calligrapher"
+            )
+            if r[0] is not None
+        }
+        if has_stage1
+        else {}
+    )
     details: list[dict[str, Any]] = []
     total_rows = 0
     stage1_rows = 0
     for cand in candidates:
-        n = int(conn.execute(
-            "SELECT COUNT(*) FROM corpus_characters "
-            "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
-            (cand["calligrapher"],),
-        ).fetchone()[0] or 0)
+        n = unlabeled_char_counts.get(cand["calligrapher"], 0)
         if n <= 0:
             continue
         cand["unlabeled_rows"] = n
         if has_stage1:
-            # Stage 1 copied the missing label when it ran; propagate it so a Stage 2 rerun
-            # selects the script-specific prior instead of the unknown/adaptive rule.
-            n1 = int(conn.execute(
-                "SELECT COUNT(*) FROM corpus_stage1 "
-                "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
-                (cand["calligrapher"],),
-            ).fetchone()[0] or 0)
+            n1 = unlabeled_s1_counts.get(cand["calligrapher"], 0)
             cand["stage1_unlabeled_rows"] = n1
             stage1_rows += n1
         total_rows += n
         details.append(cand)
-    # Also expose how many unlabeled rows remain impossible to infer.
+    if write and details:
+        char_updates = [
+            (d["script"], f"inferred_calligrapher_majority({d['support']}/{d['total']})", d["calligrapher"])
+            for d in details
+        ]
+        conn.executemany(
+            "UPDATE corpus_characters SET script = ?, script_source = ? "
+            "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
+            char_updates,
+        )
+        if has_stage1:
+            s1_updates = [(d["script"], d["calligrapher"]) for d in details]
+            conn.executemany(
+                "UPDATE corpus_stage1 SET script = ? "
+                "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
+                s1_updates,
+            )
+        conn.commit()
     remaining = int(conn.execute(
         "SELECT COUNT(*) FROM corpus_characters WHERE script IS NULL OR script = ''"
     ).fetchone()[0] or 0)
-    if write:
-        for d in details:
-            source = f"inferred_calligrapher_majority({d['support']}/{d['total']})"
-            conn.execute(
-                "UPDATE corpus_characters SET script = ?, script_source = ? "
-                "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
-                (d["script"], source, d["calligrapher"]),
-            )
-            if has_stage1:
-                conn.execute(
-                    "UPDATE corpus_stage1 SET script = ? "
-                    "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
-                    (d["script"], d["calligrapher"]),
-                )
-        conn.commit()
     return {
         "schema_version": "script-inference/1.0",
         "write": bool(write),
@@ -128,6 +140,6 @@ def infer_and_apply_scripts(
         "stage1_rows_backfilled": stage1_rows if write else 0,
         "stage1_rows_to_backfill": stage1_rows,
         "stage2_requires_rerun": bool(total_rows > 0),
-        "unlabeled_remaining": remaining - total_rows if write else remaining,
+        "unlabeled_remaining": remaining,
         "details": details[:100],
     }

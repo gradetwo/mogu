@@ -58,7 +58,7 @@ def _glyph_global_metrics(ir: dict[str, Any]) -> dict[str, float]:
     }
 
 
-def _load_category_layout_prior(skeleton_jsonl: Path, max_rows: int = 5000) -> dict[str, dict[str, float]]:
+def _load_category_layout_prior(skeleton_jsonl: Path, max_rows: int | None = None) -> dict[str, dict[str, float]]:
     """Aggregate script-level relative-proportion priors from L1 skeleton centerlines.
 
     Stores distribution shape (median/MAD/q10/q90) rather than a single mean so master-level
@@ -71,7 +71,7 @@ def _load_category_layout_prior(skeleton_jsonl: Path, max_rows: int = 5000) -> d
     try:
         with skeleton_jsonl.open("r", encoding="utf-8") as fh:
             for i, line in enumerate(fh):
-                if i >= max_rows:
+                if max_rows is not None and i >= max_rows:
                     break
                 line = line.strip()
                 if not line:
@@ -315,6 +315,8 @@ def build_master_style_pack(
             )
 
     by_stroke_kind: dict[str, Any] = {}
+    raw_entry_counts_by_kind: dict[str, dict[str, float]] = {}
+    raw_exit_counts_by_kind: dict[str, dict[str, float]] = {}
     shrinkage_report: dict[str, Any] = {}
     for kind, items in sorted(by_kind_raw.items()):
         wts = [w for _, _, w in items]
@@ -390,6 +392,8 @@ def build_master_style_pack(
         nib_ar_rate = round(float(np.mean(nib_ar_id)), 3) if nib_ar_id else 0.0
         tilt_rate = round(float(np.mean(tilt_id)), 3) if tilt_id else 0.0
 
+        raw_entry_counts_by_kind[kind] = dict(entry_counts)
+        raw_exit_counts_by_kind[kind] = dict(exit_counts)
         by_stroke_kind[kind] = {
             "n": len(items),
             "n_eff": round(n_eff_k, 3),
@@ -418,12 +422,14 @@ def build_master_style_pack(
     # Hierarchical Dirichlet-Multinomial posterior for discrete entry/exit/corner styles.
     # Keeps the empirical probabilities for backward compatibility and adds posterior mean/variance.
     for kind in list(by_stroke_kind.keys()):
-        raw_entry = by_stroke_kind[kind].get("entry_style") or {}
-        raw_exit = by_stroke_kind[kind].get("exit_style") or {}
-        prior_kind = ((cat_stroke_stats.get(kind) or {}).get("entry_style") if isinstance(cat_stroke_stats.get(kind), dict) else None)
-        alpha_entry = max(2.0, min(30.0, float((cat_stroke_stats.get(kind) or {}).get("n", 4) or 4)))
-        by_stroke_kind[kind]["entry_style_posterior"] = dirichlet_multinomial_posterior(raw_entry, prior_kind if isinstance(prior_kind, dict) else None, alpha=alpha_entry)
-        by_stroke_kind[kind]["exit_style_posterior"] = dirichlet_multinomial_posterior(raw_exit, None, alpha=alpha_entry)
+        raw_entry = raw_entry_counts_by_kind.get(kind) or {}
+        raw_exit = raw_exit_counts_by_kind.get(kind) or {}
+        cat_kind = cat_stroke_stats.get(kind) if isinstance(cat_stroke_stats.get(kind), dict) else {}
+        prior_entry = cat_kind.get("entry_style") if isinstance(cat_kind.get("entry_style"), dict) else None
+        prior_exit = cat_kind.get("exit_style") if isinstance(cat_kind.get("exit_style"), dict) else None
+        alpha_entry = max(2.0, min(30.0, float(cat_kind.get("n", 4) or 4)))
+        by_stroke_kind[kind]["entry_style_posterior"] = dirichlet_multinomial_posterior(raw_entry, prior_entry, alpha=alpha_entry)
+        by_stroke_kind[kind]["exit_style_posterior"] = dirichlet_multinomial_posterior(raw_exit, prior_exit, alpha=alpha_entry)
 
     by_component_slot: dict[str, Any] = {}
     for ckey, citems in sorted(by_comp_raw.items()):
@@ -470,18 +476,14 @@ def build_master_style_pack(
 
     # Global layout tokens (relative proportions + optical centroid, not absolute size/ink)
     wts_k = [w for _, _, w, _ in kept]
+    cx_sum = robust_summary([gm["cx"] for _, _, _, gm in kept], wts_k)
+    cy_sum = robust_summary([gm["cy"] for _, _, _, gm in kept], wts_k)
     global_tokens = {
         "aspect_ratio": robust_summary([gm["aspect_ratio"] for _, _, _, gm in kept], wts_k),
         "zhonggong_ratio": robust_summary([gm["zhonggong_ratio"] for _, _, _, gm in kept], wts_k),
         "optical_centroid": {
-            "median": [
-                robust_summary([gm["cx"] for _, _, _, gm in kept], wts_k)["median"],
-                robust_summary([gm["cy"] for _, _, _, gm in kept], wts_k)["median"],
-            ],
-            "mad": [
-                robust_summary([gm["cx"] for _, _, _, gm in kept], wts_k)["mad"],
-                robust_summary([gm["cy"] for _, _, _, gm in kept], wts_k)["mad"],
-            ],
+            "median": [cx_sum["median"], cy_sum["median"]],
+            "mad": [cx_sum["mad"], cy_sum["mad"]],
         },
     }
     if cat_layout_prior and n_eff_global < 30.0:
@@ -622,17 +624,20 @@ def build_master_style_pack(
                 "stroke_kinds": list(tpl.get("stroke_kinds") or []),
                 "canonical_centerlines_em": canonical_cls,
                 "canonical_widths_em": list(tpl.get("widths_em") or []),
-                "aspect_ratio": round(bh_k / bw_k, 4),
+                "aspect_ratio": round(bw_k / bh_k, 4),
                 "width_ratio": round(bw_k / 1000.0, 4),
                 "height_ratio": round(bh_k / 1000.0, 4),
             })
+    # Keep payload bounded: rank by support, effective weight, and IoU quality before capping.
     radical_prototypes.sort(
-        key=lambda p: (str(p.get("radical_key", "")), str(p.get("source_char", "")), str(p.get("component_slot", 0)))
+        key=lambda p: (
+            -int(p.get("sample_count", 0)),
+            -float(p.get("n_eff", 0.0)),
+            -float(p.get("mean_iou", 0.0)),
+            str(p.get("radical_key", "")),
+            str(p.get("source_char", "")),
+        )
     )
-    radical_prototypes = radical_prototypes[:256]
-
-    # Keep payload bounded: prefer well-supported component prototypes.
-    radical_prototypes.sort(key=lambda p: (-int(p.get("sample_count", 0)), str(p.get("radical_key", ""))))
     radical_prototypes = radical_prototypes[:128]
 
     style_pack = {
@@ -664,7 +669,7 @@ def build_master_style_pack(
         },
         "shrinkage_to_category": shrinkage_report,
         "radical_prototypes": radical_prototypes,
-        "radical_bank_ref": "radical_bank.jsonl",
+        "radical_bank_ref": "radical_bank.jsonl" if (cfg.paths.layer2_dir / master_id / "radical_bank.jsonl").exists() else "",
         "retrieval_weights": {
             "kind_sequence": 1.0,
             "component_id": 1.0,

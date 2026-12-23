@@ -42,8 +42,29 @@
       }
     },
     "global_hints": {
-      "type": "object",
-      "additionalProperties": true
+      "oneOf": [
+        {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string"
+              },
+              "delta_em": {
+                "type": "number"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": true
+        }
+      ]
     },
     "stroke_constraints": {
       "type": "array",
@@ -79,7 +100,13 @@
               "adjust_corner",
               "adjust_arch",
               "rotate_nib",
-              "adjust_nib"
+              "adjust_nib",
+              "fix_stroke",
+              "extend",
+              "shorten",
+              "shift",
+              "curve",
+              "set_nib"
             ]
           },
           "delta_em": {
@@ -154,12 +181,23 @@
           },
           "target_slot": {
             "type": [
+              "integer",
               "string",
               "null"
-            ]
+            ],
+            "minimum": 0,
+            "maximum": 255
           },
           "params": {
             "type": "object"
+          },
+          "component_slot": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 255
           }
         }
       }
@@ -168,6 +206,93 @@
       "type": "array",
       "items": {
         "type": "object"
+      }
+    },
+    "stroke_hints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "stroke_id",
+          "action"
+        ],
+        "properties": {
+          "stroke_id": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "extend_entry",
+              "shorten_entry",
+              "extend_exit",
+              "shorten_exit",
+              "shift_stroke",
+              "shift_anchor",
+              "widen_stroke",
+              "widen",
+              "narrow_stroke",
+              "narrow",
+              "set_entry_style",
+              "set_exit_style",
+              "set_corner_style",
+              "set_edge_mode",
+              "sharpen_corner",
+              "adjust_corner",
+              "adjust_arch",
+              "rotate_nib",
+              "adjust_nib",
+              "fix_stroke",
+              "extend",
+              "shorten",
+              "shift",
+              "curve",
+              "set_nib"
+            ]
+          },
+          "delta_em": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "number",
+              "minimum": -300.0,
+              "maximum": 300.0
+            }
+          },
+          "scale": {
+            "type": "number",
+            "minimum": 0.5,
+            "maximum": 2.0
+          },
+          "angle_delta_deg": {
+            "type": "number",
+            "minimum": -45.0,
+            "maximum": 45.0
+          },
+          "value": {
+            "type": [
+              "string",
+              "number",
+              "boolean",
+              "null"
+            ]
+          },
+          "clamped": {
+            "type": "boolean"
+          },
+          "nib_angle_deg": {
+            "type": "number",
+            "minimum": -180.0,
+            "maximum": 180.0
+          },
+          "nib_ar": {
+            "type": "number",
+            "minimum": 0.25,
+            "maximum": 1.0
+          }
+        }
       }
     }
   }
