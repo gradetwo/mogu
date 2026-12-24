@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 from pathlib import Path
@@ -56,6 +57,13 @@ OP_SLOT_LAYOUTS: dict[str, list[list[float]]] = {
     "⿺": [[100.0, 100.0, 900.0, 900.0], [320.0, 140.0, 870.0, 700.0]],
     "⿻": [[120.0, 120.0, 880.0, 880.0], [180.0, 180.0, 820.0, 820.0]],
 }
+
+_STROKE_FIELDS = ("chord_angle_deg", "arc_chord_ratio", "thick_thin_ratio", "width_mean_em")
+_ADV_WIDTH_KEYS = {
+    "hierarchy_stroke_contrast_vh_log", "hierarchy_primary_dominance",
+    "tip_entry_slope", "tip_exit_decay", "tip_corner_overshoot", "tip_max_turn_deg",
+    "ns_bw_centroid_dx", "ns_bw_centroid_dy",
+} | {f"kin_curv_legendre_{i}" for i in range(5)} | {f"kin_logw_legendre_{i}" for i in range(5)} | {f"kin_asym_legendre_{i}" for i in range(5)}
 
 SCRIPT_ZHONGGONG_PRIOR = {
     "kai": 0.36,
@@ -135,14 +143,25 @@ def build_category_skeleton(
         script=cat,
         min_confidence=cfg.gates.skeleton_min_confidence,
     )
-    by_char: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    stroke_pool: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    stroke_groups: dict[str, dict[str, list[tuple[str, float]]]] = defaultdict(lambda: defaultdict(list))
-    advanced_docs: list[dict[str, Any]] = []
-    advanced_weights: list[float] = []
-    advanced_obs_scales: list[tuple[float, float]] = []
-    comp_pool: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
-    comp_any_slot: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    # Compact columnar accumulators keep peak RSS bounded on the 350k+ glyph corpus.
+    # Python dicts per stroke/component previously drove RSS past 7 GB and OOM-killed
+    # the full-charset running-script build on an 8 GB host.
+    by_char_rows: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
+    stroke_vals: dict[str, dict[str, array]] = {}
+    stroke_wts: dict[str, array] = {}
+    stroke_groups: dict[str, dict[str, dict[str, array]]] = defaultdict(
+        lambda: defaultdict(lambda: defaultdict(lambda: array("d")))
+    )
+    adv_scalar_vals: dict[str, array] = {k: array("d") for k in ADVANCED_FEATURE_KEYS}
+    adv_scalar_wts: dict[str, array] = {k: array("d") for k in ADVANCED_FEATURE_KEYS}
+    adv_kind_vals: dict[str, dict[str, list[array]]] = defaultdict(
+        lambda: defaultdict(lambda: [array("d") for _ in range(5)])
+    )
+    adv_kind_wts: dict[str, dict[str, list[array]]] = defaultdict(
+        lambda: defaultdict(lambda: [array("d") for _ in range(5)])
+    )
+    comp_flat: dict[tuple[str, str], array] = defaultdict(lambda: array("d"))
+    comp_any_flat: dict[str, array] = defaultdict(lambda: array("d"))
     template_best: dict[tuple[str, str, str], tuple[tuple[float, int], dict[str, Any]]] = {}
     chassis_map = load_chassis_map(cfg)
 
@@ -152,6 +171,10 @@ def build_category_skeleton(
         and is_allowed_in_category_skeleton(r["provenance_grade"])
         and provenance_weight(r["provenance_grade"], cfg.provenance_weights) > 0.0
     ]
+    del all_rows
+    n_eligible = len(eligible_rows)
+    adv_mat = np.full((n_eligible, len(ADVANCED_FEATURE_KEYS)), np.nan, dtype=np.float64)
+    adv_wts = array("d")
     n_ir_workers = max(1, min(4, os.cpu_count() or 1))
     n_ir_workers = max(1, min(n_ir_workers, len(eligible_rows) or 1))
 
@@ -167,7 +190,7 @@ def build_category_skeleton(
                 for row, ir_doc in zip(chunk, loaded):
                     yield row, ir_doc
 
-    for r, ir in _iter_rows_with_ir(eligible_rows):
+    for row_idx, (r, ir) in enumerate(_iter_rows_with_ir(eligible_rows)):
         w = provenance_weight(r["provenance_grade"], cfg.provenance_weights)
         # Repair degenerate stroke kinds / slot 255 and map strokes to real L0 component
         # radicals+slots before any L1 statistic sees them.
@@ -179,34 +202,63 @@ def build_category_skeleton(
             f"{src.get('master_id') or prov.get('master_id', '')}:"
             f"{src.get('work_id') or prov.get('work_id', '')}"
         )
-        adv_doc = extract_glyph_advanced_features(ir)
-        advanced_docs.append(adv_doc)
-        advanced_weights.append(w)
         policy = observation_policy_for_ir(ir)
-        advanced_obs_scales.append((float(policy.get("geometry_scale", 1.0)), float(policy.get("width_scale", 1.0))))
+        geom_scale = max(1.0, float(policy.get("geometry_scale", 1.0)))
+        width_scale = max(1.0, float(policy.get("width_scale", 1.0)))
+        adv_doc = extract_glyph_advanced_features(ir)
+        adv_row = adv_mat[row_idx]
+        for j, key in enumerate(ADVANCED_FEATURE_KEYS):
+            v = (adv_doc.get("scalars") or {}).get(key)
+            if v is None or not math.isfinite(float(v)):
+                continue
+            fv = float(v)
+            adv_row[j] = fv
+            adv_scalar_vals[key].append(fv)
+            scale = width_scale if key in _ADV_WIDTH_KEYS else geom_scale
+            adv_scalar_wts[key].append(max(1e-6, w / scale))
+        for kind_key, entry in (adv_doc.get("by_stroke_kind") or {}).items():
+            for entry_key, arr in entry.items():
+                if entry_key.endswith("_n") or not isinstance(arr, (list, tuple)):
+                    continue
+                is_width_dim = entry_key.startswith("log_width") or entry_key.startswith("asymmetry")
+                eff_w = max(1e-6, w / (width_scale if is_width_dim else geom_scale))
+                # Materialize the 5 coefficient slots even when all values are missing so
+                # by_stroke_kind keeps the same key set as aggregate_advanced_features().
+                val_slots = adv_kind_vals[kind_key][entry_key]
+                wt_slots = adv_kind_wts[kind_key][entry_key]
+                for ci, val in enumerate(arr[:5]):
+                    if val is not None and math.isfinite(float(val)):
+                        val_slots[ci].append(float(val))
+                        wt_slots[ci].append(eff_w)
+        adv_wts.append(w)
 
         # Group strokes per component to compute observed component bboxes
         comp_pts: dict[tuple[str, str], list[list[float]]] = defaultdict(list)
         for st in ir["strokes"]:
+            kind = st["kind"]
             tok = stroke_geometry_tokens(st)
-            tok["_weight"] = w
-            stroke_pool[st["kind"]].append(tok)
-            for field_name in ("chord_angle_deg", "arc_chord_ratio", "thick_thin_ratio", "width_mean_em"):
+            if kind not in stroke_vals:
+                stroke_vals[kind] = {f: array("d") for f in _STROKE_FIELDS}
+                stroke_wts[kind] = array("d")
+            stroke_wts[kind].append(w)
+            for field_name in _STROKE_FIELDS:
                 if field_name in tok and tok[field_name] is not None:
-                    stroke_groups[st["kind"]][field_name].append((group_key, float(tok[field_name])))
+                    fv = float(tok[field_name])
+                    stroke_vals[kind][field_name].append(fv)
+                    stroke_groups[kind][field_name][group_key].append(fv)
             cid = st.get("component_radical") or st.get("component_id")
             cslot = str(st.get("component_slot_name") or st.get("component_slot", "single"))
             if cid:
                 comp_pts[(str(cid), cslot)].extend(st.get("centerline_em") or [])
+            tok["_weight"] = w
         for (cid, cslot), pts in comp_pts.items():
             if not pts:
                 continue
             xs = [float(p[0]) for p in pts]
             ys = [float(p[1]) for p in pts]
-            bbox = [min(xs), min(ys), max(xs), max(ys)]
-            entry = {"bbox_em": bbox, "weight": w}
-            comp_pool[(cid, cslot)].append(entry)
-            comp_any_slot[cid].append(entry)
+            box = (min(xs), min(ys), max(xs), max(ys))
+            comp_flat[(cid, cslot)].extend(box)
+            comp_any_flat[cid].extend(box)
         # Build reusable normalized component templates from real strokes (one per glyph).
         conf_g = float(ir.get("quality", {}).get("confidence", 0.75))
         for tpl in extract_component_templates(
@@ -224,27 +276,12 @@ def build_category_skeleton(
             prev_tpl = template_best.get(tkey)
             if prev_tpl is None or tscore > prev_tpl[0]:
                 template_best[tkey] = (tscore, tpl)
-        # Keep only the minimal fields consumed by the observed/mixed skeleton builders;
-        # full GlyphIR documents carry large evidence/morphology blobs that caused >3.4 GB
-        # peak RSS on the 51k-glyph running script under a 4 GB box.
-        compact_strokes = [
-            {
-                "kind": st.get("kind"),
-                "centerline_em": st.get("centerline_em") or [],
-                "widths_em": st.get("widths_em") or [],
-                "component_slot": st.get("component_slot", 0),
-            }
-            for st in ir.get("strokes") or []
-        ]
-        by_char[ir["char"]].append(
-            {
-                "char": ir["char"],
-                "provenance": {"master_id": prov.get("master_id", "")},
-                "quality": {"confidence": conf_g},
-                "_weight": w,
-                "strokes": compact_strokes,
-            }
+        # Remember only the lightweight locator for the per-char second pass; full IRs
+        # are re-read sequentially per chassis char so peak memory stays O(one char).
+        by_char_rows[str(ir["char"])].append(
+            (str(r["glyph_id"]), str(r["ir_path"]), float(w))
         )
+    del eligible_rows
 
     # One best template per (radical, slot, structure_op) is sufficient: select_component_template()
     # is an argmax over those exact attributes, so pruning the bank is output-equivalent.
@@ -255,21 +292,16 @@ def build_category_skeleton(
 
     # 2. Aggregate stroke_stats.json & component_stats.json
     stroke_stats: dict[str, Any] = {}
-    for kind, items in sorted(stroke_pool.items()):
-        wts = [x["_weight"] for x in items]
-        entry: dict[str, Any] = {
-            "n": len(items),
-            "chord_angle_deg": robust_summary([x["chord_angle_deg"] for x in items], wts),
-            "arc_chord_ratio": robust_summary([x["arc_chord_ratio"] for x in items], wts),
-            "thick_thin_ratio": robust_summary([x["thick_thin_ratio"] for x in items], wts),
-            "width_mean_em": robust_summary([x["width_mean_em"] for x in items], wts),
-        }
+    for kind in sorted(stroke_vals):
+        vals_map = stroke_vals[kind]
+        wts = stroke_wts.get(kind, array("d"))
+        entry: dict[str, Any] = {"n": len(wts)}
+        for field_name in _STROKE_FIELDS:
+            entry[field_name] = robust_summary(vals_map[field_name], wts)
         # One-way random-effects variance decomposition grouped by master:work -> ICC & adaptive tau.
-        for field_name in ("chord_angle_deg", "arc_chord_ratio", "thick_thin_ratio", "width_mean_em"):
-            grouped: dict[str, list[float]] = defaultdict(list)
-            for gk, val in stroke_groups.get(kind, {}).get(field_name, []):
-                grouped[gk].append(val)
-            vc = estimate_variance_components(list(grouped.values()))
+        for field_name in _STROKE_FIELDS:
+            grouped = list(stroke_groups.get(kind, {}).get(field_name, {}).values())
+            vc = estimate_variance_components(grouped)
             entry[field_name]["icc"] = vc["icc"]
             entry[field_name]["tau_star"] = vc["tau_star"]
             entry[field_name]["variance_components"] = {
@@ -282,34 +314,46 @@ def build_category_skeleton(
     component_stats: dict[str, Any] = {}
     learned_comp_box: dict[tuple[str, str], list[float]] = {}
     learned_comp_any_box: dict[str, list[float]] = {}
-    for (cid, slot), items in sorted(comp_pool.items()):
-        med_box = _median_bbox(items)
-        if med_box:
-            learned_comp_box[(cid, slot)] = med_box
+    for (cid, slot), flat in sorted(comp_flat.items()):
+        arr = np.frombuffer(flat, dtype=np.float64).reshape(-1, 4)
+        if arr.shape[0] == 0:
+            continue
+        med = np.median(arr, axis=0)
+        med_box = [round(float(v), 2) for v in med]
+        learned_comp_box[(cid, slot)] = med_box
         component_stats[f"{cid}@{slot}"] = {
             "component_id": cid,
             "slot": slot,
-            "n": len(items),
+            "n": int(arr.shape[0]),
             "median_bbox_em": med_box,
         }
-    for cid, items in comp_any_slot.items():
-        med_box = _median_bbox(items)
-        if med_box:
-            learned_comp_any_box[cid] = med_box
+    for cid, flat in comp_any_flat.items():
+        arr = np.frombuffer(flat, dtype=np.float64).reshape(-1, 4)
+        if arr.shape[0] == 0:
+            continue
+        med = np.median(arr, axis=0)
+        learned_comp_any_box[cid] = [round(float(v), 2) for v in med]
+    del comp_flat, comp_any_flat, stroke_groups, stroke_vals, stroke_wts
 
     # 3. Build per-char records over L0 chassis (or observed-only)
-    chassis_rows = _load_l0_chassis(cfg) if full_charset else [
-        {
-            "char": ch,
-            "ids": ch,
-            "structure_op": "single",
-            "ids_operator": "single",
-            "components": [{"slot": "single", "radical": ch}],
-            "stroke_count": len(irs[0]["strokes"]),
-            "stroke_order_priors": [st["kind"] for st in irs[0]["strokes"]],
-        }
-        for ch, irs in sorted(by_char.items())
-    ]
+    if full_charset:
+        chassis_rows = _load_l0_chassis(cfg)
+    else:
+        chassis_rows = []
+        for ch in sorted(by_char_rows):
+            first = by_char_rows[ch][0]
+            ir0 = normalize_ir_for_components(
+                repo.load_ir({"ir_path": first[1]}), chassis_map.get(ch)
+            )
+            chassis_rows.append({
+                "char": ch,
+                "ids": ch,
+                "structure_op": "single",
+                "ids_operator": "single",
+                "components": [{"slot": "single", "radical": ch}],
+                "stroke_count": len(ir0.get("strokes") or []),
+                "stroke_order_priors": [st.get("kind") for st in (ir0.get("strokes") or [])],
+            })
 
     skel_jsonl = out_dir / "skeleton.jsonl"
     tmp_jsonl = skel_jsonl.with_suffix(".jsonl.tmp")
@@ -328,7 +372,30 @@ def build_category_skeleton(
             op = row.get("structure_op") or row.get("ids_operator") or "single"
             comps = row.get("components") or [{"slot": "single", "radical": ch}]
             priors = list(row.get("stroke_order_priors") or ["heng"] * max(1, int(row.get("stroke_count", 1))))
-            obs_irs = by_char.get(ch, [])
+            obs_locators = by_char_rows.pop(ch, [])
+            obs_irs: list[dict[str, Any]] = []
+            for _gid, _ir_path, _w in obs_locators:
+                ir0 = normalize_ir_for_components(
+                    repo.load_ir({"ir_path": _ir_path}), chassis_map.get(ch)
+                )
+                prov0 = ir0.get("provenance") if isinstance(ir0.get("provenance"), dict) else {}
+                conf0 = float(ir0.get("quality", {}).get("confidence", 0.75))
+                obs_irs.append({
+                    "char": ch,
+                    "provenance": {"master_id": prov0.get("master_id", "")},
+                    "quality": {"confidence": conf0},
+                    "_weight": float(_w),
+                    "strokes": [
+                        {
+                            "kind": st.get("kind"),
+                            "centerline_em": st.get("centerline_em") or [],
+                            "widths_em": st.get("widths_em") or [],
+                            "component_slot": st.get("component_slot", 0),
+                        }
+                        for st in (ir0.get("strokes") or [])
+                    ],
+                })
+            del obs_locators
             n_obs = len(obs_irs)
             n_masters = len({ir["provenance"]["master_id"] for ir in obs_irs})
 
@@ -626,12 +693,30 @@ def build_category_skeleton(
     atomic_write_json(out_dir / "component_stats.json", component_stats)
 
     # L1 advanced-feature prior (44-D explicit representation): robust summaries + shrunk covariance.
-    advanced_stats = aggregate_advanced_features(
-        advanced_docs, advanced_weights, observation_scales=advanced_obs_scales
-    )
-    if advanced_docs:
-        mat = np.stack([flatten_advanced_features(d) for d in advanced_docs], axis=0)
-        cov_info = shrink_covariance(mat, advanced_weights)
+    advanced_stats: dict[str, Any] = {
+        "feature_keys": list(ADVANCED_FEATURE_KEYS),
+        "scalars": {},
+        "by_stroke_kind": {},
+        "n": n_eligible,
+    }
+    for key in ADVANCED_FEATURE_KEYS:
+        vals = adv_scalar_vals[key]
+        if vals:
+            summary = robust_summary(vals, adv_scalar_wts[key])
+            summary["missing_ratio"] = round(1.0 - len(vals) / max(1, n_eligible), 4)
+            advanced_stats["scalars"][key] = summary
+    for kind_key in sorted(adv_kind_vals):
+        kind_doc: dict[str, Any] = {}
+        for entry_key in sorted(adv_kind_vals[kind_key]):
+            kind_doc[entry_key] = [
+                robust_summary(adv_kind_vals[kind_key][entry_key][i], adv_kind_wts[kind_key][entry_key][i])
+                if len(adv_kind_vals[kind_key][entry_key][i])
+                else {}
+                for i in range(5)
+            ]
+        advanced_stats["by_stroke_kind"][kind_key] = kind_doc
+    if n_eligible:
+        cov_info = shrink_covariance(adv_mat, adv_wts)
         advanced_stats["multivariate"] = {
             "feature_keys": list(ADVANCED_FEATURE_KEYS),
             "mean": [round(float(x), 6) if math.isfinite(float(x)) else None for x in cov_info["mean"]],
@@ -641,6 +726,7 @@ def build_category_skeleton(
             "p": cov_info["p"],
             "n_eff": cov_info["n_eff"],
         }
+    del adv_mat
     atomic_write_json(out_dir / "advanced_stats.json", advanced_stats)
     atomic_write_json(out_dir / "observation_policy.json", {
         "version": "1.0",
