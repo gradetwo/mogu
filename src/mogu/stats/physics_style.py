@@ -129,17 +129,19 @@ def extract_physics_observation(ir_doc: dict[str, Any], *, char: str = "", recor
             if bp.get("inferred_hair_kind"):
                 hair_kinds[str(bp["inferred_hair_kind"])] += 1.0
             for bkey in (
+                "belly_radius_em",
                 "stiffness",
                 "rebound_speed",
                 "split_threshold",
                 "water_capacity_mul",
                 "tip_sharpness",
                 "depletion_scale",
+                "paper_diffusivity_em2_s",
             ):
                 entry = bp.get(bkey)
                 if isinstance(entry, dict):
                     val = _finite(entry.get("value"))
-                    se = _finite(entry.get("std_err"))
+                    se = _finite(entry.get("post_std", entry.get("std_err")))
                     cf = _finite(entry.get("confidence"))
                     if val is not None:
                         bristle_out.setdefault(bkey, []).append({
@@ -602,3 +604,61 @@ def build_physics_prior_for_style_pack(
         "material_hints": prior.get("material_hints", {}),
         "prior": prior,
     }
+
+DEFAULT_BRISTLE_PRIORS: dict[str, tuple[float, float]] = {
+    "belly_radius_em": (0.048, 0.025),
+    "stiffness": (0.52, 0.20),
+    "rebound_speed": (0.58, 0.20),
+    "split_threshold": (0.55, 0.22),
+    "water_capacity_mul": (1.00, 0.30),
+    "tip_sharpness": (0.68, 0.20),
+    "depletion_scale": (0.85, 0.45),
+    "paper_diffusivity_em2_s": (0.0012, 0.0008),
+}
+
+
+def aggregate_continuous_bristle_priors(
+    glyph_irs: list[dict[str, Any]],
+) -> dict[str, dict[str, float]]:
+    """Aggregate continuous bristle physics with net inverse-variance precision weighting.
+
+    Uses ``delta_tau = max(0, post_prec - prior_prec) * confidence`` and strictly
+    skips unobservable stone-rubbing observations (``confidence <= 0.03``) so
+    authentic-ink physics priors are never diluted by rubbing samples.
+    """
+    aggregated: dict[str, dict[str, float]] = {}
+    for key, (mu0, std0) in DEFAULT_BRISTLE_PRIORS.items():
+        tau0 = 1.0 / max(std0 * std0, 1e-8)
+        weighted_sum = tau0 * mu0
+        total_precision = tau0
+        eff_sample_weight = 0.0
+
+        for ir in glyph_irs:
+            if not isinstance(ir, dict):
+                continue
+            bp = (ir.get("material") or {}).get("bristle_physics") or {}
+            item = bp.get(key)
+            if not isinstance(item, dict):
+                continue
+            val = _finite(item.get("value"))
+            if val is None:
+                continue
+            conf = float(_finite(item.get("confidence")) or 0.0)
+            post_std = float(_finite(item.get("post_std", item.get("std_err"))) or std0)
+            if conf <= 0.03:
+                continue
+
+            post_prec = 1.0 / max(post_std * post_std, 1e-8)
+            delta_tau = max(0.0, post_prec - tau0) * conf
+            weighted_sum += delta_tau * val
+            total_precision += delta_tau
+            eff_sample_weight += conf
+
+        post_mean = weighted_sum / total_precision
+        post_std_agg = (1.0 / total_precision) ** 0.5
+        aggregated[key] = {
+            "mean": round(post_mean, 5),
+            "std": round(post_std_agg, 5),
+            "effective_samples": round(eff_sample_weight, 2),
+        }
+    return aggregated

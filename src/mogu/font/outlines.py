@@ -83,13 +83,16 @@ def _cap_points(
 
     if isinstance(tip_micro, dict) and "protrusion_em" in tip_micro:
         try:
-            prot = max(0.15 * half_w, min(2.6 * half_w, float(tip_micro.get("protrusion_em", half_w * 0.8))))
-            lat_off = max(-1.0, min(1.0, float(tip_micro.get("apex_lateral_offset", 0.0))))
+            raw_prot = float(tip_micro.get("protrusion_em", half_w * 0.8))
+            if 0.0 < raw_prot <= 1.0:
+                raw_prot *= 1000.0
+            prot = max(0.15 * half_w, min(2.6 * half_w, raw_prot))
+            lat_off = max(-1.2, min(1.2, float(tip_micro.get("apex_lateral_offset", 0.0))))
             sharp = max(0.0, min(1.0, float(tip_micro.get("apex_sharpness", 0.5))))
-            cut_deg = max(-60.0, min(60.0, float(tip_micro.get("cut_angle_deg", 0.0))))
+            cut_deg = max(-65.0, min(65.0, float(tip_micro.get("cut_angle_deg", 0.0))))
             bevel = max(0.0, min(1.0, float(tip_micro.get("bevel_flatness", 0.0))))
-            l_bulge = max(-0.2, min(0.8, float(tip_micro.get("left_shoulder_bulge", 0.0))))
-            r_bulge = max(-0.2, min(0.8, float(tip_micro.get("right_shoulder_bulge", 0.0))))
+            l_bulge = max(-0.45, min(0.8, float(tip_micro.get("shoulder_bulge_left", tip_micro.get("left_shoulder_bulge", 0.0)))))
+            r_bulge = max(-0.45, min(0.8, float(tip_micro.get("shoulder_bulge_right", tip_micro.get("right_shoulder_bulge", 0.0)))))
         except (TypeError, ValueError):
             tip_micro = None
         else:
@@ -98,7 +101,7 @@ def _cap_points(
             sh_r = p_right - n_left * (r_bulge * half_w * 0.45) + direction * (0.22 * prot)
             apex = center + direction * prot + n_left * (lat_off * half_w)
 
-            if bevel >= 0.35:
+            if bevel > 0.12:
                 # Chisel / oblique knife-edge flat bevel (Wei-stele / Tang Kai)
                 tan_cut = math.tan(math.radians(cut_deg))
                 b_half = half_w * (0.25 + 0.65 * bevel)
@@ -534,3 +537,128 @@ def fit_quadratic_bezier_contours(
         if len(out_ring) >= 3:
             fitted.append(out_ring)
     return fitted
+
+
+def _legacy_enum_cap_commands(
+    neck_center: tuple[float, float],
+    outward_tangent: tuple[float, float],
+    w_left: float,
+    w_right: float,
+    fallback_style: str = "round",
+) -> list[tuple]:
+    tx, ty = outward_tangent
+    nx, ny = -ty, tx
+    w_bar = 0.5 * (w_left + w_right)
+    p_right = (neck_center[0] - nx * w_right, neck_center[1] - ny * w_right)
+    p_left = (neck_center[0] + nx * w_left, neck_center[1] + ny * w_left)
+    s = fallback_style.strip().lower().replace("-", "_")
+    if s in {"tapered", "pressed_tail", "pointed", "lu_feng", "lufeng", "exposed", "chu_feng", "chufeng", "flick", "xuan_zhen", "xuanzhen", "needle", "yan_wei", "yanwei", "swallowtail"}:
+        tip = (neck_center[0] + tx * (1.35 * w_bar), neck_center[1] + ty * (1.35 * w_bar))
+        return [("line", tip), ("line", p_left)]
+    if s in {"square", "exposed_tip", "chisel", "qie_feng", "qiefeng"}:
+        ext = 0.35 * w_bar
+        return [
+            ("line", (p_right[0] + tx * ext, p_right[1] + ty * ext)),
+            ("line", (p_left[0] + tx * ext, p_left[1] + ty * ext)),
+            ("line", p_left),
+        ]
+    k = 0.55228475
+    c1 = (p_right[0] + tx * (k * w_right), p_right[1] + ty * (k * w_right))
+    c2 = (p_left[0] + tx * (k * w_left), p_left[1] + ty * (k * w_left))
+    return [("cubic", c1, c2, p_left)]
+
+
+def build_micro_tip_cap_commands(
+    neck_center: tuple[float, float],
+    outward_tangent: tuple[float, float],
+    w_left: float,
+    w_right: float,
+    micro: dict[str, Any] | None,
+    fallback_style: str = "round",
+    upem: float = 1000.0,
+) -> list[tuple]:
+    """Build TrueType/CFF cubic+line endcap commands from 7-param ``TipMicroContourIr``.
+
+    Sweeps from right neck ``P_R`` to left neck ``P_L``. Supports sharp ``C^0``
+    on-curve cusps, oblique knife-edge flat bevels (``bevel_flatness > 0.12``),
+    and asymmetric shoulder bulges/waists.
+    """
+    if not isinstance(micro, dict) or not micro:
+        return _legacy_enum_cap_commands(neck_center, outward_tangent, w_left, w_right, fallback_style)
+
+    tx, ty = float(outward_tangent[0]), float(outward_tangent[1])
+    t_norm = math.hypot(tx, ty)
+    if t_norm > 1e-9:
+        tx /= t_norm
+        ty /= t_norm
+    nx, ny = -ty, tx
+    w_bar = 0.5 * (w_left + w_right)
+
+    p_right = (neck_center[0] - nx * w_right, neck_center[1] - ny * w_right)
+    p_left = (neck_center[0] + nx * w_left, neck_center[1] + ny * w_left)
+
+    raw_prot = float(micro.get("protrusion_em", 0.03))
+    prot = max(0.0, raw_prot * upem if raw_prot <= 1.0 else raw_prot)
+    lat_off = float(micro.get("apex_lateral_offset", 0.0)) * w_bar
+    sharpness = min(1.0, max(0.0, float(micro.get("apex_sharpness", 0.4))))
+    bulge_l = float(micro.get("shoulder_bulge_left", micro.get("left_shoulder_bulge", 0.0)))
+    bulge_r = float(micro.get("shoulder_bulge_right", micro.get("right_shoulder_bulge", 0.0)))
+    bevel_flat = min(1.0, max(0.0, float(micro.get("bevel_flatness", 0.0))))
+    cut_rad = math.radians(float(micro.get("cut_angle_deg", 0.0)))
+
+    apex = (
+        neck_center[0] + tx * prot + nx * lat_off,
+        neck_center[1] + ty * prot + ny * lat_off,
+    )
+    tip_handle_scale = (1.0 - sharpness) * 0.55 * w_bar
+
+    if bevel_flat <= 0.12:
+        c1_r = (
+            p_right[0] + tx * (0.48 * prot) - nx * (bulge_r * w_right),
+            p_right[1] + ty * (0.48 * prot) - ny * (bulge_r * w_right),
+        )
+        c2_r = (
+            apex[0] - nx * tip_handle_scale - tx * (0.15 * tip_handle_scale),
+            apex[1] - ny * tip_handle_scale - ty * (0.15 * tip_handle_scale),
+        )
+        c1_l = (
+            apex[0] + nx * tip_handle_scale - tx * (0.15 * tip_handle_scale),
+            apex[1] + ny * tip_handle_scale - ty * (0.15 * tip_handle_scale),
+        )
+        c2_l = (
+            p_left[0] + tx * (0.48 * prot) + nx * (bulge_l * w_left),
+            p_left[1] + ty * (0.48 * prot) + ny * (bulge_l * w_left),
+        )
+        return [
+            ("cubic", c1_r, c2_r, apex),
+            ("cubic", c1_l, c2_l, p_left),
+        ]
+
+    ux = -tx * math.sin(cut_rad) + nx * math.cos(cut_rad)
+    uy = -ty * math.sin(cut_rad) + ny * math.cos(cut_rad)
+    half_facet = 0.5 * bevel_flat * (w_left + w_right)
+
+    apex_r = (apex[0] - ux * half_facet, apex[1] - uy * half_facet)
+    apex_l = (apex[0] + ux * half_facet, apex[1] + uy * half_facet)
+
+    c1_r = (
+        p_right[0] + tx * (0.55 * prot) - nx * (bulge_r * w_right),
+        p_right[1] + ty * (0.55 * prot) - ny * (bulge_r * w_right),
+    )
+    c2_r = (
+        apex_r[0] - tx * (0.25 * prot * (1.0 - sharpness)),
+        apex_r[1] - ty * (0.25 * prot * (1.0 - sharpness)),
+    )
+    c1_l = (
+        apex_l[0] - tx * (0.25 * prot * (1.0 - sharpness)),
+        apex_l[1] - ty * (0.25 * prot * (1.0 - sharpness)),
+    )
+    c2_l = (
+        p_left[0] + tx * (0.55 * prot) + nx * (bulge_l * w_left),
+        p_left[1] + ty * (0.55 * prot) + ny * (bulge_l * w_left),
+    )
+    return [
+        ("cubic", c1_r, c2_r, apex_r),
+        ("line", apex_l),
+        ("cubic", c1_l, c2_l, p_left),
+    ]

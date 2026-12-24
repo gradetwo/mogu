@@ -334,3 +334,79 @@ def test_plate_adapter_preserves_callig_ir_v21_fields_and_validates():
     assert obs["reservoir"]["dip_resets"] == 1
     assert obs["tip_micro"]["apex_sharpness"] == [0.78, 0.35]
     assert len(obs["kinematics"]["ink_deposition"]) == 3
+
+
+def test_build_micro_tip_cap_commands_cusp_and_oblique_bevel():
+    from mogu.font.outlines import build_micro_tip_cap_commands
+
+    # 1. Sharp exposed cusp (bevel_flatness <= 0.12)
+    cusp_cmds = build_micro_tip_cap_commands(
+        (500.0, 500.0),
+        (1.0, 0.0),
+        24.0,
+        24.0,
+        {
+            "protrusion_em": 0.045,
+            "apex_lateral_offset": 0.2,
+            "apex_sharpness": 0.95,
+            "shoulder_bulge_left": 0.12,
+            "shoulder_bulge_right": 0.05,
+            "bevel_flatness": 0.05,
+            "cut_angle_deg": 0.0,
+        },
+    )
+    assert len(cusp_cmds) == 2
+    assert cusp_cmds[0][0] == "cubic" and cusp_cmds[1][0] == "cubic"
+    apex = cusp_cmds[0][3]
+    assert apex[0] > 540.0
+
+    # 2. Oblique knife-edge bevel (bevel_flatness > 0.12) emits a straight 'line' facet
+    bevel_cmds = build_micro_tip_cap_commands(
+        (500.0, 500.0),
+        (1.0, 0.0),
+        24.0,
+        24.0,
+        {
+            "protrusion_em": 0.035,
+            "apex_lateral_offset": 0.0,
+            "apex_sharpness": 0.85,
+            "shoulder_bulge_left": 0.10,
+            "shoulder_bulge_right": 0.10,
+            "bevel_flatness": 0.65,
+            "cut_angle_deg": 38.0,
+        },
+    )
+    assert [c[0] for c in bevel_cmds] == ["cubic", "line", "cubic"]
+
+
+def test_aggregate_continuous_bristle_priors_blocks_unobservable_rubbings():
+    from mogu.stats.physics_style import aggregate_continuous_bristle_priors
+
+    # 7 stone rubbings (confidence=0.02, bogus depletion_scale=0.10) + 3 authentic ink (depletion_scale=1.60)
+    irs = []
+    for _ in range(7):
+        irs.append({
+            "material": {
+                "bristle_physics": {
+                    "stiffness": {"value": 0.80, "post_std": 0.06, "confidence": 0.72},
+                    "depletion_scale": {"value": 0.10, "post_std": 0.45, "confidence": 0.02},
+                }
+            }
+        })
+    for _ in range(3):
+        irs.append({
+            "material": {
+                "bristle_physics": {
+                    "stiffness": {"value": 0.78, "post_std": 0.05, "confidence": 0.90},
+                    "depletion_scale": {"value": 1.60, "post_std": 0.08, "confidence": 0.90},
+                }
+            }
+        })
+
+    agg = aggregate_continuous_bristle_priors(irs)
+    # Geometric stiffness benefits from all 10 samples (7 rubbings + 3 authentic)
+    assert agg["stiffness"]["effective_samples"] > 7.0
+    assert 0.75 < agg["stiffness"]["mean"] < 0.82
+    # Material depletion_scale strictly ignores the 7 rubbings (conf <= 0.03) and converges to ~1.60
+    assert abs(agg["depletion_scale"]["effective_samples"] - 2.7) < 0.05
+    assert agg["depletion_scale"]["mean"] > 1.50
