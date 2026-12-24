@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 import numpy as np
-from mogu._native import fit_quad_bezier_ring_native
+from mogu._native import fit_quad_bezier_ring_native, stroke_ribbon_sweep_native
 
 
 def _densify_polyline(
@@ -40,20 +40,21 @@ def _densify_polyline(
     )
 
 
-def _interpolate_widths(values: list[float] | None, n_pts: int, default_half: float = 28.0) -> np.ndarray:
-    if not values:
+def _interpolate_widths(values: Any, n_pts: int, default_half: float = 28.0) -> np.ndarray:
+    if values is None or len(values) == 0:
         return np.full(n_pts, default_half, dtype=np.float64)
-    clean_vals = [max(2.0, float(v)) for v in values if math.isfinite(float(v))]
-    if not clean_vals:
+    arr = np.asarray(values, dtype=np.float64)
+    finite = np.isfinite(arr)
+    if not np.all(finite):
+        arr = arr[finite]
+    if arr.size == 0:
         return np.full(n_pts, default_half, dtype=np.float64)
-    arr = np.asarray(clean_vals, dtype=np.float64)
-    if len(arr) == n_pts:
+    arr = np.maximum(2.0, arr)
+    if arr.size == n_pts:
         return arr
-    if len(arr) == 1:
+    if arr.size == 1:
         return np.full(n_pts, float(arr[0]), dtype=np.float64)
-    src_x = np.linspace(0.0, 1.0, len(arr))
-    dst_x = np.linspace(0.0, 1.0, n_pts)
-    return np.interp(dst_x, src_x, arr)
+    return np.interp(np.linspace(0.0, 1.0, n_pts), np.linspace(0.0, 1.0, arr.size), arr)
 
 
 def _cap_points(
@@ -66,8 +67,9 @@ def _cap_points(
     is_exit: bool,
 ) -> list[np.ndarray]:
     """Generate endcap vertices between p_left and p_right (or vice versa)."""
-    direction = tangent if is_exit else -tangent
-    half_w = 0.5 * float(np.linalg.norm(p_left - p_right))
+    dx_t, dy_t = (float(tangent[0]), float(tangent[1])) if is_exit else (-float(tangent[0]), -float(tangent[1]))
+    direction = np.array([dx_t, dy_t], dtype=np.float64)
+    half_w = 0.5 * math.hypot(float(p_left[0] - p_right[0]), float(p_left[1] - p_right[1]))
     if half_w < 1e-3:
         return []
 
@@ -141,33 +143,45 @@ def _sample_bezier_centerline(
     if not segs:
         return None
 
-    pts: list[np.ndarray] = []
-    for si, (p0, c1, c2, p1) in enumerate(segs):
-        approx_len = float(np.linalg.norm(c1 - p0) + np.linalg.norm(c2 - c1) + np.linalg.norm(p1 - c2))
-        steps = max(2, int(math.ceil(approx_len / max(2.0, max_chord_em))))
-        for k in range(steps + 1):
-            t = k / float(steps)
-            mt = 1.0 - t
-            q = (mt ** 3) * p0 + 3.0 * (mt ** 2) * t * c1 + 3.0 * mt * (t ** 2) * c2 + (t ** 3) * p1
-            if pts and float(np.linalg.norm(q - pts[-1])) < 1e-3:
-                continue
-            pts.append(q)
-    if len(pts) < 2:
+    chunks: list[np.ndarray] = []
+    denom_c = max(2.0, float(max_chord_em))
+    for p0, c1, c2, p1 in segs:
+        approx_len = (
+            math.hypot(float(c1[0] - p0[0]), float(c1[1] - p0[1]))
+            + math.hypot(float(c2[0] - c1[0]), float(c2[1] - c1[1]))
+            + math.hypot(float(p1[0] - c2[0]), float(p1[1] - c2[1]))
+        )
+        steps = max(2, int(math.ceil(approx_len / denom_c)))
+        t = np.linspace(0.0, 1.0, steps + 1, dtype=np.float64)[:, None]
+        mt = 1.0 - t
+        q = (mt**3) * p0 + 3.0 * (mt**2) * t * c1 + 3.0 * mt * (t**2) * c2 + (t**3) * p1
+        if chunks and math.hypot(float(q[0, 0] - chunks[-1][-1, 0]), float(q[0, 1] - chunks[-1][-1, 1])) < 1e-3:
+            q = q[1:]
+        if len(q) > 0:
+            chunks.append(q)
+    if not chunks:
         return None
-    arr = np.asarray(pts, dtype=np.float64)
+    arr = np.concatenate(chunks, axis=0)
+    if len(arr) >= 2:
+        step_d = np.hypot(np.diff(arr[:, 0]), np.diff(arr[:, 1]))
+        keep = np.empty(len(arr), dtype=bool)
+        keep[0] = True
+        keep[1:] = step_d >= 1e-3
+        arr = arr[keep]
+    if len(arr) < 2:
+        return None
 
-    # Map cumulative arc fraction of the fitted curve onto the original control-point widths.
-    orig_len = [0.0]
-    for i in range(1, len(raw_pts)):
-        orig_len.append(orig_len[-1] + float(np.linalg.norm(raw_pts[i] - raw_pts[i - 1])))
-    total_orig = orig_len[-1] if orig_len[-1] > 1e-9 else 1.0
-    orig_u = np.asarray([v / total_orig for v in orig_len], dtype=np.float64)
+    orig_d = np.hypot(np.diff(raw_pts[:, 0]), np.diff(raw_pts[:, 1]))
+    orig_cum = np.empty(len(raw_pts), dtype=np.float64)
+    orig_cum[0] = 0.0
+    np.cumsum(orig_d, out=orig_cum[1:])
+    orig_u = orig_cum / (float(orig_cum[-1]) if orig_cum[-1] > 1e-9 else 1.0)
 
-    cur_len = [0.0]
-    for i in range(1, len(arr)):
-        cur_len.append(cur_len[-1] + float(np.linalg.norm(arr[i] - arr[i - 1])))
-    total_cur = cur_len[-1] if cur_len[-1] > 1e-9 else 1.0
-    cur_u = np.asarray([v / total_cur for v in cur_len], dtype=np.float64)
+    cur_d = np.hypot(np.diff(arr[:, 0]), np.diff(arr[:, 1]))
+    cur_cum = np.empty(len(arr), dtype=np.float64)
+    cur_cum[0] = 0.0
+    np.cumsum(cur_d, out=cur_cum[1:])
+    cur_u = cur_cum / (float(cur_cum[-1]) if cur_cum[-1] > 1e-9 else 1.0)
 
     wl = np.interp(cur_u, orig_u, w_left)
     wr = np.interp(cur_u, orig_u, w_right)
@@ -184,59 +198,69 @@ def stroke_ir_to_polygon(stroke: dict[str, Any], *, max_chord_em: float = 8.0) -
     if len(raw_pts) < 2:
         return []
 
-    half_w = [float(w) * 0.5 for w in stroke["widths_em"]] if stroke.get("widths_em") else None
+    raw_w = stroke.get("widths_em")
+    half_w = np.asarray(raw_w, dtype=np.float64) * 0.5 if raw_w else None
     left_src = stroke.get("width_left_em") or stroke.get("width_left") or half_w
     right_src = stroke.get("width_right_em") or stroke.get("width_right") or half_w
     w_left_raw = _interpolate_widths(left_src, len(raw_pts))
     w_right_raw = _interpolate_widths(right_src, len(raw_pts))
-    sampled = _sample_bezier_centerline(stroke, raw_pts, w_left_raw, w_right_raw, max_chord_em)
-    if sampled is not None:
-        pts, wl, wr = sampled
-    else:
-        pts, wl, wr = _densify_polyline(raw_pts, w_left_raw, w_right_raw, max_chord_em=max_chord_em)
-
-    n = len(pts)
-    tangents = np.zeros_like(pts)
-    for i in range(n):
-        if i == 0:
-            v = pts[1] - pts[0]
-        elif i == n - 1:
-            v = pts[-1] - pts[-2]
-        else:
-            v = pts[i + 1] - pts[i - 1]
-        norm = float(np.linalg.norm(v))
-        if norm < 1e-6:
-            v = np.array([1.0, 0.0], dtype=np.float64)
-            norm = 1.0
-        tangents[i] = v / norm
-
-    # Apply asymmetric corner widening/narrowing only for genuinely angular corner styles.
-    # yanshi serializes CornerStyle as round / square_chisel / auto / zhuan_uniform; round and
-    # zhuan_uniform (seal-script even thickness) must NOT invent hard brush corners.
     corner_style = str(stroke.get("corner_style", "none")).strip().lower().replace("-", "_")
-    corner_widen_styles = {
+    corner_widen = corner_style in {
         "square_chisel", "square", "chisel", "fangzhe", "folded", "sharp", "auto",
     }
-    if corner_style in corner_widen_styles and n >= 3:
-        for i in range(1, n - 1):
-            t_prev = tangents[i - 1]
-            t_next = tangents[i + 1]
-            cross = float(t_prev[0] * t_next[1] - t_prev[1] * t_next[0])
-            dot = float(np.clip(np.dot(t_prev, t_next), -1.0, 1.0))
-            turn = math.acos(dot)
-            if turn > 0.45:  # noticeable corner (> ~25 deg)
-                boost = min(0.35, turn * 0.2)
-                if cross > 0:
-                    wl[i] *= 1.0 + boost
-                    wr[i] *= max(0.65, 1.0 - boost * 0.5)
-                else:
-                    wr[i] *= 1.0 + boost
-                    wl[i] *= max(0.65, 1.0 - boost * 0.5)
 
-    # Left normal = (-ty, tx), Right normal = (ty, -tx)
-    normals_l = np.stack([-tangents[:, 1], tangents[:, 0]], axis=1)
-    left_edge = pts + normals_l * wl[:, None]
-    right_edge = pts - normals_l * wr[:, None]
+    sampled = _sample_bezier_centerline(stroke, raw_pts, w_left_raw, w_right_raw, max_chord_em)
+    if sampled is not None:
+        in_pts, in_wl, in_wr = sampled
+        do_densify = False
+    else:
+        in_pts, in_wl, in_wr = raw_pts, w_left_raw, w_right_raw
+        do_densify = True
+
+    swept = stroke_ribbon_sweep_native(
+        in_pts, in_wl, in_wr, max_chord_em,
+        do_densify=do_densify,
+        corner_widen=corner_widen,
+    )
+    if swept is not None:
+        pts, tangents, left_edge, right_edge = swept
+    else:
+        if do_densify:
+            pts, wl, wr = _densify_polyline(in_pts, in_wl, in_wr, max_chord_em=max_chord_em)
+        else:
+            pts, wl, wr = in_pts, in_wl.copy(), in_wr.copy()
+        n = len(pts)
+        v = np.empty_like(pts)
+        v[0] = pts[1] - pts[0]
+        v[-1] = pts[-1] - pts[-2]
+        if n > 2:
+            v[1:-1] = pts[2:] - pts[:-2]
+        norms = np.hypot(v[:, 0], v[:, 1])
+        small = norms < 1e-6
+        v[small] = (1.0, 0.0)
+        norms[small] = 1.0
+        tangents = v / norms[:, None]
+
+        if corner_widen and n >= 3:
+            t_prev = tangents[:-2]
+            t_next = tangents[2:]
+            cross = t_prev[:, 0] * t_next[:, 1] - t_prev[:, 1] * t_next[:, 0]
+            dot = np.clip(t_prev[:, 0] * t_next[:, 0] + t_prev[:, 1] * t_next[:, 1], -1.0, 1.0)
+            turn = np.arccos(dot)
+            mask = turn > 0.45
+            if np.any(mask):
+                idx = np.nonzero(mask)[0] + 1
+                boost = np.minimum(0.35, turn[mask] * 0.2)
+                shrink = np.maximum(0.65, 1.0 - boost * 0.5)
+                pos = cross[mask] > 0.0
+                wl_m = wl[idx]
+                wr_m = wr[idx]
+                wl[idx] = np.where(pos, wl_m * (1.0 + boost), wl_m * shrink)
+                wr[idx] = np.where(pos, wr_m * shrink, wr_m * (1.0 + boost))
+
+        normals_l = np.stack([-tangents[:, 1], tangents[:, 0]], axis=1)
+        left_edge = pts + normals_l * wl[:, None]
+        right_edge = pts - normals_l * wr[:, None]
 
     entry_style = str(stroke.get("entry_style", "round"))
     exit_style = str(stroke.get("exit_style", "round"))
@@ -244,13 +268,14 @@ def stroke_ir_to_polygon(stroke: dict[str, Any], *, max_chord_em: float = 8.0) -
     exit_cap = _cap_points(pts[-1], tangents[-1], left_edge[-1], right_edge[-1], exit_style, is_exit=True)
     entry_cap = _cap_points(pts[0], tangents[0], left_edge[0], right_edge[0], entry_style, is_exit=False)
 
-    poly_arr: list[np.ndarray] = []
-    poly_arr.extend(left_edge)
-    poly_arr.extend(exit_cap)
-    poly_arr.extend(right_edge[::-1])
-    poly_arr.extend(entry_cap)
-
-    return [(round(float(p[0]), 2), round(float(p[1]), 2)) for p in poly_arr]
+    parts = [left_edge]
+    if exit_cap:
+        parts.append(np.asarray(exit_cap, dtype=np.float64))
+    parts.append(right_edge[::-1])
+    if entry_cap:
+        parts.append(np.asarray(entry_cap, dtype=np.float64))
+    poly_all = np.round(np.concatenate(parts, axis=0), 2)
+    return list(zip(poly_all[:, 0].tolist(), poly_all[:, 1].tolist()))
 
 
 def glyph_ir_to_stroke_polygons(ir_doc: dict[str, Any], *, max_chord_em: float = 8.0) -> list[list[tuple[float, float]]]:

@@ -360,3 +360,236 @@ int fit_quad_bezier_ring_c(
     free(dx_arr); free(dy_arr); free(corners);
     return out_n >= 3 ? out_n : 0;
 }
+
+
+/* ------------------------------------------------------------------ *
+ * 5. Exact disk-stamping ribbon rasterizer for _raster_topology_white
+ * ------------------------------------------------------------------ */
+void raster_ribbon_c(
+    const double *pts_flat,   /* [total_pts, 2] */
+    const int *offsets,       /* [n_strokes + 1] */
+    const int *radii,         /* [n_strokes] */
+    int n_strokes,
+    double mid_x, double mid_y,
+    double scale_to_px,       /* (size - 1) / (2 * canvas_half) */
+    int size,
+    unsigned char *grid       /* [size * size], zero-initialized by caller */
+) {
+    double half_sz = 0.5 * (double)(size - 1);
+    for (int s = 0; s < n_strokes; ++s) {
+        int a0 = offsets[s];
+        int a1 = offsets[s + 1];
+        if (a1 - a0 < 2) continue;
+        int rad = radii[s];
+        if (rad < 1) rad = 1;
+        int r2 = rad * rad;
+        for (int i = a0; i < a1 - 1; ++i) {
+            double x0 = pts_flat[2 * i],     y0 = pts_flat[2 * i + 1];
+            double x1 = pts_flat[2 * (i + 1)], y1 = pts_flat[2 * (i + 1) + 1];
+            int px0 = (int)llround((x0 - mid_x) * scale_to_px + half_sz);
+            int py0 = (int)llround((y0 - mid_y) * scale_to_px + half_sz);
+            int px1 = (int)llround((x1 - mid_x) * scale_to_px + half_sz);
+            int py1 = (int)llround((y1 - mid_y) * scale_to_px + half_sz);
+            if (px0 < 0) px0 = 0; else if (px0 >= size) px0 = size - 1;
+            if (py0 < 0) py0 = 0; else if (py0 >= size) py0 = size - 1;
+            if (px1 < 0) px1 = 0; else if (px1 >= size) px1 = size - 1;
+            if (py1 < 0) py1 = 0; else if (py1 >= size) py1 = size - 1;
+
+            int dx = px1 - px0;
+            int dy = py1 - py0;
+            int adx = dx < 0 ? -dx : dx;
+            int ady = dy < 0 ? -dy : dy;
+            int steps = adx > ady ? adx : ady;
+            if (steps < 1) steps = 1;
+
+            for (int step = 0; step <= steps; ++step) {
+                double t = (double)step / (double)steps;
+                int cx = (int)llround((double)px0 + (double)dx * t);
+                int cy = (int)llround((double)py0 + (double)dy * t);
+                int ys0 = cy - rad; if (ys0 < 0) ys0 = 0;
+                int ys1 = cy + rad; if (ys1 >= size) ys1 = size - 1;
+                int xs0 = cx - rad; if (xs0 < 0) xs0 = 0;
+                int xs1 = cx + rad; if (xs1 >= size) xs1 = size - 1;
+                for (int yy = ys0; yy <= ys1; ++yy) {
+                    int oy = yy - cy;
+                    int oy2 = oy * oy;
+                    unsigned char *row = grid + yy * size;
+                    for (int xx = xs0; xx <= xs1; ++xx) {
+                        int ox = xx - cx;
+                        if (ox * ox + oy2 <= r2) {
+                            row[xx] = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ *
+ * 6. Equal arc-length polyline resampling (exact endpoints retained)
+ * ------------------------------------------------------------------ */
+int resample_polyline_c(
+    const double *pts_in,   /* [n_in, 2] */
+    int n_in,
+    int n_out,
+    double *pts_out         /* [n_out, 2] */
+) {
+    if (n_in <= 0 || n_out <= 0) return 0;
+    if (n_in == 1 || n_out == 1) {
+        for (int k = 0; k < n_out; ++k) {
+            pts_out[2 * k]     = pts_in[0];
+            pts_out[2 * k + 1] = pts_in[1];
+        }
+        return n_out;
+    }
+    double *cum = (double *)malloc((size_t)n_in * sizeof(double));
+    if (!cum) return -1;
+    cum[0] = 0.0;
+    for (int i = 1; i < n_in; ++i) {
+        double dx = pts_in[2 * i]     - pts_in[2 * (i - 1)];
+        double dy = pts_in[2 * i + 1] - pts_in[2 * (i - 1) + 1];
+        cum[i] = cum[i - 1] + hypot(dx, dy);
+    }
+    double total = cum[n_in - 1];
+    if (total <= 1e-9) {
+        for (int k = 0; k < n_out; ++k) {
+            pts_out[2 * k]     = pts_in[0];
+            pts_out[2 * k + 1] = pts_in[1];
+        }
+        free(cum);
+        return n_out;
+    }
+    int j = 0;
+    double denom = (double)(n_out - 1);
+    for (int k = 0; k < n_out; ++k) {
+        double target = total * (double)k / denom;
+        while (j < n_in - 2 && cum[j + 1] < target) {
+            ++j;
+        }
+        double span = cum[j + 1] - cum[j];
+        double f = (span < 1e-12) ? 0.0 : (target - cum[j]) / span;
+        if (f < 0.0) f = 0.0; else if (f > 1.0) f = 1.0;
+        pts_out[2 * k]     = pts_in[2 * j]     + (pts_in[2 * (j + 1)]     - pts_in[2 * j])     * f;
+        pts_out[2 * k + 1] = pts_in[2 * j + 1] + (pts_in[2 * (j + 1) + 1] - pts_in[2 * j + 1]) * f;
+    }
+    free(cum);
+    return n_out;
+}
+
+/* ------------------------------------------------------------------ *
+ * 7. Fused densify + tangent + corner-widen + ribbon edge sweep
+ * ------------------------------------------------------------------ */
+int stroke_ribbon_sweep_c(
+    const double *pts_in,    /* [n_in, 2] */
+    const double *wl_in,     /* [n_in] */
+    const double *wr_in,     /* [n_in] */
+    int n_in,
+    double max_chord_em,
+    int do_densify,          /* 1 = densify polyline, 0 = already sampled (e.g. Bezier) */
+    int corner_widen,        /* 1 = apply asymmetric corner boost */
+    double *pts_out,         /* [max_out, 2] */
+    double *tang_out,        /* [max_out, 2] */
+    double *left_out,        /* [max_out, 2] */
+    double *right_out,       /* [max_out, 2] */
+    int max_out
+) {
+    if (n_in < 2 || max_out < 2) return 0;
+    double *wl = (double *)malloc((size_t)max_out * sizeof(double));
+    double *wr = (double *)malloc((size_t)max_out * sizeof(double));
+    if (!wl || !wr) { free(wl); free(wr); return -1; }
+
+    int n = 0;
+    if (!do_densify) {
+        n = n_in < max_out ? n_in : max_out;
+        memcpy(pts_out, pts_in, (size_t)(2 * n) * sizeof(double));
+        memcpy(wl, wl_in, (size_t)n * sizeof(double));
+        memcpy(wr, wr_in, (size_t)n * sizeof(double));
+    } else {
+        double denom_chord = max_chord_em > 1.0 ? max_chord_em : 1.0;
+        pts_out[0] = pts_in[0];
+        pts_out[1] = pts_in[1];
+        wl[0] = wl_in[0];
+        wr[0] = wr_in[0];
+        n = 1;
+        for (int i = 0; i < n_in - 1; ++i) {
+            double x0 = pts_in[2 * i],     y0 = pts_in[2 * i + 1];
+            double x1 = pts_in[2 * (i + 1)], y1 = pts_in[2 * (i + 1) + 1];
+            double dist = hypot(x1 - x0, y1 - y0);
+            int steps = (int)ceil(dist / denom_chord);
+            if (steps < 1) steps = 1;
+            double wl0 = wl_in[i], wl1 = wl_in[i + 1];
+            double wr0 = wr_in[i], wr1 = wr_in[i + 1];
+            for (int s = 1; s <= steps; ++s) {
+                if (n >= max_out) break;
+                double t = (double)s / (double)steps;
+                double mt = 1.0 - t;
+                pts_out[2 * n]     = x0 * mt + x1 * t;
+                pts_out[2 * n + 1] = y0 * mt + y1 * t;
+                wl[n] = wl0 * mt + wl1 * t;
+                wr[n] = wr0 * mt + wr1 * t;
+                ++n;
+            }
+        }
+    }
+
+    for (int i = 0; i < n; ++i) {
+        double vx, vy;
+        if (i == 0) {
+            vx = pts_out[2] - pts_out[0];
+            vy = pts_out[3] - pts_out[1];
+        } else if (i == n - 1) {
+            vx = pts_out[2 * (n - 1)]     - pts_out[2 * (n - 2)];
+            vy = pts_out[2 * (n - 1) + 1] - pts_out[2 * (n - 2) + 1];
+        } else {
+            vx = pts_out[2 * (i + 1)]     - pts_out[2 * (i - 1)];
+            vy = pts_out[2 * (i + 1) + 1] - pts_out[2 * (i - 1) + 1];
+        }
+        double norm = hypot(vx, vy);
+        if (norm < 1e-6) {
+            tang_out[2 * i]     = 1.0;
+            tang_out[2 * i + 1] = 0.0;
+        } else {
+            tang_out[2 * i]     = vx / norm;
+            tang_out[2 * i + 1] = vy / norm;
+        }
+    }
+
+    if (corner_widen && n >= 3) {
+        for (int i = 1; i < n - 1; ++i) {
+            double tx0 = tang_out[2 * (i - 1)], ty0 = tang_out[2 * (i - 1) + 1];
+            double tx1 = tang_out[2 * (i + 1)], ty1 = tang_out[2 * (i + 1) + 1];
+            double cross = tx0 * ty1 - ty0 * tx1;
+            double dot = tx0 * tx1 + ty0 * ty1;
+            if (dot < -1.0) dot = -1.0; else if (dot > 1.0) dot = 1.0;
+            double turn = acos(dot);
+            if (turn > 0.45) {
+                double boost = turn * 0.2;
+                if (boost > 0.35) boost = 0.35;
+                double shrink = 1.0 - boost * 0.5;
+                if (shrink < 0.65) shrink = 0.65;
+                if (cross > 0.0) {
+                    wl[i] *= (1.0 + boost);
+                    wr[i] *= shrink;
+                } else {
+                    wr[i] *= (1.0 + boost);
+                    wl[i] *= shrink;
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < n; ++i) {
+        double tx = tang_out[2 * i], ty = tang_out[2 * i + 1];
+        double nx = -ty, ny = tx;
+        double px = pts_out[2 * i], py = pts_out[2 * i + 1];
+        left_out[2 * i]      = px + nx * wl[i];
+        left_out[2 * i + 1]  = py + ny * wl[i];
+        right_out[2 * i]     = px - nx * wr[i];
+        right_out[2 * i + 1] = py - ny * wr[i];
+    }
+
+    free(wl);
+    free(wr);
+    return n;
+}

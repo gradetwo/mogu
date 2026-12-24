@@ -48,9 +48,9 @@ def _load_native_lib() -> ctypes.CDLL | None:
         if not _SO.exists():
             return None
         lib = ctypes.CDLL(str(_SO))
-        c_dbl_p = ctypes.POINTER(ctypes.c_double)
-        c_int_p = ctypes.POINTER(ctypes.c_int)
-        c_u8_p = ctypes.POINTER(ctypes.c_ubyte)
+        c_dbl_p = ctypes.c_void_p
+        c_int_p = ctypes.c_void_p
+        c_u8_p = ctypes.c_void_p
 
         lib.curve_dtw_c.argtypes = [
             c_dbl_p, c_dbl_p, ctypes.c_int,
@@ -82,6 +82,25 @@ def _load_native_lib() -> ctypes.CDLL | None:
         ]
         lib.fit_quad_bezier_ring_c.restype = ctypes.c_int
 
+        lib.raster_ribbon_c.argtypes = [
+            c_dbl_p, c_int_p, c_int_p, ctypes.c_int,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_int, c_u8_p,
+        ]
+        lib.raster_ribbon_c.restype = None
+
+        lib.resample_polyline_c.argtypes = [
+            c_dbl_p, ctypes.c_int, ctypes.c_int, c_dbl_p,
+        ]
+        lib.resample_polyline_c.restype = ctypes.c_int
+
+        lib.stroke_ribbon_sweep_c.argtypes = [
+            c_dbl_p, c_dbl_p, c_dbl_p, ctypes.c_int,
+            ctypes.c_double, ctypes.c_int, ctypes.c_int,
+            c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, ctypes.c_int,
+        ]
+        lib.stroke_ribbon_sweep_c.restype = ctypes.c_int
+
         _LIB = lib
     except Exception:
         _LIB = None
@@ -110,15 +129,15 @@ def curve_dtw_native(
     out_j = np.empty(max_path, dtype=np.int32)
     total_cost = ctypes.c_double(0.0)
     plen = lib.curve_dtw_c(
-        ga_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        ma_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        ga_c.ctypes.data,
+        ma_c.ctypes.data,
         na,
-        gb_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        mb_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        gb_c.ctypes.data,
+        mb_c.ctypes.data,
         nb,
         float(pen_penalty),
-        out_i.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
-        out_j.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+        out_i.ctypes.data,
+        out_j.ctypes.data,
         max_path,
         ctypes.byref(total_cost),
     )
@@ -137,12 +156,12 @@ def tps_eval_native(pts: np.ndarray, ctrl: np.ndarray, W: np.ndarray) -> np.ndar
     W_c = np.ascontiguousarray(W, dtype=np.float64)
     out = np.empty_like(pts_c)
     lib.tps_eval_c(
-        pts_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        pts_c.ctypes.data,
         int(pts_c.shape[0]),
-        ctrl_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        ctrl_c.ctypes.data,
         int(ctrl_c.shape[0]),
-        W_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        out.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        W_c.ctypes.data,
+        out.ctypes.data,
     )
     return out
 
@@ -160,16 +179,16 @@ def robust_summary_native(
         return {"median": 0.0, "mad": 0.0, "q10": 0.0, "q90": 0.0, "n": 0, "n_eff": 0.0}
     if weights is not None:
         w_c = np.ascontiguousarray(weights, dtype=np.float64)
-        w_ptr = w_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double))
+        w_ptr = w_c.ctypes.data
     else:
-        w_ptr = ctypes.POINTER(ctypes.c_double)()
+        w_ptr = 0
     med = ctypes.c_double(0.0)
     mad = ctypes.c_double(0.0)
     q10 = ctypes.c_double(0.0)
     q90 = ctypes.c_double(0.0)
     neff = ctypes.c_double(0.0)
     lib.robust_summary_c(
-        v_c.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        v_c.ctypes.data,
         w_ptr,
         n,
         ctypes.byref(med),
@@ -207,13 +226,13 @@ def fit_quad_bezier_ring_native(
     out_y = np.empty(max_out, dtype=np.float64)
     out_on = np.empty(max_out, dtype=np.uint8)
     n_out = lib.fit_quad_bezier_ring_c(
-        arr.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
+        arr.ctypes.data,
         n_in,
         float(cusp_angle_deg),
         float(max_err_upm),
-        out_x.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        out_y.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
-        out_on.ctypes.data_as(ctypes.POINTER(ctypes.c_ubyte)),
+        out_x.ctypes.data,
+        out_y.ctypes.data,
+        out_on.ctypes.data,
         max_out,
     )
     if n_out < 3:
@@ -222,3 +241,102 @@ def fit_quad_bezier_ring_native(
     ys = np.round(out_y[:n_out], 2).tolist()
     ons = [bool(v) for v in out_on[:n_out].tolist()]
     return list(zip(xs, ys, ons))
+
+
+def raster_ribbon_native(
+    pts_flat: np.ndarray,
+    offsets: np.ndarray,
+    radii: np.ndarray,
+    mid_x: float,
+    mid_y: float,
+    scale_to_px: float,
+    size: int,
+) -> np.ndarray | None:
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    pts_c = np.ascontiguousarray(pts_flat, dtype=np.float64)
+    off_c = np.ascontiguousarray(offsets, dtype=np.int32)
+    rad_c = np.ascontiguousarray(radii, dtype=np.int32)
+    grid = np.zeros((size, size), dtype=np.uint8)
+    lib.raster_ribbon_c(
+        pts_c.ctypes.data,
+        off_c.ctypes.data,
+        rad_c.ctypes.data,
+        int(rad_c.size),
+        float(mid_x),
+        float(mid_y),
+        float(scale_to_px),
+        int(size),
+        grid.ctypes.data,
+    )
+    return grid.astype(bool)
+
+
+def resample_polyline_native(pts: np.ndarray, n_out: int) -> np.ndarray | None:
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    pts_c = np.ascontiguousarray(pts, dtype=np.float64)
+    if pts_c.ndim != 2 or pts_c.shape[0] <= 0 or pts_c.shape[1] < 2 or n_out <= 0:
+        return np.zeros((0, 2), dtype=np.float64)
+    if pts_c.shape[1] > 2:
+        pts_c = np.ascontiguousarray(pts_c[:, :2], dtype=np.float64)
+    out = np.empty((n_out, 2), dtype=np.float64)
+    res = lib.resample_polyline_c(
+        pts_c.ctypes.data,
+        int(pts_c.shape[0]),
+        int(n_out),
+        out.ctypes.data,
+    )
+    if res <= 0:
+        return None
+    return out
+
+
+def stroke_ribbon_sweep_native(
+    pts_in: np.ndarray,
+    wl_in: np.ndarray,
+    wr_in: np.ndarray,
+    max_chord_em: float,
+    *,
+    do_densify: bool = True,
+    corner_widen: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    pts_c = np.ascontiguousarray(pts_in, dtype=np.float64)
+    wl_c = np.ascontiguousarray(wl_in, dtype=np.float64)
+    wr_c = np.ascontiguousarray(wr_in, dtype=np.float64)
+    n_in = int(pts_c.shape[0])
+    if n_in < 2:
+        return None
+    if do_densify:
+        diffs = np.diff(pts_c, axis=0)
+        dists = np.hypot(diffs[:, 0], diffs[:, 1])
+        denom = max(1.0, float(max_chord_em))
+        max_out = int(np.sum(np.maximum(1, np.ceil(dists / denom)))) + 2
+    else:
+        max_out = n_in
+    pts_out = np.empty((max_out, 2), dtype=np.float64)
+    tang_out = np.empty((max_out, 2), dtype=np.float64)
+    left_out = np.empty((max_out, 2), dtype=np.float64)
+    right_out = np.empty((max_out, 2), dtype=np.float64)
+    n_out = lib.stroke_ribbon_sweep_c(
+        pts_c.ctypes.data,
+        wl_c.ctypes.data,
+        wr_c.ctypes.data,
+        n_in,
+        float(max_chord_em),
+        1 if do_densify else 0,
+        1 if corner_widen else 0,
+        pts_out.ctypes.data,
+        tang_out.ctypes.data,
+        left_out.ctypes.data,
+        right_out.ctypes.data,
+        max_out,
+    )
+    if n_out < 2:
+        return None
+    return pts_out[:n_out], tang_out[:n_out], left_out[:n_out], right_out[:n_out]

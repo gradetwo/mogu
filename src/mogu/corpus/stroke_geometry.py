@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
 import numpy as np
+from mogu._native import resample_polyline_native
 
 
 Point = tuple[float, float]
@@ -71,6 +72,10 @@ def _resample_polyline(pts: Sequence[Point], n: int) -> list[Point]:
         return []
     if len(pts) == 1 or n == 1:
         return [tuple(map(float, pts[0]))] * max(1, n)
+    if len(pts) >= 24 or n >= 24:
+        res = resample_polyline_native(np.asarray(pts, dtype=np.float64), n)
+        if res is not None:
+            return list(zip(res[:, 0].tolist(), res[:, 1].tolist()))
     seg = [0.0]
     for i in range(1, len(pts)):
         seg.append(seg[-1] + _dist(pts[i - 1], pts[i]))
@@ -106,18 +111,14 @@ def _perp_distance(p: Point, a: Point, b: Point) -> float:
 def _smooth_polyline(points: Sequence[Point], passes: int = 1) -> list[Point]:
     """Light endpoint-preserving [0.25, 0.5, 0.25] smoothing for pixel staircases."""
     pts = _dedupe_points(points, eps=1e-6)
-    if len(pts) < 3:
+    if len(pts) < 3 or passes <= 0:
         return pts
-    for _ in range(max(0, passes)):
-        nxt = [pts[0]]
-        for i in range(1, len(pts) - 1):
-            nxt.append((
-                0.25 * pts[i - 1][0] + 0.5 * pts[i][0] + 0.25 * pts[i + 1][0],
-                0.25 * pts[i - 1][1] + 0.5 * pts[i][1] + 0.25 * pts[i + 1][1],
-            ))
-        nxt.append(pts[-1])
-        pts = nxt
-    return pts
+    arr = np.asarray(pts, dtype=np.float64)
+    for _ in range(passes):
+        nxt = arr.copy()
+        nxt[1:-1] = 0.25 * arr[:-2] + 0.5 * arr[1:-1] + 0.25 * arr[2:]
+        arr = nxt
+    return list(zip(arr[:, 0].tolist(), arr[:, 1].tolist()))
 
 
 def rdp_simplify(points: Sequence[Point], epsilon: float) -> list[Point]:

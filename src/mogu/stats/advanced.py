@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
+from functools import lru_cache
 from typing import Any, Sequence
 
 import numpy as np
 from scipy.ndimage import binary_fill_holes
 from scipy.spatial import ConvexHull
+from mogu._native import raster_ribbon_native
 
 # Fixed feature layout used by the multivariate Gaussian posterior and serialized style packs.
 ADVANCED_FEATURE_KEYS: list[str] = (
@@ -112,62 +114,107 @@ def _asymmetry_samples(stroke: dict[str, Any], n_pts: int) -> np.ndarray:
     return (wl - wr) / (np.maximum(1e-6, wl + wr))
 
 
+@lru_cache(maxsize=128)
+def _unit_linspace(n: int) -> np.ndarray:
+    return np.linspace(0.0, 1.0, n, dtype=np.float64)
+
+
+def _grad1d_unit(a: np.ndarray) -> np.ndarray:
+    out = np.empty_like(a)
+    out[0] = a[1] - a[0]
+    out[-1] = a[-1] - a[-2]
+    out[1:-1] = 0.5 * (a[2:] - a[:-2])
+    return out
+
+
 def _resample_curve(values: np.ndarray, n: int = 17) -> np.ndarray:
     arr = np.asarray(values, dtype=np.float64)
-    if arr.size == 0:
+    sz = arr.size
+    if sz == 0:
         return np.zeros(n, dtype=np.float64)
-    if arr.size == 1:
+    if sz == 1:
         return np.full(n, float(arr[0]))
-    return np.interp(np.linspace(0, 1, n), np.linspace(0, 1, arr.size), arr)
+    if sz == n:
+        return arr
+    return np.interp(_unit_linspace(n), _unit_linspace(sz), arr)
 
 
-def legendre_coefficients(samples: Sequence[float], degree: int = 4) -> list[float]:
-    """Project f(s), s in [0,1], onto shifted-Legendre-like orthogonalized polynomials via LSQ."""
-    y = np.asarray(list(samples), dtype=np.float64)
-    if y.size == 0 or not np.all(np.isfinite(y)):
-        return [float("nan")] * (degree + 1)
-    n = max(y.size, degree + 1)
-    s = np.linspace(0.0, 1.0, n)
-    if y.size != n:
-        s_y = np.linspace(0.0, 1.0, y.size)
-        y = np.interp(s, s_y, y)
-    # Shifted Legendre basis P_k(2s-1) is orthogonal on [0,1] with integral 1/(2k+1).
+_LINSPACE_17 = np.linspace(0.0, 1.0, 17, dtype=np.float64)
+_HERMITE_U17 = _LINSPACE_17
+_HERMITE_H00 = 2.0 * _HERMITE_U17**3 - 3.0 * _HERMITE_U17**2 + 1.0
+_HERMITE_H10 = _HERMITE_U17**3 - 2.0 * _HERMITE_U17**2 + _HERMITE_U17
+_HERMITE_H01 = -2.0 * _HERMITE_U17**3 + 3.0 * _HERMITE_U17**2
+_HERMITE_H11 = _HERMITE_U17**3 - _HERMITE_U17**2
+_HERMITE_BASIS_17 = np.stack([_HERMITE_H00, _HERMITE_H10, _HERMITE_H01, _HERMITE_H11], axis=1)
+_HERMITE_D2_MAT_17 = np.ascontiguousarray(
+    np.gradient(np.gradient(_HERMITE_BASIS_17, _HERMITE_U17, axis=0), _HERMITE_U17, axis=0),
+    dtype=np.float64,
+)
+_TRAPZ_W17 = np.full(17, 1.0 / 16.0, dtype=np.float64)
+_TRAPZ_W17[0] = _TRAPZ_W17[-1] = 0.5 / 16.0
+_SUPPORT8_COS = np.cos(np.arange(8, dtype=np.float64) * (math.pi / 4.0))
+_SUPPORT8_SIN = np.sin(np.arange(8, dtype=np.float64) * (math.pi / 4.0))
+
+
+@lru_cache(maxsize=64)
+def _legendre_weighted_pinv(n: int, degree: int) -> np.ndarray:
+    s = np.linspace(0.0, 1.0, n, dtype=np.float64)
     x = 2.0 * s - 1.0
-    basis = []
-    p0 = np.ones_like(x)
-    p1 = x
-    basis.extend([p0, p1])
+    basis = [np.ones_like(x), x]
     for k in range(2, degree + 1):
         pk = ((2 * k - 1) * x * basis[-1] - (k - 1) * basis[-2]) / k
         basis.append(pk)
     B = np.stack(basis[: degree + 1], axis=1)
-    coeff, *_ = np.linalg.lstsq(B, y, rcond=None)
-    # Weighting by (2k+1) gives the standard functional expansion coefficient.
-    return [round(float(float(coeff[k]) * (2 * k + 1)), 5) for k in range(degree + 1)]
+    pinv = np.linalg.pinv(B)
+    scales = (2.0 * np.arange(degree + 1, dtype=np.float64) + 1.0)[:, None]
+    return np.ascontiguousarray(pinv * scales, dtype=np.float64)
 
 
-def _stroke_kinematics(stroke: dict[str, Any]) -> dict[str, list[float]]:
-    pts = _pts(stroke)
+def legendre_coefficients(samples: Sequence[float], degree: int = 4) -> list[float]:
+    """Project f(s), s in [0,1], onto shifted-Legendre-like orthogonalized polynomials via LSQ."""
+    y = np.asarray(samples, dtype=np.float64)
+    if y.size == 0 or not np.all(np.isfinite(y)):
+        return [float("nan")] * (degree + 1)
+    n = max(int(y.size), degree + 1)
+    if y.size != n:
+        s = np.linspace(0.0, 1.0, n, dtype=np.float64)
+        s_y = np.linspace(0.0, 1.0, y.size, dtype=np.float64)
+        y = np.interp(s, s_y, y)
+    wpinv = _legendre_weighted_pinv(n, degree)
+    coeff = wpinv @ y
+    return [round(float(c), 5) for c in coeff.tolist()]
+
+
+def _stroke_kinematics(
+    stroke: dict[str, Any],
+    *,
+    pts: np.ndarray | None = None,
+    ws: np.ndarray | None = None,
+) -> dict[str, list[float]]:
+    if pts is None:
+        pts = _pts(stroke)
     if pts.shape[0] < 2:
         nan5 = [float("nan")] * 5
         return {"curvature": nan5, "log_width": nan5, "asymmetry": nan5}
     seg = np.diff(pts, axis=0)
     seg_len = np.hypot(seg[:, 0], seg[:, 1])
-    arc = np.concatenate([[0.0], np.cumsum(seg_len)])
+    arc = np.empty(pts.shape[0], dtype=np.float64)
+    arc[0] = 0.0
+    np.cumsum(seg_len, out=arc[1:])
     total = float(arc[-1])
     if total <= 1e-6:
         nan5 = [float("nan")] * 5
         return {"curvature": nan5, "log_width": nan5, "asymmetry": nan5}
-    s_uniform = np.linspace(0.0, 1.0, 17) * total
+    s_uniform = _LINSPACE_17 * total
     x = np.interp(s_uniform, arc, pts[:, 0])
     y = np.interp(s_uniform, arc, pts[:, 1])
-    # Unwrap tangent angle and take derivative w.r.t normalized arc length.
-    dx = np.gradient(x)
-    dy = np.gradient(y)
+    dx = _grad1d_unit(x)
+    dy = _grad1d_unit(y)
     theta = np.unwrap(np.arctan2(dy, dx))
-    curv = np.gradient(theta, np.linspace(0.0, 1.0, 17))
+    curv = _grad1d_unit(theta) * 16.0
     curv_c = legendre_coefficients(curv, 4)
-    ws_u = _resample_curve(_stroke_widths(stroke, pts.shape[0]), 17)
+    ws_arr = ws if ws is not None else _stroke_widths(stroke, pts.shape[0])
+    ws_u = _resample_curve(ws_arr, 17)
     w_mean = max(1e-6, float(np.mean(ws_u)))
     logw_c = legendre_coefficients(np.log(np.maximum(1e-6, ws_u / w_mean)), 4)
     asym_c = legendre_coefficients(_resample_curve(_asymmetry_samples(stroke, pts.shape[0]), 17), 4)
@@ -254,45 +301,83 @@ def _component_groups(strokes: list[dict[str, Any]]) -> list[tuple[str, np.ndarr
     return out
 
 
-def _raster_topology_white(strokes: list[dict[str, Any]], size: int = 64) -> dict[str, float]:
+def _raster_topology_white(
+    strokes: list[dict[str, Any]],
+    size: int = 64,
+    *,
+    pts_list: list[np.ndarray] | None = None,
+    ws_list: list[np.ndarray] | None = None,
+) -> dict[str, float]:
     """Low-res deterministic ribbon raster for internal white ratio & black/white centroids."""
-    all_pts = np.concatenate([_pts(s) for s in strokes if _pts(s).shape[0] > 0], axis=0) if strokes else np.zeros((0, 2))
-    if all_pts.shape[0] == 0:
+    if pts_list is None:
+        pts_list = [_pts(s) for s in strokes]
+    non_empty = [p for p in pts_list if p.shape[0] > 0]
+    if not non_empty:
         return {"white_ratio": float("nan"), "bw_dx": float("nan"), "bw_dy": float("nan")}
+    all_pts = np.concatenate(non_empty, axis=0)
     x0, y0 = float(all_pts[:, 0].min()), float(all_pts[:, 1].min())
     x1, y1 = float(all_pts[:, 0].max()), float(all_pts[:, 1].max())
     bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
     scale = max(bw, bh)
     margin = scale * 0.12
     canvas_half = scale * 0.5 + margin
-    grid = np.zeros((size, size), dtype=bool)
+    mid_x = (x0 + x1) * 0.5
+    mid_y = (y0 + y1) * 0.5
+    scale_to_px = (size - 1) / (2.0 * canvas_half)
 
-    def to_px(p: np.ndarray) -> tuple[int, int]:
-        px = int(round((p[0] - (x0 + x1) * 0.5) / (2 * canvas_half) * (size - 1) + (size - 1) * 0.5))
-        py = int(round((p[1] - (y0 + y1) * 0.5) / (2 * canvas_half) * (size - 1) + (size - 1) * 0.5))
-        return max(0, min(size - 1, px)), max(0, min(size - 1, py))
-
-    for st in strokes:
-        pts = _pts(st)
+    valid_pts: list[np.ndarray] = []
+    offsets: list[int] = [0]
+    radii: list[int] = []
+    default_w = max(8.0, scale * 0.03)
+    for idx, st in enumerate(strokes):
+        pts = pts_list[idx]
         if pts.shape[0] < 2:
             continue
-        ws = _stroke_widths(st, pts.shape[0])
-        width_em = float(np.median(ws)) if ws.size else max(8.0, scale * 0.03)
-        rad = max(1, int(round(width_em * 0.5 / (2 * canvas_half) * (size - 1))))
-        for i in range(pts.shape[0] - 1):
-            p0, p1 = to_px(pts[i]), to_px(pts[i + 1])
-            steps = max(abs(p1[0] - p0[0]), abs(p1[1] - p0[1]), 1)
-            for step in range(steps + 1):
-                t = step / steps
-                cx = int(round(p0[0] + (p1[0] - p0[0]) * t))
-                cy = int(round(p0[1] + (p1[1] - p0[1]) * t))
+        ws = ws_list[idx] if ws_list is not None else _stroke_widths(st, pts.shape[0])
+        width_em = float(np.median(ws)) if ws.size else default_w
+        rad = max(1, int(round(width_em * 0.5 * scale_to_px)))
+        valid_pts.append(pts)
+        offsets.append(offsets[-1] + pts.shape[0])
+        radii.append(rad)
+
+    if valid_pts:
+        pts_flat = np.concatenate(valid_pts, axis=0)
+        grid = raster_ribbon_native(
+            pts_flat,
+            np.asarray(offsets, dtype=np.int32),
+            np.asarray(radii, dtype=np.int32),
+            mid_x,
+            mid_y,
+            scale_to_px,
+            size,
+        )
+    else:
+        grid = np.zeros((size, size), dtype=bool)
+
+    if grid is None:
+        grid = np.zeros((size, size), dtype=bool)
+        half_sz = (size - 1) * 0.5
+        disk_cache: dict[int, np.ndarray] = {}
+        for pts, rad in zip(valid_pts, radii):
+            disk = disk_cache.get(rad)
+            if disk is None:
                 yy, xx = np.ogrid[-rad : rad + 1, -rad : rad + 1]
                 disk = xx * xx + yy * yy <= rad * rad
-                ys0, ys1 = max(0, cy - rad), min(size, cy + rad + 1)
-                xs0, xs1 = max(0, cx - rad), min(size, cx + rad + 1)
-                if ys0 < ys1 and xs0 < xs1:
-                    sub = disk[ys0 - (cy - rad) : ys1 - (cy - rad), xs0 - (cx - rad) : xs1 - (cx - rad)]
-                    grid[ys0:ys1, xs0:xs1] |= sub
+                disk_cache[rad] = disk
+            pxs = np.clip(np.rint((pts[:, 0] - mid_x) * scale_to_px + half_sz).astype(np.int32), 0, size - 1)
+            pys = np.clip(np.rint((pts[:, 1] - mid_y) * scale_to_px + half_sz).astype(np.int32), 0, size - 1)
+            for i in range(pts.shape[0] - 1):
+                p0x, p0y = int(pxs[i]), int(pys[i])
+                p1x, p1y = int(pxs[i + 1]), int(pys[i + 1])
+                steps = max(abs(p1x - p0x), abs(p1y - p0y), 1)
+                for step in range(steps + 1):
+                    t = step / steps
+                    cx = int(round(p0x + (p1x - p0x) * t))
+                    cy = int(round(p0y + (p1y - p0y) * t))
+                    ys0, ys1 = max(0, cy - rad), min(size, cy + rad + 1)
+                    xs0, xs1 = max(0, cx - rad), min(size, cx + rad + 1)
+                    if ys0 < ys1 and xs0 < xs1:
+                        grid[ys0:ys1, xs0:xs1] |= disk[ys0 - (cy - rad) : ys1 - (cy - rad), xs0 - (cx - rad) : xs1 - (cx - rad)]
     if not np.any(grid):
         return {"white_ratio": float("nan"), "bw_dx": float("nan"), "bw_dy": float("nan")}
     ys, xs = np.where(grid)
@@ -354,33 +439,48 @@ def _parallel_gap_stats(strokes: list[dict[str, Any]]) -> dict[str, float]:
     }
 
 
-def _tip_corner(stroke: dict[str, Any]) -> dict[str, float]:
-    pts = _pts(stroke)
+def _tip_corner(
+    stroke: dict[str, Any],
+    *,
+    pts: np.ndarray | None = None,
+    ws: np.ndarray | None = None,
+) -> dict[str, float]:
+    if pts is None:
+        pts = _pts(stroke)
     if pts.shape[0] < 2:
         return {"entry_slope": float("nan"), "exit_decay": float("nan"), "corner_overshoot": float("nan"), "max_turn_deg": float("nan")}
-    ws = _stroke_widths(stroke, pts.shape[0])
+    if ws is None:
+        ws = _stroke_widths(stroke, pts.shape[0])
     w_mean = max(1e-6, float(np.mean(ws))) if ws.size else 1.0
     n = max(1, ws.size - 1)
     entry_slope = float((ws[1] - ws[0]) / w_mean * n) if ws.size >= 2 else 0.0
     exit_decay = float((ws[-1] - ws[-2]) / w_mean * n) if ws.size >= 2 else 0.0
     max_turn = 0.0
     overshoot = 0.0
-    for i in range(1, pts.shape[0] - 1):
-        a = pts[i] - pts[i - 1]
-        b = pts[i + 1] - pts[i]
-        la, lb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
-        if la < 1e-6 or lb < 1e-6:
-            continue
-        cos_t = float(np.clip(np.dot(a, b) / (la * lb), -1.0, 1.0))
-        turn = math.degrees(math.acos(cos_t))
-        max_turn = max(max_turn, turn)
-        chord = pts[i + 1] - pts[i - 1]
-        lc = float(np.linalg.norm(chord))
-        if lc > 1e-6:
-            rel = pts[i] - pts[i - 1]
-            dist = abs(float(chord[0] * rel[1] - chord[1] * rel[0])) / lc
-            local_w = max(1.0, float(ws[min(i, ws.size - 1)]) if ws.size else 1.0)
-            overshoot = max(overshoot, dist / local_w)
+    if pts.shape[0] >= 3:
+        a = pts[1:-1] - pts[:-2]
+        b = pts[2:] - pts[1:-1]
+        la = np.hypot(a[:, 0], a[:, 1])
+        lb = np.hypot(b[:, 0], b[:, 1])
+        valid = (la >= 1e-6) & (lb >= 1e-6)
+        if np.any(valid):
+            av, bv = a[valid], b[valid]
+            denom = la[valid] * lb[valid]
+            cos_t = np.clip((av[:, 0] * bv[:, 0] + av[:, 1] * bv[:, 1]) / denom, -1.0, 1.0)
+            max_turn = float(np.degrees(np.arccos(cos_t)).max())
+            chord = pts[2:][valid] - pts[:-2][valid]
+            lc = np.hypot(chord[:, 0], chord[:, 1])
+            c_ok = lc > 1e-6
+            if np.any(c_ok):
+                ch_ok = chord[c_ok]
+                rel_ok = av[c_ok]
+                dist = np.abs(ch_ok[:, 0] * rel_ok[:, 1] - ch_ok[:, 1] * rel_ok[:, 0]) / lc[c_ok]
+                if ws.size:
+                    idx_all = np.arange(1, pts.shape[0] - 1)[valid][c_ok]
+                    local_w = np.maximum(1.0, ws[np.minimum(idx_all, ws.size - 1)])
+                else:
+                    local_w = 1.0
+                overshoot = float(np.max(dist / local_w))
     return {
         "entry_slope": round(entry_slope, 5),
         "exit_decay": round(exit_decay, 5),
@@ -389,43 +489,42 @@ def _tip_corner(stroke: dict[str, Any]) -> dict[str, float]:
     }
 
 
-def _aerial_stats(strokes: list[dict[str, Any]]) -> dict[str, float]:
+def _aerial_stats(
+    strokes: list[dict[str, Any]],
+    *,
+    pts_list: list[np.ndarray] | None = None,
+) -> dict[str, float]:
     energies: list[float] = []
     cos_outs: list[float] = []
     cos_ins: list[float] = []
     ordered = sorted(enumerate(strokes), key=lambda kv: (int(kv[1].get("stroke_index", kv[0] + 1)), kv[0]))
-    seq = [s for _, s in ordered]
-    for k in range(len(seq) - 1):
-        p_prev, p_next = _pts(seq[k]), _pts(seq[k + 1])
+    seq_pts = [pts_list[i] if pts_list is not None else _pts(s) for i, s in ordered]
+    for k in range(len(seq_pts) - 1):
+        p_prev, p_next = seq_pts[k], seq_pts[k + 1]
         if p_prev.shape[0] < 2 or p_next.shape[0] < 2:
             continue
-        p0 = p_prev[-1] / 1000.0
-        p1 = p_next[0] / 1000.0
+        p0 = p_prev[-1] * 0.001
+        p1 = p_next[0] * 0.001
         d = p1 - p0
-        chord = float(np.linalg.norm(d))
+        chord = float(math.hypot(float(d[0]), float(d[1])))
         if chord < 1e-6:
             continue
         t0 = p_prev[-1] - p_prev[-2]
         t1 = p_next[1] - p_next[0]
-        n0, n1 = float(np.linalg.norm(t0)), float(np.linalg.norm(t1))
+        n0 = float(math.hypot(float(t0[0]), float(t0[1])))
+        n1 = float(math.hypot(float(t1[0]), float(t1[1])))
         if n0 < 1e-9 or n1 < 1e-9:
             continue
-        t0, t1 = t0 / n0, t1 / n1
+        t0 = t0 / n0
+        t1 = t1 / n1
         dhat = d / chord
-        cos_outs.append(float(t0 @ dhat))
-        cos_ins.append(float(t1 @ dhat))
-        # Cubic Hermite with tangent magnitudes scaled by chord length; estimate ∫|γ''|² du.
+        cos_outs.append(float(t0[0] * dhat[0] + t0[1] * dhat[1]))
+        cos_ins.append(float(t1[0] * dhat[0] + t1[1] * dhat[1]))
         m0, m1 = t0 * chord, t1 * chord
-        u = np.linspace(0.0, 1.0, 17)
-        h00 = 2 * u**3 - 3 * u**2 + 1
-        h10 = u**3 - 2 * u**2 + u
-        h01 = -2 * u**3 + 3 * u**2
-        h11 = u**3 - u**2
-        gamma = h00[:, None] * p0 + h10[:, None] * m0 + h01[:, None] * p1 + h11[:, None] * m1
-        d2 = np.gradient(np.gradient(gamma, u, axis=0), u, axis=0)
-        integrand = np.sum(d2 * d2, axis=1)
-        integral = float(np.trapz(integrand, u)) if not hasattr(np, "trapezoid") else float(np.trapezoid(integrand, u))
-        energies.append(chord * integral)
+        ctrl4 = np.array([p0, m0, p1, m1], dtype=np.float64)
+        d2 = _HERMITE_D2_MAT_17 @ ctrl4
+        integrand = d2[:, 0] * d2[:, 0] + d2[:, 1] * d2[:, 1]
+        energies.append(chord * float(np.dot(integrand, _TRAPZ_W17)))
     return {
         "energy_mean": round(float(np.mean(energies)), 6) if energies else float("nan"),
         "cos_out_mean": round(float(np.mean(cos_outs)), 5) if cos_outs else float("nan"),
@@ -435,20 +534,27 @@ def _aerial_stats(strokes: list[dict[str, Any]]) -> dict[str, float]:
 
 def extract_glyph_advanced_features(ir: dict[str, Any]) -> dict[str, Any]:
     """Extract all explicit style dimensions for one GlyphIR."""
-    strokes = [s for s in (ir.get("strokes") or []) if _pts(s).shape[0] > 0]
+    strokes: list[dict[str, Any]] = []
+    pts_list: list[np.ndarray] = []
+    ws_list: list[np.ndarray] = []
+    for s in ir.get("strokes") or []:
+        p = _pts(s)
+        if p.shape[0] > 0:
+            strokes.append(s)
+            pts_list.append(p)
+            ws_list.append(_stroke_widths(s, p.shape[0]))
     if not strokes:
         return {"scalars": {k: float("nan") for k in ADVANCED_FEATURE_KEYS}, "by_stroke_kind": {}, "support8": []}
 
-    all_pts = np.concatenate([_pts(s) for s in strokes], axis=0)
+    all_pts = np.concatenate(pts_list, axis=0)
     xs, ys = all_pts[:, 0], all_pts[:, 1]
     bw, bh = max(1.0, float(xs.max() - xs.min())), max(1.0, float(ys.max() - ys.min()))
     cx, cy = float(xs.mean()), float(ys.mean())
     span = max(bw, bh)
-    support: list[float] = []
-    for j in range(8):
-        phi = j * math.pi / 4.0
-        proj = (xs - cx) * math.cos(phi) + (ys - cy) * math.sin(phi)
-        support.append(round(float(np.max(proj)) / span, 5))
+    dx_c = xs - cx
+    dy_c = ys - cy
+    proj8 = dx_c[:, None] * _SUPPORT8_COS[None, :] + dy_c[:, None] * _SUPPORT8_SIN[None, :]
+    support = [round(float(v) / span, 5) for v in np.max(proj8, axis=0).tolist()]
     # Visual principal axis from covariance of points (degrees; y down in em space).
     centered = np.stack([xs - cx, ys - cy], axis=1)
     cov = np.cov(centered.T) if len(xs) >= 2 else np.eye(2)
@@ -463,14 +569,12 @@ def extract_glyph_advanced_features(ir: dict[str, Any]) -> dict[str, Any]:
     except Exception:  # noqa: BLE001
         axis_deg = 0.0
     heng_angles: list[float] = []
-    for st in strokes:
-        if str(st.get("kind")) == "heng":
-            pts = _pts(st)
-            if pts.shape[0] >= 2:
-                chord = float(np.linalg.norm(pts[-1] - pts[0]))
-                if chord > 1e-6:
-                    ang = math.degrees(math.atan2(float(pts[-1, 1] - pts[0, 1]), float(pts[-1, 0] - pts[0, 0])))
-                    heng_angles.append(ang)
+    for st, pts in zip(strokes, pts_list):
+        if str(st.get("kind")) == "heng" and pts.shape[0] >= 2:
+            dx_h = float(pts[-1, 0] - pts[0, 0])
+            dy_h = float(pts[-1, 1] - pts[0, 1])
+            if math.hypot(dx_h, dy_h) > 1e-6:
+                heng_angles.append(math.degrees(math.atan2(dy_h, dx_h)))
     shoulder_tilt = float(np.median(heng_angles)) if heng_angles else float("nan")
 
     # Layout coupling: adjacent component boxes / convex hulls.
@@ -498,17 +602,17 @@ def extract_glyph_advanced_features(ir: dict[str, Any]) -> dict[str, Any]:
         align_bot = (ha_bot - hb_bot) / 1000.0
 
     gaps = _parallel_gap_stats(strokes)
-    white = _raster_topology_white(strokes)
+    white = _raster_topology_white(strokes, pts_list=pts_list, ws_list=ws_list)
 
     kinds_widths: dict[str, list[float]] = defaultdict(list)
     chord_lengths: list[tuple[float, float, str]] = []
-    for st in strokes:
+    for st, pts, ws in zip(strokes, pts_list, ws_list):
         kind = str(st.get("kind") or "")
-        pts = _pts(st)
-        ws = _stroke_widths(st, pts.shape[0])
         if ws.size:
-            kinds_widths[kind].extend([float(v) for v in ws if v > 0])
-        chord = float(np.linalg.norm(pts[-1] - pts[0]))
+            pos_ws = ws[ws > 0]
+            if pos_ws.size:
+                kinds_widths[kind].extend(pos_ws.tolist())
+        chord = float(math.hypot(float(pts[-1, 0] - pts[0, 0]), float(pts[-1, 1] - pts[0, 1])))
         chord_lengths.append((chord, float(np.mean(ws)) if ws.size else 0.0, kind))
     med_heng = float(np.median(kinds_widths.get("heng", []))) if kinds_widths.get("heng") else float("nan")
     med_shu = float(np.median(kinds_widths.get("shu", []))) if kinds_widths.get("shu") else float("nan")
@@ -522,8 +626,8 @@ def extract_glyph_advanced_features(ir: dict[str, Any]) -> dict[str, Any]:
 
     tip_entries, tip_exits, tip_over, tip_turn = [], [], [], []
     kin_by_kind: dict[str, dict[str, list[list[float]]]] = defaultdict(lambda: {"curvature": [], "log_width": [], "asymmetry": []})
-    for st in strokes:
-        tip = _tip_corner(st)
+    for st, pts, ws in zip(strokes, pts_list, ws_list):
+        tip = _tip_corner(st, pts=pts, ws=ws)
         if math.isfinite(tip["entry_slope"]):
             tip_entries.append(tip["entry_slope"])
         if math.isfinite(tip["exit_decay"]):
@@ -532,20 +636,27 @@ def extract_glyph_advanced_features(ir: dict[str, Any]) -> dict[str, Any]:
             tip_over.append(tip["corner_overshoot"])
         if math.isfinite(tip["max_turn_deg"]):
             tip_turn.append(tip["max_turn_deg"])
-        kin = _stroke_kinematics(st)
+        kin = _stroke_kinematics(st, pts=pts, ws=ws)
         kind = str(st.get("kind") or "other")
         for key in ("curvature", "log_width", "asymmetry"):
             kin_by_kind[kind][key].append(kin[key])
 
-    aerial = _aerial_stats(strokes)
+    aerial = _aerial_stats(strokes, pts_list=pts_list)
 
     # Global kinematics = mean Legendre coefficient curve across all strokes (ignore NaN per coeff).
     def median_coeffs(key: str) -> list[float]:
         rows = [vals for per_kind in kin_by_kind.values() for vals in per_kind[key]]
+        if not rows:
+            return [float("nan")] * 5
+        mat = np.asarray(rows, dtype=np.float64)
+        if np.all(np.isfinite(mat)):
+            meds = np.median(mat, axis=0)
+            return [round(float(v), 5) for v in meds.tolist()]
         out: list[float] = []
         for i in range(5):
-            v = [r[i] for r in rows if i < len(r) and math.isfinite(float(r[i]))]
-            out.append(round(float(np.median(v)), 5) if v else float("nan"))
+            col = mat[:, i]
+            col = col[np.isfinite(col)]
+            out.append(round(float(np.median(col)), 5) if col.size else float("nan"))
         return out
 
     kin_curv = median_coeffs("curvature")
@@ -557,7 +668,12 @@ def extract_glyph_advanced_features(ir: dict[str, Any]) -> dict[str, Any]:
         entry: dict[str, Any] = {}
         for dim in ("curvature", "log_width", "asymmetry"):
             rows = data[dim]
-            entry[f"{dim}_legendre"] = [round(float(np.median([r[i] for r in rows])), 5) if rows else float("nan") for i in range(5)]
+            if rows:
+                mat = np.asarray(rows, dtype=np.float64)
+                meds = np.median(mat, axis=0)
+                entry[f"{dim}_legendre"] = [round(float(v), 5) for v in meds.tolist()]
+            else:
+                entry[f"{dim}_legendre"] = [float("nan")] * 5
             entry[f"{dim}_n"] = len(rows)
         by_kind[kind] = entry
 

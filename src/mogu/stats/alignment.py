@@ -7,7 +7,7 @@ from typing import Any, Sequence
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
-from mogu._native import curve_dtw_native
+from mogu._native import curve_dtw_native, resample_polyline_native
 
 
 def resample_centerline(
@@ -189,31 +189,37 @@ def strokes_to_continuous_trajectory(
     air_points: int = 2,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Concatenate strokes + airborne transitions into continuous Gamma(t) with pen-down mask m(t)."""
-    coords: list[list[float]] = []
-    pen_down: list[float] = []
-    prev_end: list[float] | None = None
-
+    resampled: list[np.ndarray] = []
     for st in strokes:
         raw = st.get("centerline_em") or st.get("centerline_mean_em") or []
         if len(raw) < 2:
             continue
-        rs, _ = resample_centerline(raw, k=points_per_stroke)
-        if prev_end is not None and air_points > 0:
-            for k in range(1, air_points + 1):
-                t = k / (air_points + 1)
-                coords.append([
-                    prev_end[0] * (1.0 - t) + rs[0][0] * t,
-                    prev_end[1] * (1.0 - t) + rs[0][1] * t,
-                ])
-                pen_down.append(0.0)
-        for p in rs:
-            coords.append([float(p[0]), float(p[1])])
-            pen_down.append(1.0)
-        prev_end = [float(rs[-1][0]), float(rs[-1][1])]
+        arr = np.asarray(raw, dtype=np.float64)
+        rs = resample_polyline_native(arr, points_per_stroke)
+        if rs is None:
+            rs, _ = resample_centerline(raw, k=points_per_stroke)
+        resampled.append(rs)
 
-    if not coords:
+    n_st = len(resampled)
+    if n_st == 0:
         return np.zeros((0, 2), dtype=np.float64), np.zeros(0, dtype=np.float64)
-    return np.asarray(coords, dtype=np.float64), np.asarray(pen_down, dtype=np.float64)
+    total_pts = n_st * points_per_stroke + max(0, n_st - 1) * max(0, air_points)
+    coords = np.empty((total_pts, 2), dtype=np.float64)
+    pen = np.ones(total_pts, dtype=np.float64)
+    air_t = (
+        np.arange(1, air_points + 1, dtype=np.float64)[:, None] / float(air_points + 1)
+        if air_points > 0 else None
+    )
+    pos = 0
+    for idx, rs in enumerate(resampled):
+        if idx > 0 and air_points > 0 and air_t is not None:
+            prev_end = resampled[idx - 1][-1]
+            coords[pos : pos + air_points] = prev_end * (1.0 - air_t) + rs[0] * air_t
+            pen[pos : pos + air_points] = 0.0
+            pos += air_points
+        coords[pos : pos + points_per_stroke] = rs
+        pos += points_per_stroke
+    return coords, pen
 
 
 def align_strokes_curve_dtw(

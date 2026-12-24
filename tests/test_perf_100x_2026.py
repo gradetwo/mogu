@@ -144,3 +144,51 @@ def test_stage3_fast_unseen_json_template_exact_equivalence() -> None:
         f'{tpl["_const_tail_json"]}}}'
     )
     assert json.loads(rec_json) == rec
+
+
+def test_round2_native_kernels_and_outlines() -> None:
+    from mogu._native import raster_ribbon_native, resample_polyline_native, stroke_ribbon_sweep_native
+    from mogu.font.outlines import stroke_ir_to_polygon
+    from mogu.stats.advanced import extract_glyph_advanced_features
+
+    # 1. resample_polyline_native preserves exact endpoints and arc spacing
+    line = np.array([[0.0, 0.0], [100.0, 0.0], [100.0, 100.0]], dtype=np.float64)
+    rs = resample_polyline_native(line, 5)
+    assert rs is not None and rs.shape == (5, 2)
+    assert np.allclose(rs[0], [0.0, 0.0]) and np.allclose(rs[-1], [100.0, 100.0])
+    assert np.allclose(rs[2], [100.0, 0.0], atol=1e-6)
+
+    # 2. raster_ribbon_native stamps non-empty symmetric grid
+    grid = raster_ribbon_native(
+        np.array([[100.0, 500.0], [900.0, 500.0]], dtype=np.float64),
+        np.array([0, 2], dtype=np.int32),
+        np.array([2], dtype=np.int32),
+        500.0, 500.0, 63.0 / 1000.0, 64,
+    )
+    assert grid is not None and grid.shape == (64, 64) and int(grid.sum()) > 50
+
+    # 3. stroke_ribbon_sweep_native + stroke_ir_to_polygon + advanced features
+    stroke = {
+        "stroke_index": 1,
+        "kind": "heng",
+        "centerline_em": [[100.0, 500.0], [500.0, 480.0], [900.0, 500.0]],
+        "widths_em": [36.0, 28.0, 40.0],
+        "corner_style": "square_chisel",
+        "entry_style": "round",
+        "exit_style": "tapered",
+    }
+    poly = stroke_ir_to_polygon(stroke, max_chord_em=16.0)
+    assert len(poly) >= 20
+    swept = stroke_ribbon_sweep_native(
+        np.asarray(stroke["centerline_em"], dtype=np.float64),
+        np.array([18.0, 14.0, 20.0], dtype=np.float64),
+        np.array([18.0, 14.0, 20.0], dtype=np.float64),
+        16.0,
+        do_densify=True,
+        corner_widen=True,
+    )
+    assert swept is not None and swept[0].shape[0] > 10
+
+    adv = extract_glyph_advanced_features({"glyph_id": "g1", "char": "一", "strokes": [stroke]})
+    assert np.isfinite(adv["scalars"]["ns_internal_external_white_ratio"])
+    assert np.isfinite(adv["scalars"]["kin_curv_legendre_0"])
