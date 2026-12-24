@@ -565,12 +565,18 @@ def _normal_radii_px(
     *,
     step: float = 0.5,
     max_r: float = 26.0,
+    dist: np.ndarray | None = None,
+    max_dist_factor: float = 1.5,
 ) -> tuple[list[float], list[float]]:
     """Measure ink extent to both sides of a centreline along its local normal.
 
     Returns ``(r_left_px, r_right_px)`` sampled at every centreline point.  Unlike a
     distance transform (which is symmetric by construction), normal ray casts capture
     side-brush asymmetry, slanted nib pressure and one-sided hook/flare bulges.
+
+    When ``dist`` (Euclidean distance transform of ``canvas``) is supplied, each ray
+    is capped at ``max_dist_factor * dist[y, x]`` so a ray that enters a crossing or
+    neighbouring stroke cannot run away to ``max_r`` and fabricate a 4x-wide stroke.
     """
     h, w = canvas.shape
     n = len(pts_px)
@@ -586,15 +592,21 @@ def _normal_radii_px(
             tx, ty, tlen = 1.0, 0.0, 1.0
         nx, ny = -ty / tlen, tx / tlen
 
+        cap = max_r
+        if dist is not None:
+            xi0 = int(round(min(max(x, 0.0), w - 1)))
+            yi0 = int(round(min(max(y, 0.0), h - 1)))
+            cap = min(max_r, max(step, max_dist_factor * float(dist[yi0, xi0])))
+
         def _ray(sign: float) -> float:
             d = 0.0
-            while d < max_r:
+            while d < cap:
                 d += step
                 px = int(round(x + sign * nx * d))
                 py = int(round(y + sign * ny * d))
                 if px < 0 or px >= w or py < 0 or py >= h or canvas[py, px] == 0:
                     return max(step, d - 0.5 * step)
-            return max_r
+            return cap
 
         r_left.append(_ray(+1.0))
         r_right.append(_ray(-1.0))
@@ -697,7 +709,7 @@ def _extract_skeleton_strokes(
         press = [round(float(v / max(1.0, rmean)), 3) for v in rs] if rs else [1.0] * 12
         # 沿笔画法线分别测量左右墨迹半径，保留侧锋/提按/钩挑的非对称宽度。
         em_per_px = 1000.0 / INNER
-        rl12, rr12 = _normal_radii_px(canvas, sample_px)
+        rl12, rr12 = _normal_radii_px(canvas, sample_px, dist=dist)
         rl_mean = max(0.5, float(np.mean(rl12)) if rl12 else rmean)
         rr_mean = max(0.5, float(np.mean(rr12)) if rr12 else rmean)
         simp_px = [
@@ -705,7 +717,7 @@ def _extract_skeleton_strokes(
              float(np.clip(ey / 1000.0 * INNER + PAD, 0, CANVAS - 1)))
             for ex, ey in fine
         ]
-        rl_s, rr_s = _normal_radii_px(canvas, simp_px)
+        rl_s, rr_s = _normal_radii_px(canvas, simp_px, dist=dist)
         width_left_samples_em = [round(max(1.5, r * em_per_px), 2) for r in rl_s]
         width_right_samples_em = [round(max(1.5, r * em_per_px), 2) for r in rr_s]
         width_samples_em = []
