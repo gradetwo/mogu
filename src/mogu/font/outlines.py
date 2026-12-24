@@ -65,13 +65,65 @@ def _cap_points(
     style: str,
     *,
     is_exit: bool,
+    tip_micro: dict[str, Any] | None = None,
 ) -> list[np.ndarray]:
-    """Generate endcap vertices between p_left and p_right (or vice versa)."""
+    """Generate endcap vertices between p_left and p_right (or vice versa).
+
+    When ``tip_micro`` (7-parameter ``TipMicroContourIr`` from ``callig-ir/2.1``)
+    is present, synthesizes a continuous calligraphy tip contour (protrusion,
+    lateral apex offset, sharpness, oblique chisel bevel, and asymmetric
+    shoulder bulges). Falls back to discrete 2.0 style enums otherwise.
+    """
     dx_t, dy_t = (float(tangent[0]), float(tangent[1])) if is_exit else (-float(tangent[0]), -float(tangent[1]))
     direction = np.array([dx_t, dy_t], dtype=np.float64)
+    n_left = np.array([-float(tangent[1]), float(tangent[0])], dtype=np.float64)
     half_w = 0.5 * math.hypot(float(p_left[0] - p_right[0]), float(p_left[1] - p_right[1]))
     if half_w < 1e-3:
         return []
+
+    if isinstance(tip_micro, dict) and "protrusion_em" in tip_micro:
+        try:
+            prot = max(0.15 * half_w, min(2.6 * half_w, float(tip_micro.get("protrusion_em", half_w * 0.8))))
+            lat_off = max(-1.0, min(1.0, float(tip_micro.get("apex_lateral_offset", 0.0))))
+            sharp = max(0.0, min(1.0, float(tip_micro.get("apex_sharpness", 0.5))))
+            cut_deg = max(-60.0, min(60.0, float(tip_micro.get("cut_angle_deg", 0.0))))
+            bevel = max(0.0, min(1.0, float(tip_micro.get("bevel_flatness", 0.0))))
+            l_bulge = max(-0.2, min(0.8, float(tip_micro.get("left_shoulder_bulge", 0.0))))
+            r_bulge = max(-0.2, min(0.8, float(tip_micro.get("right_shoulder_bulge", 0.0))))
+        except (TypeError, ValueError):
+            tip_micro = None
+        else:
+            # Asymmetric shoulder control points
+            sh_l = p_left + n_left * (l_bulge * half_w * 0.45) + direction * (0.22 * prot)
+            sh_r = p_right - n_left * (r_bulge * half_w * 0.45) + direction * (0.22 * prot)
+            apex = center + direction * prot + n_left * (lat_off * half_w)
+
+            if bevel >= 0.35:
+                # Chisel / oblique knife-edge flat bevel (Wei-stele / Tang Kai)
+                tan_cut = math.tan(math.radians(cut_deg))
+                b_half = half_w * (0.25 + 0.65 * bevel)
+                p_bl = center + direction * (prot + b_half * tan_cut * 0.45) + n_left * b_half
+                p_br = center + direction * (prot - b_half * tan_cut * 0.45) - n_left * b_half
+                pts_cap = [sh_l, p_bl, p_br, sh_r] if is_exit else [sh_r, p_br, p_bl, sh_l]
+                return pts_cap
+
+            if sharp >= 0.45:
+                # Exposed pointed / needle / swallowtail tip with sharp on-curve apex
+                pts_cap = [sh_l, apex, sh_r] if is_exit else [sh_r, apex, sh_l]
+                return pts_cap
+
+            # Smooth rounded / cangfeng (hidden-tip) Bezier-sampled contour
+            p_start, p_end = (p_left, p_right) if is_exit else (p_right, p_left)
+            c1, c2 = (sh_l, sh_r) if is_exit else (sh_r, sh_l)
+            c1 = c1 + direction * (0.55 * prot)
+            c2 = c2 + direction * (0.55 * prot)
+            curve_pts: list[np.ndarray] = []
+            for k in range(1, 5):
+                t = k / 5.0
+                mt = 1.0 - t
+                q = (mt**3) * p_start + 3.0 * (mt**2) * t * c1 + 3.0 * mt * (t**2) * c2 + (t**3) * p_end
+                curve_pts.append(q)
+            return curve_pts
 
     s = style.strip().lower().replace("-", "_")
     pointed_styles = {
@@ -188,6 +240,63 @@ def _sample_bezier_centerline(
     return arr, wl, wr
 
 
+
+def _apply_corner_pivots_to_edges(
+    pts: np.ndarray,
+    left_edge: np.ndarray,
+    right_edge: np.ndarray,
+    corner_pivots: Any,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Apply 6-param ``CornerPivotMicroAction`` outer shoulder ridges and inner corner fillets."""
+    if not isinstance(corner_pivots, list) or not corner_pivots or len(pts) < 4:
+        return left_edge, right_edge
+
+    seg_d = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
+    cum = np.empty(len(pts), dtype=np.float64)
+    cum[0] = 0.0
+    np.cumsum(seg_d, out=cum[1:])
+    total = float(cum[-1])
+    if total <= 1e-4:
+        return left_edge, right_edge
+
+    le = left_edge.copy()
+    re = right_edge.copy()
+    n = len(pts)
+    for pv in corner_pivots:
+        if not isinstance(pv, dict):
+            continue
+        try:
+            s_norm = float(pv.get("s_norm", -1.0))
+        except (TypeError, ValueError):
+            continue
+        if not (0.05 <= s_norm <= 0.95):
+            continue
+        idx = int(np.argmin(np.abs(cum / total - s_norm)))
+        idx = max(1, min(n - 2, idx))
+
+        # Outer ridge expansion (sculpting raised calligraphic fold shoulder)
+        ridge = pv.get("outer_ridge_offset_em")
+        if isinstance(ridge, (list, tuple)) and len(ridge) >= 2:
+            rx, ry = float(ridge[0]), float(ridge[1])
+            if math.isfinite(rx) and math.isfinite(ry) and math.hypot(rx, ry) > 0.5:
+                rvec = np.array([rx, ry], dtype=np.float64)
+                # Apply ridge shift to the edge on the same side as rvec
+                dl = float(np.dot(le[idx] - pts[idx], rvec))
+                dr = float(np.dot(re[idx] - pts[idx], rvec))
+                if dl >= dr:
+                    le[idx] = le[idx] + rvec * 0.65
+                else:
+                    re[idx] = re[idx] + rvec * 0.65
+                # Smooth inner corner slightly to avoid self-intersection
+                inner_r = pv.get("inner_fillet_radius_em")
+                if inner_r is not None and float(inner_r) > 1.0:
+                    if dl >= dr:
+                        re[idx] = 0.5 * re[idx] + 0.25 * (re[idx - 1] + re[idx + 1])
+                    else:
+                        le[idx] = 0.5 * le[idx] + 0.25 * (le[idx - 1] + le[idx + 1])
+    return le, re
+
+
 def stroke_ir_to_polygon(stroke: dict[str, Any], *, max_chord_em: float = 8.0) -> list[tuple[float, float]]:
     """Convert a single StrokeIR dictionary to a closed polygon in em-square coordinates.
 
@@ -262,11 +371,24 @@ def stroke_ir_to_polygon(stroke: dict[str, Any], *, max_chord_em: float = 8.0) -
         left_edge = pts + normals_l * wl[:, None]
         right_edge = pts - normals_l * wr[:, None]
 
+    left_edge, right_edge = _apply_corner_pivots_to_edges(
+        pts, left_edge, right_edge, stroke.get("corner_pivots")
+    )
+
     entry_style = str(stroke.get("entry_style", "round"))
     exit_style = str(stroke.get("exit_style", "round"))
+    tips_obj = stroke.get("tips") if isinstance(stroke.get("tips"), dict) else {}
+    entry_micro = tips_obj.get("entry_micro") if isinstance(tips_obj, dict) else None
+    exit_micro = tips_obj.get("exit_micro") if isinstance(tips_obj, dict) else None
 
-    exit_cap = _cap_points(pts[-1], tangents[-1], left_edge[-1], right_edge[-1], exit_style, is_exit=True)
-    entry_cap = _cap_points(pts[0], tangents[0], left_edge[0], right_edge[0], entry_style, is_exit=False)
+    exit_cap = _cap_points(
+        pts[-1], tangents[-1], left_edge[-1], right_edge[-1], exit_style,
+        is_exit=True, tip_micro=exit_micro,
+    )
+    entry_cap = _cap_points(
+        pts[0], tangents[0], left_edge[0], right_edge[0], entry_style,
+        is_exit=False, tip_micro=entry_micro,
+    )
 
     parts = [left_edge]
     if exit_cap:

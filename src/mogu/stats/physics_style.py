@@ -109,7 +109,62 @@ def extract_physics_observation(ir_doc: dict[str, Any], *, char: str = "", recor
     obs["material"] = material_out
     obs["brush_names"] = dict(brush_names)
 
-    kin_keys = ("pressure", "speed_em_s", "dwell_ms", "roll_deg", "z", "width_asymmetry")
+    # callig-ir/2.1: carrier degradation & continuous bristle physics with Laplace confidence
+    carrier_obs_out: dict[str, Any] = {}
+    bristle_out: dict[str, list[dict[str, float]]] = {}
+    hair_kinds: Counter = Counter()
+    for m in mat_sources:
+        co = m.get("carrier_obs")
+        if isinstance(co, dict) and not carrier_obs_out:
+            deg = _finite(co.get("degradation_score"))
+            carrier_obs_out = {
+                "carrier_kind": str(co.get("carrier_kind") or "authentic_ink"),
+                "degradation_score": float(deg) if deg is not None else 0.0,
+                "tone_entropy": float(_finite(co.get("tone_entropy")) or 0.0),
+                "boundary_step_ratio": float(_finite(co.get("boundary_step_ratio")) or 0.0),
+                "stone_noise_ratio": float(_finite(co.get("stone_noise_ratio")) or 0.0),
+            }
+        bp = m.get("bristle_physics")
+        if isinstance(bp, dict):
+            if bp.get("inferred_hair_kind"):
+                hair_kinds[str(bp["inferred_hair_kind"])] += 1.0
+            for bkey in (
+                "stiffness",
+                "rebound_speed",
+                "split_threshold",
+                "water_capacity_mul",
+                "tip_sharpness",
+                "depletion_scale",
+            ):
+                entry = bp.get(bkey)
+                if isinstance(entry, dict):
+                    val = _finite(entry.get("value"))
+                    se = _finite(entry.get("std_err"))
+                    cf = _finite(entry.get("confidence"))
+                    if val is not None:
+                        bristle_out.setdefault(bkey, []).append({
+                            "value": float(val),
+                            "std_err": float(se) if (se is not None and se > 1e-6) else 0.25,
+                            "confidence": float(cf) if cf is not None else 0.5,
+                        })
+    if carrier_obs_out:
+        obs["carrier_obs"] = carrier_obs_out
+    if bristle_out:
+        obs["bristle_physics"] = bristle_out
+    if hair_kinds:
+        obs["inferred_hair_kinds"] = dict(hair_kinds)
+
+    kin_keys = (
+        "pressure", "speed_em_s", "dwell_ms", "roll_deg", "z", "width_asymmetry",
+        "accel_em_s2", "ink_deposition", "water_content", "feibai_ratio",
+    )
+    reservoir_out: dict[str, list[float]] = {
+        "tip_ink_start": [], "tip_ink_end": [], "belly_ink_start": [], "water_load_start": [], "cum_flux_norm": [],
+    }
+    dip_resets = 0
+    tip_micro_out: dict[str, list[float]] = {
+        "protrusion_em": [], "apex_sharpness": [], "cut_angle_deg": [], "bevel_flatness": [],
+    }
     kin: dict[str, list[float]] = {k: [] for k in kin_keys}
     entry_c: Counter = Counter()
     exit_c: Counter = Counter()
@@ -134,6 +189,23 @@ def extract_physics_observation(ir_doc: dict[str, Any], *, char: str = "", recor
             _bump(entry_c, st.get("entry_style"))
             _bump(exit_c, st.get("exit_style"))
             _bump(corner_c, st.get("corner_style"))
+            res = st.get("reservoir")
+            if isinstance(res, dict):
+                if bool(res.get("dip_reset_before")):
+                    dip_resets += 1
+                for rkey in ("tip_ink_start", "tip_ink_end", "belly_ink_start", "water_load_start", "cum_flux_norm"):
+                    rv = _finite(res.get(rkey))
+                    if rv is not None:
+                        reservoir_out[rkey].append(rv)
+            tips_obj = st.get("tips")
+            if isinstance(tips_obj, dict):
+                for side_k in ("entry_micro", "exit_micro"):
+                    tm = tips_obj.get(side_k)
+                    if isinstance(tm, dict):
+                        for tkey in ("protrusion_em", "apex_sharpness", "cut_angle_deg", "bevel_flatness"):
+                            tv = _finite(tm.get(tkey))
+                            if tv is not None:
+                                tip_micro_out[tkey].append(tv)
             conn = st.get("connection") if isinstance(st.get("connection"), dict) else {}
             _bump(conn_c, conn.get("from_prev"))
             _bump(conn_c, conn.get("to_next"))
@@ -147,6 +219,10 @@ def extract_physics_observation(ir_doc: dict[str, Any], *, char: str = "", recor
                     ("dwell_ms", "dwell_ms"),
                     ("roll_deg", "roll_deg"),
                     ("z", "z"),
+                    ("accel_em_s2", "accel_em_s2"),
+                    ("ink_deposition", "ink_deposition"),
+                    ("water_content", "water_content"),
+                    ("feibai_ratio", "feibai_ratio"),
                 ):
                     val = _finite(k.get(key))
                     if val is not None:
@@ -155,6 +231,10 @@ def extract_physics_observation(ir_doc: dict[str, Any], *, char: str = "", recor
                 if wl is not None and wr is not None and (wl + wr) > 1e-6:
                     kin["width_asymmetry"].append((wl - wr) / (wl + wr))
     obs["kinematics"] = kin
+    if any(reservoir_out.values()):
+        obs["reservoir"] = {**reservoir_out, "dip_resets": dip_resets}
+    if any(tip_micro_out.values()):
+        obs["tip_micro"] = tip_micro_out
     obs["stroke_count"] = total_strokes
     obs["styles"] = {
         "entry": dict(entry_c),
@@ -188,6 +268,49 @@ def _collect_scalar(obs_list: list[dict[str, Any]], section: str, key: str) -> l
     return vals
 
 
+
+def _precision_weighted_summary(
+    entries: list[tuple[float, float, float, float]],
+    *,
+    carrier_sensitive: bool = False,
+) -> dict[str, float]:
+    """Inverse-variance precision-weighted aggregation across observations.
+
+    Each entry is ``(value, std_err, confidence, gamma_rub)``.
+    For material-sensitive parameters (water_capacity_mul, split_threshold,
+    depletion_scale), stone-rubbing observations (high ``gamma_rub``) are
+    strongly down-weighted so rubbings never dilute authentic-ink priors.
+    """
+    if not entries:
+        return {}
+    w_sum = 0.0
+    wv_sum = 0.0
+    conf_sum = 0.0
+    vals: list[float] = []
+    for val, se, conf, gamma_rub in entries:
+        inv_var = 1.0 / max(se * se, 1e-4)
+        c_weight = max(0.02, min(1.0, conf))
+        rub_factor = max(0.03, (1.0 - 0.90 * max(0.0, min(1.0, gamma_rub))) ** 2) if carrier_sensitive else max(0.20, 1.0 - 0.35 * gamma_rub)
+        w = inv_var * c_weight * rub_factor
+        w_sum += w
+        wv_sum += w * val
+        conf_sum += c_weight * rub_factor
+        vals.append(val)
+    if w_sum <= 1e-9:
+        mean_v = float(np.mean(vals))
+        post_se = float(np.std(vals)) if len(vals) > 1 else 0.25
+    else:
+        mean_v = wv_sum / w_sum
+        post_se = math.sqrt(1.0 / max(w_sum, 1e-6))
+    return {
+        "value": round(float(mean_v), 4),
+        "std_err": round(float(post_se), 4),
+        "median": round(float(np.median(vals)), 4),
+        "n": len(vals),
+        "effective_confidence": round(float(min(1.0, conf_sum / max(1.0, len(vals)))), 4),
+    }
+
+
 def aggregate_physics_observations(
     obs_list: Iterable[dict[str, Any]],
     *,
@@ -209,7 +332,7 @@ def aggregate_physics_observations(
         material["brush_names"] = _distribution(brushes)
 
     kinematics: dict[str, Any] = {}
-    for key in ("pressure", "speed_em_s", "dwell_ms", "roll_deg", "z", "width_asymmetry"):
+    for key in ("pressure", "speed_em_s", "dwell_ms", "roll_deg", "z", "width_asymmetry", "accel_em_s2", "ink_deposition", "water_content", "feibai_ratio"):
         vals = _collect_scalar(obs, "kinematics", key)
         if vals:
             kinematics[key] = robust_summary(vals)
@@ -243,6 +366,67 @@ def aggregate_physics_observations(
         stat = material.get(key)
         if isinstance(stat, dict) and stat.get("n", 0) > 0:
             hints[key] = round(max(lo, min(hi, float(stat.get("median", 0.0)))), 4)
+    # callig-ir/2.1: inverse-variance precision-weighted bristle physics & carrier summary
+    extra_v21: dict[str, Any] = {}
+    carrier_counts: Counter = Counter()
+    gammas: list[float] = []
+    for o in obs:
+        co = o.get("carrier_obs")
+        if isinstance(co, dict):
+            _bump(carrier_counts, co.get("carrier_kind"))
+            g = _finite(co.get("degradation_score"))
+            if g is not None:
+                gammas.append(g)
+    if carrier_counts or gammas:
+        extra_v21["carrier_summary"] = {
+            "distribution": _distribution(carrier_counts),
+            "mean_degradation_score": round(float(np.mean(gammas)), 4) if gammas else 0.0,
+        }
+
+    bristle_agg: dict[str, Any] = {}
+    mat_sensitive = {"split_threshold", "water_capacity_mul", "depletion_scale"}
+    for bkey in ("stiffness", "rebound_speed", "split_threshold", "water_capacity_mul", "tip_sharpness", "depletion_scale"):
+        entries: list[tuple[float, float, float, float]] = []
+        for o in obs:
+            g_rub = float(_finite((o.get("carrier_obs") or {}).get("degradation_score")) or 0.0)
+            for e in ((o.get("bristle_physics") or {}).get(bkey) or []):
+                if isinstance(e, dict) and _finite(e.get("value")) is not None:
+                    entries.append((
+                        float(e["value"]),
+                        float(e.get("std_err", 0.25)),
+                        float(e.get("confidence", 0.5)),
+                        g_rub,
+                    ))
+        if entries:
+            bristle_agg[bkey] = _precision_weighted_summary(
+                entries, carrier_sensitive=(bkey in mat_sensitive)
+            )
+    hair_c: Counter = Counter()
+    for o in obs:
+        for hk, cnt in (o.get("inferred_hair_kinds") or {}).items():
+            hair_c[hk] += float(cnt)
+    if hair_c:
+        bristle_agg["inferred_hair_kind"] = _distribution(hair_c)
+    if bristle_agg:
+        extra_v21["bristle_physics"] = bristle_agg
+
+    tip_micro_agg: dict[str, Any] = {}
+    for tkey in ("protrusion_em", "apex_sharpness", "cut_angle_deg", "bevel_flatness"):
+        vals = _collect_scalar(obs, "tip_micro", tkey)
+        if vals:
+            tip_micro_agg[tkey] = robust_summary(vals)
+    if tip_micro_agg:
+        extra_v21["tip_micro"] = tip_micro_agg
+
+    res_agg: dict[str, Any] = {}
+    for rkey in ("tip_ink_start", "tip_ink_end", "belly_ink_start", "water_load_start", "cum_flux_norm"):
+        vals = _collect_scalar(obs, "reservoir", rkey)
+        if vals:
+            res_agg[rkey] = robust_summary(vals)
+    if res_agg:
+        res_agg["total_dip_resets"] = int(sum(int((o.get("reservoir") or {}).get("dip_resets") or 0) for o in obs))
+        extra_v21["reservoir"] = res_agg
+
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -260,6 +444,7 @@ def aggregate_physics_observations(
         "styles": styles,
         "quality": quality,
         "material_hints": hints,
+        **(extra_v21),
     }
 
 
