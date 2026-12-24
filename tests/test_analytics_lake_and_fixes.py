@@ -320,3 +320,42 @@ def test_stage3_checks_lake_freshness_before_init_db(tmp_path: Path, monkeypatch
     with pytest.raises(RuntimeError, match="stop-after-init"):
         stage3_mod.run_stage3(db, lake_dir=lake, progress=False)
     assert order == ["fresh", "init_db"]
+
+
+def test_lake_incremental_subset_merges_manifest_and_refreshes_dirty_table(tmp_path: Path) -> None:
+    db = tmp_path / "index.sqlite"
+    lake = tmp_path / "lake"
+    _seed_minimal_corpus(db)
+    full = export_sqlite_to_parquet(db, lake, quiet=True)
+    assert full["table_count"] >= 4
+
+    # A second incremental full pass reuses every unchanged table.
+    again = export_sqlite_to_parquet(db, lake, incremental=True, quiet=True)
+    assert again["exported_this_run"] == []
+    assert set(again["tables"]) == set(full["tables"])
+    assert lake_is_fresh(lake, db) is True
+
+    # Mutate one table and refresh only that table: other tables stay in manifest,
+    # and the lake is fresh again without re-exporting the world.
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE corpus_stage2 SET calligrapher='书家甲改' WHERE record_id='r1'")
+    conn.commit()
+    conn.close()
+    assert lake_is_fresh(lake, db) is False
+
+    partial = export_sqlite_to_parquet(
+        db, lake, tables=["corpus_stage2"], incremental=True, quiet=True
+    )
+    assert partial["exported_this_run"] == ["corpus_stage2"]
+    assert "corpus_stage2" in partial["reused_tables"] or "corpus_stage0" in partial["tables"]
+    assert set(partial["tables"]) == set(full["tables"])
+    assert partial["table_count"] == full["table_count"]
+    assert lake_is_fresh(lake, db) is True
+    res = query_lake(lake, "SELECT calligrapher FROM corpus_stage2 WHERE record_id='r1'")
+    assert res["rows"][0][0] == "书家甲改"
+
+    # Stream helper yields exactly the same rows as the list helper.
+    from mogu.corpus.stage3 import _iter_stage3_rows_lake
+
+    streamed = list(_iter_stage3_rows_lake(lake, batch_size=2))
+    assert {r["record_id"] for r in streamed} == {"r1", "r2", "r3"}

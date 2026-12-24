@@ -1393,6 +1393,7 @@ def run_stage01(
     chassis_path: str | Path | None = None,
     progress: bool = True,
     flush_batch: int = 2000,
+    chunksize: int | None = None,
 ) -> dict[str, Any]:
     """Run Stage 0 / Stage 1 processing over all harvested characters.
 
@@ -1470,7 +1471,10 @@ def run_stage01(
                 initializer=_worker_init,
                 initargs=(str(db), str(cache), mode, str(chassis_path) if chassis_path else None, skip_existing),
             )
-            iterator = pool.map(_process_source, source_ids, chunksize=1)
+            map_chunksize = int(chunksize) if chunksize and int(chunksize) > 0 else max(
+                1, min(8, len(source_ids) // max(1, workers * 16) or 1)
+            )
+            iterator = pool.map(_process_source, source_ids, chunksize=map_chunksize)
         for res in iterator:
             sources_processed += 1
             processed_chars += int(res.get("processed", 0))

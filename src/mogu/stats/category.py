@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -125,8 +127,14 @@ def build_category_skeleton(
     out_dir = cfg.paths.layer1_dir / cat
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Gather accepted, high-confidence, provenance-eligible IRs for this script
-    all_rows = repo.query_glyphs(accepted=True, min_confidence=cfg.gates.skeleton_min_confidence)
+    # 1. Gather accepted, high-confidence, provenance-eligible IRs for this script.
+    # Push the script filter into SQLite (was loading all 100k+ rows five times and
+    # filtering in Python), then load IR JSON files in bounded parallel chunks.
+    all_rows = repo.query_glyphs(
+        accepted=True,
+        script=cat,
+        min_confidence=cfg.gates.skeleton_min_confidence,
+    )
     by_char: dict[str, list[dict[str, Any]]] = defaultdict(list)
     stroke_pool: dict[str, list[dict[str, Any]]] = defaultdict(list)
     stroke_groups: dict[str, dict[str, list[tuple[str, float]]]] = defaultdict(lambda: defaultdict(list))
@@ -138,15 +146,29 @@ def build_category_skeleton(
     template_best: dict[tuple[str, str, str], tuple[tuple[float, int], dict[str, Any]]] = {}
     chassis_map = load_chassis_map(cfg)
 
-    for r in all_rows:
-        if canonical_script(r["script"]) != cat:
-            continue
-        if not is_allowed_in_category_skeleton(r["provenance_grade"]):
-            continue
+    eligible_rows = [
+        r for r in all_rows
+        if canonical_script(r["script"]) == cat
+        and is_allowed_in_category_skeleton(r["provenance_grade"])
+        and provenance_weight(r["provenance_grade"], cfg.provenance_weights) > 0.0
+    ]
+    n_ir_workers = max(1, min(4, os.cpu_count() or 1))
+    n_ir_workers = max(1, min(n_ir_workers, len(eligible_rows) or 1))
+
+    def _iter_rows_with_ir(rows, chunk_size: int = 256):
+        if n_ir_workers <= 1 or len(rows) < 16:
+            for row in rows:
+                yield row, repo.load_ir(row)
+            return
+        with ThreadPoolExecutor(max_workers=n_ir_workers) as pool:
+            for i in range(0, len(rows), chunk_size):
+                chunk = rows[i:i + chunk_size]
+                loaded = list(pool.map(repo.load_ir, chunk))
+                for row, ir_doc in zip(chunk, loaded):
+                    yield row, ir_doc
+
+    for r, ir in _iter_rows_with_ir(eligible_rows):
         w = provenance_weight(r["provenance_grade"], cfg.provenance_weights)
-        if w <= 0.0:
-            continue
-        ir = repo.load_ir(r)
         # Repair degenerate stroke kinds / slot 255 and map strokes to real L0 component
         # radicals+slots before any L1 statistic sees them.
         ir = normalize_ir_for_components(ir, chassis_map.get(str(ir.get("char") or "")))

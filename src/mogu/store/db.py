@@ -337,6 +337,7 @@ CREATE TABLE IF NOT EXISTS corpus_stage3 (
 );
 CREATE INDEX IF NOT EXISTS idx_corpus_stage3_source ON corpus_stage3(source);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage3_char ON corpus_stage3(char);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage3_updated ON corpus_stage3(updated_at);
 
 CREATE TABLE IF NOT EXISTS corpus_stage3_category_masters (
   script_category TEXT PRIMARY KEY,

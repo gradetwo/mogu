@@ -217,3 +217,30 @@ def test_font_pipeline_quarantines_fragmented_glyph_and_rebuilds(tmp_cfg, tmp_re
         assert font_row["glyph_count"] == 1 and font_row["qa_status"] == "pending_qa"
     finally:
         repo_iface.close()
+
+
+def test_bridge_ingest_parallel_workers_and_l2_job(tmp_cfg, tmp_repo) -> None:
+    callig = "并行家"
+    for idx, ch in enumerate(("永", "水", "火", "木", "土")):
+        _seed_stage2(
+            tmp_repo, record_id=f"par{idx}00000000", char=ch, script="kai",
+            callig=callig, source_id="src_par",
+        )
+    res = ingest_stage2_glyphs(
+        tmp_cfg, tmp_repo, scripts=["kai"], progress=False, workers=4, batch_size=2
+    )
+    assert res["persisted"] == 5 and res["failed"] == 0
+    assert res["target"]["workers"] == 4 and res["target"]["batch_size"] == 2
+    mid = master_key_for(callig, "kai")
+    rows = tmp_repo.query_glyphs(master_id=mid, accepted=True)
+    assert len(rows) == 5
+    for row in rows:
+        p = Path(row["ir_path"])
+        assert p.exists() and p.stat().st_size > 100
+
+    from mogu.stats.master_style import build_master_style_pack_job
+
+    job_res = build_master_style_pack_job((tmp_cfg, mid, callig, "kai", "2.0.0", True, 5))
+    assert job_res["ok"] is True
+    assert job_res["glyph_count"] == 5
+    assert Path(job_res["style_pack"]).exists()

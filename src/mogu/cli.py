@@ -235,40 +235,69 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                     rows = rows[shard_index::shard_count]
                 out_rows: list[dict[str, Any]] = []
                 errors: list[dict[str, str]] = []
-                prior_cache: dict[str, Any] = {}
-                for row in rows:
-                    mid = str(row["master_key"])
-                    try:
-                        pack = build_master_style_pack(
+                style_workers = max(1, int(getattr(args, "workers", 1) or 1))
+                version = args.out_version or "2.0.0"
+                if style_workers > 1 and len(rows) > 1:
+                    from concurrent.futures import ProcessPoolExecutor
+                    from mogu.stats.master_style import build_master_style_pack_job
+
+                    payloads = [
+                        (
                             cfg,
-                            repo,
-                            master_id=mid,
-                            display_name=str(row["calligrapher"] or mid),
-                            version=args.out_version or "2.0.0",
-                            _cache=prior_cache,
+                            str(row["master_key"]),
+                            str(row["calligrapher"] or ""),
+                            str(row["script_category"] or ""),
+                            version,
+                            True,
+                            int(row["glyph_count"] or 0),
                         )
-                        out_rows.append(
-                            {
-                                "master_id": mid,
-                                "calligrapher": str(row["calligrapher"] or ""),
-                                "script": str(row["script_category"] or ""),
-                                "source_glyph_count": int(row["glyph_count"] or 0),
-                                "glyph_count": int(pack["created_from"]["glyph_count"]),
-                                "outliers": len(pack.get("outliers") or []),
-                                "sample_size_tier": pack.get("sample_size_tier"),
-                                "low_sample": bool(pack.get("low_sample", False)),
-                                "effective_sample_size": pack.get("effective_sample_size"),
-                                "style_pack": str(cfg.paths.layer2_dir / mid / "style_pack.json"),
-                            }
-                        )
-                    except Exception as exc:  # noqa: BLE001 - batch reports per-master failures
-                        errors.append({"master_id": mid, "error": str(exc)})
+                        for row in rows
+                    ]
+                    results: list[dict[str, Any]] = []
+                    with ProcessPoolExecutor(max_workers=min(style_workers, len(payloads))) as pool:
+                        for res in pool.map(build_master_style_pack_job, payloads, chunksize=1):
+                            results.append(res)
+                    for res in results:
+                        if res.get("ok"):
+                            out_rows.append({k: v for k, v in res.items() if k != "ok"})
+                        else:
+                            errors.append({"master_id": res["master_id"], "error": res.get("error", "unknown")})
+                else:
+                    prior_cache: dict[str, Any] = {}
+                    for row in rows:
+                        mid = str(row["master_key"])
+                        try:
+                            pack = build_master_style_pack(
+                                cfg,
+                                repo,
+                                master_id=mid,
+                                display_name=str(row["calligrapher"] or mid),
+                                version=version,
+                                _cache=prior_cache,
+                            )
+                            out_rows.append(
+                                {
+                                    "master_id": mid,
+                                    "calligrapher": str(row["calligrapher"] or ""),
+                                    "script": str(row["script_category"] or ""),
+                                    "source_glyph_count": int(row["glyph_count"] or 0),
+                                    "glyph_count": int(pack["created_from"]["glyph_count"]),
+                                    "outliers": len(pack.get("outliers") or []),
+                                    "sample_size_tier": pack.get("sample_size_tier"),
+                                    "low_sample": bool(pack.get("low_sample", False)),
+                                    "effective_sample_size": pack.get("effective_sample_size"),
+                                    "style_pack": str(cfg.paths.layer2_dir / mid / "style_pack.json"),
+                                }
+                            )
+                        except Exception as exc:  # noqa: BLE001 - batch reports per-master failures
+                            errors.append({"master_id": mid, "error": str(exc)})
                 elapsed_style = round(time.perf_counter() - t_style_all, 2)
                 summary = {
                     "status": "built_all_corpus",
                     "requested": len(rows),
                     "built": len(out_rows),
                     "failed": len(errors),
+                    "workers": style_workers,
                     "elapsed_sec": elapsed_style,
                     "masters_per_sec": round(len(out_rows) / max(0.001, elapsed_style), 2),
                     "low_sample_masters": sum(1 for m in out_rows if m.get("low_sample")),
@@ -873,6 +902,8 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                 limit=int(args.limit) if getattr(args, "limit", None) is not None else None,
                 force=bool(getattr(args, "force", False)),
                 progress=not bool(getattr(args, "quiet", False)),
+                batch_size=int(getattr(args, "batch_size", 1000) or 1000),
+                workers=int(getattr(args, "workers", 4) or 1),
             )
         finally:
             repo.close()
@@ -894,6 +925,7 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             lake_dir,
             tables=tables,
             overwrite=not bool(args.no_overwrite),
+            incremental=bool(getattr(args, "incremental", False)),
             engine=args.engine,
             quiet=bool(args.quiet),
         )
@@ -1080,7 +1112,7 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                     progress=not bool(args.quiet),
                 )
             if args.corpus_cmd in ("stage3", "stage23"):
-                from mogu.store.analytics import lake_is_fresh
+                from mogu.store.analytics import export_sqlite_to_parquet, lake_is_fresh
 
                 lake_arg = getattr(args, "lake_dir", None)
                 if lake_arg:
@@ -1098,6 +1130,30 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                     progress=not bool(args.quiet),
                     lake_dir=lake_dir,
                 )
+                # Stage 3 rewrites three small tables through SQLite.  Refresh only
+                # those Parquet files incrementally so the lake stays fresh without
+                # re-exporting the ~2GB multi-hundred-thousand-row tables.
+                if lake_dir is not None and s3 and s3.get("lake"):
+                    try:
+                        sync = export_sqlite_to_parquet(
+                            db_path,
+                            lake_dir,
+                            tables=[
+                                "corpus_stage3",
+                                "corpus_stage3_category_masters",
+                                "corpus_stage3_master_assets",
+                            ],
+                            incremental=True,
+                            quiet=True,
+                        )
+                        s3["lake_sync"] = {
+                            "ok": True,
+                            "exported": sync.get("exported_this_run") or [],
+                            "reused": sync.get("reused_tables") or [],
+                            "elapsed_sec": sync.get("elapsed_sec"),
+                        }
+                    except Exception as exc:  # noqa: BLE001 - sync failure must not lose Stage 3 output
+                        s3["lake_sync"] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
             if args.corpus_cmd == "stage23":
                 summary = {"stage2": s2, "morphology": sd, "stage3": s3}
             else:
@@ -1257,6 +1313,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ss.add_argument("--shard-index", type=int, default=0, help="Shard index for parallel --all-corpus builds")
     p_ss.add_argument("--shard-count", type=int, default=1, help="Number of shards for parallel --all-corpus builds")
     p_ss.add_argument("--out-version", default=None)
+    p_ss.add_argument("--workers", type=int, default=1, help="Process workers for --all-corpus style pack builds")
     p_ss.set_defaults(func=_cmd_stats)
 
     p_sp = stats_sub.add_parser(
@@ -1511,6 +1568,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cig.add_argument("--master", default=None, help="Optional Stage 3 master_key or calligrapher filter")
     p_cig.add_argument("--limit", type=int, default=None, help="Debug limit on scanned eligible records")
     p_cig.add_argument("--force", action="store_true", help="Rewrite existing bridged glyphs instead of skipping")
+    p_cig.add_argument("--batch-size", type=int, default=1000, help="Rows per fetch/DB transaction batch")
+    p_cig.add_argument("--workers", type=int, default=4, help="Threads for IR JSON serialize/write/sha256")
     p_cig.add_argument("--quiet", action="store_true")
     p_cig.add_argument("--out", default=None)
     p_cig.set_defaults(func=_cmd_corpus)
@@ -1588,6 +1647,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_lake.add_argument("--tables", default=None, help="Comma-separated table subset (default: all Mogu tables)")
     p_lake.add_argument("--engine", choices=["auto", "duckdb", "pyarrow"], default="auto")
     p_lake.add_argument("--no-overwrite", action="store_true", help="Reuse existing Parquet files when present")
+    p_lake.add_argument("--incremental", action="store_true", help="Re-export only tables whose source signature changed")
     p_lake.add_argument("--quiet", action="store_true")
     p_lake.add_argument("--out", default=None)
     p_lake.set_defaults(func=_cmd_corpus)

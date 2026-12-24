@@ -752,3 +752,57 @@ def build_master_style_pack(
         encoding="utf-8",
     )
     return style_pack
+
+
+# Process-local cache reused across jobs in one worker process (chassis / L1 priors).
+_WORKER_STYLE_CACHE: dict[str, Any] = {}
+
+
+def build_master_style_pack_job(payload: tuple[Any, ...]) -> dict[str, Any]:
+    """Top-level picklable job for ``stats build-style --all-corpus --workers N``.
+
+    payload = (cfg, master_id, calligrapher, script, version, include_tracing_copy, source_glyph_count)
+    Each worker owns a read-only-ish Repository connection and reuses chassis/L1 caches.
+    """
+    from mogu.store.repository import Repository
+
+    cfg, mid, callig, script, version, include_tracing, source_count = payload
+    repo = None
+    try:
+        repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+        pack = build_master_style_pack(
+            cfg,
+            repo,
+            master_id=str(mid),
+            display_name=str(callig or mid),
+            include_tracing_copy=bool(include_tracing),
+            version=str(version),
+            _cache=_WORKER_STYLE_CACHE,
+        )
+        return {
+            "ok": True,
+            "master_id": str(mid),
+            "calligrapher": str(callig or ""),
+            "script": str(script or ""),
+            "source_glyph_count": int(source_count or 0),
+            "glyph_count": int(pack["created_from"]["glyph_count"]),
+            "outliers": len(pack.get("outliers") or []),
+            "sample_size_tier": pack.get("sample_size_tier"),
+            "low_sample": bool(pack.get("low_sample", False)),
+            "effective_sample_size": pack.get("effective_sample_size"),
+            "style_pack": str(cfg.paths.layer2_dir / str(mid) / "style_pack.json"),
+        }
+    except Exception as exc:  # noqa: BLE001 - batch reports per-master failures
+        return {
+            "ok": False,
+            "master_id": str(mid),
+            "calligrapher": str(callig or ""),
+            "script": str(script or ""),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    finally:
+        if repo is not None:
+            try:
+                repo.close()
+            except Exception:
+                pass

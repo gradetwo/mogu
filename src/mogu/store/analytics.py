@@ -91,7 +91,13 @@ def sqlite_fingerprint(db_path: str | Path) -> dict[str, Any]:
     try:
         if wal.exists():
             ws = wal.stat()
-            wal_info = {"wal_size": int(ws.st_size), "wal_mtime_ns": int(ws.st_mtime_ns)}
+            wal_size = int(ws.st_size)
+            # An empty -wal file can be touched by read-only/checkpoint opens; its
+            # mtime is irrelevant until it actually contains frames.
+            wal_info = {
+                "wal_size": wal_size,
+                "wal_mtime_ns": int(ws.st_mtime_ns) if wal_size > 0 else 0,
+            }
     except OSError:
         pass
     return {
@@ -296,18 +302,91 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _table_signature(db_path: Path, table: str) -> dict[str, Any]:
+    """Cheap per-table change signature used by incremental lake exports.
+
+    Large immutable tables only need row count + max rowid; tables with a
+    timestamp column (Stage 3 outputs use ``updated_at``) also track its max.
+    Small tables get a content digest so in-place edits are still detected.
+    """
+    con = sqlite3.connect(f"file:{Path(db_path)}?mode=ro", uri=True)
+    try:
+        cols = [str(r[1]) for r in con.execute(f"PRAGMA table_info({_quote_ident(table)})").fetchall()]
+        sig: dict[str, Any] = {"columns": cols}
+        n_rows = int(con.execute(f"SELECT COUNT(*) FROM {_quote_ident(table)}").fetchone()[0] or 0)
+        sig["rows"] = n_rows
+        # Keep aggregate queries separate so SQLite can use its O(1) rowid max
+        # optimisation instead of scanning the whole (possibly multi-GB) table.
+        try:
+            sig["max_rowid"] = int(con.execute(
+                f"SELECT COALESCE(MAX(rowid), 0) FROM {_quote_ident(table)}"
+            ).fetchone()[0] or 0)
+        except sqlite3.DatabaseError:
+            sig["max_rowid"] = n_rows
+        # Timestamp watermark: Stage 3 outputs carry updated_at (51k/607 rows).
+        # Skip created_at for 390k-row tables: MAX(created_at) would full-scan
+        # and decompress every large JSON row just to build a cache signature.
+        if "updated_at" in cols and n_rows <= 200_000:
+            v = con.execute(f"SELECT MAX({_quote_ident('updated_at')}) FROM {_quote_ident(table)}").fetchone()[0]
+            sig["updated_at"] = None if v is None else str(v)
+        elif "created_at" in cols and n_rows <= 2000:
+            v = con.execute(f"SELECT MAX({_quote_ident('created_at')}) FROM {_quote_ident(table)}").fetchone()[0]
+            sig["created_at"] = None if v is None else str(v)
+        # Small generic tables (e.g. corpus_stage2 in tests) may be edited in place
+        # without touching created_at, so include a content digest.  Stage 3 tables
+        # use updated_at as their explicit invalidation watermark and skip the scan.
+        if 0 < n_rows <= 2000 and sig.get("updated_at") in (None, ""):
+            import hashlib
+
+            h = hashlib.sha1()
+            for r in con.execute(f"SELECT * FROM {_quote_ident(table)} ORDER BY rowid"):
+                h.update(repr(tuple(r)).encode("utf-8", errors="replace"))
+            sig["content_sha1"] = h.hexdigest()
+        return sig
+    finally:
+        con.close()
+
+
+def _parquet_row_count(path: Path) -> int:
+    # Footer metadata only: COUNT(*) via read_parquet would scan every row of the
+    # large stage1/stage2/morphology files just to count reused tables.
+    try:
+        import pyarrow.parquet as pq
+
+        return int(pq.ParquetFile(str(path)).metadata.num_rows)
+    except Exception:
+        try:
+            import duckdb
+
+            con = duckdb.connect()
+            try:
+                return int(con.execute(
+                    f"SELECT COUNT(*) FROM read_parquet({_sql_literal(str(path))})"
+                ).fetchone()[0])
+            finally:
+                con.close()
+        except Exception:
+            return 0
+
+
 def export_sqlite_to_parquet(
     db_path: str | Path,
     lake_dir: str | Path,
     *,
     tables: Iterable[str] | None = None,
     overwrite: bool = True,
+    incremental: bool = False,
     engine: str = "auto",
     quiet: bool = True,
 ) -> dict[str, Any]:
     """Export SQLite tables to ``<lake_dir>/tables/*.parquet`` and build DuckDB views.
 
-    Returns a summary dict which is also persisted as ``<lake_dir>/manifest.json``.
+    When ``tables`` is a subset, metadata for other existing tables is preserved so
+    the manifest always describes the whole lake (this enables fast dirty-table
+    refreshes, e.g. only the three Stage 3 tables after a Stage 3 run).
+
+    ``incremental=True`` reuses a Parquet file when its per-table source signature
+    (rows / max rowid / updated_at / small-table digest) is unchanged.
     """
     t0 = time.perf_counter()
     db = Path(db_path).resolve()
@@ -328,6 +407,16 @@ def export_sqlite_to_parquet(
             raise ValueError(f"Unknown SQLite table(s): {missing}")
         selected = requested
 
+    old_manifest = read_manifest(lake)
+    old_tables: dict[str, Any] = dict(old_manifest.get("tables") or {})
+    old_manifest_globally_fresh = bool(old_manifest) and lake_is_fresh(lake, db)
+    table_meta: dict[str, Any] = {}
+    if tables is not None:
+        for t, meta in old_tables.items():
+            p = table_parquet_path(lake, t)
+            if p.exists():
+                table_meta[t] = meta
+
     used_engine = engine
     if engine == "auto":
         used_engine = "auto"
@@ -336,11 +425,9 @@ def export_sqlite_to_parquet(
     else:
         used_engine = "duckdb:sqlite_scan"
 
-    table_meta: dict[str, Any] = {}
-    total_rows = 0
-    total_bytes = 0
     errors: dict[str, str] = {}
-    exported: list[str] = []
+    exported_this_run: list[str] = []
+    reused_tables: list[str] = []
     engines_used: dict[str, int] = {}
 
     for table in selected:
@@ -349,16 +436,48 @@ def export_sqlite_to_parquet(
         if tmp_path.exists():
             tmp_path.unlink()
         t_table = time.perf_counter()
-        row_count = 0
         table_engine = used_engine
-        if used_engine == "auto":
-            # Benchmark on the 10GB corpus: DuckDB sqlite_scan is fastest for tiny
-            # tables, while a sequential sqlite3 cursor -> PyArrow writer is ~10x
-            # faster for 390k-row tables.  Both feed the same DuckDB view layer.
-            n_est = _sqlite_row_count(db, table)
-            table_engine = "duckdb:sqlite_scan" if n_est < 5000 else "sqlite3:pyarrow"
+        sig: dict[str, Any] = {}
         try:
-            if overwrite or not out_path.exists():
+            sig = _table_signature(db, table)
+            old_meta = old_tables.get(table) if (incremental or not overwrite) else None
+            reuse = False
+            if out_path.exists() and old_meta is not None:
+                if incremental:
+                    old_sig = old_meta.get("source_signature")
+                    if old_sig == sig:
+                        reuse = True
+                    elif old_sig is None and old_manifest_globally_fresh:
+                        # One-time migration from an older manifest without per-table
+                        # signatures: only trust existing Parquet when the whole lake
+                        # was fresh at the start of this run.
+                        reuse = True
+                elif not overwrite:
+                    reuse = True
+            elif out_path.exists() and incremental and not old_meta:
+                reuse = True
+            if reuse:
+                row_count = _parquet_row_count(out_path)
+                size = int(out_path.stat().st_size)
+                table_engine = str(old_meta.get("engine") if old_meta else (used_engine if used_engine != "auto" else "sqlite3:pyarrow"))
+                reused_tables.append(table)
+                elapsed_table = round(time.perf_counter() - t_table, 3)
+                if not quiet:
+                    print(f"[lake] {table}: reused {row_count} rows, {size / 1e6:.2f} MB", flush=True)
+            else:
+                if used_engine == "auto":
+                    # Benchmark on the 10GB corpus: DuckDB sqlite_scan is fastest for tiny
+                    # tables, while a sequential sqlite3 cursor -> PyArrow writer is ~10x
+                    # faster for 390k-row tables.  Both feed the same DuckDB view layer.
+                    n_est = int(sig.get("rows") or 0)
+                    # DuckDB sqlite_scan is great for tiny tables and for stage3's
+                    # 51k-row wide JSON table (2.6s vs 117s in the Python/PyArrow
+                    # per-cell coercion loop).  The 390k-row stage1/stage2 tables
+                    # are faster (~10x) through the bounded-memory PyArrow path.
+                    if n_est < 5000 or table == "corpus_stage3":
+                        table_engine = "duckdb:sqlite_scan"
+                    else:
+                        table_engine = "sqlite3:pyarrow"
                 if table_engine == "duckdb:sqlite_scan":
                     try:
                         _export_with_duckdb(db, tmp_path, table)
@@ -372,36 +491,23 @@ def export_sqlite_to_parquet(
                 else:
                     _export_with_pyarrow_fallback(db, tmp_path, table)
                 os.replace(tmp_path, out_path)
+                row_count = _parquet_row_count(out_path)
+                size = int(out_path.stat().st_size)
+                exported_this_run.append(table)
+                elapsed_table = round(time.perf_counter() - t_table, 3)
+                if not quiet:
+                    print(f"[lake] {table}: {row_count} rows, {size / 1e6:.2f} MB, {elapsed_table}s", flush=True)
             engines_used[table_engine] = engines_used.get(table_engine, 0) + 1
-            # Count rows via DuckDB when available (fast metadata + footer), else pyarrow.
-            try:
-                import duckdb
-
-                con = duckdb.connect()
-                try:
-                    row_count = int(con.execute(
-                        f"SELECT COUNT(*) FROM read_parquet({_sql_literal(str(out_path))})"
-                    ).fetchone()[0])
-                finally:
-                    con.close()
-            except Exception:
-                import pyarrow.parquet as pq
-
-                row_count = int(pq.ParquetFile(str(out_path)).metadata.num_rows)
-            size = int(out_path.stat().st_size)
-            total_rows += row_count
-            total_bytes += size
-            exported.append(table)
             table_meta[table] = {
                 "parquet": str(out_path),
                 "rows": row_count,
                 "bytes": size,
                 "engine": table_engine,
-                "columns": _table_columns(db, table),
-                "elapsed_sec": round(time.perf_counter() - t_table, 3),
+                "columns": sig.get("columns") or _table_columns(db, table),
+                "source_signature": sig,
+                "reused": bool(reuse),
+                "elapsed_sec": elapsed_table,
             }
-            if not quiet:
-                print(f"[lake] {table}: {row_count} rows, {size / 1e6:.2f} MB, {table_meta[table]['elapsed_sec']}s", flush=True)
         except Exception as exc:  # noqa: BLE001
             if tmp_path.exists():
                 tmp_path.unlink()
@@ -409,14 +515,19 @@ def export_sqlite_to_parquet(
             if not quiet:
                 print(f"[lake] FAILED {table}: {errors[table]}", flush=True)
 
+    # Register views over every Parquet table currently present, not just the
+    # subset touched by this incremental run.
+    view_tables = sorted(p.stem for p in tables_dir.glob("*.parquet"))
     db_file = duckdb_path(lake)
     views: list[str] = []
     view_error: str | None = None
     try:
-        views = _register_duckdb_views(db_file, lake, exported)
+        views = _register_duckdb_views(db_file, lake, view_tables)
     except Exception as exc:  # noqa: BLE001
         view_error = f"{type(exc).__name__}: {exc}"
 
+    total_rows = sum(int(m.get("rows") or 0) for m in table_meta.values())
+    total_bytes = sum(int(m.get("bytes") or 0) for m in table_meta.values())
     summary: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_utc": utc_now(),
@@ -430,12 +541,15 @@ def export_sqlite_to_parquet(
         ),
         "engines": engines_used,
         "requested_engine": engine,
+        "incremental": bool(incremental),
         "elapsed_sec": round(time.perf_counter() - t0, 3),
         "source_fingerprint": sqlite_fingerprint(db),
-        "table_count": len(exported),
+        "table_count": len(table_meta),
         "total_rows": total_rows,
         "total_bytes": total_bytes,
         "tables": table_meta,
+        "exported_this_run": exported_this_run,
+        "reused_tables": reused_tables,
         "duckdb_views": views,
         "errors": errors,
     }

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 
 def safe_filename(raw: str, max_len: int = 96) -> str:
@@ -29,6 +30,14 @@ def safe_filename(raw: str, max_len: int = 96) -> str:
     if len(cleaned) > max_len or cleaned != str(raw):
         return f"{cleaned[:max_len]}_{digest}"
     return cleaned
+
+
+def _write_ir_file(item: tuple[dict[str, Any], Path]) -> tuple[dict[str, Any], Path, str]:
+    """Serialize + write one GlyphIR file and return its sha256 (thread-safe)."""
+    ir, ir_path = item
+    data = json.dumps(ir, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ir_path.write_bytes(data)
+    return ir, ir_path, hashlib.sha256(data).hexdigest()
 import json
 import math
 import time
@@ -371,7 +380,8 @@ def ingest_stage2_glyphs(
     limit: int | None = None,
     force: bool = False,
     progress: bool = True,
-    batch_size: int = 250,
+    batch_size: int = 1000,
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Convert production-eligible Stage 2 corpus rows into GlyphIR files + ``glyphs`` table rows.
 
@@ -477,20 +487,25 @@ def ingest_stage2_glyphs(
                 pending.append((ir, ir_path))
 
             if pending:
-                # Bulk path: write compact IR files directly (no temp+rename syscall storm on
-                # 58k files) and executemany the exact glyphs-table row schema in one transaction.
+                # Bulk path: write compact IR files directly (parallelized: JSON
+                # serialization + small-file writes + SHA256 dominate ingestion),
+                # then executemany the exact glyphs-table row schema in one transaction.
                 created = _utc_now()
                 db_rows: list[tuple[Any, ...]] = []
                 written_paths: list[Path] = []
                 ensured_dirs: set[Path] = set()
-                for ir, ir_path in pending:
-                    data = json.dumps(ir, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                for _ir, ir_path in pending:
                     if ir_path.parent not in ensured_dirs:
                         ir_path.parent.mkdir(parents=True, exist_ok=True)
                         ensured_dirs.add(ir_path.parent)
-                    ir_path.write_bytes(data)
+                n_workers = max(1, int(workers or 1))
+                if n_workers > 1 and len(pending) > 1:
+                    with ThreadPoolExecutor(max_workers=min(n_workers, len(pending))) as ex:
+                        written = list(ex.map(_write_ir_file, pending))
+                else:
+                    written = [_write_ir_file(item) for item in pending]
+                for ir, ir_path, ir_sha in written:
                     written_paths.append(ir_path)
-                    ir_sha = hashlib.sha256(data).hexdigest()
                     prov = ir["provenance"]
                     src = ir.get("source") or {}
                     qual = ir.get("quality") or {}
@@ -544,7 +559,7 @@ def ingest_stage2_glyphs(
                                 "ir_path": str(ir_path),
                             }
                         )
-            if progress and (seen % max(1, fetch_n * 8) == 0 or seen >= total_candidates):
+            if progress and (seen % max(2000, fetch_n * 4) == 0 or seen >= total_candidates):
                 print(
                     f"[corpus bridge] scanned={seen}/{total_candidates} persisted={persisted} "
                     f"skipped={counts['skipped_existing']} failed={counts['failed']} "
@@ -560,7 +575,7 @@ def ingest_stage2_glyphs(
         "schema_version": SCHEMA_VERSION,
         "generated_utc": _utc_now(),
         "eligibility": "stage2_ok AND stage0_production_eligible AND canonical_5_script",
-        "target": {"scripts": script_list or list(CANONICAL_SCRIPTS), "master": master or None, "limit": limit, "force": force},
+        "target": {"scripts": script_list or list(CANONICAL_SCRIPTS), "master": master or None, "limit": limit, "force": force, "batch_size": batch_size, "workers": int(workers or 1)},
         "candidates": total_candidates,
         "scanned": seen,
         "persisted": persisted,

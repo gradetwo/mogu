@@ -435,13 +435,31 @@ def _duckdb_rows_dicts(lake_dir: Path, sql: str) -> list[dict[str, Any]]:
         con.close()
 
 
-def _select_stage3_rows_lake(lake_dir: Path, *, include_reference: bool = False) -> list[dict[str, Any]]:
+def _duckdb_rows_iter(lake_dir: Path, sql: str, *, batch_size: int = 2000):
+    """Stream dict rows from DuckDB in bounded batches instead of fetchall()."""
+    from mogu.store.analytics import connect_duckdb
+
+    con = connect_duckdb(lake_dir, read_only=True)
+    try:
+        cur = con.execute(sql)
+        cols = [d[0] for d in (cur.description or [])]
+        while True:
+            batch = cur.fetchmany(max(1, int(batch_size)))
+            if not batch:
+                break
+            for r in batch:
+                yield dict(zip(cols, r))
+    finally:
+        con.close()
+
+
+def _stage3_rows_sql(*, include_reference: bool) -> str:
     script_filter = "s2.effective_script IN ('kai','running','cursive','clerical','seal')"
     if include_reference:
         where = f"s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A') AND {script_filter}"
     else:
         where = f"s2.status='ok' AND s0.production_eligible=1 AND {script_filter}"
-    sql = f"""SELECT s2.record_id, s2.source_id, s2.dataset_id, s2.char, s2.effective_script,
+    return f"""SELECT s2.record_id, s2.source_id, s2.dataset_id, s2.char, s2.effective_script,
                    s2.calligrapher, s2.quality_grade, s2.stroke_count, s2.structural_json,
                    s2.style_json, s2.strokes_z,
                    json_extract_string(m.morphology_json, '$.metrics') AS morphology_metrics_json
@@ -449,7 +467,16 @@ def _select_stage3_rows_lake(lake_dir: Path, *, include_reference: bool = False)
             LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id
             WHERE {where}
             ORDER BY s2.effective_script, s2.char, s2.record_id"""
-    return _duckdb_rows_dicts(lake_dir, sql)
+
+
+def _select_stage3_rows_lake(lake_dir: Path, *, include_reference: bool = False) -> list[dict[str, Any]]:
+    return _duckdb_rows_dicts(lake_dir, _stage3_rows_sql(include_reference=include_reference))
+
+
+def _iter_stage3_rows_lake(lake_dir: Path, *, include_reference: bool = False, batch_size: int = 2000):
+    return _duckdb_rows_iter(
+        lake_dir, _stage3_rows_sql(include_reference=include_reference), batch_size=batch_size
+    )
 
 
 def _build_input_weights_lake(lake_dir: Path, *, include_reference: bool = False) -> dict[str, float]:
@@ -1229,20 +1256,22 @@ def run_stage3(
 
         if lake_path is not None:
             weights = _build_input_weights_lake(lake_path, include_reference=include_reference)
-            rows = _select_stage3_rows_lake(lake_path, include_reference=include_reference)
+            rows_iter = _iter_stage3_rows_lake(lake_path, include_reference=include_reference)
             unlabeled_skipped = _count_unlabeled_skipped_lake(lake_path, include_reference=include_reference)
         else:
             weights = _build_input_weights(conn, include_reference=include_reference)
-            rows = _select_stage3_rows(conn, include_reference=include_reference)
+            rows_list = _select_stage3_rows(conn, include_reference=include_reference)
+            rows_iter = iter(rows_list)
             unlabeled_skipped = int(conn.execute(
                 f"""SELECT COUNT(*) FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id=s2.record_id
                     WHERE {eligible_pred} AND (s2.effective_script IS NULL OR s2.effective_script NOT IN ('kai','running','cursive','clerical','seal'))"""
             ).fetchone()[0] or 0)
         cat_aggs: dict[str, dict[str, Any]] = {cat: _blank_cat_agg() for cat in CANONICAL_SCRIPT_5}
         master_aggs: dict[tuple[str, str], dict[str, Any]] = {}
-        input_counts = {"rows": len(rows), "by_script": Counter(), "unlabeled_skipped": unlabeled_skipped, "non_canonical_skipped": 0, "rows_with_morphology": 0}
+        input_counts = {"rows": 0, "by_script": Counter(), "unlabeled_skipped": unlabeled_skipped, "non_canonical_skipped": 0, "rows_with_morphology": 0}
 
-        for r in rows:
+        for r in rows_iter:
+            input_counts["rows"] += 1
             cat = str(r["effective_script"] or "unknown")
             if cat not in cat_aggs:
                 if cat != "unknown":
@@ -1401,7 +1430,7 @@ def run_stage3(
                 agg["stroke_atoms"][cls].add(ang, arc, length, radius, pressure, w)
 
         if progress:
-            print(f"[Stage 3] aggregated {len(rows)} eligible rows in {time.time() - t0:.1f}s", flush=True)
+            print(f"[Stage 3] aggregated {input_counts['rows']} eligible rows in {time.time() - t0:.1f}s", flush=True)
 
         # Resolve export locations: default to gitignored layer1/layer2 dirs next to the DB.
         if export_dir is None:

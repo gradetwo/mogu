@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 from mogu.store.db import connect as _db_connect
 import time
@@ -1026,6 +1027,7 @@ def _process_source(source_id: str) -> dict[str, Any]:
                 "status": f"stage2_{s2_status}" if s2_status else "stage2_missing",
                 "ink_status": "not_processed_stage2_non_ok",
                 "morphology_json": _json_compact({"schema_version": SCHEMA_VERSION, "metrics": {}}),
+                "metrics": {},
                 "created_at": now,
             }
             out_rows.append(row)
@@ -1053,6 +1055,7 @@ def _process_source(source_id: str) -> dict[str, Any]:
                 "status": "ok",
                 "ink_status": ink.get("status") or "unknown",
                 "morphology_json": _json_compact(combined),
+                "metrics": combined.get("metrics") or {},
                 "created_at": now,
             }
         except Exception as exc:  # preserve row instead of dropping records
@@ -1066,6 +1069,7 @@ def _process_source(source_id: str) -> dict[str, Any]:
                 "status": "morphology_error",
                 "ink_status": "error",
                 "morphology_json": _json_compact({"schema_version": SCHEMA_VERSION, "error": str(exc)[:300], "metrics": {}}),
+                "metrics": {},
                 "created_at": now,
             }
         out_rows.append(row)
@@ -1104,13 +1108,15 @@ def run_morphology(
     cache_dir: str | Path | None = None,
     *,
     datasets: list[str] | None = None,
-    workers: int = 2,
+    workers: int | None = None,
     limit_sources: int | None = None,
     skip_existing: bool = False,
     progress: bool = True,
 ) -> dict[str, Any]:
     t0 = time.time()
     db_path = Path(db_path)
+    if workers is None:
+        workers = max(1, min(4, os.cpu_count() or 1))
     cache_dir = Path(cache_dir) if cache_dir else (Path.home() / ".cache" / "mogu_corpus_images")
     conn = init_db(db_path)
     try:
@@ -1155,15 +1161,19 @@ def run_morphology(
                         status_counts[row["status"]] += 1
                         ink_counts[row.get("ink_status") or "unknown"] += 1
                         if row["status"] == "ok":
-                            try:
-                                m = json.loads(row["morphology_json"]).get("metrics") or {}
-                                for k, v in m.items():
-                                    f = _f(v)
-                                    if f is not None:
-                                        metric_sums[k] += f
-                                        metric_counts[k] += 1
-                            except Exception:
-                                pass
+                            # Workers already return the numeric metrics dict; only
+                            # fall back to parsing morphology_json for legacy callers.
+                            m = row.get("metrics")
+                            if m is None:
+                                try:
+                                    m = json.loads(row["morphology_json"]).get("metrics") or {}
+                                except Exception:
+                                    m = {}
+                            for k, v in (m or {}).items():
+                                f = _f(v)
+                                if f is not None:
+                                    metric_sums[k] += f
+                                    metric_counts[k] += 1
                     processed += int(res.get("processed", 0))
                     errors += int(res.get("errors", 0))
                     buffer.extend(rows)
