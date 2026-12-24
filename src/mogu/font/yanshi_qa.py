@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -85,9 +86,11 @@ def _evaluate_quality(
     min_iou: float,
     min_confidence: float,
     max_width_err: float,
+    script: str = "kai",
 ) -> dict[str, Any]:
     metrics = quality.get("metrics") if isinstance(quality.get("metrics"), dict) else {}
     flags: list[str] = []
+    advisory_flags: list[str] = []
 
     def _req_float(src: dict[str, Any], key: str, fail_default: float) -> float:
         raw = src.get(key)
@@ -117,6 +120,30 @@ def _evaluate_quality(
     width_err = _req_float(metrics, "width_rel_err", 1.0)
     topo_ok = _req_bool(metrics, "topology_ok")
     count_ok = _req_bool(metrics, "topology_count_ok")
+    raw_topo_ok, raw_count_ok = topo_ok, count_ok
+    # Running/cursive yanshi priors may legitimately collapse a character to very few
+    # planned strokes (e.g. cursive 冬/龙 planned as 1 continuous stroke).  When the
+    # visual fit itself is strong, an expected-vs-actual count mismatch is advisory, not
+    # a structural veto; strict scripts (kai/clerical/seal) still enforce exact counts.
+    sc = str(script or "").strip().lower()
+    strict_count = sc in ("kai", "kaishu", "clerical", "lishu", "seal", "zhuanshu", "weibei")
+    count_prior_relaxed = False
+    if (
+        (not strict_count)
+        and sc in ("running", "xingshu", "cursive", "caoshu", "cao")
+        and (not raw_count_ok)
+        and iou >= min_iou
+        and loss <= max_loss
+        and conf >= min_confidence
+    ):
+        count_prior_relaxed = True
+        count_ok = True
+        # yanshi's topology_ok is geometry_ok && count_ok; with strong IoU/loss evidence
+        # we accept the geometry rather than fail solely on the collapsed cursive prior.
+        topo_ok = True
+        advisory_flags.append(
+            f"script_count_prior_relaxed:{sc}:expected={metrics.get('expected_strokes')}:actual={metrics.get('actual_strokes')}"
+        )
     if not topo_ok:
         flags.append("topology_not_ok")
     if not count_ok:
@@ -148,6 +175,7 @@ def _evaluate_quality(
         "score": round(float(score), 4),
         "flagged": bool(flags),
         "flags": flags,
+        "advisory_flags": advisory_flags,
         "repair_hints": hints,
         "metrics": {
             "total_loss": round(loss, 6),
@@ -158,6 +186,9 @@ def _evaluate_quality(
             "actual_strokes": act_s,
             "topology_ok": topo_ok,
             "topology_count_ok": count_ok,
+            "raw_topology_ok": raw_topo_ok,
+            "raw_topology_count_ok": raw_count_ok,
+            "count_prior_relaxed": count_prior_relaxed,
         },
     }
 
@@ -215,6 +246,7 @@ def run_yanshi_font_qa(
                 min_iou=min_iou,
                 min_confidence=min_confidence,
                 max_width_err=max_width_err,
+                script=script,
             )
             rec.update({
                 "status": "scored",
@@ -308,11 +340,15 @@ def attach_yanshi_qa_to_manifest(
         "thresholds": report.get("thresholds"),
     }
     manifest["yanshi_qa_status"] = qa_status
+    manifest["overall_qa_status"] = qa_status
+    if qa_status in ("passed", "passed_structural", "flagged"):
+        manifest["qa_status"] = qa_status
+        manifest["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
     mp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    fid = font_id or manifest.get("font_id")
+    fid = font_id or manifest.get("build_id") or manifest.get("font_id")
     if repo is not None and fid and hasattr(repo, "conn"):
         try:
-            repo.conn.execute("UPDATE fonts SET qa_status = ? WHERE font_id = ?", (qa_status, str(fid)))
+            repo.conn.execute("UPDATE fonts SET qa_status = ? WHERE build_id = ?", (qa_status, str(fid)))
             repo.conn.commit()
         except Exception:  # noqa: BLE001
             pass

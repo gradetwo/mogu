@@ -422,6 +422,63 @@ def _build_input_weights(conn: sqlite3.Connection, include_reference: bool = Fal
     return {str(r[0]): 1.0 / max(1, int(r[1])) for r in rows}
 
 
+def _duckdb_rows_dicts(lake_dir: Path, sql: str) -> list[dict[str, Any]]:
+    """Run a read-only query over the Parquet lake and materialise dict rows."""
+    from mogu.store.analytics import connect_duckdb
+
+    con = connect_duckdb(lake_dir, read_only=True)
+    try:
+        cur = con.execute(sql)
+        cols = [d[0] for d in (cur.description or [])]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
+    finally:
+        con.close()
+
+
+def _select_stage3_rows_lake(lake_dir: Path, *, include_reference: bool = False) -> list[dict[str, Any]]:
+    script_filter = "s2.effective_script IN ('kai','running','cursive','clerical','seal')"
+    if include_reference:
+        where = f"s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A') AND {script_filter}"
+    else:
+        where = f"s2.status='ok' AND s0.production_eligible=1 AND {script_filter}"
+    sql = f"""SELECT s2.record_id, s2.source_id, s2.dataset_id, s2.char, s2.effective_script,
+                   s2.calligrapher, s2.quality_grade, s2.stroke_count, s2.structural_json,
+                   s2.style_json, s2.strokes_z,
+                   json_extract_string(m.morphology_json, '$.metrics') AS morphology_metrics_json
+            FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id
+            LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id
+            WHERE {where}
+            ORDER BY s2.effective_script, s2.char, s2.record_id"""
+    return _duckdb_rows_dicts(lake_dir, sql)
+
+
+def _build_input_weights_lake(lake_dir: Path, *, include_reference: bool = False) -> dict[str, float]:
+    where = (
+        "s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A')"
+        if include_reference else
+        "s2.status='ok' AND s0.production_eligible=1"
+    )
+    sql = f"""SELECT s2.source_id, COUNT(*) AS n FROM corpus_stage2 s2
+              JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id
+              WHERE {where} AND s2.effective_script IN ('kai','running','cursive','clerical','seal')
+              GROUP BY s2.source_id"""
+    rows = _duckdb_rows_dicts(lake_dir, sql)
+    return {str(r["source_id"]): 1.0 / max(1, int(r["n"])) for r in rows}
+
+
+def _count_unlabeled_skipped_lake(lake_dir: Path, *, include_reference: bool = False) -> int:
+    eligible_pred = (
+        "s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A')"
+        if include_reference else "s2.status='ok' AND s0.production_eligible=1"
+    )
+    rows = _duckdb_rows_dicts(
+        lake_dir,
+        f"""SELECT COUNT(*) AS n FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id=s2.record_id
+            WHERE {eligible_pred} AND (s2.effective_script IS NULL OR s2.effective_script NOT IN ('kai','running','cursive','clerical','seal'))""",
+    )
+    return int(rows[0]["n"] or 0) if rows else 0
+
+
 def _update_metrics(metrics: dict[str, WStat], values: dict[str, float | None], w: float) -> None:
     for k, v in values.items():
         if v is None:
@@ -1134,9 +1191,25 @@ def run_stage3(
     export_dir: str | Path | None = None,
     include_reference: bool = False,
     progress: bool = True,
+    lake_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
     db_path = Path(db_path)
+    # Resolve lake freshness BEFORE opening/initialising SQLite for write: init_db
+    # may touch -wal / mtime and would otherwise make a fresh lake look stale.
+    lake_used: dict[str, Any] | None = None
+    lake_path: Path | None = None
+    if lake_dir is not None:
+        from mogu.store.analytics import lake_is_fresh
+
+        candidate = Path(lake_dir).resolve()
+        if lake_is_fresh(candidate, db_path):
+            lake_path = candidate
+            lake_used = {"lake_dir": str(candidate), "reader": "duckdb_parquet"}
+            if progress:
+                print(f"[Stage 3] using fresh Parquet+DuckDB lake: {candidate}", flush=True)
+        elif progress:
+            print(f"[Stage 3] lake stale/missing at {candidate}; falling back to SQLite reader", flush=True)
     conn = init_db(db_path)
     try:
         if chassis_path is None:
@@ -1149,18 +1222,24 @@ def run_stage3(
         if progress:
             print(f"[Stage 3] chassis={len(chassis_rows)} chars, loading Stage 2 rows...", flush=True)
 
-        weights = _build_input_weights(conn, include_reference=include_reference)
-        rows = _select_stage3_rows(conn, include_reference=include_reference)
-        cat_aggs: dict[str, dict[str, Any]] = {cat: _blank_cat_agg() for cat in CANONICAL_SCRIPT_5}
-        master_aggs: dict[tuple[str, str], dict[str, Any]] = {}
         eligible_pred = (
             "s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A')"
             if include_reference else "s2.status='ok' AND s0.production_eligible=1"
         )
-        unlabeled_skipped = int(conn.execute(
-            f"""SELECT COUNT(*) FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id=s2.record_id
-                WHERE {eligible_pred} AND (s2.effective_script IS NULL OR s2.effective_script NOT IN ('kai','running','cursive','clerical','seal'))"""
-        ).fetchone()[0] or 0)
+
+        if lake_path is not None:
+            weights = _build_input_weights_lake(lake_path, include_reference=include_reference)
+            rows = _select_stage3_rows_lake(lake_path, include_reference=include_reference)
+            unlabeled_skipped = _count_unlabeled_skipped_lake(lake_path, include_reference=include_reference)
+        else:
+            weights = _build_input_weights(conn, include_reference=include_reference)
+            rows = _select_stage3_rows(conn, include_reference=include_reference)
+            unlabeled_skipped = int(conn.execute(
+                f"""SELECT COUNT(*) FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id=s2.record_id
+                    WHERE {eligible_pred} AND (s2.effective_script IS NULL OR s2.effective_script NOT IN ('kai','running','cursive','clerical','seal'))"""
+            ).fetchone()[0] or 0)
+        cat_aggs: dict[str, dict[str, Any]] = {cat: _blank_cat_agg() for cat in CANONICAL_SCRIPT_5}
+        master_aggs: dict[tuple[str, str], dict[str, Any]] = {}
         input_counts = {"rows": len(rows), "by_script": Counter(), "unlabeled_skipped": unlabeled_skipped, "non_canonical_skipped": 0, "rows_with_morphology": 0}
 
         for r in rows:
@@ -1606,7 +1685,7 @@ def run_stage3(
             conn, db_path=db_path, chassis_path=chassis_path, export_l1=export_l1, export_l2=export_l2,
             input_counts=input_counts, bank_summary=bank_summary, total_bank_rows=total_bank_rows,
             total_by_source=total_by_source, master_summaries=master_summaries, cat_macro=cat_macro,
-            elapsed_sec=elapsed, include_reference=include_reference,
+            elapsed_sec=elapsed, include_reference=include_reference, lake_used=lake_used,
         )
         return summary
     finally:
@@ -1628,6 +1707,7 @@ def _build_stage3_summary(
     cat_macro: dict[str, Any],
     elapsed_sec: float,
     include_reference: bool,
+    lake_used: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     def scalar(sql: str) -> int:
         row = conn.execute(sql).fetchone()
@@ -1667,6 +1747,8 @@ def _build_stage3_summary(
         "eligibility": "stage2_ok AND stage0_production_eligible" if not include_reference else "stage2_ok AND provenance authentic/copy_A",
         "weighting_mode": "page_balanced_mean_var",
         "elapsed_sec": elapsed_sec,
+        "reader": (lake_used or {}).get("reader", "sqlite"),
+        "lake": lake_used,
         "input": {
             "stage2_rows": stage2_rows,
             "stage2_ok_rows": stage2_ok,

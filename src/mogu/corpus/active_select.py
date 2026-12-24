@@ -24,15 +24,21 @@ def _char_feature_sets(row: dict[str, Any]) -> tuple[set[str], set[str], set[str
             rad_slots.add(f"{comp}@{idx}")
 
     stroke_roles: set[str] = set()
-    kinds = row.get("stroke_kinds") or row.get("strokes") or []
+    # L0 chassis rows carry stroke kinds in ``stroke_order_priors`` (not
+    # ``stroke_kinds``/``strokes``), so reading only the legacy names silently
+    # produced an empty stroke_role feature set and coverage=0 for the full corpus.
+    kinds = row.get("stroke_kinds") or row.get("strokes") or row.get("stroke_order_priors") or []
     roles = row.get("stroke_roles") or row.get("roles") or []
-    for i, item in enumerate(kinds):
+    n_items = max(len(kinds), len(roles))
+    for i in range(n_items):
+        item = kinds[i] if i < len(kinds) else None
+        role_raw = roles[i] if i < len(roles) else "secondary"
         if isinstance(item, dict):
-            k = str(item.get("kind") or "heng")
-            r = str(item.get("role") or item.get("structural_role") or "secondary")
+            k = str(item.get("kind") or item.get("stroke_class") or "unknown")
+            r = str(item.get("role") or item.get("structural_role") or role_raw or "secondary")
         else:
-            k = str(item or "heng")
-            r = str(roles[i]) if i < len(roles) else "secondary"
+            k = str(item) if item not in (None, "") else "unknown"
+            r = str(role_raw) if role_raw not in (None, "") else "secondary"
         stroke_roles.add(f"{k}:{r}")
 
     ops = {op}
@@ -57,6 +63,8 @@ def select_golden_exemplars(
     """
     pool: list[tuple[str, set[str], set[str], set[str]]] = []
     rad_freq: Counter[str] = Counter()
+    all_sr: set[str] = set()
+    all_ops: set[str] = set()
 
     for row in chassis_rows:
         ch = str(row.get("char") or "")
@@ -69,9 +77,20 @@ def select_golden_exemplars(
             continue
         pool.append((ch, rs, sr, ops))
         rad_freq.update(rs)
+        all_sr.update(sr)
+        all_ops.update(ops)
 
     if not pool or k <= 0:
-        return {"selected": [], "k": k, "coverage": {"radicals": 0, "stroke_roles": 0, "structures": 0}}
+        return {
+            "selected": [],
+            "k": k,
+            "coverage": {
+                "radicals": 0, "stroke_roles": 0, "structures": 0,
+                "radicals_covered": 0, "radicals_double_covered": 0,
+                "stroke_roles_covered": 0, "structures_covered": 0,
+                "radicals_total": 0, "stroke_roles_total": 0, "structures_total": 0,
+            },
+        }
 
     # Weight each radical@slot by log(1 + corpus_frequency) so high-yield radicals win first
     import math
@@ -107,6 +126,7 @@ def select_golden_exemplars(
             break
         chosen_idx.add(best_i)
         ch, rs, sr, ops = pool[best_i]
+        new_sr = len(sr - covered_sr)
         for r in rs:
             rad_counts[r] += 1
         covered_sr.update(sr)
@@ -116,6 +136,7 @@ def select_golden_exemplars(
             "char": ch,
             "marginal_gain": round(best_gain, 4),
             "new_radicals": len(rs),
+            "new_stroke_roles": new_sr,
             "structure_op": next(iter(ops), "single"),
         })
 
@@ -128,5 +149,8 @@ def select_golden_exemplars(
             "radicals_double_covered": sum(1 for v in rad_counts.values() if v >= 2),
             "stroke_roles_covered": len(covered_sr),
             "structures_covered": len(covered_ops),
+            "radicals_total": len(rad_freq),
+            "stroke_roles_total": len(all_sr),
+            "structures_total": len(all_ops),
         },
     }

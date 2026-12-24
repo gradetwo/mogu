@@ -1195,7 +1195,9 @@ def run_morphology(
                 "errors": errors,
                 "workers": workers,
                 "elapsed_sec": round(total_seconds, 2),
+                "rows_per_sec": round(processed / max(0.001, total_seconds), 1),
             },
+            "elapsed_sec": round(total_seconds, 2),
             "status_counts_this_run": dict(status_counts),
             "ink_status_counts_this_run": dict(ink_counts),
             "metrics_this_run": {

@@ -9,7 +9,6 @@ from typing import Any
 from mogu.config import MoguConfig
 from mogu.retrieve.signatures import stroke_signature_similarity
 from mogu.stats.alignment import resample_centerline
-from mogu.compose.morphology_prior import morphology_similarity
 from mogu.ir.canonical import canonical_script
 
 _SLOT_NAMES: dict[str, list[str]] = {
@@ -180,6 +179,10 @@ def retrieve_for_char(
         and isinstance(morphology_prior.get("metrics"), dict)
         and morphology_prior["metrics"]
     )
+    if morphology_active:
+        # Lazy import breaks the compose <-> retrieve package initialization cycle
+        # (compose/__init__ imports request_builder -> retrieve.index).
+        from mogu.compose.morphology_prior import morphology_similarity
     for proto in prototypes:
         grade = proto.get("provenance_grade", "authentic")
         if grade == "imitation_A" and not allow_imitation:

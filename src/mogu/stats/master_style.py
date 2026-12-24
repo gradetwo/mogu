@@ -648,6 +648,24 @@ def build_master_style_pack(
 
     kept_irs = [ir_k for _, ir_k, _, _ in kept]
     kept_wts = [w_k for _, _, w_k, _ in kept]
+    sample_glyphs = len(kept)
+    sample_n_eff = round(float(n_eff_global), 3)
+    if sample_glyphs < 30 or sample_n_eff < 15:
+        sample_tier = "very_small"
+    elif sample_glyphs < 100 or sample_n_eff < 50:
+        sample_tier = "small"
+    elif sample_glyphs < 300 or sample_n_eff < 150:
+        sample_tier = "medium"
+    else:
+        sample_tier = "large"
+    low_sample = bool(sample_glyphs < 100 or sample_n_eff < 50)
+    sample_warnings: list[str] = []
+    if sample_glyphs < 30:
+        sample_warnings.append("very_few_glyphs:<30; rely on empirical-Bayes shrinkage, avoid direct style claims")
+    elif sample_glyphs < 100:
+        sample_warnings.append("small_glyph_count:<100; style statistics have wide uncertainty")
+    if sample_n_eff < 50:
+        sample_warnings.append("low_effective_sample_size:<50; duplicate pages may dominate distributions")
     organ_bank = extract_organ_bank(kept_irs, kept_wts)
     stroke_role_distributions = extract_role_conditioned_distributions(
         kept_irs, kept_wts, chassis_map=chassis_map
@@ -661,6 +679,18 @@ def build_master_style_pack(
         "display_name": display_name or master_id,
         "scripts": scripts,
         "version": version,
+        "sample_size_tier": sample_tier,
+        "low_sample": low_sample,
+        "effective_sample_size": sample_n_eff,
+        "sample_size": {
+            "glyph_count": sample_glyphs,
+            "effective_sample_size": sample_n_eff,
+            "tier": sample_tier,
+            "low_sample": low_sample,
+            "min_recommended_glyphs": 100,
+            "min_recommended_n_eff": 50,
+            "warnings": sample_warnings,
+        },
         "created_from": {
             "glyph_count": len(kept),
             "work_count": len(work_ids),

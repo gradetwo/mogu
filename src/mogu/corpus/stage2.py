@@ -646,7 +646,9 @@ def run_stage2(
             "characters_with_error": errors,
             "workers": workers,
             "elapsed_sec": elapsed,
+            "rows_per_sec": round(processed / max(0.001, elapsed), 1),
         }
+        summary["elapsed_sec"] = elapsed
         summary["generated_at"] = _utc_now()
         return summary
     finally:

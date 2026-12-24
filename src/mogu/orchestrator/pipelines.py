@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import os
 import shutil
 import threading
 import uuid
@@ -1436,6 +1437,16 @@ def run_unseen_pipeline(
             sm.transition("human_queue", payload={"error": str(exc)})
         raise
 
+def _executable_available(bin_spec: str | None) -> bool:
+    if not bin_spec:
+        return False
+    s = str(bin_spec)
+    p = Path(s)
+    if p.is_absolute() or "/" in s or os.sep in s:
+        return p.exists() and os.access(p, os.X_OK)
+    return shutil.which(s) is not None
+
+
 def run_font_pipeline(
     cfg: MoguConfig,
     repo: Repository,
@@ -1451,6 +1462,11 @@ def run_font_pipeline(
     max_overview_pages: int | None = None,
     auto_quarantine_structural: bool = True,
     homogenize: bool = True,
+    yanshi_qa: bool = True,
+    yanshi_qa_limit: int = 8,
+    yanshi_qa_fit_bin: str | None = None,
+    yanshi_qa_workers: int | None = None,
+    yanshi_qa_apply: bool = False,
 ) -> dict[str, Any]:
     """Full font release pipeline: Collect -> Build TTF -> DB register -> Specimens -> Raster Veto -> Batched FontQA."""
     cfg.ensure_dirs()
@@ -1598,6 +1614,63 @@ def run_font_pipeline(
                 blank_count = int(raster_check.get("blank_count", 0))
                 structural_count = int(raster_check.get("structural_failed_count", 0))
 
+        # Unified structural/energy QA on the *compiled* TTF: automatically chain
+        # yanshi-fit scoring when a fit binary is available (formerly only reachable via
+        # the separate `font yanshi-qa` command, which let pipeline fonts claim
+        # pending_qa while real outline/topology defects existed).
+        yanshi_qa_report: dict[str, Any] | None = None
+        yanshi_qa_status = "skipped"
+        yanshi_qa_report_path: str | None = None
+        if yanshi_qa and blank_count == 0 and structural_count == 0:
+            fit_bin = str(yanshi_qa_fit_bin or getattr(cfg.yanshi, "fit_bin", None) or "yanshi-fit")
+            if _executable_available(fit_bin):
+                try:
+                    from mogu.font.yanshi_qa import attach_yanshi_qa_to_manifest, run_yanshi_font_qa
+
+                    qa_workers = int(
+                        yanshi_qa_workers
+                        if yanshi_qa_workers is not None
+                        else max(1, min(4, int(getattr(cfg.yanshi, "jobs", 2) or 2)))
+                    )
+                    yanshi_qa_report = run_yanshi_font_qa(
+                        res.ttf_path,
+                        out_dir=build_dir / "yanshi_qa",
+                        script=resolved_style,
+                        limit=int(yanshi_qa_limit),
+                        fit_bin=fit_bin,
+                        progress=False,
+                        workers=qa_workers,
+                    )
+                    yanshi_qa_status = str(yanshi_qa_report.get("status") or "error")
+                    yanshi_qa_report_path = str(yanshi_qa_report.get("report_path") or "")
+                    attach_yanshi_qa_to_manifest(build_dir, yanshi_qa_report)
+                    if yanshi_qa_apply:
+                        for item in yanshi_qa_report.get("results") or []:
+                            if not item.get("flagged"):
+                                continue
+                            queue.enqueue(
+                                glyph_id=f"font_yanshi_qa:{master_id}:{item.get('char', '?')}",
+                                reason="font_yanshi_energy_flags:" + ",".join(str(x) for x in (item.get("flags") or [])),
+                                evidence_paths=[str(yanshi_qa_report.get("report_path") or build_dir / "yanshi_qa")],
+                                agent_verdict_id=None,
+                                metadata={
+                                    "item_type": "font_yanshi_qa",
+                                    "build_id": res.build_id,
+                                    "char": item.get("char"),
+                                    "flags": item.get("flags") or [],
+                                    "repair_hints": item.get("repair_hints") or [],
+                                },
+                            )
+                except Exception as exc:  # noqa: BLE001 - QA auxiliary stage must not crash font build
+                    yanshi_qa_status = "error"
+                    yanshi_qa_report = {"status": "error", "failure_reason": f"{type(exc).__name__}: {exc}"[:300]}
+                    manifest_err = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+                    manifest_err["yanshi_qa_status"] = "error"
+                    manifest_err["yanshi_qa"] = {"status": "error", "failure_reason": yanshi_qa_report["failure_reason"]}
+                    res.manifest_path.write_text(json.dumps(manifest_err, ensure_ascii=False, indent=2), encoding="utf-8")
+            else:
+                yanshi_qa_status = "skipped_no_binary"
+
         if blank_count > 0 or structural_count > 0:
             qa_status = "failed"
             for blank_ch in (raster_check.get("blank_chars") or [])[:100]:
@@ -1620,6 +1693,7 @@ def run_font_pipeline(
                 )
             manifest_data = json.loads(res.manifest_path.read_text(encoding="utf-8"))
             manifest_data["qa_status"] = qa_status
+            manifest_data["overall_qa_status"] = qa_status
             manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
             manifest_data["raster_check"] = raster_check
             manifest_data["qa_failure_reason"] = (
@@ -1631,8 +1705,17 @@ def run_font_pipeline(
             sm.transition("failed", payload={"qa_status": qa_status, "blank_count": raster_check.get("blank_count")})
         elif render_only or (qa_provider is None and not cfg.vision.model_font_qa):
             # Persist the actual raster veto result and any quarantined glyphs for offline/manual QA.
+            # Fold the chained yanshi structural QA into the release status when it ran:
+            # passed -> passed_structural, flagged -> flagged, error -> pending_qa.
+            if yanshi_qa_status == "passed":
+                qa_status = "passed_structural"
+            elif yanshi_qa_status == "flagged":
+                qa_status = "flagged"
+            else:
+                qa_status = "pending_qa"
             manifest_data = json.loads(res.manifest_path.read_text(encoding="utf-8"))
             manifest_data["qa_status"] = qa_status
+            manifest_data["overall_qa_status"] = qa_status
             manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
             manifest_data["raster_check"] = raster_check
             if quarantined_glyphs:
@@ -1683,10 +1766,18 @@ def run_font_pipeline(
                 qa_status = "passed" if full_cov else "passed_sampled"
             else:
                 qa_status = str(qa_verdict.get("verdict", "failed"))
+            # Gate composition: a VLM visual pass cannot override a failed structural
+            # yanshi energy/topology veto on the compiled outline.
+            if qa_status in ("passed", "passed_sampled"):
+                if yanshi_qa_status == "flagged":
+                    qa_status = "flagged"
+                elif yanshi_qa_status == "error":
+                    qa_status = "pending_qa"
 
             manifest_data["qa_verdict_id"] = qa_verdict["verdict_id"]
             manifest_data["qa_batch_verdict_ids"] = [v["verdict_id"] for v in batch_verdicts]
             manifest_data["qa_status"] = qa_status
+            manifest_data["overall_qa_status"] = qa_status
             manifest_data["qa_full_overview_coverage"] = full_cov
             manifest_data["qa_overview_pages_sampled"] = int(sheets.get("overview_page_count", 0))
             manifest_data["qa_total_overview_pages"] = int(sheets.get("total_overview_pages", 0))
@@ -1712,6 +1803,24 @@ def run_font_pipeline(
             "gb2312_covered": res.coverage["gb2312_covered"],
             "sheets": sheets,
             "qa_status": qa_status,
+            "overall_qa_status": qa_status,
+            "raster_status": "failed" if (blank_count > 0 or structural_count > 0) else "passed",
+            "yanshi_qa_status": yanshi_qa_status,
+            "yanshi_qa_report_path": yanshi_qa_report_path,
+            "yanshi_qa_summary": (
+                {
+                    "status": yanshi_qa_report.get("status"),
+                    "sampled_count": yanshi_qa_report.get("sampled_count"),
+                    "flagged_count": yanshi_qa_report.get("flagged_count"),
+                    "error_count": yanshi_qa_report.get("error_count"),
+                    "mean_score": yanshi_qa_report.get("mean_score"),
+                    "flagged_chars": [
+                        r.get("char") for r in (yanshi_qa_report.get("results") or []) if r.get("flagged")
+                    ],
+                }
+                if isinstance(yanshi_qa_report, dict)
+                else {"status": yanshi_qa_status}
+            ),
             "qa_verdict": qa_verdict,
             "quarantined_glyphs": quarantined_glyphs,
             "quarantined_count": len(quarantined_glyphs),

@@ -1392,6 +1392,7 @@ def run_stage01(
     skip_existing: bool = False,
     chassis_path: str | Path | None = None,
     progress: bool = True,
+    flush_batch: int = 2000,
 ) -> dict[str, Any]:
     """Run Stage 0 / Stage 1 processing over all harvested characters.
 
@@ -1411,7 +1412,7 @@ def run_stage01(
             default_chassis = Path("os/v2/layer0_structural/chassis_10k.jsonl")
         chassis_path = default_chassis if default_chassis.exists() else None
     if workers is None:
-        workers = max(1, min(2, os.cpu_count() or 1))
+        workers = max(1, min(4, os.cpu_count() or 1))
 
     t0 = time.perf_counter()
     conn = connect(db)
@@ -1423,10 +1424,13 @@ def run_stage01(
             limit_sources=limit_sources,
             only_existing_images=False,
         )
-        total_chars_planned = sum(
-            int(conn.execute("SELECT COUNT(*) FROM corpus_characters WHERE source_id = ?", (sid,)).fetchone()[0])
-            for sid in source_ids
-        )
+        # One grouped scan instead of one COUNT(*) per source page (was 17k+ queries
+        # for the full corpus and added 1-2 minutes of pure startup overhead).
+        source_char_counts = {
+            str(r[0]): int(r[1])
+            for r in conn.execute("SELECT source_id, COUNT(*) FROM corpus_characters GROUP BY source_id")
+        }
+        total_chars_planned = sum(source_char_counts.get(sid, 0) for sid in source_ids)
     finally:
         conn.close()
 
@@ -1438,6 +1442,10 @@ def run_stage01(
     writer = connect(db)
     writer.execute("PRAGMA busy_timeout=60000")
     writer.execute("PRAGMA synchronous=NORMAL")
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.DatabaseError:
+        pass
     last_log = time.perf_counter()
     pool: concurrent.futures.ProcessPoolExecutor | None = None
 
@@ -1471,7 +1479,7 @@ def run_stage01(
                 pending0.extend(res.get("stage0") or [])
             if mode in ("stage1", "stage01"):
                 pending1.extend(res.get("stage1") or [])
-            if len(pending0) + len(pending1) >= 500:
+            if len(pending0) + len(pending1) >= max(100, int(flush_batch)):
                 flush()
             if progress and (sources_processed % 100 == 0 or time.perf_counter() - last_log > 30):
                 last_log = time.perf_counter()

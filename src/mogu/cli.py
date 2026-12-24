@@ -6,6 +6,7 @@ import argparse
 import json
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -174,7 +175,10 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         try:
             if getattr(args, "all_scripts", False):
                 results = {}
+                t_all = time.perf_counter()
                 for sc in ("kai", "running", "cursive", "clerical", "seal"):
+                    t_sc = time.perf_counter()
+                    print(f"[L1 build-category] {sc} started...", file=sys.stderr, flush=True)
                     results[sc] = build_category_skeleton(
                         cfg,
                         repo,
@@ -182,7 +186,17 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                         full_charset=args.full_charset,
                         version=args.out_version or "2.0.0",
                     )
-                _print_json({"status": "built_all", "scripts": results})
+                    results[sc]["elapsed_sec"] = round(time.perf_counter() - t_sc, 2)
+                    print(
+                        f"[L1 build-category] {sc} done in {results[sc]['elapsed_sec']}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                _print_json({
+                    "status": "built_all",
+                    "elapsed_sec": round(time.perf_counter() - t_all, 2),
+                    "scripts": results,
+                })
                 return 0
             if not args.script:
                 print("stats build-category requires --script <name> or --all-scripts", file=sys.stderr)
@@ -201,6 +215,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
 
     if args.stats_cmd == "build-style":
         repo = _open_repo(cfg)
+        t_style_all = time.perf_counter()
         try:
             if getattr(args, "all_corpus", False):
                 rows = repo.conn.execute(
@@ -240,16 +255,27 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                                 "source_glyph_count": int(row["glyph_count"] or 0),
                                 "glyph_count": int(pack["created_from"]["glyph_count"]),
                                 "outliers": len(pack.get("outliers") or []),
+                                "sample_size_tier": pack.get("sample_size_tier"),
+                                "low_sample": bool(pack.get("low_sample", False)),
+                                "effective_sample_size": pack.get("effective_sample_size"),
                                 "style_pack": str(cfg.paths.layer2_dir / mid / "style_pack.json"),
                             }
                         )
                     except Exception as exc:  # noqa: BLE001 - batch reports per-master failures
                         errors.append({"master_id": mid, "error": str(exc)})
+                elapsed_style = round(time.perf_counter() - t_style_all, 2)
                 summary = {
                     "status": "built_all_corpus",
                     "requested": len(rows),
                     "built": len(out_rows),
                     "failed": len(errors),
+                    "elapsed_sec": elapsed_style,
+                    "masters_per_sec": round(len(out_rows) / max(0.001, elapsed_style), 2),
+                    "low_sample_masters": sum(1 for m in out_rows if m.get("low_sample")),
+                    "sample_size_tiers": {
+                        tier: sum(1 for m in out_rows if m.get("sample_size_tier") == tier)
+                        for tier in ("very_small", "small", "medium", "large")
+                    },
                     "errors": errors[:50],
                     "masters": out_rows,
                 }
@@ -593,6 +619,13 @@ def _cmd_font(args: argparse.Namespace) -> int:
             progress=not bool(args.quiet),
         )
         attach_yanshi_qa_to_manifest(build_dir, report)
+        repo_qa = _open_repo(cfg)
+        try:
+            from mogu.font.yanshi_qa import attach_yanshi_qa_to_manifest as _attach_with_repo
+
+            _attach_with_repo(build_dir, report, repo=repo_qa, font_id=str(args.build_id))
+        finally:
+            repo_qa.close()
         if args.apply:
             queue = HumanReviewQueue(cfg.paths.review_queue_path)
             report_path = build_dir / "yanshi_qa" / "yanshi_qa.json"
@@ -738,10 +771,15 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 render_only=bool(args.render_only),
                 authentic_only=bool(args.authentic_only),
                 max_overview_pages=args.max_overview_pages,
+                yanshi_qa=bool(getattr(args, "yanshi_qa", True)),
+                yanshi_qa_limit=int(getattr(args, "yanshi_qa_limit", 8) or 8),
+                yanshi_qa_fit_bin=getattr(args, "yanshi_qa_fit_bin", None),
+                yanshi_qa_workers=getattr(args, "yanshi_qa_workers", None),
+                yanshi_qa_apply=bool(getattr(args, "yanshi_qa_apply", False)),
             )
             _print_json(res)
             return 0 if (
-                res["qa_status"] in ("passed", "passed_sampled")
+                res["qa_status"] in ("passed", "passed_sampled", "passed_structural")
                 or (args.render_only and res["qa_status"] == "pending_qa")
             ) else 2
         return 1
@@ -843,6 +881,53 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         _print_json(summary)
+        return 0
+
+    if args.corpus_cmd in ("lake-export", "lake-sync"):
+        from mogu.store.analytics import export_sqlite_to_parquet
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        lake_dir = Path(args.lake_dir) if args.lake_dir else (db_path.parent / "lake")
+        tables = [x.strip() for x in args.tables.split(",") if x.strip()] if args.tables else None
+        summary = export_sqlite_to_parquet(
+            db_path,
+            lake_dir,
+            tables=tables,
+            overwrite=not bool(args.no_overwrite),
+            engine=args.engine,
+            quiet=bool(args.quiet),
+        )
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(summary)
+        return 0 if not summary.get("errors") else 2
+
+    if args.corpus_cmd == "lake-stats":
+        from mogu.store.analytics import lake_stats
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        lake_dir = Path(args.lake_dir) if args.lake_dir else (db_path.parent / "lake")
+        stats = lake_stats(lake_dir, db_path if args.check_fresh else None)
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(stats)
+        return 0
+
+    if args.corpus_cmd == "lake-query":
+        from mogu.store.analytics import query_lake
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        lake_dir = Path(args.lake_dir) if args.lake_dir else (db_path.parent / "lake")
+        res = query_lake(lake_dir, args.sql, limit=int(args.limit))
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(res)
         return 0
 
     if args.corpus_cmd == "stats":
@@ -995,12 +1080,23 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                     progress=not bool(args.quiet),
                 )
             if args.corpus_cmd in ("stage3", "stage23"):
+                from mogu.store.analytics import lake_is_fresh
+
+                lake_arg = getattr(args, "lake_dir", None)
+                if lake_arg:
+                    lake_dir = Path(lake_arg)
+                elif bool(getattr(args, "no_lake", False)):
+                    lake_dir = None
+                else:
+                    candidate = db_path.parent / "lake"
+                    lake_dir = candidate if lake_is_fresh(candidate, db_path) else None
                 s3 = run_stage3(
                     db_path,
                     chassis_path=chassis,
                     export_dir=export_dir,
                     include_reference=include_reference,
                     progress=not bool(args.quiet),
+                    lake_dir=lake_dir,
                 )
             if args.corpus_cmd == "stage23":
                 summary = {"stage2": s2, "morphology": sd, "stage3": s3}
@@ -1315,6 +1411,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_pf.add_argument("--render-only", action="store_true")
     p_pf.add_argument("--authentic-only", action="store_true", help="Exclude synthetic/imitation glyphs from font build")
     p_pf.add_argument("--max-overview-pages", type=int, default=None, help="Cap overview specimen pages rendered")
+    p_pf.add_argument("--yanshi-qa", dest="yanshi_qa", action="store_true", default=True,
+                      help="Run chained yanshi-fit structure/energy QA on the compiled TTF when the binary is available")
+    p_pf.add_argument("--no-yanshi-qa", dest="yanshi_qa", action="store_false", help="Disable chained yanshi-fit QA")
+    p_pf.add_argument("--yanshi-qa-limit", type=int, default=8, help="Sampled glyph count for chained yanshi QA")
+    p_pf.add_argument("--yanshi-qa-fit-bin", default=None, help="Explicit yanshi-fit binary path for chained QA")
+    p_pf.add_argument("--yanshi-qa-workers", type=int, default=None)
+    p_pf.add_argument("--yanshi-qa-apply", action="store_true",
+                      help="Enqueue flagged glyphs into the human review queue")
     p_pf.set_defaults(func=_cmd_pipeline)
 
     p_corpus = sub.add_parser("corpus", help="External calligraphy corpus harvest, SQLite registry, stats & queries")
@@ -1435,6 +1539,8 @@ def build_parser() -> argparse.ArgumentParser:
         p_s3.add_argument("--limit", type=int, default=None, help="Limit Stage 2 characters (stage23 only)")
         p_s3.add_argument("--resume", action="store_true", help="Skip Stage 2 rows already present (stage23 only)")
         p_s3.add_argument("--quiet", action="store_true")
+        p_s3.add_argument("--lake-dir", default=None, help="Parquet+DuckDB lake dir (default: auto if fresh lake exists next to DB)")
+        p_s3.add_argument("--no-lake", action="store_true", help="Force SQLite reader even if a fresh Parquet lake exists")
         p_s3.add_argument("--out", default=None)
         p_s3.add_argument("--db", default=None)
         p_s3.set_defaults(func=_cmd_corpus)
@@ -1471,6 +1577,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_yr.add_argument("--quiet", action="store_true")
     p_yr.add_argument("--out", default=None)
     p_yr.set_defaults(func=_cmd_corpus)
+
+    p_lake = corpus_sub.add_parser(
+        "lake-export",
+        aliases=["lake-sync"],
+        help="Export SQLite tables to Parquet and build persistent DuckDB views",
+    )
+    p_lake.add_argument("--db", default=None)
+    p_lake.add_argument("--lake-dir", default=None, help="Lake output dir (default: <db_dir>/lake)")
+    p_lake.add_argument("--tables", default=None, help="Comma-separated table subset (default: all Mogu tables)")
+    p_lake.add_argument("--engine", choices=["auto", "duckdb", "pyarrow"], default="auto")
+    p_lake.add_argument("--no-overwrite", action="store_true", help="Reuse existing Parquet files when present")
+    p_lake.add_argument("--quiet", action="store_true")
+    p_lake.add_argument("--out", default=None)
+    p_lake.set_defaults(func=_cmd_corpus)
+
+    p_ls = corpus_sub.add_parser("lake-stats", help="Show Parquet+DuckDB lake freshness and row/byte statistics")
+    p_ls.add_argument("--db", default=None)
+    p_ls.add_argument("--lake-dir", default=None)
+    p_ls.add_argument("--check-fresh", action="store_true", help="Compare lake manifest against current SQLite size/mtime")
+    p_ls.add_argument("--out", default=None)
+    p_ls.set_defaults(func=_cmd_corpus)
+
+    p_lq = corpus_sub.add_parser("lake-query", help="Run read-only SQL against the DuckDB/Parquet analytics lake")
+    p_lq.add_argument("--db", default=None)
+    p_lq.add_argument("--lake-dir", default=None)
+    p_lq.add_argument("--sql", required=True)
+    p_lq.add_argument("--limit", type=int, default=100)
+    p_lq.add_argument("--out", default=None)
+    p_lq.set_defaults(func=_cmd_corpus)
 
     p_s2s = corpus_sub.add_parser("stage2-summary", help="Print Stage 2 coverage and statistics summary from SQLite")
     p_s2s.add_argument("--db", default=None)

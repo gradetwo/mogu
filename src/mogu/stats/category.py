@@ -297,6 +297,9 @@ def build_category_skeleton(
     npz_stds: list[float] = []
 
     counts = {"observed": 0, "mixed": 0, "assembled": 0}
+    support_sum_n_obs = 0
+    support_max_n_obs = 0
+    support_chars = 0
     with tmp_jsonl.open("w", encoding="utf-8") as fout:
         for row in chassis_rows:
             ch = row["char"]
@@ -540,6 +543,10 @@ def build_category_skeleton(
                 _template_hits = template_hits
 
             counts[source] += 1
+            support_sum_n_obs += n_obs
+            support_max_n_obs = max(support_max_n_obs, n_obs)
+            if n_obs > 0:
+                support_chars += 1
             rec = {
                 "char": ch,
                 "script": cat,
@@ -617,11 +624,31 @@ def build_category_skeleton(
         },
     })
 
+    total_out = max(1, sum(counts.values()))
+    support_stats = {
+        "chars_with_observed_support": support_chars,
+        "observed_exact_chars": int(counts["observed"]),
+        "mixed_chars": int(counts["mixed"]),
+        "assembled_chars": int(counts["assembled"]),
+        "observed_exact_ratio": round(counts["observed"] / total_out, 4),
+        "observed_support_ratio": round(support_chars / total_out, 4),
+        "mean_observed_glyphs_per_char": round(support_sum_n_obs / total_out, 4),
+        "max_observed_glyphs_per_char": int(support_max_n_obs),
+    }
+    support_warnings: list[str] = []
+    if total_out >= 100 and support_stats["observed_exact_ratio"] < 0.35:
+        support_warnings.append(f"low_observed_exact_ratio:{support_stats['observed_exact_ratio']:.3f}<0.35")
+    if total_out >= 100 and support_stats["observed_support_ratio"] < 0.5:
+        support_warnings.append(f"low_observed_support_ratio:{support_stats['observed_support_ratio']:.3f}<0.50")
     meta = {
         "script": cat,
         "version": version,
         "total_chars": sum(counts.values()),
         "counts": counts,
+        "observed_ratio": support_stats["observed_exact_ratio"],
+        "observed_support_ratio": support_stats["observed_support_ratio"],
+        "support_stats": support_stats,
+        "warnings": support_warnings,
         "content_hash": sha256_json({"counts": counts, "stroke_kinds": sorted(stroke_stats.keys()), "version": version}),
     }
     atomic_write_json(out_dir / "meta.json", meta)
@@ -637,6 +664,9 @@ def audit_category_skeleton(skeleton_jsonl: Path) -> dict[str, Any]:
     ops_distinct: set[str] = set()
     confs_distinct: set[float] = set()
     sources: dict[str, int] = defaultdict(int)
+    chars_with_observed_support = 0
+    sum_n_obs = 0
+    max_n_obs = 0
 
     with skeleton_jsonl.open("r", encoding="utf-8") as f:
         for line in f:
@@ -656,6 +686,11 @@ def audit_category_skeleton(skeleton_jsonl: Path) -> dict[str, Any]:
                 empty_priors += 1
             confs_distinct.add(round(float(row.get("confidence", 0.0)), 4))
             sources[str(row.get("source", "unknown"))] += 1
+            n_obs = int(row.get("n_observed_glyphs") or 0)
+            sum_n_obs += n_obs
+            max_n_obs = max(max_n_obs, n_obs)
+            if n_obs > 0:
+                chars_with_observed_support += 1
 
     issues: list[str] = []
     if total == 0:
@@ -671,6 +706,14 @@ def audit_category_skeleton(skeleton_jsonl: Path) -> dict[str, Any]:
     if total >= 20 and len(ops_distinct) <= 1:
         issues.append(f"degenerate_ids_operator_distinct:{len(ops_distinct)}")
 
+    observed_ratio = round(chars_with_observed_support / total, 4) if total else 0.0
+    observed_exact_ratio = round(sources.get("observed", 0) / total, 4) if total else 0.0
+    warnings: list[str] = []
+    if total >= 100 and observed_exact_ratio < 0.35:
+        warnings.append(f"low_observed_exact_ratio:{observed_exact_ratio:.3f}<0.35")
+    if total >= 100 and observed_ratio < 0.5:
+        warnings.append(f"low_observed_support_ratio:{observed_ratio:.3f}<0.50")
+
     return {
         "path": str(skeleton_jsonl),
         "total_chars": total,
@@ -680,6 +723,12 @@ def audit_category_skeleton(skeleton_jsonl: Path) -> dict[str, Any]:
         "distinct_ids_operators": len(ops_distinct),
         "distinct_confidences": len(confs_distinct),
         "sources": dict(sources),
+        "observed_ratio": observed_ratio,
+        "observed_exact_ratio": observed_exact_ratio,
+        "chars_with_observed_support": chars_with_observed_support,
+        "mean_observed_glyphs": round(sum_n_obs / total, 4) if total else 0.0,
+        "max_observed_glyphs": max_n_obs,
+        "warnings": warnings,
         "passed": len(issues) == 0,
         "issues": issues,
     }
