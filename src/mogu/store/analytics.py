@@ -302,6 +302,14 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+_CREATED_WATERMARK_TABLES = frozenset({
+    "corpus_stage0",
+    "corpus_stage1",
+    "corpus_stage2",
+    "corpus_morphology",
+})
+
+
 def _table_signature(db_path: Path, table: str) -> dict[str, Any]:
     """Cheap per-table change signature used by incremental lake exports.
 
@@ -324,12 +332,14 @@ def _table_signature(db_path: Path, table: str) -> dict[str, Any]:
         except sqlite3.DatabaseError:
             sig["max_rowid"] = n_rows
         # Timestamp watermark: Stage 3 outputs carry updated_at (51k/607 rows).
-        # Skip created_at for 390k-row tables: MAX(created_at) would full-scan
-        # and decompress every large JSON row just to build a cache signature.
+        # The four large corpus stages are rewritten in place by full reruns, so
+        # their created_at watermark must be tracked too; the dedicated
+        # *_created indexes make MAX(created_at) an O(log N) lookup instead of a
+        # scan over multi-GB JSON/blob rows.
         if "updated_at" in cols and n_rows <= 200_000:
             v = con.execute(f"SELECT MAX({_quote_ident('updated_at')}) FROM {_quote_ident(table)}").fetchone()[0]
             sig["updated_at"] = None if v is None else str(v)
-        elif "created_at" in cols and n_rows <= 2000:
+        elif "created_at" in cols and (n_rows <= 2000 or table in _CREATED_WATERMARK_TABLES):
             v = con.execute(f"SELECT MAX({_quote_ident('created_at')}) FROM {_quote_ident(table)}").fetchone()[0]
             sig["created_at"] = None if v is None else str(v)
         # Small generic tables (e.g. corpus_stage2 in tests) may be edited in place

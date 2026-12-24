@@ -239,6 +239,7 @@ CREATE INDEX IF NOT EXISTS idx_corpus_stage0_source ON corpus_stage0(source_id);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage0_dataset ON corpus_stage0(dataset_id, quality_grade);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage0_gate ON corpus_stage0(visual_gate_status);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage0_grade ON corpus_stage0(quality_grade);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage0_created ON corpus_stage0(created_at);
 
 -- Stage 1: image-derived structural/stroke/style feature points for every decodable character.
 CREATE TABLE IF NOT EXISTS corpus_stage1 (
@@ -261,6 +262,7 @@ CREATE TABLE IF NOT EXISTS corpus_stage1 (
 CREATE INDEX IF NOT EXISTS idx_corpus_stage1_source ON corpus_stage1(source_id);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage1_dataset ON corpus_stage1(dataset_id, status);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage1_script ON corpus_stage1(script, status);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage1_created ON corpus_stage1(created_at);
 
 -- Stage 2: script-specific prior optimisation over Stage 1 stroke keypoints.
 CREATE TABLE IF NOT EXISTS corpus_stage2 (
@@ -292,6 +294,7 @@ CREATE INDEX IF NOT EXISTS idx_corpus_stage2_source ON corpus_stage2(source_id);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage2_dataset ON corpus_stage2(dataset_id, status);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage2_script ON corpus_stage2(effective_script, status);
 CREATE INDEX IF NOT EXISTS idx_corpus_stage2_status_source ON corpus_stage2(status, source_id);
+CREATE INDEX IF NOT EXISTS idx_corpus_stage2_created ON corpus_stage2(created_at);
 
 -- Stage 2B / morphology: expert-dimension profiles per character (stroke action, topology,
 -- page layout, grayscale ink tone).  Derived from Stage 2 stroke keypoints plus the
@@ -311,6 +314,7 @@ CREATE TABLE IF NOT EXISTS corpus_morphology (
 CREATE INDEX IF NOT EXISTS idx_corpus_morphology_source ON corpus_morphology(source_id);
 CREATE INDEX IF NOT EXISTS idx_corpus_morphology_script ON corpus_morphology(effective_script, status);
 CREATE INDEX IF NOT EXISTS idx_corpus_morphology_ink ON corpus_morphology(ink_status);
+CREATE INDEX IF NOT EXISTS idx_corpus_morphology_created ON corpus_morphology(created_at);
 
 -- Stage 3: 5-category full-charset statistical skeleton bank (5 x 10,200 records).
 CREATE TABLE IF NOT EXISTS corpus_stage3 (

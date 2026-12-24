@@ -359,3 +359,27 @@ def test_lake_incremental_subset_merges_manifest_and_refreshes_dirty_table(tmp_p
 
     streamed = list(_iter_stage3_rows_lake(lake, batch_size=2))
     assert {r["record_id"] for r in streamed} == {"r1", "r2", "r3"}
+
+
+def test_large_stage_created_at_watermark_detects_in_place_rewrite(tmp_path: Path) -> None:
+    """Regression: full Stage0/1/2/Morphology reruns rewrite rows in place, keeping
+    row count and rowid stable. Their created_at watermark must invalidate the lake."""
+    from mogu.store.analytics import _table_signature
+
+    db = tmp_path / "index.sqlite"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE corpus_stage1(record_id TEXT PRIMARY KEY, created_at TEXT NOT NULL)")
+    conn.executemany(
+        "INSERT INTO corpus_stage1(record_id, created_at) VALUES (?, ?)",
+        [(f"r{i}", "2026-12-24T04:00:00+00:00") for i in range(2100)],
+    )
+    conn.commit()
+    sig1 = _table_signature(db, "corpus_stage1")
+    assert sig1["created_at"] == "2026-12-24T04:00:00+00:00"
+
+    conn.execute("UPDATE corpus_stage1 SET created_at='2026-12-24T05:00:00+00:00' WHERE record_id='r1'")
+    conn.commit()
+    conn.close()
+    sig2 = _table_signature(db, "corpus_stage1")
+    assert sig2["created_at"] == "2026-12-24T05:00:00+00:00"
+    assert sig2 != sig1
