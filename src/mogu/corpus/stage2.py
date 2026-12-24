@@ -157,6 +157,38 @@ def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
                 "p1": list(seg.get("p0") or []),
             })
         out["centerline_bezier"] = rev_bez
+    # 2.1 micro-contour fields are direction-dependent too: swap entry/exit styles and
+    # tips, and mirror corner_pivots' arc-length positions (s_norm -> 1 - s_norm).
+    if "entry_style" in out and "exit_style" in out:
+        out["entry_style"], out["exit_style"] = out.get("exit_style"), out.get("entry_style")
+    elif "entry_style" in out:
+        out["exit_style"] = out.pop("entry_style")
+    elif "exit_style" in out:
+        out["entry_style"] = out.pop("exit_style")
+    tips = out.get("tips")
+    if isinstance(tips, dict):
+        rev_tips = dict(tips)
+        for a, b in (("entry_micro", "exit_micro"), ("entry", "exit")):
+            if a in tips and b in tips:
+                rev_tips[a], rev_tips[b] = tips.get(b), tips.get(a)
+            elif a in tips:
+                rev_tips[b] = rev_tips.pop(a)
+            elif b in tips:
+                rev_tips[a] = rev_tips.pop(b)
+        out["tips"] = rev_tips
+    pivots = out.get("corner_pivots")
+    if isinstance(pivots, list) and pivots:
+        rev_pivots = []
+        for pv in pivots:
+            if not isinstance(pv, dict):
+                rev_pivots.append(pv)
+                continue
+            pv2 = dict(pv)
+            sn = pv2.get("s_norm")
+            if isinstance(sn, (int, float)):
+                pv2["s_norm"] = round(max(0.0, min(1.0, 1.0 - float(sn))), 4)
+            rev_pivots.append(pv2)
+        out["corner_pivots"] = rev_pivots
     return out
 
 
@@ -247,6 +279,27 @@ def _apply_axis_rotation(stroke: dict[str, Any], delta_deg: float) -> dict[str, 
                     ns[key] = [_round1(nx), _round1(ny)]
             new_bez.append(ns)
         out["centerline_bezier"] = new_bez
+    # corner_pivots.outer_ridge_offset_em is a world-space offset vector, so it must
+    # rotate with the stroke; leaving it unrotated shifts the ridge to the wrong side.
+    pivots = out.get("corner_pivots")
+    if isinstance(pivots, list) and pivots and abs(delta_deg) > 1e-9:
+        rad = math.radians(delta_deg)
+        c, sn = math.cos(rad), math.sin(rad)
+        rot_pivots = []
+        for pv in pivots:
+            if not isinstance(pv, dict):
+                rot_pivots.append(pv)
+                continue
+            pv2 = dict(pv)
+            ridge = pv2.get("outer_ridge_offset_em")
+            if isinstance(ridge, (list, tuple)) and len(ridge) >= 2:
+                rx, ry = float(ridge[0]), float(ridge[1])
+                pv2["outer_ridge_offset_em"] = [
+                    round(rx * c - ry * sn, 2),
+                    round(rx * sn + ry * c, 2),
+                ]
+            rot_pivots.append(pv2)
+        out["corner_pivots"] = rot_pivots
     return out
 
 

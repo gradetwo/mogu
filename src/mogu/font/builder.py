@@ -414,31 +414,49 @@ def inject_physics_prior_tips(
     exit_style，不改中心线与宽度，让已重录的物理先验真正进入字体轮廓。
     已有 2.1 fit-plate `tips` 的 stroke 保持不变。
     """
-    if not physics_prior:
+    if not isinstance(physics_prior, dict) or not physics_prior:
         return glyph_irs
-    tm = physics_prior.get("tip_micro") or {}
-    def _med(key: str, default: float) -> float:
+    raw_tm = physics_prior.get("tip_micro")
+    raw_styles = physics_prior.get("styles")
+    if not isinstance(raw_tm, dict) and not isinstance(raw_styles, dict):
+        return glyph_irs
+    tm = raw_tm if isinstance(raw_tm, dict) else {}
+    def _med(key: str, default: float, aliases: tuple[str, ...] = ()) -> float:
         d = tm.get(key)
+        if d is None:
+            for alias in aliases:
+                d = tm.get(alias)
+                if d is not None:
+                    break
         if isinstance(d, dict) and d.get("median") is not None:
             try:
                 return float(d["median"])
             except (TypeError, ValueError):
                 return default
         return default
+    l_bulge = _med("shoulder_bulge_left", 0.0, ("left_shoulder_bulge",))
+    r_bulge = _med("shoulder_bulge_right", 0.0, ("right_shoulder_bulge",))
     tip = {
         "protrusion_em": _med("protrusion_em", 20.0),
         "apex_sharpness": _med("apex_sharpness", 0.45),
         "cut_angle_deg": _med("cut_angle_deg", 0.0),
         "bevel_flatness": _med("bevel_flatness", 0.0),
         "apex_lateral_offset": _med("apex_lateral_offset", 0.0),
-        "shoulder_bulge_left": _med("shoulder_bulge_left", 0.0),
-        "shoulder_bulge_right": _med("shoulder_bulge_right", 0.0),
+        "shoulder_bulge_left": l_bulge,
+        "shoulder_bulge_right": r_bulge,
+        "left_shoulder_bulge": l_bulge,
+        "right_shoulder_bulge": r_bulge,
     }
-    styles = physics_prior.get("styles") or {}
-    entry_r = styles.get("entry") or {}
-    exit_r = styles.get("exit") or {}
-    entry_style = "lufeng" if (entry_r.get("lufeng") or {}).get("ratio", 0.0) > (entry_r.get("cangfeng") or {}).get("ratio", 0.0) else "cangfeng"
-    exit_style = "chufeng" if (exit_r.get("chufeng") or {}).get("ratio", 0.0) > (exit_r.get("huifeng") or {}).get("ratio", 0.0) else "huifeng"
+    styles = physics_prior.get("styles")
+    if not isinstance(styles, dict):
+        styles = {}
+    entry_r = styles.get("entry") if isinstance(styles.get("entry"), dict) else {}
+    exit_r = styles.get("exit") if isinstance(styles.get("exit"), dict) else {}
+    def _ratio(dist: dict[str, Any], name: str) -> float:
+        item = dist.get(name)
+        return float(item.get("ratio", 0.0)) if isinstance(item, dict) else 0.0
+    entry_style = "lufeng" if _ratio(entry_r, "lufeng") > _ratio(entry_r, "cangfeng") else "cangfeng"
+    exit_style = "chufeng" if _ratio(exit_r, "chufeng") > _ratio(exit_r, "huifeng") else "huifeng"
     out: list[dict[str, Any]] = []
     for ir in glyph_irs:
         ir2 = dict(ir)
@@ -484,6 +502,11 @@ def build_ttf_font(
     caches unioned glyph contours by (glyph_id, ir_sha256) for fast incremental rebuilds.
     """
     glyph_irs = inject_physics_prior_tips(glyph_irs, physics_prior)
+    if alt_glyph_irs:
+        alt_glyph_irs = {
+            ch_k: inject_physics_prior_tips([ir], physics_prior)[0]
+            for ch_k, ir in alt_glyph_irs.items()
+        }
     upm = cfg.fonts.units_per_em
     ascender = cfg.fonts.ascender
     descender = cfg.fonts.descender

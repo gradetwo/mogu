@@ -1497,10 +1497,18 @@ def run_font_pipeline(
             for ch_k, vars_list in by_char_variants.items()
             if len(vars_list) >= 2
         }
+        physics_prior = None
+        try:
+            style_pack = _load_style_pack(cfg, master_id)
+            if isinstance(style_pack, dict) and isinstance(style_pack.get("physics_prior"), dict):
+                physics_prior = style_pack["physics_prior"]
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
+            logger.warning("style_pack physics_prior ignored for %s: %s", master_id, exc)
         res = build_ttf_font(
             cfg,
             master_id=master_id,
             glyph_irs=glyph_irs,
+            physics_prior=physics_prior,
             weight=weight,
             charset=charset,
             script=resolved_style,

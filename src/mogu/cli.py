@@ -543,8 +543,10 @@ def _cmd_font(args: argparse.Namespace) -> int:
             style_pack_path = cfg.paths.layer2_dir / args.master / "style_pack.json"
             if style_pack_path.exists():
                 try:
-                    physics_prior = json.loads(style_pack_path.read_text(encoding="utf-8")).get("physics_prior")
-                except (OSError, json.JSONDecodeError):
+                    sp_payload = json.loads(style_pack_path.read_text(encoding="utf-8"))
+                    if isinstance(sp_payload, dict) and isinstance(sp_payload.get("physics_prior"), dict):
+                        physics_prior = sp_payload["physics_prior"]
+                except (OSError, json.JSONDecodeError, TypeError, ValueError):
                     physics_prior = None
             res = build_ttf_font(
                 cfg,

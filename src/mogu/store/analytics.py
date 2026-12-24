@@ -307,6 +307,12 @@ _CREATED_WATERMARK_TABLES = frozenset({
     "corpus_stage1",
     "corpus_stage2",
     "corpus_morphology",
+    # Replace-in-place corpus tables reset rowids when rewritten with the same
+    # row count, so MAX(rowid) alone cannot detect a re-harvest / re-ingest.
+    "corpus_characters",
+    "corpus_sources",
+    "corpus_annotations",
+    "glyphs",
 })
 
 

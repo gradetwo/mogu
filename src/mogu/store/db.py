@@ -315,6 +315,10 @@ CREATE INDEX IF NOT EXISTS idx_corpus_morphology_source ON corpus_morphology(sou
 CREATE INDEX IF NOT EXISTS idx_corpus_morphology_script ON corpus_morphology(effective_script, status);
 CREATE INDEX IF NOT EXISTS idx_corpus_morphology_ink ON corpus_morphology(ink_status);
 CREATE INDEX IF NOT EXISTS idx_corpus_morphology_created ON corpus_morphology(created_at);
+CREATE INDEX IF NOT EXISTS idx_corpus_characters_created ON corpus_characters(created_at);
+CREATE INDEX IF NOT EXISTS idx_corpus_sources_created ON corpus_sources(created_at);
+CREATE INDEX IF NOT EXISTS idx_corpus_annotations_created ON corpus_annotations(created_at);
+CREATE INDEX IF NOT EXISTS idx_glyphs_created ON glyphs(created_at);
 
 -- Stage 3: 5-category full-charset statistical skeleton bank (5 x 10,200 records).
 CREATE TABLE IF NOT EXISTS corpus_stage3 (

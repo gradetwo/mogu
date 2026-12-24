@@ -287,8 +287,11 @@ class Repository:
         cached: dict[str, dict[str, Any]] = {}
         if lake_dir is not None:
             try:
-                from mogu.store.analytics import load_glyph_irs_from_parquet
-                cached = load_glyph_irs_from_parquet(lake_dir, [str(r["glyph_id"]) for r in glyph_rows])
+                from mogu.store.analytics import lake_is_fresh, load_glyph_irs_from_parquet
+                # glyph_irs.parquet is a materialized snapshot of mutable IR files;
+                # never serve it when the lake manifest no longer matches SQLite.
+                if lake_is_fresh(lake_dir, self.db_path):
+                    cached = load_glyph_irs_from_parquet(lake_dir, [str(r["glyph_id"]) for r in glyph_rows])
             except Exception:
                 cached = {}
         if len(cached) == len(glyph_rows):

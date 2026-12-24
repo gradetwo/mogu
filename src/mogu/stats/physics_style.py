@@ -80,6 +80,9 @@ def extract_physics_observation(ir_doc: dict[str, Any], *, char: str = "", recor
     mat_sources: list[dict[str, Any]] = []
     if isinstance(mat, dict):
         mat_sources.append(mat)
+    if isinstance(ir_doc, dict) and isinstance(ir_doc.get("carrier_obs"), dict):
+        # split_plate_ir_to_glyph_irs keeps a top-level carrier_obs alongside the material copy.
+        mat_sources.append({"carrier_obs": ir_doc["carrier_obs"]})
     for g in glyph_list:
         gm = g.get("material") if isinstance(g, dict) else None
         if isinstance(gm, dict):
@@ -166,7 +169,9 @@ def extract_physics_observation(ir_doc: dict[str, Any], *, char: str = "", recor
     }
     dip_resets = 0
     tip_micro_out: dict[str, list[float]] = {
-        "protrusion_em": [], "apex_sharpness": [], "cut_angle_deg": [], "bevel_flatness": [],
+        "protrusion_em": [], "apex_lateral_offset": [], "apex_sharpness": [],
+        "cut_angle_deg": [], "bevel_flatness": [],
+        "left_shoulder_bulge": [], "right_shoulder_bulge": [],
     }
     kin: dict[str, list[float]] = {k: [] for k in kin_keys}
     entry_c: Counter = Counter()
@@ -205,8 +210,22 @@ def extract_physics_observation(ir_doc: dict[str, Any], *, char: str = "", recor
                 for side_k in ("entry_micro", "exit_micro"):
                     tm = tips_obj.get(side_k)
                     if isinstance(tm, dict):
-                        for tkey in ("protrusion_em", "apex_sharpness", "cut_angle_deg", "bevel_flatness"):
-                            tv = _finite(tm.get(tkey))
+                        for tkey, aliases in (
+                            ("protrusion_em", ()),
+                            ("apex_lateral_offset", ()),
+                            ("apex_sharpness", ()),
+                            ("cut_angle_deg", ()),
+                            ("bevel_flatness", ()),
+                            ("left_shoulder_bulge", ("shoulder_bulge_left",)),
+                            ("right_shoulder_bulge", ("shoulder_bulge_right",)),
+                        ):
+                            raw_tv = tm.get(tkey)
+                            if raw_tv is None:
+                                for alias in aliases:
+                                    if tm.get(alias) is not None:
+                                        raw_tv = tm.get(alias)
+                                        break
+                            tv = _finite(raw_tv)
                             if tv is not None:
                                 tip_micro_out[tkey].append(tv)
             conn = st.get("connection") if isinstance(st.get("connection"), dict) else {}
@@ -388,7 +407,10 @@ def aggregate_physics_observations(
 
     bristle_agg: dict[str, Any] = {}
     mat_sensitive = {"split_threshold", "water_capacity_mul", "depletion_scale"}
-    for bkey in ("stiffness", "rebound_speed", "split_threshold", "water_capacity_mul", "tip_sharpness", "depletion_scale"):
+    for bkey in (
+        "belly_radius_em", "stiffness", "rebound_speed", "split_threshold",
+        "water_capacity_mul", "tip_sharpness", "depletion_scale", "paper_diffusivity_em2_s",
+    ):
         entries: list[tuple[float, float, float, float]] = []
         for o in obs:
             g_rub = float(_finite((o.get("carrier_obs") or {}).get("degradation_score")) or 0.0)
@@ -414,7 +436,10 @@ def aggregate_physics_observations(
         extra_v21["bristle_physics"] = bristle_agg
 
     tip_micro_agg: dict[str, Any] = {}
-    for tkey in ("protrusion_em", "apex_sharpness", "cut_angle_deg", "bevel_flatness"):
+    for tkey in (
+        "protrusion_em", "apex_lateral_offset", "apex_sharpness", "cut_angle_deg",
+        "bevel_flatness", "left_shoulder_bulge", "right_shoulder_bulge",
+    ):
         vals = _collect_scalar(obs, "tip_micro", tkey)
         if vals:
             tip_micro_agg[tkey] = robust_summary(vals)

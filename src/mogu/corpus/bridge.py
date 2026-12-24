@@ -118,13 +118,19 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
     smooth outline rendering and future editing.
     """
     # 优先使用保真稠密中心线 centerline_fine，缺失时回退 centerline_simplified。
-    simplified = stroke.get("centerline_fine") or stroke.get("centerline_simplified")
-    raw_pts: list[list[float]] = []
-    if isinstance(simplified, list) and len(simplified) >= 2:
-        for p in simplified:
-            xy = _finite_xy(p)
-            if xy is not None:
-                raw_pts.append([xy[0], xy[1]])
+    def _collect_xy(seq: Any) -> list[list[float]]:
+        out: list[list[float]] = []
+        if isinstance(seq, list):
+            for p in seq:
+                xy = _finite_xy(p)
+                if xy is not None:
+                    out.append([xy[0], xy[1]])
+        return out
+
+    raw_pts = _collect_xy(stroke.get("centerline_fine"))
+    used_fine = len(raw_pts) >= 2
+    if not used_fine:
+        raw_pts = _collect_xy(stroke.get("centerline_simplified"))
     if len(raw_pts) < 2:
         for key in ("entry_pt",):
             xy = _finite_xy(stroke.get(key))
@@ -234,20 +240,25 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
     if len(pts) < 2:
         return None
 
+    # Only attach the legacy Bézier/fit metadata when it was fitted to the same
+    # simplified centerline that we actually emit.  If dense centerline_fine was
+    # selected, carrying the old simplified-fit Bézier made outlines._sample_bezier_centerline
+    # silently ignore centerline_fine, so the fidelity fix never reached glyph contours.
     bezier: list[dict[str, Any]] = []
-    for seg in stroke.get("centerline_bezier") or []:
-        if not isinstance(seg, dict):
-            continue
-        seg_ok = True
-        clean: dict[str, Any] = {}
-        for key in ("p0", "c1", "c2", "p1"):
-            xy = _finite_xy(seg.get(key))
-            if xy is None:
-                seg_ok = False
-                break
-            clean[key] = [round(xy[0], 1), round(xy[1], 1)]
-        if seg_ok:
-            bezier.append(clean)
+    if not used_fine:
+        for seg in stroke.get("centerline_bezier") or []:
+            if not isinstance(seg, dict):
+                continue
+            seg_ok = True
+            clean: dict[str, Any] = {}
+            for key in ("p0", "c1", "c2", "p1"):
+                xy = _finite_xy(seg.get(key))
+                if xy is None:
+                    seg_ok = False
+                    break
+                clean[key] = [round(xy[0], 1), round(xy[1], 1)]
+            if seg_ok:
+                bezier.append(clean)
 
     kind = str(stroke.get("stroke_class") or stroke.get("kind") or "dian").strip() or "dian"
     out = {
@@ -260,7 +271,7 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
     }
     if bezier:
         out["centerline_bezier"] = bezier
-    if isinstance(stroke.get("centerline_fit"), dict) and stroke["centerline_fit"]:
+    if not used_fine and isinstance(stroke.get("centerline_fit"), dict) and stroke["centerline_fit"]:
         out["curve_fit"] = dict(stroke["centerline_fit"])
     if stroke.get("turn_pts"):
         turns = []
