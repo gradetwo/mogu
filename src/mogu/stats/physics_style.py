@@ -14,9 +14,11 @@ bounds so yanshi-fit's material solver and candidate ranking use real fitted phy
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import sqlite3
+import time
 from mogu.store.db import connect as _db_connect
 from collections import Counter
 from datetime import datetime, timezone
@@ -522,6 +524,25 @@ def _exemplar_records(db_path: Path, ids: list[str]) -> list[sqlite3.Row]:
         conn.close()
 
 
+def physics_prior_input_fingerprint(
+    record_ids: Iterable[str],
+    *,
+    limit: int,
+    work_size: int,
+    passes: int | None,
+) -> str:
+    """Stable hash of the selected exemplar list and fit options for idempotent skips."""
+    payload = {
+        "schema": SCHEMA_VERSION,
+        "record_ids": [str(x) for x in record_ids],
+        "limit": max(1, int(limit)),
+        "work_size": int(work_size),
+        "passes": None if passes is None else int(passes),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
 def build_physics_prior_for_style_pack(
     cfg: MoguConfig,
     *,
@@ -535,9 +556,10 @@ def build_physics_prior_for_style_pack(
     passes: int | None = 4,
     run_dir: str | Path | None = None,
     progress: bool = True,
+    skip_fresh: bool = False,
 ) -> dict[str, Any]:
     """Fit representative master exemplars and write/embed ``physics_prior``."""
-    _, style_pack = _load_style_pack(cfg, master_id)
+    sp_path, style_pack = _load_style_pack(cfg, master_id)
     exemplars = style_pack.get("exemplars") if isinstance(style_pack.get("exemplars"), list) else []
     record_ids = [str(e.get("record_id")) for e in exemplars if isinstance(e, dict) and e.get("record_id")][: max(1, int(limit))]
     # If embedded exemplars are absent, fall back to top scored glyphs in the pack dir.
@@ -554,6 +576,61 @@ def build_physics_prior_for_style_pack(
                     except Exception:
                         pass
         record_ids = record_ids[: max(1, int(limit))]
+    fingerprint = physics_prior_input_fingerprint(
+        record_ids, limit=limit, work_size=work_size, passes=passes
+    )
+    if skip_fresh and write_style_pack and record_ids:
+        existing = style_pack.get("physics_prior") if isinstance(style_pack, dict) else None
+        prior_ref = str(style_pack.get("physics_prior_ref") or "")
+        # Rebuilt style packs drop the embedded prior; reuse the on-disk prior if its
+        # exemplar+options fingerprint still matches instead of re-running yanshi-fit.
+        if not isinstance(existing, dict):
+            candidates: list[Path] = []
+            if prior_ref:
+                p_ref = Path(prior_ref)
+                candidates.append(p_ref if p_ref.is_absolute() else sp_path.parent / p_ref)
+            candidates.append(Path(cfg.paths.layer2_dir) / master_id / "physics_prior_runs" / "physics_prior.json")
+            for cand in candidates:
+                if not cand.exists():
+                    continue
+                try:
+                    loaded = json.loads(cand.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(loaded, dict):
+                    existing = loaded
+                    prior_ref = str(cand)
+                    break
+        if isinstance(existing, dict):
+            src = existing.get("sources") if isinstance(existing.get("sources"), dict) else {}
+            if src.get("input_fingerprint") == fingerprint:
+                embedded = style_pack.get("physics_prior")
+                embedded_fresh = (
+                    isinstance(embedded, dict)
+                    and isinstance(embedded.get("sources"), dict)
+                    and embedded["sources"].get("input_fingerprint") == fingerprint
+                )
+                if not embedded_fresh:
+                    from mogu.ir.validate import validate_style_pack
+
+                    sp_new = dict(style_pack)
+                    sp_new["physics_prior"] = existing
+                    sp_new["physics_prior_ref"] = prior_ref
+                    validate_style_pack(sp_new)
+                    sp_path.write_text(json.dumps(sp_new, ensure_ascii=False, indent=2), encoding="utf-8")
+                return {
+                    "master_id": master_id,
+                    "status": "skipped_fresh",
+                    "skipped_fresh": True,
+                    "reembedded": not embedded_fresh,
+                    "prior_path": prior_ref,
+                    "write_style_pack": True,
+                    "sample_count": int(src.get("sample_count") or 0),
+                    "failed_runs": 0,
+                    "material_hints": existing.get("material_hints", {}),
+                    "input_fingerprint": fingerprint,
+                    "prior": existing,
+                }
     rows = _exemplar_records(Path(db_path), record_ids)
     if not rows:
         raise ValueError(f"no exemplar records with images found for master '{master_id}' in {db_path}")
@@ -611,6 +688,12 @@ def build_physics_prior_for_style_pack(
     script = str(style_pack.get("scripts", [style_pack.get("script", "kai")])[0] if isinstance(style_pack.get("scripts"), list) else style_pack.get("script", "kai"))
     prior = aggregate_physics_observations(observations, master_id=master_id, script=script)
     prior["sources"]["runs"] = run_summaries
+    prior["sources"]["input_fingerprint"] = fingerprint
+    prior["sources"]["fit_options"] = {
+        "limit": max(1, int(limit)),
+        "work_size": int(work_size),
+        "passes": None if passes is None else int(passes),
+    }
     prior_path = out_root / "physics_prior.json"
     prior_path.write_text(json.dumps(prior, ensure_ascii=False, indent=2), encoding="utf-8")
     if write_style_pack:
@@ -623,6 +706,9 @@ def build_physics_prior_for_style_pack(
         sp_path.write_text(json.dumps(sp, ensure_ascii=False, indent=2), encoding="utf-8")
     return {
         "master_id": master_id,
+        "status": "built",
+        "skipped_fresh": False,
+        "input_fingerprint": fingerprint,
         "prior_path": str(prior_path),
         "write_style_pack": bool(write_style_pack),
         "sample_count": len(observations),
@@ -630,6 +716,146 @@ def build_physics_prior_for_style_pack(
         "material_hints": prior.get("material_hints", {}),
         "prior": prior,
     }
+
+
+def build_physics_prior_job(payload: tuple[Any, ...]) -> dict[str, Any]:
+    """Picklable per-master job for batch/parallel physics-prior builds."""
+    (
+        cfg,
+        master_id,
+        db_path,
+        cache_dir,
+        limit,
+        write_style_pack,
+        fit_bin,
+        work_size,
+        passes,
+        skip_fresh,
+        progress,
+    ) = payload
+    t0 = time.perf_counter()
+    try:
+        res = build_physics_prior_for_style_pack(
+            cfg,
+            master_id=str(master_id),
+            db_path=db_path,
+            cache_dir=cache_dir,
+            limit=int(limit),
+            write_style_pack=bool(write_style_pack),
+            fit_bin=fit_bin,
+            work_size=int(work_size),
+            passes=passes,
+            run_dir=None,
+            progress=bool(progress),
+            skip_fresh=bool(skip_fresh),
+        )
+        out = {k: v for k, v in res.items() if k != "prior"}
+        out["ok"] = True
+        out["master_id"] = str(master_id)
+        out["elapsed_sec"] = round(time.perf_counter() - t0, 2)
+        return out
+    except Exception as exc:  # noqa: BLE001 - batch reports per-master failures without aborting
+        return {
+            "ok": False,
+            "master_id": str(master_id),
+            "status": "failed",
+            "skipped_fresh": False,
+            "error": f"{type(exc).__name__}: {exc}"[:400],
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+        }
+
+
+def discover_physics_prior_masters(cfg: MoguConfig) -> list[str]:
+    """Return master ids that currently have an L2 style_pack.json on disk."""
+    root = Path(cfg.paths.layer2_dir)
+    if not root.exists():
+        return []
+    return sorted(p.parent.name for p in root.glob("*/style_pack.json"))
+
+
+def build_physics_prior_all_masters(
+    cfg: MoguConfig,
+    *,
+    db_path: str | Path,
+    cache_dir: str | Path,
+    master_ids: Iterable[str] | None = None,
+    limit: int = 6,
+    write_style_pack: bool = True,
+    fit_bin: str | None = None,
+    work_size: int = 128,
+    passes: int | None = 4,
+    skip_fresh: bool = True,
+    workers: int = 1,
+    master_limit: int | None = None,
+    progress: bool = False,
+) -> dict[str, Any]:
+    """Batch-sample and embed ``physics_prior`` for many/all L2 master style packs.
+
+    Each master is isolated: one missing image cache or failed yanshi-fit run records an
+    entry in ``errors`` and does not stop the remaining masters.  ``skip_fresh`` avoids
+    re-running yanshi-fit when the embedded prior's exemplar+options fingerprint matches.
+    """
+    t0 = time.perf_counter()
+    if master_ids is None:
+        ids = discover_physics_prior_masters(cfg)
+    else:
+        ids = [str(x) for x in master_ids if str(x)]
+    if master_limit is not None and int(master_limit) > 0:
+        ids = ids[: int(master_limit)]
+    effective_skip = bool(skip_fresh and write_style_pack)
+    n_workers = max(1, int(workers or 1))
+    payloads = [
+        (
+            cfg,
+            mid,
+            Path(db_path),
+            Path(cache_dir),
+            int(limit),
+            bool(write_style_pack),
+            fit_bin,
+            int(work_size),
+            passes,
+            effective_skip,
+            bool(progress),
+        )
+        for mid in ids
+    ]
+    results: list[dict[str, Any]] = []
+    if n_workers > 1 and len(payloads) > 1:
+        from concurrent.futures import ProcessPoolExecutor
+
+        with ProcessPoolExecutor(max_workers=min(n_workers, len(payloads))) as pool:
+            for res in pool.map(build_physics_prior_job, payloads, chunksize=1):
+                results.append(res)
+    else:
+        for payload in payloads:
+            results.append(build_physics_prior_job(payload))
+
+    built_rows = [r for r in results if r.get("ok") and not r.get("skipped_fresh")]
+    skipped_rows = [r for r in results if r.get("ok") and r.get("skipped_fresh")]
+    errors = [
+        {"master_id": r.get("master_id", ""), "error": r.get("error", "unknown")}
+        for r in results
+        if not r.get("ok")
+    ]
+    elapsed = round(time.perf_counter() - t0, 2)
+    return {
+        "status": "built_all_physics_prior",
+        "requested": len(ids),
+        "built": len(built_rows),
+        "skipped_fresh": len(skipped_rows),
+        "failed": len(errors),
+        "workers": n_workers,
+        "skip_fresh": effective_skip,
+        "elapsed_sec": elapsed,
+        "masters_per_sec": round(len(built_rows) / max(0.001, elapsed), 2),
+        "errors": errors[:50],
+        "masters": [
+            {k: v for k, v in r.items() if k != "ok"}
+            for r in results
+        ],
+    }
+
 
 DEFAULT_BRISTLE_PRIORS: dict[str, tuple[float, float]] = {
     "belly_radius_em": (0.048, 0.025),

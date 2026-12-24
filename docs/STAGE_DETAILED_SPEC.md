@@ -738,10 +738,19 @@ PYTHONPATH=src python -m mogu.cli corpus yanshi-refine --threshold 0.58 --limit 
 - **采样拟合**：`stats build-physics-prior --master <master_key>` 从 L2 `exemplars.jsonl` 取代表字（默认 6 个），还原原始 crop 后调用 `yanshi-fit fit-plate`。
 - **聚合维度**：笔锋角 `nib_angle_deg`、笔尖长宽比 `nib_ar`、侧锋比例 `side_brush_ratio`、水墨/枯边/笔尖/笔肚/尺寸材质参数、压力/速度/驻留/滚转/提按宽度不对称分布、起收笔/转折/连接风格分布，以及拟合质量（soft IoU、total loss、width error、topology_ok_ratio）。统计均用 robust summary（median/MAD/q10/q90），写入 `physics_prior.json`。
 - **下游消费**：`--write-style-pack` 将 `physics_prior` 嵌入 L2 `style_pack.json`；`build_style_fit_request` 将其 `material_hints` 以 60/40 与既有材质边界融合进 `material_bounds`，供 yanshi-fit 的材质求解消费，并把笔锋角/压力/速度摘要写入 `retrieval.physics_prior` 供候选排序与审计。
+- **批量/全量编排**：`--all-masters`（别名 `--all-corpus`）扫描 `layer2_masters/*/style_pack.json`，支持 `--workers N` 并发、`--master-limit` 限量、逐名家失败隔离（失败记录进 `errors` 并继续其余名家）；`--write-style-pack` 时默认跳过已嵌入且输入指纹未变的名家（`--no-skip-fresh` 强制重算）。输入指纹为 `sha256(selected exemplar ids + limit + work_size + passes)`，写入 `physics_prior.sources.input_fingerprint`，仅复用完全一致的样本与拟合参数；若风格包重建后丢失嵌入字段，但 `physics_prior_runs/physics_prior.json` 的指纹仍一致，则直接把已有先验重新嵌入，不重跑 yanshi-fit。
+- **接进风格包构建**：`stats build-style --with-physics-prior` 在 `--all-corpus` 或单名家风格包写盘后自动执行物理先验阶段（等价于批量调用 `--all-masters --write-style-pack`），可用 `--physics-workers`、`--physics-exemplars`、`--physics-no-skip-fresh`、`--cache-dir` 调整；阶段摘要写入 `physics_prior` / `physics_prior_summary`，任一阶段有失败时返回码为 2。
 
 ```bash
+# 单名家
 PYTHONPATH=src python -m mogu.cli stats build-physics-prior --master m_b08e31bc2a41_kai \
   --limit 6 --write-style-pack
+# 全量/批量（默认跳过指纹未变的名家，失败逐名家隔离）
+PYTHONPATH=src python -m mogu.cli stats build-physics-prior --all-masters \
+  --write-style-pack --workers 4 --out physics_prior_summary.json
+# 风格包构建完成后自动作为可配置后置阶段
+PYTHONPATH=src python -m mogu.cli stats build-style --all-corpus \
+  --with-physics-prior --workers 4 --physics-workers 4
 ```
 
 ### 14.3 字体编译后 yanshi 能量/结构 QA

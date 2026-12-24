@@ -168,6 +168,31 @@ def _cmd_fit(args: argparse.Namespace) -> int:
     return 1
 
 
+def _run_physics_prior_phase(
+    cfg,
+    master_ids: list[str],
+    *,
+    default_workers: int = 1,
+    limit: int = 6,
+    cache_dir: str | Path | None = None,
+    skip_fresh: bool = True,
+) -> dict[str, Any]:
+    """Run the optional batch physics-prior phase after style packs are built."""
+    from mogu.stats.physics_style import build_physics_prior_all_masters
+
+    return build_physics_prior_all_masters(
+        cfg,
+        master_ids=master_ids,
+        db_path=cfg.paths.db_path,
+        cache_dir=Path(cache_dir) if cache_dir else (Path.home() / ".cache" / "mogu_corpus_images"),
+        limit=int(limit),
+        write_style_pack=True,
+        workers=max(1, int(default_workers or 1)),
+        skip_fresh=bool(skip_fresh),
+        progress=False,
+    )
+
+
 def _cmd_stats(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.stats_cmd == "build-category":
@@ -308,12 +333,26 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                     "errors": errors[:50],
                     "masters": out_rows,
                 }
+                rc = 0 if not errors else 2
+                if getattr(args, "with_physics_prior", False):
+                    physics_workers = int(getattr(args, "physics_workers", None) or style_workers or 1)
+                    phys = _run_physics_prior_phase(
+                        cfg,
+                        [str(r["master_id"]) for r in out_rows],
+                        default_workers=physics_workers,
+                        limit=int(getattr(args, "physics_exemplars", 6) or 6),
+                        cache_dir=getattr(args, "cache_dir", None),
+                        skip_fresh=not bool(getattr(args, "physics_no_skip_fresh", False)),
+                    )
+                    summary["physics_prior"] = phys
+                    if phys.get("failed"):
+                        rc = 2
                 if getattr(args, "out", None):
                     out_path = Path(args.out)
                     out_path.parent.mkdir(parents=True, exist_ok=True)
                     out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
                 _print_json(summary)
-                return 0 if not errors else 2
+                return rc
             if not args.master:
                 print("stats build-style requires --master <id> or --all-corpus", file=sys.stderr)
                 return 2
@@ -331,35 +370,81 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 display_name=display_name,
                 version=args.out_version or "2.0.0",
             )
+            rc = 0
+            if getattr(args, "with_physics_prior", False):
+                phys = _run_physics_prior_phase(
+                    cfg,
+                    [str(args.master)],
+                    default_workers=int(getattr(args, "physics_workers", None) or 1),
+                    limit=int(getattr(args, "physics_exemplars", 6) or 6),
+                    cache_dir=getattr(args, "cache_dir", None),
+                    skip_fresh=not bool(getattr(args, "physics_no_skip_fresh", False)),
+                )
+                res["physics_prior_summary"] = phys
+                if phys.get("failed"):
+                    rc = 2
             _print_json(res)
-            return 0
+            return rc
         finally:
             repo.close()
 
     if args.stats_cmd == "build-physics-prior":
-        from mogu.stats.physics_style import build_physics_prior_for_style_pack
+        from mogu.stats.physics_style import (
+            build_physics_prior_all_masters,
+            build_physics_prior_for_style_pack,
+        )
 
         db_path = Path(args.db) if args.db else cfg.paths.db_path
         cache_dir = Path(args.cache_dir) if args.cache_dir else (Path.home() / ".cache" / "mogu_corpus_images")
-        res = build_physics_prior_for_style_pack(
-            cfg,
-            master_id=args.master,
-            db_path=db_path,
-            cache_dir=cache_dir,
-            limit=int(args.limit),
-            write_style_pack=bool(args.write_style_pack),
-            fit_bin=args.fit_bin,
-            work_size=int(args.work_size),
-            passes=int(args.passes),
-            run_dir=args.run_dir,
-            progress=not bool(args.quiet),
-        )
+        all_mode = bool(getattr(args, "all_corpus", False))
+        if all_mode and args.master:
+            print("use either --master <id> or --all-corpus/--all-masters, not both", file=sys.stderr)
+            return 2
+        if all_mode:
+            if args.run_dir:
+                print("--run-dir is only supported with single --master builds", file=sys.stderr)
+                return 2
+            write_sp = bool(args.write_style_pack)
+            res = build_physics_prior_all_masters(
+                cfg,
+                db_path=db_path,
+                cache_dir=cache_dir,
+                limit=int(args.limit),
+                write_style_pack=write_sp,
+                fit_bin=args.fit_bin,
+                work_size=int(args.work_size),
+                passes=int(args.passes),
+                skip_fresh=bool(write_sp and not args.no_skip_fresh),
+                workers=max(1, int(args.workers or 1)),
+                master_limit=args.master_limit,
+                progress=not bool(args.quiet),
+            )
+            rc = 0 if not res.get("failed") else 2
+        else:
+            if not args.master:
+                print("stats build-physics-prior requires --master <id> or --all-corpus/--all-masters", file=sys.stderr)
+                return 2
+            res = build_physics_prior_for_style_pack(
+                cfg,
+                master_id=args.master,
+                db_path=db_path,
+                cache_dir=cache_dir,
+                limit=int(args.limit),
+                write_style_pack=bool(args.write_style_pack),
+                fit_bin=args.fit_bin,
+                work_size=int(args.work_size),
+                passes=int(args.passes),
+                run_dir=args.run_dir,
+                progress=not bool(args.quiet),
+                skip_fresh=bool(args.skip_fresh),
+            )
+            rc = 0
         if args.out:
             out_path = Path(args.out)
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
         _print_json(res)
-        return 0
+        return rc
 
     if args.stats_cmd == "refresh":
         repo = _open_repo(cfg)
@@ -1347,17 +1432,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_ss.add_argument("--shard-count", type=int, default=1, help="Number of shards for parallel --all-corpus builds")
     p_ss.add_argument("--out-version", default=None)
     p_ss.add_argument("--workers", type=int, default=1, help="Process workers for --all-corpus style pack builds")
+    p_ss.add_argument(
+        "--with-physics-prior",
+        action="store_true",
+        help="After building style packs, run batch L2 physics_prior sampling + embedding",
+    )
+    p_ss.add_argument("--physics-workers", type=int, default=None, help="Workers for --with-physics-prior (default: --workers)")
+    p_ss.add_argument("--physics-exemplars", type=int, default=6, help="Exemplar glyphs fitted per master for --with-physics-prior")
+    p_ss.add_argument("--physics-no-skip-fresh", action="store_true", help="Recompute physics_prior even when input fingerprint is unchanged")
+    p_ss.add_argument("--cache-dir", default=None, help="Original-image cache dir for --with-physics-prior (default: ~/.cache/mogu_corpus_images)")
     p_ss.set_defaults(func=_cmd_stats)
 
     p_sp = stats_sub.add_parser(
         "build-physics-prior",
         help="Sample master exemplars, run yanshi-fit fit-plate and build/embed L2 physics_prior",
     )
-    p_sp.add_argument("--master", required=True)
+    p_sp.add_argument("--master", default=None)
+    p_sp.add_argument(
+        "--all-corpus",
+        "--all-masters",
+        dest="all_corpus",
+        action="store_true",
+        help="Process every L2 master with a style_pack.json (default skips fresh embedded priors when writing)",
+    )
+    p_sp.add_argument("--master-limit", type=int, default=None, help="Optional master count cap for --all-corpus/--all-masters")
+    p_sp.add_argument("--workers", type=int, default=1, help="Worker processes for --all-corpus/--all-masters")
     p_sp.add_argument("--db", default=None)
     p_sp.add_argument("--cache-dir", default=None, help="External original-image cache dir (default: ~/.cache/mogu_corpus_images)")
-    p_sp.add_argument("--limit", type=int, default=6, help="Number of exemplar glyphs to plate-fit")
+    p_sp.add_argument("--limit", type=int, default=6, help="Number of exemplar glyphs to plate-fit per master")
     p_sp.add_argument("--write-style-pack", action="store_true", help="Embed physics_prior into L2 style_pack.json")
+    p_sp.add_argument("--skip-fresh", action="store_true", help="Skip single master when embedded physics_prior input fingerprint is unchanged")
+    p_sp.add_argument("--no-skip-fresh", action="store_true", help="In --all-corpus mode, recompute all masters (default: skip fresh)")
     p_sp.add_argument("--fit-bin", default=None)
     p_sp.add_argument("--work-size", type=int, default=128)
     p_sp.add_argument("--passes", type=int, default=4)
