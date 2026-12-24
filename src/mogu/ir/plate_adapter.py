@@ -268,6 +268,25 @@ def _extract_stroke(
         ident["tilt_roll"] = True
         out["identified"] = ident
 
+    # Preserve callig-ir/2.1 micro-geometry, reservoir, kinematics, and connection fields
+    if isinstance(tips, dict) and tips:
+        out["tips"] = dict(tips)
+    corner_pivots = raw_stroke.get("corner_pivots")
+    if isinstance(corner_pivots, list) and corner_pivots:
+        out["corner_pivots"] = list(corner_pivots)
+    reservoir = raw_stroke.get("reservoir")
+    if isinstance(reservoir, dict) and reservoir:
+        out["reservoir"] = dict(reservoir)
+    conn = raw_stroke.get("connection")
+    if isinstance(conn, dict) and conn:
+        out["connection"] = dict(conn)
+    for skey in ("opacity", "water", "dry_brush"):
+        sval = raw_stroke.get(skey)
+        if isinstance(sval, (int, float)) and math.isfinite(float(sval)):
+            out[skey] = round(float(sval), 4)
+    if isinstance(cl_obj, dict) and isinstance(cl_obj.get("knots"), list) and cl_obj["knots"]:
+        out["centerline"] = {"knots": list(cl_obj["knots"])}
+
     comp_id, comp_slot = _resolve_component_info(raw_stroke, slot_lookup)
     if comp_id:
         out["component_id"] = comp_id
@@ -424,5 +443,10 @@ def split_plate_ir_to_glyph_irs(
         }
         if g_struct:
             canonical["structure"] = dict(g_struct)
+        # Preserve top-level/glyph-level callig-ir/2.1 carrier_obs if provided outside material
+        g_carrier = g.get("carrier_obs") or plate_doc.get("carrier_obs")
+        if isinstance(g_carrier, dict) and g_carrier:
+            canonical["carrier_obs"] = dict(g_carrier)
+            canonical["material"].setdefault("carrier_obs", dict(g_carrier))
         out_glyphs.append(canonical)
     return out_glyphs

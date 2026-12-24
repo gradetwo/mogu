@@ -211,3 +211,126 @@ def test_precision_weighted_aggregation_prevents_rubbing_dilution():
     assert "accel_em_s2" in agg["kinematics"]
     assert "ink_deposition" in agg["kinematics"]
     assert "tip_micro" in agg
+
+
+def test_plate_adapter_preserves_callig_ir_v21_fields_and_validates():
+    from mogu.ir.plate_adapter import split_plate_ir_to_glyph_irs
+    from mogu.ir.validate import validate_ir
+    from mogu.stats.physics_style import extract_physics_observation
+
+    plate_doc = {
+        "ir_version": "2.0",
+        "kind": "plate_fit",
+        "producer": {"system": "yanshi-fit", "version": "0.3.2", "run_id": "r_v21"},
+        "source": {
+            "plate_id": "p_v21",
+            "image_path": "p_v21.png",
+            "image_sha256": "abc123",
+            "script": "kaishu",
+            "provenance_grade": "authentic",
+        },
+        "material": {
+            "fitted_material": {
+                "brush_name": "maobi-langhao",
+                "water_load": 0.42,
+                "tip_ink": 0.90,
+                "size_scale": 1.0,
+            },
+            "carrier_obs": {
+                "carrier_kind": "authentic_ink",
+                "degradation_score": 0.12,
+                "tone_entropy": 2.4,
+                "boundary_step_ratio": 0.28,
+                "stone_noise_ratio": 0.03,
+            },
+            "bristle_physics": {
+                "inferred_hair_kind": "langhao",
+                "stiffness": {"value": 0.78, "std_err": 0.06, "confidence": 0.88},
+                "tip_sharpness": {"value": 0.84, "std_err": 0.05, "confidence": 0.90},
+            },
+        },
+        "glyphs": [
+            {
+                "glyph_id": "m1/w1/十/0",
+                "char": "十",
+                "script": "kaishu",
+                "em_size": 1000,
+                "source_to_em": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                "strokes": [
+                    {
+                        "stroke_index": 0,
+                        "kind": "heng",
+                        "centerline": {
+                            "knots": [
+                                {"x_em": 150.0, "y_em": 500.0, "width_left_em": 24.0, "width_right_em": 24.0, "speed_em_s": 420.0, "accel_em_s2": 80.0, "ink_deposition": 0.88, "water_content": 0.45, "feibai_ratio": 0.04},
+                                {"x_em": 500.0, "y_em": 495.0, "width_left_em": 22.0, "width_right_em": 22.0, "speed_em_s": 680.0, "accel_em_s2": 10.0, "ink_deposition": 0.80, "water_content": 0.40, "feibai_ratio": 0.08},
+                                {"x_em": 850.0, "y_em": 490.0, "width_left_em": 26.0, "width_right_em": 26.0, "speed_em_s": 310.0, "accel_em_s2": -120.0, "ink_deposition": 0.76, "water_content": 0.36, "feibai_ratio": 0.12},
+                            ]
+                        },
+                        "tips": {
+                            "entry": {"style": "chisel"},
+                            "exit": {"style": "round"},
+                            "entry_micro": {
+                                "protrusion_em": 36.0,
+                                "apex_lateral_offset": 0.25,
+                                "apex_sharpness": 0.78,
+                                "cut_angle_deg": 40.0,
+                                "bevel_flatness": 0.62,
+                                "left_shoulder_bulge": 0.14,
+                                "right_shoulder_bulge": 0.06,
+                            },
+                            "exit_micro": {
+                                "protrusion_em": 28.0,
+                                "apex_lateral_offset": 0.0,
+                                "apex_sharpness": 0.35,
+                                "cut_angle_deg": 0.0,
+                                "bevel_flatness": 0.12,
+                                "left_shoulder_bulge": 0.10,
+                                "right_shoulder_bulge": 0.10,
+                            },
+                        },
+                        "corner_pivots": [
+                            {
+                                "s_norm": 0.5,
+                                "turn_angle_deg": 88.0,
+                                "pause_ms": 55.0,
+                                "lift_delta_z": 0.18,
+                                "press_peak": 0.85,
+                                "outer_ridge_bulge": 0.24,
+                                "inner_fillet_radius_em": 18.0,
+                                "roll_delta_deg": 14.0,
+                            }
+                        ],
+                        "reservoir": {
+                            "tip_ink_start": 0.90,
+                            "tip_ink_end": 0.72,
+                            "belly_ink_start": 0.75,
+                            "water_load_start": 0.44,
+                            "dip_reset_before": True,
+                            "cum_flux_norm": 0.32,
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+
+    glyphs = split_plate_ir_to_glyph_irs(plate_doc)
+    assert len(glyphs) == 1
+    g = glyphs[0]
+    validate_ir(g)
+
+    st = g["strokes"][0]
+    assert st["tips"]["entry_micro"]["apex_sharpness"] == 0.78
+    assert st["tips"]["exit_micro"]["protrusion_em"] == 28.0
+    assert len(st["corner_pivots"]) == 1
+    assert st["corner_pivots"][0]["outer_ridge_bulge"] == 0.24
+    assert st["reservoir"]["dip_reset_before"] is True
+    assert len(st["centerline"]["knots"]) == 3
+
+    obs = extract_physics_observation(g, char="十")
+    assert obs["carrier_obs"]["carrier_kind"] == "authentic_ink"
+    assert obs["bristle_physics"]["stiffness"][0]["value"] == 0.78
+    assert obs["reservoir"]["dip_resets"] == 1
+    assert obs["tip_micro"]["apex_sharpness"] == [0.78, 0.35]
+    assert len(obs["kinematics"]["ink_deposition"]) == 3
