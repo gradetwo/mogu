@@ -161,7 +161,7 @@ def build_master_style_pack(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     rows = repo.query_glyphs(master_id=master_id, accepted=True)
-    eligible: list[tuple[dict[str, Any], dict[str, Any], float]] = []
+    filtered_rows: list[tuple[dict[str, Any], float]] = []
     for r in rows:
         grade = r["provenance_grade"]
         if not is_allowed_in_style_pack(grade, include_tracing_copy=include_tracing_copy):
@@ -169,7 +169,16 @@ def build_master_style_pack(
         w = provenance_weight(grade, cfg.provenance_weights)
         if w <= 0.0:
             continue
-        eligible.append((r, repo.load_ir(r), w))
+        filtered_rows.append((r, w))
+    lake_dir_cand = cfg.paths.db_path.parent / "lake"
+    loaded_irs = repo.load_irs_bulk(
+        [r for r, _ in filtered_rows],
+        workers=4,
+        lake_dir=lake_dir_cand if lake_dir_cand.exists() else None,
+    )
+    eligible: list[tuple[dict[str, Any], dict[str, Any], float]] = [
+        (r, ir_doc, w) for (r, w), ir_doc in zip(filtered_rows, loaded_irs)
+    ]
 
     if not eligible:
         raise ValueError(f"No accepted authentic/tracing_copy glyphs found for master '{master_id}'")

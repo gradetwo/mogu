@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import copy
 import json
+from functools import lru_cache
 import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from mogu._native import tps_eval_native
 
 # Kept local to avoid importing category.py (which imports this module).
 OP_SLOT_LAYOUTS: dict[str, list[list[float]]] = {
@@ -419,6 +421,67 @@ def _tps_kernel(r2: np.ndarray) -> np.ndarray:
     return out
 
 
+@lru_cache(maxsize=64)
+def _solve_tps_weights_cached(
+    src_bytes: bytes,
+    dst_bytes: bytes,
+    k: int,
+    reg: float,
+) -> np.ndarray:
+    src_ctrl = np.frombuffer(src_bytes, dtype=np.float64).reshape(k, 2)
+    dst_ctrl = np.frombuffer(dst_bytes, dtype=np.float64).reshape(k, 2)
+    diff = src_ctrl[:, None, :] - src_ctrl[None, :, :]
+    r2 = np.sum(diff * diff, axis=-1)
+    K = _tps_kernel(r2) + np.eye(k, dtype=np.float64) * reg
+    P = np.empty((k, 3), dtype=np.float64)
+    P[:, 0] = 1.0
+    P[:, 1:] = src_ctrl
+    L = np.zeros((k + 3, k + 3), dtype=np.float64)
+    L[:k, :k] = K
+    L[:k, k:] = P
+    L[k:, :k] = P.T
+    Y = np.zeros((k + 3, 2), dtype=np.float64)
+    Y[:k] = dst_ctrl
+    try:
+        return np.linalg.solve(L, Y)
+    except np.linalg.LinAlgError:
+        return np.linalg.lstsq(L, Y, rcond=None)[0]
+
+
+_UNIT_GRID_9: np.ndarray = np.ascontiguousarray(
+    [[u, v] for v in (0.0, 0.5, 1.0) for u in (0.0, 0.5, 1.0)],
+    dtype=np.float64,
+)
+_DST_GRID_LEFT_9: np.ndarray = np.ascontiguousarray(
+    np.column_stack([
+        np.where(
+            np.isclose(_UNIT_GRID_9[:, 0], 0.5),
+            0.62,
+            np.where(np.isclose(_UNIT_GRID_9[:, 0], 1.0), 0.92, _UNIT_GRID_9[:, 0]),
+        ),
+        _UNIT_GRID_9[:, 1],
+    ]),
+    dtype=np.float64,
+)
+_DST_GRID_TOP_9: np.ndarray = np.ascontiguousarray(
+    np.column_stack([_UNIT_GRID_9[:, 0], _UNIT_GRID_9[:, 1] * 0.92 + 0.04]),
+    dtype=np.float64,
+)
+
+
+def _tps_apply_array(q: np.ndarray, src_ctrl: np.ndarray, W: np.ndarray) -> np.ndarray:
+    res = tps_eval_native(q, src_ctrl, W)
+    if res is not None:
+        return res
+    k = src_ctrl.shape[0]
+    dx = q[:, 0:1] - src_ctrl[None, :, 0]
+    dy = q[:, 1:2] - src_ctrl[None, :, 1]
+    U = _tps_kernel(dx * dx + dy * dy)
+    mapped = U @ W[:k]
+    mapped += W[k] + q @ W[k + 1 :]
+    return mapped
+
+
 def tps_warp_points(
     pts: list[list[float]],
     src_ctrl: np.ndarray,
@@ -426,31 +489,47 @@ def tps_warp_points(
     *,
     reg: float = 1e-4,
 ) -> list[list[float]]:
-    """2D Thin-Plate Spline warp mapping normalized points via 9-point control cage."""
+    """2D Thin-Plate Spline warp mapping normalized points via cached control cage."""
     if not pts or len(src_ctrl) < 3 or len(src_ctrl) != len(dst_ctrl):
         return pts
-    k = len(src_ctrl)
-    diff = src_ctrl[:, None, :] - src_ctrl[None, :, :]
-    r2 = np.sum(diff * diff, axis=-1)
-    K = _tps_kernel(r2) + np.eye(k) * reg
-    P = np.hstack([np.ones((k, 1)), src_ctrl])
-    L = np.zeros((k + 3, k + 3), dtype=np.float64)
-    L[:k, :k] = K
-    L[:k, k:] = P
-    L[k:, :k] = P.T
-    Y = np.vstack([dst_ctrl, np.zeros((3, 2), dtype=np.float64)])
-    try:
-        W = np.linalg.solve(L, Y)
-    except np.linalg.LinAlgError:
-        W = np.linalg.lstsq(L, Y, rcond=None)[0]
-
+    src_c = np.ascontiguousarray(src_ctrl, dtype=np.float64)
+    dst_c = np.ascontiguousarray(dst_ctrl, dtype=np.float64)
+    W = _solve_tps_weights_cached(src_c.tobytes(), dst_c.tobytes(), src_c.shape[0], float(reg))
     q = np.asarray(pts, dtype=np.float64)
-    qdiff = q[:, None, :] - src_ctrl[None, :, :]
-    qr2 = np.sum(qdiff * qdiff, axis=-1)
-    U = _tps_kernel(qr2)
-    Q_aff = np.hstack([np.ones((len(q), 1)), q])
-    mapped = U @ W[:k] + Q_aff @ W[k:]
-    return [[round(float(p[0]), 5), round(float(p[1]), 5)] for p in mapped]
+    mapped = _tps_apply_array(q, src_c, W)
+    return np.round(mapped, 5).tolist()
+
+
+def tps_warp_batch(
+    strokes_pts: list[list[list[float]]],
+    src_ctrl: np.ndarray,
+    dst_ctrl: np.ndarray,
+    *,
+    reg: float = 1e-4,
+) -> list[list[list[float]]]:
+    """Warp all strokes of a component in a single vectorized TPS matrix multiplication."""
+    if not strokes_pts or len(src_ctrl) < 3 or len(src_ctrl) != len(dst_ctrl):
+        return strokes_pts
+    lengths = [len(cl) for cl in strokes_pts]
+    total = sum(lengths)
+    if total == 0:
+        return strokes_pts
+    src_c = np.ascontiguousarray(src_ctrl, dtype=np.float64)
+    dst_c = np.ascontiguousarray(dst_ctrl, dtype=np.float64)
+    W = _solve_tps_weights_cached(src_c.tobytes(), dst_c.tobytes(), src_c.shape[0], float(reg))
+    flat = np.empty((total, 2), dtype=np.float64)
+    pos = 0
+    for cl, ln in zip(strokes_pts, lengths):
+        if ln > 0:
+            flat[pos : pos + ln] = cl
+            pos += ln
+    mapped = np.round(_tps_apply_array(flat, src_c, W), 5).tolist()
+    out: list[list[list[float]]] = []
+    pos = 0
+    for ln in lengths:
+        out.append(mapped[pos : pos + ln])
+        pos += ln
+    return out
 
 
 def adapt_component_cross_slot(
@@ -467,25 +546,16 @@ def adapt_component_cross_slot(
     if src_slot == tgt_slot:
         return template
 
-    out = copy.deepcopy(template)
+    out = dict(template)
     radical = str(out.get("radical") or "")
     kinds = list(out.get("stroke_kinds") or [])
     cls_norm = [list(cl) for cl in (out.get("centerlines_norm") or [])]
 
-    # 9-point unit grid control cage
-    grid = np.asarray(
-        [[u, v] for v in (0.0, 0.5, 1.0) for u in (0.0, 0.5, 1.0)],
-        dtype=np.float64,
-    )
-    dst_grid = grid.copy()
+    grid = _UNIT_GRID_9
+    dst_grid = _UNIT_GRID_9
 
     if tgt_slot == "left":
-        # Left-slot calligraphic yielding: spine shifts right (~0.62), right edge yields inward
-        dst_grid[:, 0] = np.where(
-            np.isclose(grid[:, 0], 0.5),
-            0.62,
-            np.where(np.isclose(grid[:, 0], 1.0), 0.92, grid[:, 0]),
-        )
+        dst_grid = _DST_GRID_LEFT_9
         # Apply topological yielding rules
         heng_indices = [i for i, k in enumerate(kinds) if k == "heng"]
         bottom_heng = max(heng_indices, key=lambda i: max(p[1] for p in cls_norm[i])) if heng_indices else None
@@ -516,10 +586,9 @@ def adapt_component_cross_slot(
                 ]
                 kinds[i] = "ti"
     elif tgt_slot == "top":
-        # Top slot widens slightly and compresses vertically
-        dst_grid[:, 1] = grid[:, 1] * 0.92 + 0.04
+        dst_grid = _DST_GRID_TOP_9
 
-    warped_cls = [tps_warp_points(cl, grid, dst_grid) for cl in cls_norm]
+    warped_cls = cls_norm if dst_grid is grid else tps_warp_batch(cls_norm, grid, dst_grid)
     out["stroke_kinds"] = kinds
     out["centerlines_norm"] = warped_cls
     out["component_slot_name"] = tgt_slot

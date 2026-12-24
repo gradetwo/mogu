@@ -7,6 +7,7 @@ from typing import Any, Sequence
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
+from mogu._native import curve_dtw_native
 
 
 def resample_centerline(
@@ -72,19 +73,25 @@ def match_strokes_hungarian(
     n, m = len(ref_strokes), len(cand_strokes)
     if n == 0 or m == 0:
         return []
-    cost = np.zeros((n, m), dtype=np.float64)
-    for i in range(n):
-        rel_i = i / float(max(1, n - 1))
-        for j in range(m):
-            diff = ref_strokes[i] - cand_strokes[j]
-            geom = float(np.mean(np.hypot(diff[:, 0], diff[:, 1])))
-            rel_j = j / float(max(1, m - 1))
-            ord_pen = order_weight * abs(rel_i - rel_j) if order_weight > 0.0 else 0.0
-            k_pen = 0.0
-            if ref_kinds is not None and cand_kinds is not None:
-                if str(ref_kinds[i]) != str(cand_kinds[j]):
-                    k_pen = kind_penalty
-            cost[i, j] = geom + ord_pen + k_pen
+    ref_arr = np.asarray(ref_strokes, dtype=np.float64)
+    cand_arr = np.asarray(cand_strokes, dtype=np.float64)
+    if ref_arr.ndim == 3 and cand_arr.ndim == 3 and ref_arr.shape[1] == cand_arr.shape[1]:
+        diff = ref_arr[:, None, :, :] - cand_arr[None, :, :, :]
+        cost = np.mean(np.hypot(diff[..., 0], diff[..., 1]), axis=-1)
+    else:
+        cost = np.zeros((n, m), dtype=np.float64)
+        for i in range(n):
+            for j in range(m):
+                diff = ref_strokes[i] - cand_strokes[j]
+                cost[i, j] = float(np.mean(np.hypot(diff[:, 0], diff[:, 1])))
+    if order_weight > 0.0:
+        rel_i = np.arange(n, dtype=np.float64) / float(max(1, n - 1))
+        rel_j = np.arange(m, dtype=np.float64) / float(max(1, m - 1))
+        cost = cost + order_weight * np.abs(rel_i[:, None] - rel_j[None, :])
+    if ref_kinds is not None and cand_kinds is not None:
+        rk = np.asarray([str(k) for k in ref_kinds])
+        ck = np.asarray([str(k) for k in cand_kinds])
+        cost = cost + np.where(rk[:, None] != ck[None, :], kind_penalty, 0.0)
     r_ind, c_ind = linear_sum_assignment(cost)
     return [(int(r), int(c), float(cost[r, c])) for r, c in zip(r_ind, c_ind)]
 
@@ -222,32 +229,44 @@ def align_strokes_curve_dtw(
     if na == 0 or nb == 0:
         return {"distance": float("inf"), "path": [], "consensus_points": [], "consensus_pen_down": []}
 
-    dp = np.full((na + 1, nb + 1), float("inf"), dtype=np.float64)
-    dp[0, 0] = 0.0
-    for i in range(1, na + 1):
-        for j in range(1, nb + 1):
-            d_xy = float(math.hypot(ga[i - 1, 0] - gb[j - 1, 0], ga[i - 1, 1] - gb[j - 1, 1]))
-            d_pen = pen_penalty * abs(float(ma[i - 1] - mb[j - 1]))
-            cost = d_xy + d_pen
-            dp[i, j] = cost + min(dp[i - 1, j], dp[i, j - 1], dp[i - 1, j - 1])
+    native_res = curve_dtw_native(ga, ma, gb, mb, pen_penalty)
+    if native_res is not None:
+        total_cost, path = native_res
+    else:
+        dx = ga[:, None, 0] - gb[None, :, 0]
+        dy = ga[:, None, 1] - gb[None, :, 1]
+        cost_mat = np.hypot(dx, dy) + pen_penalty * np.abs(ma[:, None] - mb[None, :])
+        dp = np.full((na + 1, nb + 1), float("inf"), dtype=np.float64)
+        dp[0, 0] = 0.0
+        for s in range(2, na + nb + 1):
+            i_min = max(1, s - nb)
+            i_max = min(na, s - 1)
+            idx_i = np.arange(i_min, i_max + 1)
+            idx_j = s - idx_i
+            prev_min = np.minimum(
+                np.minimum(dp[idx_i - 1, idx_j], dp[idx_i, idx_j - 1]),
+                dp[idx_i - 1, idx_j - 1],
+            )
+            dp[idx_i, idx_j] = cost_mat[idx_i - 1, idx_j - 1] + prev_min
+        total_cost = float(dp[na, nb])
+        path = []
+        i, j = na, nb
+        while i > 0 and j > 0:
+            path.append((i - 1, j - 1))
+            prev = min(
+                (dp[i - 1, j - 1], i - 1, j - 1),
+                (dp[i - 1, j], i - 1, j),
+                (dp[i, j - 1], i, j - 1),
+                key=lambda x: x[0],
+            )
+            i, j = prev[1], prev[2]
+        path.reverse()
 
-    # Backtrack warping path
-    path: list[tuple[int, int]] = []
-    i, j = na, nb
-    while i > 0 and j > 0:
-        path.append((i - 1, j - 1))
-        prev = min(
-            (dp[i - 1, j - 1], i - 1, j - 1),
-            (dp[i - 1, j], i - 1, j),
-            (dp[i, j - 1], i, j - 1),
-            key=lambda x: x[0],
-        )
-        i, j = prev[1], prev[2]
-    path.reverse()
-
-    consensus_pts = [[round(float(0.5 * (ga[ia, 0] + gb[ib, 0])), 2), round(float(0.5 * (ga[ia, 1] + gb[ib, 1])), 2)] for ia, ib in path]
-    consensus_pen = [1 if (ma[ia] + mb[ib]) >= 1.0 else 0 for ia, ib in path]
-    norm_dist = float(dp[na, nb] / max(1, len(path)))
+    idx_a = [ia for ia, _ in path]
+    idx_b = [ib for _, ib in path]
+    consensus_pts = np.round(0.5 * (ga[idx_a] + gb[idx_b]), 2).tolist()
+    consensus_pen = ((ma[idx_a] + mb[idx_b]) >= 1.0).astype(int).tolist()
+    norm_dist = float(total_cost / max(1, len(path)))
     return {
         "distance": round(norm_dist, 3),
         "dtw_distance": round(norm_dist, 3),

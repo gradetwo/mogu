@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from mogu.ir import fast_json
 import math
 import sqlite3
 import time
@@ -91,7 +92,7 @@ def _utc_now() -> str:
 
 
 def _json_compact(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    return fast_json.dumps(obj)
 
 
 def _f(v: Any) -> float | None:
@@ -1001,7 +1002,19 @@ def _build_unseen_template(
         "updated_at": now,
         "_prop_json": _json_compact(prop_stats),
         "_stroke_json": _json_compact(stroke_stats),
+        "_morph_json": _json_compact(morph_stats),
         "_sc_json_by_count": {},
+        "_const_tail_json": (
+            f'"proportion_stats":{_json_compact(prop_stats)},'
+            f'"stroke_stats":{_json_compact(stroke_stats)},'
+            f'"morphology_stats":{_json_compact(morph_stats)},'
+            f'"exemplar_support_count":0,"work_count":0,"master_count":0,'
+            f'"n_eff":0.0,"shrink_weight":0.0,"source":"chassis_prior",'
+            f'"confidence":{round(0.30 * cat_conf, 3)},'
+            f'"weighting_mode":"page_balanced_mean_var",'
+            f'"top_masters":[],"exemplar_record_id":null,"exemplar_source_id":null,'
+            f'"exemplar_strokes":[],"updated_at":{_json_compact(now)}'
+        ),
     }
 
 
@@ -1031,7 +1044,12 @@ def _unseen_char_record(
     # serialized form on the template so 51k rows share a few hundred JSON strings.
     sc_json = template.get("_sc_json_by_count")
     if sc_json is not None:
-        sc_json[str(chassis["char"])] = _json_compact(sc_prior)
+        sc_key = int(chassis["stroke_count"])
+        cached_sc = sc_json.get(sc_key)
+        if cached_sc is None:
+            cached_sc = _json_compact(sc_prior)
+            sc_json[sc_key] = cached_sc
+        sc_json[str(chassis["char"])] = cached_sc
     comp_slots = chassis.get("_unseen_component_slots")
     if comp_slots is None:
         boxes = OP_SLOT_LAYOUTS.get(chassis["ids_operator"], OP_SLOT_LAYOUTS["single"])
@@ -1411,15 +1429,10 @@ def run_stage3(
                     },
                     8,
                 )
-                # Also master stroke atoms
-                for st in strokes:
-                    if not isinstance(st, dict):
-                        continue
-                    cls = str(st.get("stroke_class") or "")
-                    if cls not in STROKE_CLASSES:
-                        continue
-                    ang, arc, length, radius, pressure = _stroke_geom(st)
-                    mg["stroke_atoms"][cls].add(ang, arc, length, radius, pressure, w)
+                _mg_atoms = mg["stroke_atoms"]
+            else:
+                _mg_atoms = None
+            _agg_atoms = agg["stroke_atoms"]
             for st in strokes:
                 if not isinstance(st, dict):
                     continue
@@ -1427,7 +1440,9 @@ def run_stage3(
                 if cls not in STROKE_CLASSES:
                     continue
                 ang, arc, length, radius, pressure = _stroke_geom(st)
-                agg["stroke_atoms"][cls].add(ang, arc, length, radius, pressure, w)
+                _agg_atoms[cls].add(ang, arc, length, radius, pressure, w)
+                if _mg_atoms is not None:
+                    _mg_atoms[cls].add(ang, arc, length, radius, pressure, w)
 
         if progress:
             print(f"[Stage 3] aggregated {input_counts['rows']} eligible rows in {time.time() - t0:.1f}s", flush=True)
@@ -1514,11 +1529,6 @@ def run_stage3(
                     is_unseen = rec["source"] == "chassis_prior"
                     prop_json = unseen_template["_prop_json"] if is_unseen else _json_compact(rec["proportion_stats"])
                     stroke_json = unseen_template["_stroke_json"] if is_unseen else _json_compact(rec["stroke_stats"])
-                    rec_json = _json_compact(rec)
-                    counts[rec["source"]] += 1
-                    total_by_source[rec["source"]] += 1
-                    conf_sum += float(rec["confidence"])
-                    fh.write(rec_json + "\n")
                     if is_unseen:
                         cj = chassis.get("_components_json")
                         if cj is None:
@@ -1532,14 +1542,32 @@ def run_stage3(
                         if order_j is None:
                             order_j = _json_compact(rec["stroke_order_priors"])
                             chassis["_stroke_order_priors_json"] = order_j
-                        sc_json = unseen_template["_sc_json_by_count"][ch]
+                        sc_json = unseen_template["_sc_json_by_count"][int(chassis["stroke_count"])]
                         top_json = "[]"
+                        rec_json = (
+                            f'{{"schema_version":{_json_compact(unseen_template["schema_version"])},'
+                            f'"char":{_json_compact(ch)},'
+                            f'"script_category":{_json_compact(cat)},'
+                            f'"in_gb2312":{"true" if chassis["in_gb2312"] else "false"},'
+                            f'"ids":{_json_compact(rec["ids"])},'
+                            f'"ids_operator":{_json_compact(rec["ids_operator"])},'
+                            f'"components":{cj},'
+                            f'"component_slots":{slots_j},'
+                            f'"stroke_count_prior":{sc_json},'
+                            f'"stroke_order_priors":{order_j},'
+                            f'{unseen_template["_const_tail_json"]}}}'
+                        )
                     else:
+                        rec_json = _json_compact(rec)
                         cj = _json_compact(rec["components"])
                         slots_j = _json_compact(rec["component_slots"])
                         order_j = _json_compact(rec["stroke_order_priors"])
                         sc_json = _json_compact(rec["stroke_count_prior"])
                         top_json = _json_compact(rec["top_masters"])
+                    counts[rec["source"]] += 1
+                    total_by_source[rec["source"]] += 1
+                    conf_sum += float(rec["confidence"])
+                    fh.write(rec_json + "\n")
                     bank_rows.append(
                         {
                             "script_category": cat,
@@ -1563,7 +1591,7 @@ def run_stage3(
                             "updated_at": now,
                         }
                     )
-                    if len(bank_rows) >= 1000:
+                    if len(bank_rows) >= 5000:
                         _upsert_rows(conn, "corpus_stage3", _STAGE3_COLS, bank_rows, ("script_category", "char"))
                         bank_rows.clear()
             if bank_rows:

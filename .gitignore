@@ -20,3 +20,5 @@ os/v2/review_queue.jsonl
 os/v2/glyphs/
 os/v2/outline_cache/
 os/v2/.review_queue.jsonl.lock
+# Compiled native accelerator kernels
+*.so

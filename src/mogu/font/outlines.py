@@ -6,6 +6,7 @@ import math
 from typing import Any
 
 import numpy as np
+from mogu._native import fit_quad_bezier_ring_native
 
 
 def _densify_polyline(
@@ -285,44 +286,52 @@ def fit_quadratic_bezier_contours(
     """
     fitted: list[list[tuple[float, float, bool]]] = []
     for ring in contours:
-        pts = [(float(p[0]), float(p[1])) for p in ring if isinstance(p, (list, tuple)) and len(p) >= 2]
-        if len(pts) < 3:
+        native_ring = fit_quad_bezier_ring_native(ring, cusp_angle_deg=cusp_angle_deg, max_err_upm=max_err_upm)
+        if native_ring is not None:
+            if len(native_ring) >= 3:
+                fitted.append(native_ring)
             continue
-        # Remove consecutive duplicates
-        dedup: list[tuple[float, float]] = [pts[0]]
-        for p in pts[1:]:
-            if math.hypot(p[0] - dedup[-1][0], p[1] - dedup[-1][1]) > 0.25:
-                dedup.append(p)
-        if len(dedup) >= 2 and math.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) <= 0.25:
-            dedup.pop()
-        n = len(dedup)
+        arr = np.asarray(ring, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[0] < 3 or arr.shape[1] < 2:
+            continue
+        arr = arr[:, :2]
+        # Vectorized consecutive deduplication (> 0.25 UPM)
+        diffs0 = np.diff(arr, axis=0)
+        keep = np.empty(arr.shape[0], dtype=bool)
+        keep[0] = True
+        keep[1:] = (diffs0[:, 0] * diffs0[:, 0] + diffs0[:, 1] * diffs0[:, 1]) > 0.0625
+        arr = arr[keep]
+        if arr.shape[0] >= 2:
+            d0 = arr[0] - arr[-1]
+            if float(d0[0] * d0[0] + d0[1] * d0[1]) <= 0.0625:
+                arr = arr[:-1]
+        n = arr.shape[0]
         if n < 3:
             continue
 
-        # 1. Detect cusp / sharp corner knots (and local X/Y extrema for hinting)
-        corners: list[int] = []
-        for i in range(n):
-            prev_p = dedup[(i - 1) % n]
-            cur_p = dedup[i]
-            next_p = dedup[(i + 1) % n]
-            v1 = (cur_p[0] - prev_p[0], cur_p[1] - prev_p[1])
-            v2 = (next_p[0] - cur_p[0], next_p[1] - cur_p[1])
-            l1 = math.hypot(v1[0], v1[1])
-            l2 = math.hypot(v2[0], v2[1])
-            if l1 < 1e-6 or l2 < 1e-6:
-                continue
-            cos_a = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)))
-            turn = math.degrees(math.acos(cos_a))
-            is_extrema = (
-                (cur_p[0] > prev_p[0] and cur_p[0] >= next_p[0])
-                or (cur_p[0] < prev_p[0] and cur_p[0] <= next_p[0])
-                or (cur_p[1] > prev_p[1] and cur_p[1] >= next_p[1])
-                or (cur_p[1] < prev_p[1] and cur_p[1] <= next_p[1])
-            )
-            if turn >= cusp_angle_deg or is_extrema:
-                corners.append(i)
+        # 1. Vectorized cusp / sharp corner & X/Y extrema detection
+        prev_arr = np.roll(arr, 1, axis=0)
+        next_arr = np.roll(arr, -1, axis=0)
+        v1 = arr - prev_arr
+        v2 = next_arr - arr
+        l1 = np.hypot(v1[:, 0], v1[:, 1])
+        l2 = np.hypot(v2[:, 0], v2[:, 1])
+        denom = l1 * l2
+        valid = denom > 1e-12
+        cos_a = np.ones(n, dtype=np.float64)
+        cos_a[valid] = np.clip((v1[valid, 0] * v2[valid, 0] + v1[valid, 1] * v2[valid, 1]) / denom[valid], -1.0, 1.0)
+        cos_thresh = math.cos(math.radians(cusp_angle_deg))
+        is_cusp = valid & (cos_a <= cos_thresh)
+        is_ext = (
+            ((arr[:, 0] > prev_arr[:, 0]) & (arr[:, 0] >= next_arr[:, 0]))
+            | ((arr[:, 0] < prev_arr[:, 0]) & (arr[:, 0] <= next_arr[:, 0]))
+            | ((arr[:, 1] > prev_arr[:, 1]) & (arr[:, 1] >= next_arr[:, 1]))
+            | ((arr[:, 1] < prev_arr[:, 1]) & (arr[:, 1] <= next_arr[:, 1]))
+        )
+        corners = np.flatnonzero(is_cusp | is_ext).tolist()
         if not corners:
             corners = [0, n // 3, (2 * n) // 3]
+        dedup = list(zip(arr[:, 0].tolist(), arr[:, 1].tolist()))
 
         # 2. Fit each span between consecutive anchor knots with quadratic off-curve control points
         out_ring: list[tuple[float, float, bool]] = []

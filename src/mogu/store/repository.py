@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from mogu.ir import fast_json
 from contextlib import contextmanager
 from typing import Iterator
 from datetime import datetime, timezone
@@ -270,7 +272,36 @@ class Repository:
         return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
 
     def load_ir(self, glyph_row: dict[str, Any]) -> dict[str, Any]:
-        return json.loads(Path(glyph_row["ir_path"]).read_text(encoding="utf-8"))
+        return fast_json.loads_file(glyph_row["ir_path"])
+
+    def load_irs_bulk(
+        self,
+        glyph_rows: list[dict[str, Any]],
+        *,
+        workers: int = 4,
+        lake_dir: str | Path | None = None,
+    ) -> list[dict[str, Any]]:
+        """Bulk-load GlyphIRs via fresh Parquet lake cache when available, else parallel fast JSON."""
+        if not glyph_rows:
+            return []
+        cached: dict[str, dict[str, Any]] = {}
+        if lake_dir is not None:
+            try:
+                from mogu.store.analytics import load_glyph_irs_from_parquet
+                cached = load_glyph_irs_from_parquet(lake_dir, [str(r["glyph_id"]) for r in glyph_rows])
+            except Exception:
+                cached = {}
+        if len(cached) == len(glyph_rows):
+            return [cached[str(r["glyph_id"])] for r in glyph_rows]
+        missing_idx = [i for i, r in enumerate(glyph_rows) if str(r["glyph_id"]) not in cached]
+        if len(missing_idx) >= 16 and workers > 1:
+            with ThreadPoolExecutor(max_workers=min(workers, len(missing_idx))) as pool:
+                loaded_missing = list(pool.map(lambda i: fast_json.loads_file(glyph_rows[i]["ir_path"]), missing_idx))
+        else:
+            loaded_missing = [fast_json.loads_file(glyph_rows[i]["ir_path"]) for i in missing_idx]
+        for i, doc in zip(missing_idx, loaded_missing):
+            cached[str(glyph_rows[i]["glyph_id"])] = doc
+        return [cached[str(r["glyph_id"])] for r in glyph_rows]
 
     def get_verdicts(self, glyph_id: str | None = None, role: str | None = None) -> list[dict[str, Any]]:
         clauses: list[str] = []
