@@ -539,6 +539,13 @@ def _cmd_font(args: argparse.Namespace) -> int:
                 _print_json({"status": "no_accepted_glyphs", "master": args.master})
                 return 2
             style = canonical_script(args.script or glyph_rows[0].get("script", "kai"))
+            physics_prior = None
+            style_pack_path = cfg.paths.layer2_dir / args.master / "style_pack.json"
+            if style_pack_path.exists():
+                try:
+                    physics_prior = json.loads(style_pack_path.read_text(encoding="utf-8")).get("physics_prior")
+                except (OSError, json.JSONDecodeError):
+                    physics_prior = None
             res = build_ttf_font(
                 cfg,
                 master_id=args.master,
@@ -546,6 +553,7 @@ def _cmd_font(args: argparse.Namespace) -> int:
                 weight=args.weight,
                 charset=args.charset,
                 script=style,
+                physics_prior=physics_prior,
             )
             repo.create_font_build(
                 build_id=res.build_id,

@@ -130,6 +130,10 @@ def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
         out["centerline_simplified"] = [list(p) for p in reversed(out["centerline_simplified"])]
     if isinstance(out.get("width_samples_em"), list):
         out["width_samples_em"] = list(reversed(out["width_samples_em"]))
+    if isinstance(out.get("width_left_samples_em"), list):
+        out["width_left_samples_em"] = list(reversed(out["width_left_samples_em"]))
+    if isinstance(out.get("width_right_samples_em"), list):
+        out["width_right_samples_em"] = list(reversed(out["width_right_samples_em"]))
     bez = out.get("centerline_bezier")
     if isinstance(bez, list) and bez:
         rev_bez = []

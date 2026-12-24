@@ -117,7 +117,8 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
     brush pressure profile.  Cubic Bézier segments travel alongside `centerline_em` for
     smooth outline rendering and future editing.
     """
-    simplified = stroke.get("centerline_simplified")
+    # 优先使用保真稠密中心线 centerline_fine，缺失时回退 centerline_simplified。
+    simplified = stroke.get("centerline_fine") or stroke.get("centerline_simplified")
     raw_pts: list[list[float]] = []
     if isinstance(simplified, list) and len(simplified) >= 2:
         for p in simplified:
@@ -180,6 +181,26 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
     base_l = max(0.5, _pos_float(stroke.get("r_left_mean", stroke.get("r_right_mean")))) * (1000.0 / _INNER_CANVAS)
     base_r = max(0.5, _pos_float(stroke.get("r_right_mean", stroke.get("r_left_mean")))) * (1000.0 / _INNER_CANVAS)
 
+    def _resample_widths(raw: Any, n: int) -> list[float] | None:
+        vals: list[float] = []
+        if isinstance(raw, list):
+            for v in raw:
+                try:
+                    f = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(f) and f > 0.0:
+                    vals.append(f)
+        if len(vals) < 2:
+            return None
+        if len(vals) == n:
+            return vals
+        src = [i / max(1, len(vals) - 1) for i in range(len(vals))]
+        dst = [i / max(1, n - 1) for i in range(n)]
+        return [float(np.interp(t, src, vals)) for t in dst]
+
+    w_left_pts = _resample_widths(stroke.get("width_left_samples_em"), len(raw_pts))
+    w_right_pts = _resample_widths(stroke.get("width_right_samples_em"), len(raw_pts))
     pts: list[list[float]] = []
     widths_l: list[float] = []
     widths_r: list[float] = []
@@ -187,7 +208,14 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
         if pts and math.hypot(x - pts[-1][0], y - pts[-1][1]) < 0.25:
             continue
         p = max(0.25, min(2.5, float(pressure)))
-        if width_em:
+        if w_left_pts is not None and w_right_pts is not None:
+            wl = max(1.5, w_left_pts[idx])
+            wr = max(1.5, w_right_pts[idx])
+            total = wl + wr
+            if total > 220.0:
+                k = 220.0 / total
+                wl, wr = wl * k, wr * k
+        elif width_em:
             total = max(3.0, min(220.0, float(width_em[min(idx, len(width_em) - 1)])))
             wl = wr = total * 0.5
         else:

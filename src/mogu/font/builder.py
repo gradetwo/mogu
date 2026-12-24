@@ -402,11 +402,67 @@ def _compile_outline_worker(
 
 
 
+def inject_physics_prior_tips(
+    glyph_irs: list[dict[str, Any]],
+    physics_prior: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    """将名家 2.1 逆物理先验的笔尖微轮廓注入桥接 IR 的 stroke。
+
+    corpus_bridge_v1 的 IR 只有中心线 + 宽度、无 `tips` 字段，导致 outlines.py 的
+    2.1 TipMicroContourIr 端点合成器从未生效。此函数用 style_pack.physics_prior
+    的 `tip_micro` 中位数与 `styles` 藏露锋主比例补齐缺失的 tips / entry_style /
+    exit_style，不改中心线与宽度，让已重录的物理先验真正进入字体轮廓。
+    已有 2.1 fit-plate `tips` 的 stroke 保持不变。
+    """
+    if not physics_prior:
+        return glyph_irs
+    tm = physics_prior.get("tip_micro") or {}
+    def _med(key: str, default: float) -> float:
+        d = tm.get(key)
+        if isinstance(d, dict) and d.get("median") is not None:
+            try:
+                return float(d["median"])
+            except (TypeError, ValueError):
+                return default
+        return default
+    tip = {
+        "protrusion_em": _med("protrusion_em", 20.0),
+        "apex_sharpness": _med("apex_sharpness", 0.45),
+        "cut_angle_deg": _med("cut_angle_deg", 0.0),
+        "bevel_flatness": _med("bevel_flatness", 0.0),
+        "apex_lateral_offset": _med("apex_lateral_offset", 0.0),
+        "shoulder_bulge_left": _med("shoulder_bulge_left", 0.0),
+        "shoulder_bulge_right": _med("shoulder_bulge_right", 0.0),
+    }
+    styles = physics_prior.get("styles") or {}
+    entry_r = styles.get("entry") or {}
+    exit_r = styles.get("exit") or {}
+    entry_style = "lufeng" if (entry_r.get("lufeng") or {}).get("ratio", 0.0) > (entry_r.get("cangfeng") or {}).get("ratio", 0.0) else "cangfeng"
+    exit_style = "chufeng" if (exit_r.get("chufeng") or {}).get("ratio", 0.0) > (exit_r.get("huifeng") or {}).get("ratio", 0.0) else "huifeng"
+    out: list[dict[str, Any]] = []
+    for ir in glyph_irs:
+        ir2 = dict(ir)
+        strokes = ir.get("strokes")
+        if isinstance(strokes, list):
+            new_strokes = []
+            for st in strokes:
+                st2 = dict(st)
+                if not isinstance(st2.get("tips"), dict):
+                    st2["tips"] = {"entry_micro": dict(tip), "exit_micro": dict(tip)}
+                st2.setdefault("entry_style", entry_style)
+                st2.setdefault("exit_style", exit_style)
+                new_strokes.append(st2)
+            ir2["strokes"] = new_strokes
+        out.append(ir2)
+    return out
+
+
 def build_ttf_font(
     cfg: MoguConfig,
     *,
     master_id: str,
     glyph_irs: list[dict[str, Any]],
+    physics_prior: dict[str, Any] | None = None,
     build_id: str | None = None,
     weight: str = "Regular",
     charset: str | None = "all",
@@ -427,6 +483,7 @@ def build_ttf_font(
     Supports charset filtering (e.g. 'gb2312', 'all', or charset file path) and
     caches unioned glyph contours by (glyph_id, ir_sha256) for fast incremental rebuilds.
     """
+    glyph_irs = inject_physics_prior_tips(glyph_irs, physics_prior)
     upm = cfg.fonts.units_per_em
     ascender = cfg.fonts.ascender
     descender = cfg.fonts.descender

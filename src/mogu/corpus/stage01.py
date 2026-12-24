@@ -300,8 +300,11 @@ def compute_stage0_from_crop(
         fatal.append("bbox_mostly_clipped")
     elif bbox_clip_ratio > th["bbox_clip_warn"]:
         warnings.append("bbox_partial_clip")
-    if polarity == "flat":
+    gray_range = float(metrics_gray.max()) - float(metrics_gray.min())
+    if polarity == "flat" or gray_range < 12.0:
         fatal.append("flat_or_empty_image")
+    elif ink_px > 0 and (ink_ratio > 0.96 or ink_ratio < 0.004):
+        fatal.append("solid_or_blank_ink")
     elif ink_px == 0 or ink_ratio < th["min_ink_ratio_fatal"]:
         fatal.append("empty_ink")
     elif ink_ratio < th["sparse_ink_ratio_warn"]:
@@ -556,6 +559,48 @@ def _px_to_em(p: tuple[float, float]) -> tuple[float, float]:
     )
 
 
+def _normal_radii_px(
+    canvas: np.ndarray,
+    pts_px: list[tuple[float, float]],
+    *,
+    step: float = 0.5,
+    max_r: float = 26.0,
+) -> tuple[list[float], list[float]]:
+    """Measure ink extent to both sides of a centreline along its local normal.
+
+    Returns ``(r_left_px, r_right_px)`` sampled at every centreline point.  Unlike a
+    distance transform (which is symmetric by construction), normal ray casts capture
+    side-brush asymmetry, slanted nib pressure and one-sided hook/flare bulges.
+    """
+    h, w = canvas.shape
+    n = len(pts_px)
+    r_left: list[float] = []
+    r_right: list[float] = []
+    for i, (x, y) in enumerate(pts_px):
+        j0 = max(0, i - 1)
+        j1 = min(n - 1, i + 1)
+        tx = pts_px[j1][0] - pts_px[j0][0]
+        ty = pts_px[j1][1] - pts_px[j0][1]
+        tlen = math.hypot(tx, ty)
+        if tlen < 1e-6:
+            tx, ty, tlen = 1.0, 0.0, 1.0
+        nx, ny = -ty / tlen, tx / tlen
+
+        def _ray(sign: float) -> float:
+            d = 0.0
+            while d < max_r:
+                d += step
+                px = int(round(x + sign * nx * d))
+                py = int(round(y + sign * ny * d))
+                if px < 0 or px >= w or py < 0 or py >= h or canvas[py, px] == 0:
+                    return max(step, d - 0.5 * step)
+            return max_r
+
+        r_left.append(_ray(+1.0))
+        r_right.append(_ray(-1.0))
+    return r_left, r_right
+
+
 def _extract_skeleton_strokes(
     canvas: np.ndarray,
     dist: np.ndarray,
@@ -645,9 +690,25 @@ def _extract_skeleton_strokes(
             xi = int(round(float(np.clip(sx, 0, CANVAS - 1))))
             yi = int(round(float(np.clip(sy, 0, CANVAS - 1))))
             rs.append(float(dist[yi, xi]))
+        # 保真稠密中心线：RDP 简化版(centerline_simplified)保留给上游契约，
+        # 另输出 20 点平滑轨迹供桥接生成轮廓，避免弯折/弧线被压成直线段。
+        fine = _resample_polyline(pts_em, 20)
         rmean = float(np.mean(rs)) if rs else 1.0
         press = [round(float(v / max(1.0, rmean)), 3) for v in rs] if rs else [1.0] * 12
-        width_samples_em: list[float] = []
+        # 沿笔画法线分别测量左右墨迹半径，保留侧锋/提按/钩挑的非对称宽度。
+        em_per_px = 1000.0 / INNER
+        rl12, rr12 = _normal_radii_px(canvas, sample_px)
+        rl_mean = max(0.5, float(np.mean(rl12)) if rl12 else rmean)
+        rr_mean = max(0.5, float(np.mean(rr12)) if rr12 else rmean)
+        simp_px = [
+            (float(np.clip(ex / 1000.0 * INNER + PAD, 0, CANVAS - 1)),
+             float(np.clip(ey / 1000.0 * INNER + PAD, 0, CANVAS - 1)))
+            for ex, ey in fine
+        ]
+        rl_s, rr_s = _normal_radii_px(canvas, simp_px)
+        width_left_samples_em = [round(max(1.5, r * em_per_px), 2) for r in rl_s]
+        width_right_samples_em = [round(max(1.5, r * em_per_px), 2) for r in rr_s]
+        width_samples_em = []
         for ex, ey in simp:
             px = float(np.clip(ex / 1000.0 * INNER + PAD, 0, CANVAS - 1))
             py = float(np.clip(ey / 1000.0 * INNER + PAD, 0, CANVAS - 1))
@@ -671,12 +732,15 @@ def _extract_skeleton_strokes(
                 "turn_pts": fit.get("turn_pts") or [],
                 "exit_pt": [round(last[0], 1), round(last[1], 1)],
                 "pressure_envelope": press,
-                "r_left_mean": round(rmean, 2),
-                "r_right_mean": round(rmean, 2),
+                "r_left_mean": round(rl_mean, 2),
+                "r_right_mean": round(rr_mean, 2),
                 "width_samples_em": width_samples_em,
+                "width_left_samples_em": width_left_samples_em,
+                "width_right_samples_em": width_right_samples_em,
                 "chord_angle_deg": round(ang, 2),
                 "arc_chord_ratio": round(arc_ratio, 3),
                 "centerline_simplified": fit.get("points") or [],
+                "centerline_fine": [[round(x, 2), round(y, 2)] for x, y in fine],
                 "centerline_bezier": fit.get("bezier") or [],
                 "centerline_fit": fit.get("fit") or {},
             }
