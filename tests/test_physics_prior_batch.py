@@ -39,6 +39,17 @@ def _write_master(tmp_path: Path, master_id: str, *, exemplar_ids: list[str] | N
     return mdir
 
 
+def test_aggregate_topology_ok_ratio_uses_mean() -> None:
+    from mogu.stats.physics_style import aggregate_physics_observations
+
+    obs = [{"quality": {"soft_iou": 0.8, "topology_ok_ratio": r}} for r in (1.0, 1.0, 1.0, 0.0, 0.0, 0.0)]
+    prior = aggregate_physics_observations(obs, master_id="m_topo", script="kai")
+    topo = prior["quality"]["topology_ok_ratio"]
+    assert topo["mean"] == 0.5
+    assert topo["median"] == 0.5
+    assert topo["n"] == 6
+
+
 def test_parser_exposes_batch_and_build_style_hook() -> None:
     parser = build_parser()
     batch = parser.parse_args(
@@ -153,7 +164,7 @@ def test_skip_fresh_reembeds_disk_prior_after_style_pack_rebuild(tmp_path: Path,
     assert res["reembedded"] is True
     written = json.loads((mdir / "style_pack.json").read_text(encoding="utf-8"))
     assert written["physics_prior"]["sources"]["input_fingerprint"] == fp
-    assert written["physics_prior_ref"] == str(prior_path)
+    assert written["physics_prior_ref"] == "physics_prior_runs/physics_prior.json"
 
 
 def test_batch_isolates_failures_and_omits_prior_payload(tmp_path: Path, monkeypatch) -> None:

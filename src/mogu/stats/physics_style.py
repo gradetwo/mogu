@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import sqlite3
+import sys
 import time
 from mogu.store.db import connect as _db_connect
 from collections import Counter
@@ -29,6 +30,7 @@ import numpy as np
 from PIL import Image
 
 from mogu.config import MoguConfig
+from mogu.ir.canonical import atomic_write_json
 from mogu.corpus.bridge import safe_filename
 from mogu.corpus.stage01 import crop_with_bbox, load_gray_image
 from mogu.orchestrator.yanshi_cli import YanshiFitError, run_fit_plate
@@ -371,12 +373,25 @@ def aggregate_physics_observations(
             styles[key] = _distribution(c)
 
     quality: dict[str, Any] = {}
-    for key in ("soft_iou", "total_loss", "width_rel_err", "skeleton_dist_em", "edge_chamfer_em", "l1_fine", "topology_ok_ratio"):
+    for key in ("soft_iou", "total_loss", "width_rel_err", "skeleton_dist_em", "edge_chamfer_em", "l1_fine"):
         vals = [_finite((o.get("quality") or {}).get(key)) for o in obs]
         vals = [v for v in vals if v is not None]
         if vals:
             # Quality is a mean over fitted glyphs; robust stats still expose spread.
             quality[key] = robust_summary(vals)
+    topo_vals = [_finite((o.get("quality") or {}).get("topology_ok_ratio")) for o in obs]
+    topo_vals = [v for v in topo_vals if v is not None]
+    if topo_vals:
+        # topology_ok_ratio is already a 0..1 pass fraction; its mean is the master pass
+        # ratio. A median over 6 observations collapses to 0 for 3/6 pass, so keep mean
+        # explicit and only expose median/min/max as spread metadata.
+        quality["topology_ok_ratio"] = {
+            "mean": round(float(np.mean(topo_vals)), 4),
+            "median": round(float(np.median(topo_vals)), 4),
+            "min": round(float(np.min(topo_vals)), 4),
+            "max": round(float(np.max(topo_vals)), 4),
+            "n": len(topo_vals),
+        }
     # Material hints use the same key names as Stage 2B morphology so request_builder can
     # feed them into yanshi's existing `material_bounds` consumption path.
     hints: dict[str, float] = {}
@@ -485,6 +500,14 @@ def _load_style_pack(cfg: MoguConfig, master_id: str) -> tuple[Path, dict[str, A
     return p, json.loads(p.read_text(encoding="utf-8"))
 
 
+def _portable_prior_ref(prior_path: Path, sp_path: Path) -> str:
+    """Prefer a relative ref (portable across machines); fall back to absolute if outside."""
+    try:
+        return str(Path(prior_path).resolve().relative_to(Path(sp_path).resolve().parent))
+    except ValueError:
+        return str(prior_path)
+
+
 def _exemplar_records(db_path: Path, ids: list[str]) -> list[sqlite3.Row]:
     """Resolve exemplar ids (record_id or glyph_id) to corpus character + image rows."""
     if not ids:
@@ -582,6 +605,7 @@ def build_physics_prior_for_style_pack(
     if skip_fresh and write_style_pack and record_ids:
         existing = style_pack.get("physics_prior") if isinstance(style_pack, dict) else None
         prior_ref = str(style_pack.get("physics_prior_ref") or "")
+        prior_disk_path: Path | None = None
         # Rebuilt style packs drop the embedded prior; reuse the on-disk prior if its
         # exemplar+options fingerprint still matches instead of re-running yanshi-fit.
         if not isinstance(existing, dict):
@@ -599,7 +623,8 @@ def build_physics_prior_for_style_pack(
                     continue
                 if isinstance(loaded, dict):
                     existing = loaded
-                    prior_ref = str(cand)
+                    prior_disk_path = cand
+                    prior_ref = _portable_prior_ref(cand, sp_path)
                     break
         if isinstance(existing, dict):
             src = existing.get("sources") if isinstance(existing.get("sources"), dict) else {}
@@ -615,15 +640,17 @@ def build_physics_prior_for_style_pack(
 
                     sp_new = dict(style_pack)
                     sp_new["physics_prior"] = existing
+                    if prior_disk_path is not None:
+                        prior_ref = _portable_prior_ref(prior_disk_path, sp_path)
                     sp_new["physics_prior_ref"] = prior_ref
                     validate_style_pack(sp_new)
-                    sp_path.write_text(json.dumps(sp_new, ensure_ascii=False, indent=2), encoding="utf-8")
+                    atomic_write_json(sp_path, sp_new)
                 return {
                     "master_id": master_id,
                     "status": "skipped_fresh",
                     "skipped_fresh": True,
                     "reembedded": not embedded_fresh,
-                    "prior_path": prior_ref,
+                    "prior_path": str(prior_disk_path) if prior_disk_path is not None else prior_ref,
                     "write_style_pack": True,
                     "sample_count": int(src.get("sample_count") or 0),
                     "failed_runs": 0,
@@ -658,7 +685,11 @@ def build_physics_prior_for_style_pack(
         Image.fromarray(crop).convert("RGB").save(crop_path)
         rdir = out_root / safe_filename(str(rec))
         if progress:
-            print(f"[physics-prior] {master_id} {rec} {r['char']} ({r['script']})", flush=True)
+            print(
+                f"[physics-prior] {master_id} {rec} {r['char']} ({r['script']})",
+                file=sys.stderr,
+                flush=True,
+            )
         try:
             ir_doc = run_fit_plate(
                 crop_path,
@@ -695,15 +726,15 @@ def build_physics_prior_for_style_pack(
         "passes": None if passes is None else int(passes),
     }
     prior_path = out_root / "physics_prior.json"
-    prior_path.write_text(json.dumps(prior, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(prior_path, prior)
     if write_style_pack:
         sp_path, sp = _load_style_pack(cfg, master_id)
         sp["physics_prior"] = prior
-        sp["physics_prior_ref"] = str(prior_path)
+        sp["physics_prior_ref"] = _portable_prior_ref(prior_path, sp_path)
         from mogu.ir.validate import validate_style_pack
 
         validate_style_pack(sp)
-        sp_path.write_text(json.dumps(sp, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(sp_path, sp)
     return {
         "master_id": master_id,
         "status": "built",
@@ -816,20 +847,35 @@ def build_physics_prior_all_masters(
             int(work_size),
             passes,
             effective_skip,
-            bool(progress),
+            False,  # batch mode reports one progress line per master from the parent
         )
         for mid in ids
     ]
     results: list[dict[str, Any]] = []
+    total = len(payloads)
+
+    def _report(idx: int, res: dict[str, Any]) -> None:
+        if not progress:
+            return
+        print(
+            f"[physics-prior] {idx}/{total} {res.get('master_id', '')} "
+            f"status={res.get('status', 'unknown')} elapsed={res.get('elapsed_sec', 0)}s",
+            file=sys.stderr,
+            flush=True,
+        )
+
     if n_workers > 1 and len(payloads) > 1:
         from concurrent.futures import ProcessPoolExecutor
 
         with ProcessPoolExecutor(max_workers=min(n_workers, len(payloads))) as pool:
-            for res in pool.map(build_physics_prior_job, payloads, chunksize=1):
+            for idx, res in enumerate(pool.map(build_physics_prior_job, payloads, chunksize=1), start=1):
                 results.append(res)
+                _report(idx, res)
     else:
-        for payload in payloads:
-            results.append(build_physics_prior_job(payload))
+        for idx, payload in enumerate(payloads, start=1):
+            res = build_physics_prior_job(payload)
+            results.append(res)
+            _report(idx, res)
 
     built_rows = [r for r in results if r.get("ok") and not r.get("skipped_fresh")]
     skipped_rows = [r for r in results if r.get("ok") and r.get("skipped_fresh")]

@@ -189,7 +189,7 @@ def _run_physics_prior_phase(
         write_style_pack=True,
         workers=max(1, int(default_workers or 1)),
         skip_fresh=bool(skip_fresh),
-        progress=False,
+        progress=True,
     )
 
 
