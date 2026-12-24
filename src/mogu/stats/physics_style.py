@@ -27,6 +27,7 @@ import numpy as np
 from PIL import Image
 
 from mogu.config import MoguConfig
+from mogu.corpus.bridge import safe_filename
 from mogu.corpus.stage01 import crop_with_bbox, load_gray_image
 from mogu.orchestrator.yanshi_cli import YanshiFitError, run_fit_plate
 from mogu.stats.robust import robust_summary
