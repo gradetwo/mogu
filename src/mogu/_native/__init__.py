@@ -101,6 +101,40 @@ def _load_native_lib() -> ctypes.CDLL | None:
         ]
         lib.stroke_ribbon_sweep_c.restype = ctypes.c_int
 
+        lib.smooth_polyline_c.argtypes = [
+            c_dbl_p, ctypes.c_int,
+            ctypes.c_int,
+            c_dbl_p,
+        ]
+        lib.smooth_polyline_c.restype = ctypes.c_int
+
+        lib.rdp_simplify_c.argtypes = [
+            c_dbl_p, ctypes.c_int,
+            ctypes.c_double,
+            c_dbl_p,
+        ]
+        lib.rdp_simplify_c.restype = ctypes.c_int
+
+        lib.fit_cubic_beziers_c.argtypes = [
+            c_dbl_p, ctypes.c_int,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            c_dbl_p, ctypes.c_int,
+            c_int_p, ctypes.c_int,
+            c_int_p,
+        ]
+        lib.fit_cubic_beziers_c.restype = ctypes.c_int
+
+        lib.simplify_and_fit_em_c.argtypes = [
+            c_dbl_p, ctypes.c_int,
+            ctypes.c_double, ctypes.c_double, ctypes.c_int,
+            ctypes.c_double, ctypes.c_double,
+            c_dbl_p, c_int_p,
+            c_dbl_p, ctypes.c_int, c_int_p,
+            c_int_p, ctypes.c_int, c_int_p,
+            c_int_p, c_dbl_p,
+        ]
+        lib.simplify_and_fit_em_c.restype = ctypes.c_int
+
         _LIB = lib
     except Exception:
         _LIB = None
@@ -340,3 +374,186 @@ def stroke_ribbon_sweep_native(
     if n_out < 2:
         return None
     return pts_out[:n_out], tang_out[:n_out], left_out[:n_out], right_out[:n_out]
+
+
+def smooth_polyline_native(pts: Any, passes: int = 1) -> list[tuple[float, float]] | None:
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    arr = np.ascontiguousarray(pts, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] < 2:
+        return []
+    if arr.shape[1] > 2:
+        arr = np.ascontiguousarray(arr[:, :2], dtype=np.float64)
+    n_in = int(arr.shape[0])
+    out = np.empty((n_in, 2), dtype=np.float64)
+    m = lib.smooth_polyline_c(arr.ctypes.data, n_in, int(passes), out.ctypes.data)
+    if m < 0:
+        return None
+    if m == 0:
+        return []
+    return list(zip(out[:m, 0].tolist(), out[:m, 1].tolist()))
+
+
+def rdp_simplify_native(pts: Any, epsilon: float) -> list[tuple[float, float]] | None:
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    arr = np.ascontiguousarray(pts, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] < 2:
+        return []
+    if arr.shape[1] > 2:
+        arr = np.ascontiguousarray(arr[:, :2], dtype=np.float64)
+    n_in = int(arr.shape[0])
+    out = np.empty((n_in, 2), dtype=np.float64)
+    m = lib.rdp_simplify_c(arr.ctypes.data, n_in, float(epsilon), out.ctypes.data)
+    if m < 0:
+        return None
+    if m == 0:
+        return []
+    return list(zip(out[:m, 0].tolist(), out[:m, 1].tolist()))
+
+
+def fit_cubic_beziers_native(
+    pts: Any,
+    max_error: float = 12.0,
+    corner_angle_deg: float = 55.0,
+    min_corner_leg: float = 18.0,
+) -> tuple[list[dict[str, Any]], list[int]] | None:
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    arr = np.ascontiguousarray(pts, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 2:
+        return [], []
+    if arr.shape[1] > 2:
+        arr = np.ascontiguousarray(arr[:, :2], dtype=np.float64)
+    n_in = int(arr.shape[0])
+    max_segs = max(64, n_in * 2)
+    out_segs = np.empty((max_segs, 8), dtype=np.float64)
+    out_corners = np.empty(n_in, dtype=np.int32)
+    n_corners = ctypes.c_int(0)
+    n_segs = lib.fit_cubic_beziers_c(
+        arr.ctypes.data,
+        n_in,
+        float(max_error),
+        float(corner_angle_deg),
+        float(min_corner_leg),
+        out_segs.ctypes.data,
+        max_segs,
+        out_corners.ctypes.data,
+        n_in,
+        ctypes.byref(n_corners),
+    )
+    if n_segs < 0:
+        return None
+    if n_segs == 0:
+        return [], out_corners[:n_corners.value].tolist()
+    rounded = np.round(out_segs[:n_segs], 2).tolist()
+    segments = [
+        {
+            "p0": [row[0], row[1]],
+            "c1": [row[2], row[3]],
+            "c2": [row[4], row[5]],
+            "p1": [row[6], row[7]],
+        }
+        for row in rounded
+    ]
+    return segments, out_corners[:n_corners.value].tolist()
+
+
+def simplify_and_fit_em_native(
+    pts: Any,
+    *,
+    rdp_epsilon_em: float = 8.0,
+    bezier_error_em: float = 14.0,
+    min_points: int = 4,
+    corner_angle_deg: float = 55.0,
+    min_corner_leg_em: float = 18.0,
+) -> dict[str, Any] | None:
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    arr = np.ascontiguousarray(pts, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] <= 0 or arr.shape[1] < 2:
+        return {
+            "points": [],
+            "bezier": [],
+            "turn_pts": [],
+            "fit": {
+                "n_input": 0, "n_simplified": 0, "n_cubic": 0,
+                "rdp_epsilon_em": float(rdp_epsilon_em),
+                "bezier_error_em": float(bezier_error_em),
+                "max_error_em": 0.0,
+            },
+        }
+    if arr.shape[1] > 2:
+        arr = np.ascontiguousarray(arr[:, :2], dtype=np.float64)
+    n_in = int(arr.shape[0])
+    cap = max(n_in, int(min_points), 4)
+    max_segs = max(64, cap * 2)
+    out_simp = np.empty((cap, 2), dtype=np.float64)
+    out_segs = np.empty((max_segs, 8), dtype=np.float64)
+    out_corners = np.empty(cap, dtype=np.int32)
+    n_simp = ctypes.c_int(0)
+    n_segs = ctypes.c_int(0)
+    n_corners = ctypes.c_int(0)
+    n_input = ctypes.c_int(0)
+    max_err = ctypes.c_double(0.0)
+    rc = lib.simplify_and_fit_em_c(
+        arr.ctypes.data, n_in,
+        float(rdp_epsilon_em), float(bezier_error_em), int(min_points),
+        float(corner_angle_deg), float(min_corner_leg_em),
+        out_simp.ctypes.data, ctypes.byref(n_simp),
+        out_segs.ctypes.data, max_segs, ctypes.byref(n_segs),
+        out_corners.ctypes.data, cap, ctypes.byref(n_corners),
+        ctypes.byref(n_input), ctypes.byref(max_err),
+    )
+    if rc < 0:
+        return None
+    ns = int(n_simp.value)
+    ng = int(n_segs.value)
+    nc = int(n_corners.value)
+    ni = int(n_input.value)
+    if ni < 2:
+        pts_list = out_simp[:ns].tolist()
+        return {
+            "points": pts_list,
+            "bezier": [],
+            "turn_pts": [],
+            "fit": {
+                "n_input": ni, "n_simplified": ns, "n_cubic": 0,
+                "rdp_epsilon_em": rdp_epsilon_em,
+                "bezier_error_em": bezier_error_em,
+                "max_error_em": 0.0,
+            },
+        }
+    simp_rounded = np.round(out_simp[:ns], 2).tolist()
+    if ng > 0:
+        seg_rows = np.round(out_segs[:ng], 2).tolist()
+        bezier = [
+            {
+                "p0": [r[0], r[1]],
+                "c1": [r[2], r[3]],
+                "c2": [r[4], r[5]],
+                "p1": [r[6], r[7]],
+            }
+            for r in seg_rows
+        ]
+    else:
+        bezier = []
+    corners_list = out_corners[:nc].tolist()
+    turn_pts = [simp_rounded[i] for i in corners_list if 0 < i < ns - 1]
+    return {
+        "points": simp_rounded,
+        "bezier": bezier,
+        "turn_pts": turn_pts,
+        "fit": {
+            "n_input": ni,
+            "n_simplified": ns,
+            "n_cubic": ng,
+            "rdp_epsilon_em": float(rdp_epsilon_em),
+            "bezier_error_em": float(bezier_error_em),
+            "max_error_em": round(float(max_err.value), 3),
+        },
+    }

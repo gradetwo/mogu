@@ -20,7 +20,13 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
 import numpy as np
-from mogu._native import resample_polyline_native
+from mogu._native import (
+    fit_cubic_beziers_native,
+    rdp_simplify_native,
+    resample_polyline_native,
+    simplify_and_fit_em_native,
+    smooth_polyline_native,
+)
 
 
 Point = tuple[float, float]
@@ -110,6 +116,10 @@ def _perp_distance(p: Point, a: Point, b: Point) -> float:
 
 def _smooth_polyline(points: Sequence[Point], passes: int = 1) -> list[Point]:
     """Light endpoint-preserving [0.25, 0.5, 0.25] smoothing for pixel staircases."""
+    if len(points) >= 12 and passes > 0:
+        res = smooth_polyline_native(points, passes=passes)
+        if res is not None:
+            return res
     pts = _dedupe_points(points, eps=1e-6)
     if len(pts) < 3 or passes <= 0:
         return pts
@@ -123,6 +133,10 @@ def _smooth_polyline(points: Sequence[Point], passes: int = 1) -> list[Point]:
 
 def rdp_simplify(points: Sequence[Point], epsilon: float) -> list[Point]:
     """Ramer-Douglas-Peucker simplification preserving endpoints."""
+    if len(points) >= 12 and epsilon > 0.0:
+        res = rdp_simplify_native(points, epsilon=epsilon)
+        if res is not None:
+            return res
     pts = _dedupe_points(points, eps=1e-7)
     if len(pts) <= 2 or epsilon <= 0.0:
         return pts
@@ -288,6 +302,15 @@ def fit_cubic_beziers(points: Sequence[Point], *, max_error: float = 12.0, corne
     Returns ``(segments, corner_indices)``.  Each segment is a dict with ``p0``,
     ``c1``, ``c2``, ``p1``.  Corner indices index into ``points``.
     """
+    if len(points) >= 4:
+        res = fit_cubic_beziers_native(
+            points,
+            max_error=max_error,
+            corner_angle_deg=corner_angle_deg,
+            min_corner_leg=min_corner_leg,
+        )
+        if res is not None:
+            return res
     pts = _dedupe_points(points, eps=1e-6)
     if len(pts) < 2:
         return [], []
@@ -352,6 +375,17 @@ def simplify_and_fit_em(
 
     Returns a dict consumed by Stage 1/2 and GlyphIR bridging.
     """
+    if len(points_em) >= 4:
+        res = simplify_and_fit_em_native(
+            points_em,
+            rdp_epsilon_em=rdp_epsilon_em,
+            bezier_error_em=bezier_error_em,
+            min_points=min_points,
+            corner_angle_deg=corner_angle_deg,
+            min_corner_leg_em=min_corner_leg_em,
+        )
+        if res is not None:
+            return res
     pts = _dedupe_points(points_em, eps=1e-5)
     if len(pts) < 2:
         return {
@@ -383,18 +417,28 @@ def simplify_and_fit_em(
         corner_angle_deg=corner_angle_deg,
         min_corner_leg=min_corner_leg_em,
     )
-    # Measure fit residual against the simplified polyline (capped sampling for speed).
+    # Measure fit residual against the simplified polyline (vectorized evaluation).
     max_err = 0.0
     if bezier:
-        samples = _resample_polyline(simplified, min(48, max(8, len(simplified) * 4)))
-        # For each simplified vertex evaluate nearest sampled curve point.
-        curve_pts: list[Point] = []
+        t_grid = np.linspace(0.0, 1.0, 13, dtype=np.float64)
+        mt = 1.0 - t_grid
+        b0 = (mt * mt * mt)[:, None]
+        b1 = (3.0 * mt * mt * t_grid)[:, None]
+        b2 = (3.0 * mt * t_grid * t_grid)[:, None]
+        b3 = (t_grid * t_grid * t_grid)[:, None]
+        chunks = []
         for seg in bezier:
-            ctrl = (tuple(seg["p0"]), tuple(seg["c1"]), tuple(seg["c2"]), tuple(seg["p1"]))
-            curve_pts.extend(_bezier_eval(ctrl, k / 12.0) for k in range(13))
-        if curve_pts:
-            for p in simplified:
-                max_err = max(max_err, min(_dist(p, q) for q in curve_pts))
+            p0 = np.asarray(seg["p0"], dtype=np.float64)
+            c1 = np.asarray(seg["c1"], dtype=np.float64)
+            c2 = np.asarray(seg["c2"], dtype=np.float64)
+            p1 = np.asarray(seg["p1"], dtype=np.float64)
+            chunks.append(b0 * p0 + b1 * c1 + b2 * c2 + b3 * p1)
+        if chunks:
+            curve_arr = np.vstack(chunks)
+            simp_arr = np.asarray(simplified, dtype=np.float64)
+            diff = simp_arr[:, None, :] - curve_arr[None, :, :]
+            d2 = diff[:, :, 0] * diff[:, :, 0] + diff[:, :, 1] * diff[:, :, 1]
+            max_err = float(np.sqrt(np.min(d2, axis=1)).max())
     turn_pts = [list(simplified[i]) for i in corner_indices if 0 < i < len(simplified) - 1]
     return {
         "points": [[round(x, 2), round(y, 2)] for x, y in simplified],

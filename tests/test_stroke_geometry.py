@@ -175,3 +175,39 @@ def test_bridge_carries_simplified_curve_and_font_consumes_it():
     assert st["curve_fit"]["n_cubic"] == 1
     poly = stroke_ir_to_polygon(st, max_chord_em=20.0)
     assert len(poly) >= 8
+
+
+def test_native_c99_geometry_parity():
+    import math
+    import mogu._native as nat
+    from mogu.corpus import stroke_geometry as sg
+
+    if not nat.native_available():
+        return
+    orig_lib = nat._LIB
+    pts = [
+        (100.0 + i * 3.2, 200.0 + 45.0 * math.sin(i * 0.12) + (i > 40) * (i - 40) * 4.5)
+        for i in range(90)
+    ]
+    try:
+        s_c = sg._smooth_polyline(pts, passes=3)
+        r_c = sg.rdp_simplify(pts, epsilon=4.0)
+        f_c = sg.fit_cubic_beziers(pts, max_error=12.0)
+        sf_c = sg.simplify_and_fit_em(pts)
+
+        nat._LIB = None
+        s_py = sg._smooth_polyline(pts, passes=3)
+        r_py = sg.rdp_simplify(pts, epsilon=4.0)
+        f_py = sg.fit_cubic_beziers(pts, max_error=12.0)
+        sf_py = sg.simplify_and_fit_em(pts)
+    finally:
+        nat._LIB = orig_lib
+
+    assert len(s_c) == len(s_py)
+    assert max(math.hypot(a[0] - b[0], a[1] - b[1]) for a, b in zip(s_c, s_py)) < 1e-11
+    assert r_c == r_py
+    assert f_c == f_py
+    assert sf_c["points"] == sf_py["points"]
+    assert sf_c["bezier"] == sf_py["bezier"]
+    assert sf_c["turn_pts"] == sf_py["turn_pts"]
+    assert abs(sf_c["fit"]["max_error_em"] - sf_py["fit"]["max_error_em"]) <= 0.002

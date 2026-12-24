@@ -593,3 +593,578 @@ int stroke_ribbon_sweep_c(
     free(wr);
     return n;
 }
+
+/* =========================================================================
+ * 8. Polyline dedupe + endpoint-preserving [0.25, 0.5, 0.25] smoothing
+ * ========================================================================= */
+static int dedupe_points_c(const double *pts, int n, double eps, double *out) {
+    int m = 0;
+    for (int i = 0; i < n; ++i) {
+        double x = pts[2 * i];
+        double y = pts[2 * i + 1];
+        if (!isfinite(x) || !isfinite(y)) continue;
+        if (m == 0 || hypot(x - out[2 * (m - 1)], y - out[2 * (m - 1) + 1]) > eps) {
+            out[2 * m] = x;
+            out[2 * m + 1] = y;
+            ++m;
+        }
+    }
+    return m;
+}
+
+int smooth_polyline_c(
+    const double *pts_in, int n_in,
+    int passes,
+    double *pts_out
+) {
+    if (n_in <= 0) return 0;
+    int m = dedupe_points_c(pts_in, n_in, 1e-6, pts_out);
+    if (m < 3 || passes <= 0) return m;
+
+    double *tmp = (double *)malloc((size_t)(2 * m) * sizeof(double));
+    if (!tmp) return m;
+    double *src = pts_out;
+    double *dst = tmp;
+
+    for (int p = 0; p < passes; ++p) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2 * (m - 1)] = src[2 * (m - 1)];
+        dst[2 * (m - 1) + 1] = src[2 * (m - 1) + 1];
+        for (int i = 1; i < m - 1; ++i) {
+            dst[2 * i]     = 0.25 * src[2 * (i - 1)]     + 0.5 * src[2 * i]     + 0.25 * src[2 * (i + 1)];
+            dst[2 * i + 1] = 0.25 * src[2 * (i - 1) + 1] + 0.5 * src[2 * i + 1] + 0.25 * src[2 * (i + 1) + 1];
+        }
+        double *swap = src;
+        src = dst;
+        dst = swap;
+    }
+    if (src != pts_out) {
+        memcpy(pts_out, src, (size_t)(2 * m) * sizeof(double));
+    }
+    free(tmp);
+    return m;
+}
+
+/* =========================================================================
+ * 9. Ramer-Douglas-Peucker polyline simplification (endpoint-preserving)
+ * ========================================================================= */
+int rdp_simplify_c(
+    const double *pts_in, int n_in,
+    double epsilon,
+    double *pts_out
+) {
+    if (n_in <= 0) return 0;
+    double *pts = (double *)malloc((size_t)(2 * n_in) * sizeof(double));
+    if (!pts) return -1;
+    int m = dedupe_points_c(pts_in, n_in, 1e-7, pts);
+    if (m <= 2 || epsilon <= 0.0) {
+        memcpy(pts_out, pts, (size_t)(2 * m) * sizeof(double));
+        free(pts);
+        return m;
+    }
+
+    unsigned char *keep = (unsigned char *)calloc((size_t)m, 1);
+    int *stack_lo = (int *)malloc((size_t)(m + 4) * sizeof(int));
+    int *stack_hi = (int *)malloc((size_t)(m + 4) * sizeof(int));
+    if (!keep || !stack_lo || !stack_hi) {
+        free(pts); free(keep); free(stack_lo); free(stack_hi);
+        return -1;
+    }
+
+    keep[0] = 1;
+    keep[m - 1] = 1;
+    int sp = 0;
+    stack_lo[sp] = 0;
+    stack_hi[sp] = m - 1;
+    ++sp;
+
+    while (sp > 0) {
+        --sp;
+        int lo = stack_lo[sp];
+        int hi = stack_hi[sp];
+        if (hi <= lo + 1) continue;
+
+        double ax = pts[2 * lo], ay = pts[2 * lo + 1];
+        double bx = pts[2 * hi], by = pts[2 * hi + 1];
+        double dx = bx - ax, dy = by - ay;
+        double denom = hypot(dx, dy);
+
+        int best_i = -1;
+        double best_d = -1.0;
+        if (denom < 1e-12) {
+            for (int i = lo + 1; i < hi; ++i) {
+                double d = hypot(pts[2 * i] - ax, pts[2 * i + 1] - ay);
+                if (d > best_d) {
+                    best_d = d;
+                    best_i = i;
+                }
+            }
+        } else {
+            double inv_denom = 1.0 / denom;
+            for (int i = lo + 1; i < hi; ++i) {
+                double d = fabs((pts[2 * i] - ax) * dy - (pts[2 * i + 1] - ay) * dx) * inv_denom;
+                if (d > best_d) {
+                    best_d = d;
+                    best_i = i;
+                }
+            }
+        }
+        if (best_d > epsilon && best_i > 0) {
+            keep[best_i] = 1;
+            stack_lo[sp] = lo;
+            stack_hi[sp] = best_i;
+            ++sp;
+            stack_lo[sp] = best_i;
+            stack_hi[sp] = hi;
+            ++sp;
+        }
+    }
+
+    int out_n = 0;
+    for (int i = 0; i < m; ++i) {
+        if (keep[i]) {
+            pts_out[2 * out_n] = pts[2 * i];
+            pts_out[2 * out_n + 1] = pts[2 * i + 1];
+            ++out_n;
+        }
+    }
+    free(pts);
+    free(keep);
+    free(stack_lo);
+    free(stack_hi);
+    return out_n;
+}
+
+/* =========================================================================
+ * 10. Piecewise Cubic Bezier Fitting (Schneider + Newton-Raphson)
+ * ========================================================================= */
+typedef struct {
+    double p0x, p0y, c1x, c1y, c2x, c2y, p3x, p3y;
+} CubicSegC;
+
+static void unit_vec_c(double vx, double vy, double fx, double fy, double *ox, double *oy) {
+    double n = hypot(vx, vy);
+    if (n < 1e-12) {
+        *ox = fx;
+        *oy = fy;
+    } else {
+        *ox = vx / n;
+        *oy = vy / n;
+    }
+}
+
+static void generate_cubic_c(
+    const double *pts, int n,
+    const double *u,
+    double t1x, double t1y,
+    double t2x, double t2y,
+    CubicSegC *out
+) {
+    double p0x = pts[0], p0y = pts[1];
+    double p3x = pts[2 * (n - 1)], p3y = pts[2 * (n - 1) + 1];
+    double c00 = 0.0, c01 = 0.0, c11 = 0.0;
+    double x0 = 0.0, x1 = 0.0;
+
+    for (int i = 0; i < n; ++i) {
+        double ui = u[i];
+        double mt = 1.0 - ui;
+        double mt2 = mt * mt;
+        double ui2 = ui * ui;
+        double b0 = mt2 * mt;
+        double b1 = 3.0 * mt2 * ui;
+        double b2 = 3.0 * mt * ui2;
+        double b3 = ui2 * ui;
+
+        double a1x = b1 * t1x, a1y = b1 * t1y;
+        double a2x = b2 * t2x, a2y = b2 * t2y;
+        c00 += a1x * a1x + a1y * a1y;
+        c01 += a1x * a2x + a1y * a2y;
+        c11 += a2x * a2x + a2y * a2y;
+
+        double tmpx = pts[2 * i]     - (b0 * p0x + b3 * p3x);
+        double tmpy = pts[2 * i + 1] - (b0 * p0y + b3 * p3y);
+        x0 += a1x * tmpx + a1y * tmpy;
+        x1 += a2x * tmpx + a2y * tmpy;
+    }
+
+    double det = c00 * c11 - c01 * c01;
+    double alpha1 = 0.0, alpha2 = 0.0;
+    if (fabs(det) >= 1e-12) {
+        alpha1 = (x0 * c11 - x1 * c01) / det;
+        alpha2 = (c00 * x1 - c01 * x0) / det;
+    }
+    double seg_len = hypot(p3x - p0x, p3y - p0y);
+    double limit = seg_len * 1.5;
+    if (limit < 1.0) limit = 1.0;
+    if (alpha1 < 1e-6 || alpha2 < 1e-6 || alpha1 > limit || alpha2 > limit) {
+        alpha1 = alpha2 = seg_len / 3.0;
+    }
+    out->p0x = p0x; out->p0y = p0y;
+    out->c1x = p0x + t1x * alpha1; out->c1y = p0y + t1y * alpha1;
+    out->c2x = p3x + t2x * alpha2; out->c2y = p3y + t2y * alpha2;
+    out->p3x = p3x; out->p3y = p3y;
+}
+
+static double max_cubic_err_c(const double *pts, int n, const CubicSegC *c, const double *u, int *best_i) {
+    double best = -1.0;
+    int bi = 1;
+    for (int i = 0; i < n; ++i) {
+        double t = u[i];
+        double mt = 1.0 - t;
+        double mt2 = mt * mt;
+        double t2 = t * t;
+        double b0 = mt2 * mt, b1 = 3.0 * mt2 * t, b2 = 3.0 * mt * t2, b3 = t2 * t;
+        double qx = b0 * c->p0x + b1 * c->c1x + b2 * c->c2x + b3 * c->p3x;
+        double qy = b0 * c->p0y + b1 * c->c1y + b2 * c->c2y + b3 * c->p3y;
+        double d = hypot(pts[2 * i] - qx, pts[2 * i + 1] - qy);
+        if (d > best) {
+            best = d;
+            bi = i;
+        }
+    }
+    *best_i = bi;
+    return best;
+}
+
+static void reparameterize_cubic_c(
+    const double *pts, int n,
+    const CubicSegC *c,
+    const double *u_in,
+    double *u_out
+) {
+    for (int i = 0; i < n; ++i) {
+        double t = u_in[i];
+        double mt = 1.0 - t;
+        double mt2 = mt * mt;
+        double t2 = t * t;
+        double b0 = mt2 * mt, b1 = 3.0 * mt2 * t, b2 = 3.0 * mt * t2, b3 = t2 * t;
+        double qx = b0 * c->p0x + b1 * c->c1x + b2 * c->c2x + b3 * c->p3x;
+        double qy = b0 * c->p0y + b1 * c->c1y + b2 * c->c2y + b3 * c->p3y;
+
+        double d1x = 3.0 * mt2 * (c->c1x - c->p0x) + 6.0 * mt * t * (c->c2x - c->c1x) + 3.0 * t2 * (c->p3x - c->c2x);
+        double d1y = 3.0 * mt2 * (c->c1y - c->p0y) + 6.0 * mt * t * (c->c2y - c->c1y) + 3.0 * t2 * (c->p3y - c->c2y);
+
+        double d2x = 6.0 * mt * (c->c2x - 2.0 * c->c1x + c->p0x) + 6.0 * t * (c->p3x - 2.0 * c->c2x + c->c1x);
+        double d2y = 6.0 * mt * (c->c2y - 2.0 * c->c1y + c->p0y) + 6.0 * t * (c->p3y - 2.0 * c->c2y + c->c1y);
+
+        double dx = qx - pts[2 * i];
+        double dy = qy - pts[2 * i + 1];
+        double num = dx * d1x + dy * d1y;
+        double den = d1x * d1x + d1y * d1y + dx * d2x + dy * d2y;
+        double nt = (fabs(den) > 1e-12) ? (t - num / den) : t;
+        if (nt < 0.0) nt = 0.0;
+        else if (nt > 1.0) nt = 1.0;
+        u_out[i] = nt;
+    }
+}
+
+static void emit_cubic_seg_c(const CubicSegC *c, double *out_segs, int *n_segs, int max_segs) {
+    if (*n_segs >= max_segs) return;
+    double *dst = out_segs + 8 * (*n_segs);
+    dst[0] = c->p0x; dst[1] = c->p0y;
+    dst[2] = c->c1x; dst[3] = c->c1y;
+    dst[4] = c->c2x; dst[5] = c->c2y;
+    dst[6] = c->p3x; dst[7] = c->p3y;
+    ++(*n_segs);
+}
+
+static void fit_cubic_rec_c(
+    const double *pts, int n,
+    double t1x, double t1y,
+    double t2x, double t2y,
+    double max_error,
+    int depth,
+    double *u_buf,
+    double *u2_buf,
+    double *out_segs, int *n_segs, int max_segs
+) {
+    if (*n_segs >= max_segs) return;
+    if (n <= 2) {
+        double p0x = pts[0], p0y = pts[1];
+        double p3x = pts[2 * (n - 1)], p3y = pts[2 * (n - 1) + 1];
+        double third = hypot(p3x - p0x, p3y - p0y) / 3.0;
+        CubicSegC seg = {
+            p0x, p0y,
+            p0x + t1x * third, p0y + t1y * third,
+            p3x + t2x * third, p3y + t2y * third,
+            p3x, p3y
+        };
+        emit_cubic_seg_c(&seg, out_segs, n_segs, max_segs);
+        return;
+    }
+
+    u_buf[0] = 0.0;
+    for (int i = 1; i < n; ++i) {
+        u_buf[i] = u_buf[i - 1] + hypot(pts[2 * i] - pts[2 * (i - 1)], pts[2 * i + 1] - pts[2 * (i - 1) + 1]);
+    }
+    double total = u_buf[n - 1];
+    if (total < 1e-12) {
+        for (int i = 0; i < n; ++i) u_buf[i] = (double)i / (double)(n - 1);
+    } else {
+        double inv = 1.0 / total;
+        for (int i = 0; i < n; ++i) u_buf[i] *= inv;
+    }
+
+    CubicSegC ctrl;
+    generate_cubic_c(pts, n, u_buf, t1x, t1y, t2x, t2y, &ctrl);
+    int split_i = 1;
+    double err = max_cubic_err_c(pts, n, &ctrl, u_buf, &split_i);
+    if (err <= max_error) {
+        emit_cubic_seg_c(&ctrl, out_segs, n_segs, max_segs);
+        return;
+    }
+
+    if (err <= max_error * 4.0 && depth < 5) {
+        for (int iter = 0; iter < 3; ++iter) {
+            reparameterize_cubic_c(pts, n, &ctrl, u_buf, u2_buf);
+            generate_cubic_c(pts, n, u2_buf, t1x, t1y, t2x, t2y, &ctrl);
+            err = max_cubic_err_c(pts, n, &ctrl, u2_buf, &split_i);
+            if (err <= max_error) {
+                emit_cubic_seg_c(&ctrl, out_segs, n_segs, max_segs);
+                return;
+            }
+        }
+    }
+
+    if (depth >= 12 || n < 3) {
+        emit_cubic_seg_c(&ctrl, out_segs, n_segs, max_segs);
+        return;
+    }
+
+    if (split_i < 1) split_i = 1;
+    if (split_i > n - 2) split_i = n - 2;
+    int ip = split_i > 0 ? split_i - 1 : 0;
+    int inx = split_i + 1 < n ? split_i + 1 : n - 1;
+    double tsx, tsy;
+    unit_vec_c(pts[2 * inx] - pts[2 * ip], pts[2 * inx + 1] - pts[2 * ip + 1], t1x, t1y, &tsx, &tsy);
+
+    fit_cubic_rec_c(pts, split_i + 1, t1x, t1y, -tsx, -tsy, max_error, depth + 1, u_buf, u2_buf, out_segs, n_segs, max_segs);
+    fit_cubic_rec_c(pts + 2 * split_i, n - split_i, tsx, tsy, t2x, t2y, max_error, depth + 1, u_buf, u2_buf, out_segs, n_segs, max_segs);
+}
+
+int fit_cubic_beziers_c(
+    const double *pts_in, int n_in,
+    double max_error,
+    double corner_angle_deg,
+    double min_corner_leg,
+    double *out_segs, int max_segs,
+    int *out_corners, int max_corners,
+    int *out_n_corners
+) {
+    *out_n_corners = 0;
+    if (n_in < 2) return 0;
+
+    double *pts = (double *)malloc((size_t)(2 * n_in) * sizeof(double));
+    double *u_buf = (double *)malloc((size_t)n_in * sizeof(double));
+    double *u2_buf = (double *)malloc((size_t)n_in * sizeof(double));
+    int *corners = (int *)malloc((size_t)n_in * sizeof(int));
+    if (!pts || !u_buf || !u2_buf || !corners) {
+        free(pts); free(u_buf); free(u2_buf); free(corners);
+        return -1;
+    }
+
+    int m = dedupe_points_c(pts_in, n_in, 1e-6, pts);
+    if (m < 2) {
+        free(pts); free(u_buf); free(u2_buf); free(corners);
+        return 0;
+    }
+
+    const double rad2deg = 180.0 / 3.14159265358979323846;
+    int nc = 0;
+    for (int i = 1; i < m - 1; ++i) {
+        double v1x = pts[2 * i]     - pts[2 * (i - 1)];
+        double v1y = pts[2 * i + 1] - pts[2 * (i - 1) + 1];
+        double v2x = pts[2 * (i + 1)]     - pts[2 * i];
+        double v2y = pts[2 * (i + 1) + 1] - pts[2 * i + 1];
+        double l1 = hypot(v1x, v1y);
+        double l2 = hypot(v2x, v2y);
+        if (l1 < min_corner_leg || l2 < min_corner_leg) continue;
+        double cosang = (v1x * v2x + v1y * v2y) / (l1 * l2);
+        if (cosang < -1.0) cosang = -1.0;
+        else if (cosang > 1.0) cosang = 1.0;
+        double turn = acos(cosang) * rad2deg;
+        if (turn >= corner_angle_deg) {
+            corners[nc++] = i;
+        }
+    }
+
+    int copy_c = nc < max_corners ? nc : max_corners;
+    for (int i = 0; i < copy_c; ++i) out_corners[i] = corners[i];
+    *out_n_corners = copy_c;
+
+    int n_segs = 0;
+    int start = 0;
+    for (int r = 0; r <= nc; ++r) {
+        int end = (r < nc) ? corners[r] : (m - 1);
+        int run_len = end - start + 1;
+        if (run_len >= 2) {
+            const double *run = pts + 2 * start;
+            if (run_len == 2) {
+                double p0x = run[0], p0y = run[1], p3x = run[2], p3y = run[3];
+                double third = hypot(p3x - p0x, p3y - p0y) / 3.0;
+                double t1x, t1y;
+                unit_vec_c(p3x - p0x, p3y - p0y, 1.0, 0.0, &t1x, &t1y);
+                CubicSegC seg = {
+                    p0x, p0y,
+                    p0x + t1x * third, p0y + t1y * third,
+                    p3x - t1x * third, p3y - t1y * third,
+                    p3x, p3y
+                };
+                emit_cubic_seg_c(&seg, out_segs, &n_segs, max_segs);
+            } else {
+                double t1x, t1y, t2x, t2y;
+                unit_vec_c(run[2] - run[0], run[3] - run[1], 1.0, 0.0, &t1x, &t1y);
+                unit_vec_c(
+                    run[2 * (run_len - 1)]     - run[2 * (run_len - 2)],
+                    run[2 * (run_len - 1) + 1] - run[2 * (run_len - 2) + 1],
+                    1.0, 0.0, &t2x, &t2y
+                );
+                fit_cubic_rec_c(
+                    run, run_len,
+                    t1x, t1y, -t2x, -t2y,
+                    max_error, 0,
+                    u_buf, u2_buf,
+                    out_segs, &n_segs, max_segs
+                );
+            }
+        }
+        start = end;
+    }
+
+    free(pts);
+    free(u_buf);
+    free(u2_buf);
+    free(corners);
+    return n_segs;
+}
+
+/* =========================================================================
+ * 11. Fused simplify_and_fit_em (zero Python<->NumPy round-trip overhead)
+ * ========================================================================= */
+int simplify_and_fit_em_c(
+    const double *pts_in, int n_in,
+    double rdp_epsilon_em,
+    double bezier_error_em,
+    int min_points,
+    double corner_angle_deg,
+    double min_corner_leg_em,
+    double *out_simp, int *out_n_simp,
+    double *out_segs, int max_segs, int *out_n_segs,
+    int *out_corners, int max_corners, int *out_n_corners,
+    int *out_n_input,
+    double *out_max_err
+) {
+    *out_n_simp = 0;
+    *out_n_segs = 0;
+    *out_n_corners = 0;
+    *out_n_input = 0;
+    *out_max_err = 0.0;
+    if (n_in <= 0) return 0;
+
+    int cap = n_in > min_points ? n_in : min_points;
+    double *pts = (double *)malloc((size_t)(2 * cap) * sizeof(double));
+    double *smooth = (double *)malloc((size_t)(2 * cap) * sizeof(double));
+    double *simp = (double *)malloc((size_t)(2 * cap) * sizeof(double));
+    if (!pts || !smooth || !simp) {
+        free(pts); free(smooth); free(simp);
+        return -1;
+    }
+
+    int m = dedupe_points_c(pts_in, n_in, 1e-5, pts);
+    *out_n_input = m;
+    if (m < 2) {
+        if (m == 1) {
+            out_simp[0] = pts[0];
+            out_simp[1] = pts[1];
+            *out_n_simp = 1;
+        }
+        free(pts); free(smooth); free(simp);
+        return 0;
+    }
+
+    double length = 0.0;
+    for (int i = 1; i < m; ++i) {
+        length += hypot(pts[2 * i] - pts[2 * (i - 1)], pts[2 * i + 1] - pts[2 * (i - 1) + 1]);
+    }
+
+    int ms = smooth_polyline_c(pts, m, 2, smooth);
+    int mr = rdp_simplify_c(smooth, ms, rdp_epsilon_em, simp);
+
+    double thresh = min_corner_leg_em > 30.0 ? min_corner_leg_em : 30.0;
+    int target_min = (length >= thresh) ? min_points : (min_points < 2 ? min_points : 2);
+    if (mr == 2 && target_min > 2 && m > target_min) {
+        int res = resample_polyline_c(smooth, ms, target_min, simp);
+        if (res > 0) mr = res;
+    }
+
+    int mfinal = dedupe_points_c(simp, mr, 1e-5, out_simp);
+    if (mfinal < 2) {
+        out_simp[0] = pts[0]; out_simp[1] = pts[1];
+        out_simp[2] = pts[2 * (m - 1)]; out_simp[3] = pts[2 * (m - 1) + 1];
+        mfinal = 2;
+    }
+    *out_n_simp = mfinal;
+
+    int nc = 0;
+    int nsegs = fit_cubic_beziers_c(
+        out_simp, mfinal,
+        bezier_error_em, corner_angle_deg, min_corner_leg_em,
+        out_segs, max_segs,
+        out_corners, max_corners, &nc
+    );
+    if (nsegs < 0) nsegs = 0;
+    *out_n_segs = nsegs;
+    *out_n_corners = nc;
+
+    /* Compute max residual error against simplified vertices using 13 samples/segment */
+    double max_err = 0.0;
+    if (nsegs > 0) {
+        int n_curve = nsegs * 13;
+        double *cpts = (double *)malloc((size_t)(2 * n_curve) * sizeof(double));
+        if (cpts) {
+            int idx = 0;
+            for (int s = 0; s < nsegs; ++s) {
+                const double *seg = out_segs + 8 * s;
+                /* Match Python's rounded control points */
+                double p0x = floor(seg[0] * 100.0 + 0.5) * 0.01;
+                double p0y = floor(seg[1] * 100.0 + 0.5) * 0.01;
+                double c1x = floor(seg[2] * 100.0 + 0.5) * 0.01;
+                double c1y = floor(seg[3] * 100.0 + 0.5) * 0.01;
+                double c2x = floor(seg[4] * 100.0 + 0.5) * 0.01;
+                double c2y = floor(seg[5] * 100.0 + 0.5) * 0.01;
+                double p3x = floor(seg[6] * 100.0 + 0.5) * 0.01;
+                double p3y = floor(seg[7] * 100.0 + 0.5) * 0.01;
+                for (int k = 0; k < 13; ++k) {
+                    double t = (double)k / 12.0;
+                    double mt = 1.0 - t;
+                    double mt2 = mt * mt;
+                    double t2 = t * t;
+                    double b0 = mt2 * mt, b1 = 3.0 * mt2 * t, b2 = 3.0 * mt * t2, b3 = t2 * t;
+                    cpts[2 * idx]     = b0 * p0x + b1 * c1x + b2 * c2x + b3 * p3x;
+                    cpts[2 * idx + 1] = b0 * p0y + b1 * c1y + b2 * c2y + b3 * p3y;
+                    ++idx;
+                }
+            }
+            for (int i = 0; i < mfinal; ++i) {
+                double px = out_simp[2 * i], py = out_simp[2 * i + 1];
+                double best_d2 = 1e300;
+                for (int j = 0; j < idx; ++j) {
+                    double dx = px - cpts[2 * j];
+                    double dy = py - cpts[2 * j + 1];
+                    double d2 = dx * dx + dy * dy;
+                    if (d2 < best_d2) best_d2 = d2;
+                }
+                double d = sqrt(best_d2);
+                if (d > max_err) max_err = d;
+            }
+            free(cpts);
+        }
+    }
+    *out_max_err = max_err;
+
+    free(pts);
+    free(smooth);
+    free(simp);
+    return 0;
+}
