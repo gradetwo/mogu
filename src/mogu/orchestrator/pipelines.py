@@ -1463,10 +1463,11 @@ def run_font_pipeline(
     auto_quarantine_structural: bool = True,
     homogenize: bool = True,
     yanshi_qa: bool = True,
-    yanshi_qa_limit: int = 8,
+    yanshi_qa_limit: int = 24,
     yanshi_qa_fit_bin: str | None = None,
     yanshi_qa_workers: int | None = None,
-    yanshi_qa_apply: bool = False,
+    yanshi_qa_apply: bool = True,
+    include_skeletons: bool = True,
 ) -> dict[str, Any]:
     """Full font release pipeline: Collect -> Build TTF -> DB register -> Specimens -> Raster Veto -> Batched FontQA."""
     cfg.ensure_dirs()
@@ -1486,7 +1487,39 @@ def run_font_pipeline(
         from mogu.ir.canonical import canonical_script
         resolved_style = canonical_script(resolved_style)
 
-        sm.transition("outline_building", payload={"master_id": master_id, "glyph_count": len(glyph_irs)})
+        # Bridge L1 category skeletons (10,200 chars) into the compile set for characters
+        # that have no accepted observed glyph.  Without this, assembled/mixed skeletons
+        # never reach font compilation and families silently cover only observed chars.
+        skeleton_bridged_count = 0
+        if include_skeletons and not authentic_only:
+            try:
+                from mogu.corpus.bridge import load_category_skeleton_irs
+
+                skel_path = cfg.paths.layer1_dir / resolved_style / "skeleton.jsonl"
+                existing_chars = {str(g.get("char") or "") for g in glyph_irs}
+                skel_irs = load_category_skeleton_irs(
+                    skel_path, script=resolved_style, exclude_chars=existing_chars
+                )
+                for sk_ir in skel_irs:
+                    prov = sk_ir.setdefault("provenance", {})
+                    prov["master_id"] = master_id
+                    prov["calligrapher"] = prov.get("calligrapher") or ""
+                    prov["style_master_id"] = master_id
+                if skel_irs:
+                    glyph_irs.extend(skel_irs)
+                    skeleton_bridged_count = len(skel_irs)
+                    logger.info("bridged %d L1 skeletons for %s (%s)", skeleton_bridged_count, master_id, resolved_style)
+            except Exception as exc:  # noqa: BLE001 - skeleton bridge is additive, observed glyphs still compile
+                logger.warning("L1 skeleton bridge skipped for %s: %s", master_id, exc)
+
+        sm.transition(
+            "outline_building",
+            payload={
+                "master_id": master_id,
+                "glyph_count": len(glyph_irs),
+                "skeleton_bridged_count": skeleton_bridged_count,
+            },
+        )
         by_char_variants: dict[str, list[dict[str, Any]]] = {}
         for g_ir in glyph_irs:
             ch_k = str(g_ir.get("char") or "")
@@ -1537,6 +1570,14 @@ def run_font_pipeline(
         sm.transition("compiled", payload={"build_id": res.build_id, "compiled_count": res.compiled_count})
 
         build_dir = res.manifest_path.parent
+        if skeleton_bridged_count:
+            try:
+                _m = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+                _m["l1_skeleton_bridged_count"] = skeleton_bridged_count
+                _m["l1_skeleton_source"] = f"layer1_categories/{resolved_style}/skeleton.jsonl"
+                res.manifest_path.write_text(json.dumps(_m, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
         sheets = render_font_qa_sheets(
             res.ttf_path,
             build_dir / "qa_sheets",
@@ -1651,7 +1692,7 @@ def run_font_pipeline(
                     )
                     yanshi_qa_status = str(yanshi_qa_report.get("status") or "error")
                     yanshi_qa_report_path = str(yanshi_qa_report.get("report_path") or "")
-                    attach_yanshi_qa_to_manifest(build_dir, yanshi_qa_report)
+                    attach_yanshi_qa_to_manifest(build_dir, yanshi_qa_report, repo=repo)
                     if yanshi_qa_apply:
                         for item in yanshi_qa_report.get("results") or []:
                             if not item.get("flagged"):
@@ -1798,6 +1839,14 @@ def run_font_pipeline(
             repo.update_font_qa_status(res.build_id, qa_status)
             sm.transition("published" if qa_status in ("passed", "passed_sampled") else "failed", payload={"qa_status": qa_status})
 
+        if skeleton_bridged_count:
+            try:
+                _m2 = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+                _m2["l1_skeleton_bridged_count"] = skeleton_bridged_count
+                _m2["l1_skeleton_source"] = f"layer1_categories/{resolved_style}/skeleton.jsonl"
+                res.manifest_path.write_text(json.dumps(_m2, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
         return {
             "run_id": sm.run_id,
             "state": sm.state,
@@ -1807,6 +1856,7 @@ def run_font_pipeline(
             "woff_path": str(res.woff_path) if res.woff_path else None,
             "manifest_path": str(res.manifest_path),
             "compiled_count": res.compiled_count,
+            "l1_skeleton_bridged_count": skeleton_bridged_count,
             "failed_count": len(res.failed_glyphs),
             "gb2312_covered": res.coverage["gb2312_covered"],
             "sheets": sheets,

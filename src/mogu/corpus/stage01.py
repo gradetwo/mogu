@@ -494,22 +494,38 @@ def _normalize_stroke_segment(x1: int, y1: int, x2: int, y2: int) -> tuple[int, 
 
 
 def _classify_stroke(ang: float, chord_norm: float, dy: int, dx: int) -> str:
+    """Classify one oriented stroke segment from its canonical angle/chord (0..1000 em).
+
+    The input segment has already been direction-normalised for stable storage
+    (horizontal: left->right; vertical: top->bottom), so the *line* orientation in the
+    image frame (y down) is what matters, not the signed traversal vector:
+      * gentle slope (|ang| <= 22 deg)          -> heng
+      * near vertical (|ang| ~ 90 deg)          -> shu
+      * short diagonal (< ~17% em)              -> dian
+      * up-right diagonal (ang < -25, long)     -> pie  (short version -> ti)
+      * down-right diagonal (ang > +25)         -> na
+    Previously the direction-based branches (dy<0, dx<0) were unreachable after
+    normalisation, collapsing almost all diagonals into na or dian and inflating
+    heng/shu/ti while starving pie/dian.
+    """
     abs_ang = abs(ang)
     if abs_ang <= 22.0:
-        if chord_norm < 60.0 and abs_ang > 12.0:
+        if chord_norm < 90.0 and abs_ang > 10.0:
             return "dian"
         return "heng"
     if abs(abs_ang - 90.0) <= 20.0:
         return "shu"
-    if chord_norm < 55.0 and abs_ang > 25.0:
+    # A short slanted stroke is a dot; longer negative-slope strokes are pie/ti.
+    if chord_norm < 150.0 and abs_ang > 25.0:
         return "dian"
-    if dy < 0 and dx > 0:
-        return "ti"
-    if dx < 0 and dy >= 0:
-        return "pie"
-    if dx >= 0 and dy >= 0:
+    if ang < -22.0:
+        return "ti" if chord_norm < 240.0 else "pie"
+    if ang > 22.0:
         return "na"
-    return "dian"
+    # Small residual band around ±22 deg: treat as dot if short, else pie/na by sign.
+    if chord_norm < 180.0:
+        return "dian"
+    return "pie" if ang < 0.0 else "na"
 
 
 def _merge_collinear_segments(segs: list[tuple[float, int, int, int, int, float]]) -> list[tuple[float, int, int, int, int, float]]:

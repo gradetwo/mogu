@@ -10,6 +10,7 @@ import os
 import pickle
 import tempfile
 import time
+import statistics
 import unicodedata
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -85,6 +86,79 @@ def glyph_ir_is_better(cand: dict[str, Any], cur: dict[str, Any]) -> bool:
     return str(cand.get("glyph_id", "")) < str(cur.get("glyph_id", ""))
 
 
+
+
+def glyph_style_descriptor(ir_doc: dict[str, Any]) -> tuple[float, float, float, float, float] | None:
+    """Compute a compact script/style signature for variant-consistency selection.
+
+    Dimensions: bbox aspect (w/h), vertical-stroke slant, mean brush width, ink density,
+    and centreline curvature.  Used to prefer the variant closest to the master's median
+    style so mixed script hands do not leak into one family.
+    """
+    strokes = ir_doc.get("strokes")
+    if not isinstance(strokes, list) or not strokes:
+        return None
+    xs: list[float] = []
+    ys: list[float] = []
+    widths: list[float] = []
+    slants: list[float] = []
+    curve_terms: list[float] = []
+    ink_area = 0.0
+    for st in strokes:
+        if not isinstance(st, dict):
+            continue
+        pts_raw = st.get("centerline_em") or st.get("centerline_simplified") or st.get("centerline_fine") or []
+        pts: list[tuple[float, float]] = []
+        for q in pts_raw:
+            try:
+                x, y = float(q[0]), float(q[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if math.isfinite(x) and math.isfinite(y):
+                pts.append((x, y))
+        if len(pts) < 2:
+            continue
+        wlist = [float(v) for v in (st.get("widths_em") or []) if isinstance(v, (int, float)) and math.isfinite(float(v))]
+        wmean = (sum(wlist) / len(wlist)) if wlist else 60.0
+        wmean = max(1.0, wmean)
+        widths.append(wmean)
+        xs.extend(p[0] for p in pts)
+        ys.extend(p[1] for p in pts)
+        arc = 0.0
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            arc += math.hypot(x1 - x0, y1 - y0)
+        ink_area += arc * wmean
+        chord = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+        if chord > 120.0:
+            curve_terms.append(max(0.0, min(2.0, arc / max(1.0, chord) - 1.0)))
+        dx = pts[-1][0] - pts[0][0]
+        dy = pts[-1][1] - pts[0][1]
+        if abs(dy) > 160.0 and abs(dy) >= abs(dx) * 1.2:
+            slants.append(max(-1.5, min(1.5, dx / dy)))
+    if len(xs) < 2 or not widths:
+        return None
+    w = max(1.0, max(xs) - min(xs))
+    h = max(1.0, max(ys) - min(ys))
+    aspect = max(0.2, min(5.0, w / h))
+    stroke_w = max(0.005, min(0.35, (sum(widths) / len(widths)) / 1000.0))
+    density = max(0.0, min(3.0, ink_area / (w * h)))
+    slant = sum(slants) / len(slants) if slants else 0.0
+    curvature = sum(curve_terms) / len(curve_terms) if curve_terms else 0.0
+    return (round(aspect, 4), round(slant, 4), round(stroke_w, 4), round(density, 4), round(curvature, 4))
+
+
+def _style_centroid(descs: list[tuple[float, ...]]) -> tuple[float, ...] | None:
+    if not descs:
+        return None
+    return tuple(float(statistics.median(d[i] for d in descs)) for i in range(5))
+
+
+def style_distance_to_centroid(desc: tuple[float, ...] | None, centroid: tuple[float, ...] | None) -> float:
+    if desc is None or centroid is None:
+        return 0.0
+    # Scales roughly one standard deviation for natural calligraphy variation.
+    scales = (0.28, 0.22, 0.035, 0.30, 0.38)
+    return sum(abs(desc[i] - centroid[i]) / scales[i] for i in range(5))
 
 
 def gc_outline_cache(
@@ -507,6 +581,8 @@ def build_ttf_font(
             ch_k: inject_physics_prior_tips([ir], physics_prior)[0]
             for ch_k, ir in alt_glyph_irs.items()
         }
+    _style_descs = [d for d in (glyph_style_descriptor(g) for g in glyph_irs) if d is not None]
+    style_centroid = _style_centroid(_style_descs)
     upm = cfg.fonts.units_per_em
     ascender = cfg.fonts.ascender
     descender = cfg.fonts.descender
@@ -532,6 +608,7 @@ def build_ttf_font(
 
     failed_glyphs: list[dict[str, str]] = []
     skipped_by_charset = 0
+    skipped_by_charset_chars: list[str] = []
     source_ir_hashes: list[str] = []
     cache_hits = 0
 
@@ -575,6 +652,12 @@ def build_ttf_font(
         cache_key_val = hashlib.sha256(
             f"v2:{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}".encode("utf-8")
         ).hexdigest()[:24]
+        desc = glyph_style_descriptor(ir_doc)
+        rank = glyph_quality_rank(ir_doc)
+        sdist = style_distance_to_centroid(desc, style_centroid)
+        # Quality gates stay primary; among equally valid variants prefer the one closest
+        # to the master's median style so mixed hands/scripts are not selected arbitrarily.
+        selection_key = (rank[0], rank[1], rank[2], -round(sdist, 5)) + tuple(rank[3:])
         return {
             "ir": ir_doc,
             "char": ch_val,
@@ -585,12 +668,15 @@ def build_ttf_font(
             "cache_file": cache_dir / f"{cache_key_val}.json",
             "contours": None,
             "error": None,
-            "rank": glyph_quality_rank(ir_doc),
+            "rank": rank,
+            "style": desc,
+            "style_dist": round(sdist, 5),
+            "selection_key": selection_key,
         }
 
     def _entry_is_better(cand: dict[str, Any], cur: dict[str, Any]) -> bool:
-        if cand["rank"] != cur["rank"]:
-            return cand["rank"] > cur["rank"]
+        if cand["selection_key"] != cur["selection_key"]:
+            return cand["selection_key"] > cur["selection_key"]
         return str(cand["gid"]) < str(cur["gid"])
 
     primary_entries: list[dict[str, Any]] = []
@@ -604,6 +690,8 @@ def build_ttf_font(
             continue
         if allowed_chars is not None and ch not in allowed_chars:
             skipped_by_charset += 1
+            if len(skipped_by_charset_chars) < 500:
+                skipped_by_charset_chars.append(ch)
             continue
         cp = ord(ch)
         entry = _make_entry(ir, ch, cp)
@@ -621,7 +709,7 @@ def build_ttf_font(
             else:
                 fallback_by_cp.setdefault(cp, []).append(entry)
     for cp, lst in fallback_by_cp.items():
-        lst.sort(key=lambda e: e["rank"], reverse=True)
+        lst.sort(key=lambda e: e["selection_key"], reverse=True)
 
     cold_entries: list[dict[str, Any]] = []
     for entry in primary_entries:
@@ -751,7 +839,7 @@ def build_ttf_font(
             "selected_glyph_id": chosen_gid,
             "candidate_glyph_ids": candidate_gids,
             "skipped_glyph_ids": [g for g in candidate_gids if g != chosen_gid],
-            "policy": "accepted>topology>soft_iou>confidence>(-loss), tie-break glyph_id",
+            "policy": "accepted>topology_count>topology>style_consistency>soft_iou>confidence>(-loss), tie-break glyph_id",
         }
         duplicate_glyphs.append(rec)
         if chosen_gid is not None:
@@ -760,6 +848,11 @@ def build_ttf_font(
                 f"{len(candidate_gids) - 1} weaker variant(s)"
             )
 
+    if skipped_by_charset:
+        build_warnings.append(
+            f"skipped_by_charset: {skipped_by_charset} accepted glyph(s) were outside charset '{charset}' "
+            f"(sample={''.join(skipped_by_charset_chars[:24])})"
+        )
     if not seen_codepoints:
         build_warnings.append(
             "no_compiled_glyphs: every input glyph was skipped by charset/filter or failed "
@@ -952,6 +1045,13 @@ def build_ttf_font(
         "weight": weight,
         "charset": charset or "all",
         "skipped_by_charset": skipped_by_charset,
+        "skipped_by_charset_chars": skipped_by_charset_chars,
+        "style_consistency_selection": {
+            "enabled": style_centroid is not None,
+            "centroid": list(style_centroid) if style_centroid is not None else None,
+            "dimensions": ["aspect", "vertical_slant", "brush_width", "ink_density", "curvature"],
+            "policy": "quality gates first; among equal-rank variants choose minimum distance to master median style",
+        },
         "license": "MITNC-1.0",
         "ttf_path": str(ttf_path),
         "ttf_sha256": ttf_sha,

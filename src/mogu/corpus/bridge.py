@@ -394,6 +394,150 @@ def stage2_row_to_glyph_ir(
     return ir, None
 
 
+def _is_hanzi(ch: str) -> bool:
+    if len(ch) != 1:
+        return False
+    cp = ord(ch)
+    return 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0x20000 <= cp <= 0x2FA1F
+
+
+def skeleton_row_to_glyph_ir(
+    row: dict[str, Any], *, script: str | None = None, validate: bool = True
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Convert one L1 category-skeleton row into a synthetic canonical GlyphIR.
+
+    L1 skeletons cover the full 10,200-character GB2312/compatibility inventory, while
+    the ``glyphs`` table only holds accepted real observations.  Bridging the skeleton
+    lets font compilation consume assembled/mixed skeletons for characters lacking an
+    observed glyph instead of silently dropping them.  Provenance is explicitly
+    synthetic so QA/authentic-only paths can tell them apart from observed glyphs.
+    """
+    ch = str(row.get("char") or "")
+    if not _is_hanzi(ch):
+        return None, "non_hanzi"
+    sc = str(script or row.get("script") or "").strip().lower()
+    if sc not in CANONICAL_SCRIPTS:
+        return None, "non_canonical_script"
+    source = str(row.get("source") or "assembled").strip().lower()
+    raw_strokes = row.get("strokes")
+    if not isinstance(raw_strokes, list) or not raw_strokes:
+        return None, "empty_strokes"
+    strokes: list[dict[str, Any]] = []
+    for st in raw_strokes:
+        if not isinstance(st, dict):
+            continue
+        pts: list[list[float]] = []
+        for p in st.get("centerline_mean_em") or []:
+            xy = _finite_xy(p)
+            if xy is not None:
+                pts.append([max(-50.0, min(1050.0, xy[0])), max(-50.0, min(1050.0, xy[1]))])
+        if len(pts) < 2:
+            continue
+        try:
+            wid = float(st.get("width_mean_em") or 70.0)
+        except (TypeError, ValueError):
+            wid = 70.0
+        wid = wid if math.isfinite(wid) and wid > 0 else 70.0
+        # centerline_mean_em is already in the 0..1000 em frame (Stage 1 normalized).
+        width_em = [round(wid, 2)] * len(pts)
+        radius = round(wid * 0.5, 2)
+        strokes.append({
+            "stroke_index": len(strokes),
+            "kind": str(st.get("kind") or "unknown"),
+            "slot": int(st.get("slot") or 0),
+            "centerline_em": [[round(x, 2), round(y, 2)] for x, y in pts],
+            "widths_em": width_em,
+            "width_left_em": [radius] * len(pts),
+            "width_right_em": [radius] * len(pts),
+            "pressure_profile": [1.0] * len(pts),
+        })
+    if not strokes:
+        return None, "no_valid_strokes"
+    conf = float(row.get("confidence") or (0.55 if source == "assembled" else 0.72))
+    conf = max(0.05, min(1.0, conf))
+    master_id = f"category_{sc}"
+    digest = hashlib.sha1(f"{sc}:{ch}:{row.get('builder_version','')}".encode("utf-8")).hexdigest()[:12]
+    ir: dict[str, Any] = {
+        "schema_version": "callig-ir/2.0",
+        "glyph_id": f"{master_id}/skeleton/{ch}/{digest}",
+        "char": ch,
+        "script": sc,
+        "variant": "traditional",
+        "em_size": 1000,
+        "source_to_em": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        "source": {
+            "plate_id": f"l1_skeleton:{sc}:{ch}",
+            "crop_sha256": digest,
+            "dataset_id": "l1_category_skeleton",
+            "source_id": f"l1:{sc}",
+            "record_id": f"{sc}:{ch}",
+        },
+        "provenance": {
+            "master_id": master_id,
+            "work_id": f"l1:{sc}",
+            "provenance_grade": "synthetic",
+            "generated_from": "mogu_l1_category_skeleton",
+            "ingest_run_id": "l1_skeleton_bridge_v1",
+            "script_category": sc,
+            "calligrapher": "",
+            "skeleton_source": source,
+            "n_observed_glyphs": int(row.get("n_observed_glyphs") or 0),
+            "n_observed_masters": int(row.get("n_observed_masters") or 0),
+            "builder_version": str(row.get("builder_version") or ""),
+        },
+        "strokes": strokes,
+        "metrics": {
+            "stroke_count": len(strokes),
+            "skeleton_source": source,
+            "layout": row.get("layout") if isinstance(row.get("layout"), dict) else {},
+        },
+        "quality": {"accepted": True, "confidence": round(conf, 4)},
+    }
+    if validate:
+        try:
+            validate_ir(ir)
+        except (ValidationError, ValueError, TypeError) as exc:
+            return None, f"schema_invalid:{str(exc)[:120]}"
+    return ir, None
+
+
+def load_category_skeleton_irs(
+    skeleton_path: str | Path,
+    *,
+    script: str | None = None,
+    exclude_chars: Iterable[str] = (),
+    include_observed: bool = True,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Load L1 category skeletons as GlyphIRs, skipping chars already covered (unless requested)."""
+    excluded = {str(c) for c in exclude_chars}
+    out: list[dict[str, Any]] = []
+    path = Path(skeleton_path)
+    if not path.exists():
+        return out
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            ch = str(row.get("char") or "")
+            if ch in excluded:
+                continue
+            if not include_observed and str(row.get("source") or "") == "observed":
+                continue
+            ir, _reason = skeleton_row_to_glyph_ir(row, script=script)
+            if ir is None:
+                continue
+            out.append(ir)
+            if limit is not None and len(out) >= limit:
+                break
+    return out
+
+
 def _resolve_master_filter(repo: Repository, master: str) -> tuple[str | None, str | None]:
     """Resolve a Stage 3 master_key (or raw calligrapher name) to SQL filter values."""
     m = str(master or "").strip()

@@ -593,6 +593,12 @@ def build_category_skeleton(
                 },
                 "builder_version": version,
             }
+            try:
+                from mogu.stats.script_grammar import apply_script_geometry_grammar
+
+                rec = apply_script_geometry_grammar(rec)
+            except Exception:
+                pass
             fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
     tmp_jsonl.replace(skel_jsonl)

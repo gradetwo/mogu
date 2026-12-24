@@ -122,17 +122,19 @@ def test_stage2_direction_and_script_priors():
     angles = [s["chord_angle_deg"] for s in out["stroke_keypoints"]]
     assert max(angles) < 7.0 and min(angles) > -3.0
 
-    # Running/cursive and unknown scripts must not be flattened or axis-adjusted.
+    # Running/cursive and unknown scripts now receive a gentle adaptive axis correction
+    # (jitter reduced) without being flattened to a strict 0-degree orthodox prior.
     run_out = optimize_stage1_features("十", "running", {}, {"has_horizontal_stroke": True}, [heng_a, heng_b])
     assert run_out["rule_mode"] == "running_cursive_adaptive"
-    assert run_out["prior_log"]["axis_adjusted"] == 0
-    for got, orig in zip(run_out["stroke_keypoints"], [heng_a, heng_b]):
-        assert got["entry_pt"] == orig["entry_pt"] and got["exit_pt"] == orig["exit_pt"]
-        assert got["body_samples"] == orig["body_samples"]
+    assert run_out["prior_log"]["axis_adjusted"] >= 1
+    assert run_out["prior_log"]["axis_jitter_after_deg"] < run_out["prior_log"]["axis_jitter_before_deg"]
+    run_angles = [s["chord_angle_deg"] for s in run_out["stroke_keypoints"]]
+    assert max(abs(a) for a in run_angles) > 2.0
     unk_out = optimize_stage1_features("十", None, {}, {"has_horizontal_stroke": True}, [heng_a, heng_b])
     assert unk_out["rule_mode"] == "unknown_adaptive"
     assert unk_out["effective_script"] == "unknown"
-    assert unk_out["prior_log"]["axis_adjusted"] == 0
+    assert unk_out["prior_log"]["axis_adjusted"] >= 1
+    assert unk_out["prior_log"]["axis_jitter_after_deg"] < unk_out["prior_log"]["axis_jitter_before_deg"]
 
 
 def test_stage2_run_resume_and_cli(tmp_path: Path):

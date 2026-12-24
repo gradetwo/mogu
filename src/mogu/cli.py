@@ -535,10 +535,23 @@ def _cmd_font(args: argparse.Namespace) -> int:
         try:
             glyph_rows = repo.query_glyphs(master_id=args.master, accepted=True)
             glyph_irs = [repo.load_ir(r) for r in glyph_rows]
+            style = canonical_script(args.script or (glyph_rows[0].get("script", "kai") if glyph_rows else "kai"))
+            skeleton_bridged = 0
+            if getattr(args, "skeletons", True) and glyph_irs:
+                try:
+                    from mogu.corpus.bridge import load_category_skeleton_irs
+
+                    skel_path = cfg.paths.layer1_dir / style / "skeleton.jsonl"
+                    existing = {str(g.get("char") or "") for g in glyph_irs}
+                    sk_irs = load_category_skeleton_irs(skel_path, script=style, exclude_chars=existing)
+                    if sk_irs:
+                        glyph_irs.extend(sk_irs)
+                        skeleton_bridged = len(sk_irs)
+                except Exception:
+                    skeleton_bridged = 0
             if not glyph_irs:
                 _print_json({"status": "no_accepted_glyphs", "master": args.master})
                 return 2
-            style = canonical_script(args.script or glyph_rows[0].get("script", "kai"))
             physics_prior = None
             style_pack_path = cfg.paths.layer2_dir / args.master / "style_pack.json"
             if style_pack_path.exists():
@@ -568,12 +581,21 @@ def _cmd_font(args: argparse.Namespace) -> int:
                 qa_status="pending_qa",
                 manifest_path=res.manifest_path,
             )
+            if skeleton_bridged:
+                try:
+                    _bm = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+                    _bm["l1_skeleton_bridged_count"] = skeleton_bridged
+                    _bm["l1_skeleton_source"] = f"layer1_categories/{style}/skeleton.jsonl"
+                    res.manifest_path.write_text(json.dumps(_bm, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
             _print_json(
                 {
                     "build_id": res.build_id,
                     "ttf_path": str(res.ttf_path),
                     "manifest_path": str(res.manifest_path),
                     "compiled_count": res.compiled_count,
+                    "l1_skeleton_bridged_count": skeleton_bridged,
                     "failed_count": len(res.failed_glyphs),
                     "gb2312_covered": res.coverage["gb2312_covered"],
                     "charset": args.charset,
@@ -811,10 +833,11 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 authentic_only=bool(args.authentic_only),
                 max_overview_pages=args.max_overview_pages,
                 yanshi_qa=bool(getattr(args, "yanshi_qa", True)),
-                yanshi_qa_limit=int(getattr(args, "yanshi_qa_limit", 8) or 8),
+                yanshi_qa_limit=int(getattr(args, "yanshi_qa_limit", 24) or 24),
                 yanshi_qa_fit_bin=getattr(args, "yanshi_qa_fit_bin", None),
                 yanshi_qa_workers=getattr(args, "yanshi_qa_workers", None),
-                yanshi_qa_apply=bool(getattr(args, "yanshi_qa_apply", False)),
+                yanshi_qa_apply=bool(getattr(args, "yanshi_qa_apply", True)),
+                include_skeletons=bool(getattr(args, "include_skeletons", True)),
             )
             _print_json(res)
             return 0 if (
@@ -1390,6 +1413,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_fb.add_argument("--script", default=None, help="Optional script override (default: infer from ingested glyphs)")
     p_fb.add_argument("--charset", default="gb2312")
     p_fb.add_argument("--weight", default="Regular")
+    p_fb.add_argument(
+        "--skeletons",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Bridge L1 category skeletons for chars without accepted observed glyphs (default: on)",
+    )
     p_fb.set_defaults(func=_cmd_font)
 
     p_fq = font_sub.add_parser("qa")
@@ -1481,11 +1510,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_pf.add_argument("--yanshi-qa", dest="yanshi_qa", action="store_true", default=True,
                       help="Run chained yanshi-fit structure/energy QA on the compiled TTF when the binary is available")
     p_pf.add_argument("--no-yanshi-qa", dest="yanshi_qa", action="store_false", help="Disable chained yanshi-fit QA")
-    p_pf.add_argument("--yanshi-qa-limit", type=int, default=8, help="Sampled glyph count for chained yanshi QA")
+    p_pf.add_argument("--yanshi-qa-limit", type=int, default=24, help="Sampled glyph count for chained yanshi QA")
     p_pf.add_argument("--yanshi-qa-fit-bin", default=None, help="Explicit yanshi-fit binary path for chained QA")
     p_pf.add_argument("--yanshi-qa-workers", type=int, default=None)
-    p_pf.add_argument("--yanshi-qa-apply", action="store_true",
-                      help="Enqueue flagged glyphs into the human review queue")
+    p_pf.add_argument("--yanshi-qa-apply", dest="yanshi_qa_apply", action="store_true", default=True,
+                      help="Enqueue flagged glyphs into the human review queue (default: on)")
+    p_pf.add_argument("--no-yanshi-qa-apply", dest="yanshi_qa_apply", action="store_false",
+                      help="Do not enqueue flagged glyphs")
+    p_pf.add_argument("--skeletons", dest="include_skeletons", action=argparse.BooleanOptionalAction, default=True,
+                      help="Bridge L1 category skeletons for uncovered chars (default: on)")
     p_pf.set_defaults(func=_cmd_pipeline)
 
     p_corpus = sub.add_parser("corpus", help="External calligraphy corpus harvest, SQLite registry, stats & queries")

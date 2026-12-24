@@ -51,6 +51,8 @@ def union_and_validate_polygons(
     margin_em: float = 250.0,
     simplify_tol: float = 0.4,
     upm: float = 1000.0,
+    cleanup_radius: float = 0.6,
+    min_ring_area: float = 0.0,
 ) -> tuple[list[list[tuple[float, float]]], dict[str, Any]]:
     """Union stroke polygons via skia-pathops OpBuilder (non-zero winding) and validate geometry."""
     if not polygons:
@@ -74,6 +76,20 @@ def union_and_validate_polygons(
             for pg in polys:
                 if pg.is_empty or pg.area < 1.0:
                     continue
+                # Morphological opening (erode then dilate by the same tiny radius) removes
+                # hairline spurs / paper-fibre spikes attached to the stroke boundary while
+                # preserving the overall stroke body and enclosed counters.
+                if cleanup_radius and cleanup_radius > 0:
+                    try:
+                        cleaned = pg.buffer(-cleanup_radius, join_style=2).buffer(cleanup_radius, join_style=2)
+                        if not cleaned.is_empty and cleaned.area >= max(1.0, pg.area * 0.55):
+                            pg = cleaned if isinstance(cleaned, Polygon) else max(
+                                (g for g in getattr(cleaned, "geoms", []) if isinstance(g, Polygon) and not g.is_empty),
+                                key=lambda g: g.area,
+                                default=pg,
+                            )
+                    except Exception:  # noqa: BLE001
+                        pass
                 # Orient exterior CCW (+1) and interior holes CW (-1) so WINDING fill preserves closed-loop counters
                 pg = orient_polygon(pg, sign=1.0)
                 ext = [(float(x), float(y)) for x, y in list(pg.exterior.coords)[:-1]]
@@ -156,6 +172,42 @@ def union_and_validate_polygons(
         raise OutlineValidationError("Boolean union produced zero non-degenerate contours")
 
     upm_val = max(1.0, float(upm))
+    # Remove tiny noise islands/specks and enforce a consistent nesting orientation:
+    # even-depth rings (outer boundaries) are CCW (+), odd-depth rings (counters) are CW (-).
+    ring_min = float(min_ring_area) if min_ring_area and min_ring_area > 0 else upm_val * upm_val * 0.00003
+    kept: list[tuple[list[tuple[float, float]], Polygon]] = []
+    for c in contours:
+        try:
+            pg = Polygon(c)
+            if pg.is_empty or pg.area < ring_min:
+                continue
+            kept.append((c, pg))
+        except Exception:  # noqa: BLE001
+            continue
+    if not kept:
+        raise OutlineValidationError("All union contours were below minimum ring area")
+    normalised: list[list[tuple[float, float]]] = []
+    for i, (ring, pg) in enumerate(kept):
+        try:
+            probe = pg.representative_point()
+        except Exception:  # noqa: BLE001
+            probe = None
+        depth = 0
+        if probe is not None:
+            for j, (_other_ring, other_pg) in enumerate(kept):
+                if i == j:
+                    continue
+                try:
+                    if other_pg.contains(probe):
+                        depth += 1
+                except Exception:  # noqa: BLE001
+                    continue
+        want_positive = (depth % 2 == 0)
+        area = _polygon_area(ring)
+        if (area >= 0) != want_positive:
+            ring = list(reversed(ring))
+        normalised.append(ring)
+    contours = normalised
     lo, hi = -margin_em, upm_val + margin_em
     for contour in contours:
         for x, y in contour:
@@ -207,8 +259,10 @@ def union_and_validate_polygons(
             validated_contours.append(contour)
     contours = validated_contours
 
+    final_areas = [_polygon_area(c) for c in contours]
     stats = {
         "contour_count": len(contours),
+        "hole_count": sum(1 for a in final_areas if a < 0),
         "area_ratio": round(area_ratio, 5),
         "point_count": sum(len(c) for c in contours),
     }

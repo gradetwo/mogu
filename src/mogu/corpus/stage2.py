@@ -407,8 +407,16 @@ def optimize_stage1_features(
     jitter_before = 0.0
     jitter_after = 0.0
 
-    if is_orthodox and working:
+    if working:
+        # Orthodox scripts follow a strict horizontal/vertical prior; running/cursive
+        # (and unknown) scripts use a gentler adaptive correction toward the glyph's
+        # own median axis so their natural slant is reduced without being flattened.
         prior = AXIS_PRIOR_DEG.get(eff, {"heng": 0.0, "shu": 90.0})
+        is_adaptive = not is_orthodox
+        heng_tol = 35.0 if is_adaptive else 28.0
+        shu_tol = 28.0 if is_adaptive else 18.0
+        arc_cap = 1.45 if is_adaptive else MAX_AXIS_ARC_RATIO
+        delta_cap = 14.0 if is_adaptive else MAX_AXIS_DELTA
         for cls in AXIS_CLASSES:
             idxs: list[int] = []
             angles: list[float] = []
@@ -418,11 +426,11 @@ def optimize_stage1_features(
                 pts = _stroke_points(st)
                 _, _, chord, ang = _chord_and_angle(pts)
                 arc = float(st.get("arc_chord_ratio") or 1.0)
-                if chord < MIN_AXIS_CHORD or arc > MAX_AXIS_ARC_RATIO:
+                if chord < MIN_AXIS_CHORD or arc > arc_cap:
                     continue
-                if cls == "heng" and abs(ang) > 28.0:
+                if cls == "heng" and abs(ang) > heng_tol:
                     continue
-                if cls == "shu" and abs(_ang_diff(ang, 90.0)) > 18.0:
+                if cls == "shu" and abs(_ang_diff(ang, 90.0)) > shu_tol:
                     continue
                 idxs.append(i)
                 angles.append(ang)
@@ -440,9 +448,16 @@ def optimize_stage1_features(
                 target = prior[cls]
             for i, ang in zip(idxs, angles):
                 delta = _ang_diff(target, ang)
-                if abs(delta) > MAX_AXIS_DELTA:
+                if abs(delta) > delta_cap:
                     continue
-                if len(idxs) >= 2:
+                if is_adaptive:
+                    if len(idxs) >= 2:
+                        factor = 0.12 if abs(delta) <= 10.0 else 0.20
+                        max_adj = 4.0
+                    else:
+                        factor = 0.06
+                        max_adj = 1.5
+                elif len(idxs) >= 2:
                     factor = 0.22 if abs(delta) <= 10.0 else 0.35
                     max_adj = 6.0
                 else:
@@ -459,18 +474,6 @@ def optimize_stage1_features(
                 _, _, _, ang2 = _chord_and_angle(_stroke_points(working[i]))
                 after_angles.append(ang2)
             jitter_after += _axis_jitter(after_angles)
-    elif working:
-        # Diagnostics only: adaptive/unknown glyphs keep their geometry untouched.
-        for cls in AXIS_CLASSES:
-            angles = []
-            for st in working:
-                if st.get("stroke_class") != cls:
-                    continue
-                _, _, chord, ang = _chord_and_angle(_stroke_points(st))
-                if chord >= MIN_AXIS_CHORD and abs(ang - (0.0 if cls == "heng" else 90.0)) <= 25.0:
-                    angles.append(ang)
-            jitter_before += _axis_jitter(angles)
-            jitter_after += _axis_jitter(angles)
 
     # Re-simplify and re-fit geometry after orientation/axis changes.  Legacy strokes
     # that already carry simplified geometry are always refreshed; untouched adaptive
