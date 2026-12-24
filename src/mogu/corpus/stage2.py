@@ -128,12 +128,22 @@ def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
         out["turn_pts"] = [list(p) for p in reversed(out["turn_pts"])]
     if isinstance(out.get("centerline_simplified"), list):
         out["centerline_simplified"] = [list(p) for p in reversed(out["centerline_simplified"])]
+    # bridge._stroke_ir prefers centerline_fine; keep it in sync with the reversed direction.
+    if isinstance(out.get("centerline_fine"), list):
+        out["centerline_fine"] = [list(p) for p in reversed(out["centerline_fine"])]
     if isinstance(out.get("width_samples_em"), list):
         out["width_samples_em"] = list(reversed(out["width_samples_em"]))
-    if isinstance(out.get("width_left_samples_em"), list):
-        out["width_left_samples_em"] = list(reversed(out["width_left_samples_em"]))
-    if isinstance(out.get("width_right_samples_em"), list):
-        out["width_right_samples_em"] = list(reversed(out["width_right_samples_em"]))
+    # Reversing travel direction flips the local normal by 180 degrees, so the ink
+    # previously measured on the left is now on the right: swap left/right widths.
+    wl = out.get("width_left_samples_em")
+    wr = out.get("width_right_samples_em")
+    if isinstance(wl, list) and isinstance(wr, list):
+        out["width_left_samples_em"] = list(reversed(wr))
+        out["width_right_samples_em"] = list(reversed(wl))
+    elif isinstance(wl, list):
+        out["width_left_samples_em"] = list(reversed(wl))
+    elif isinstance(wr, list):
+        out["width_right_samples_em"] = list(reversed(wr))
     bez = out.get("centerline_bezier")
     if isinstance(bez, list) and bez:
         rev_bez = []
@@ -214,6 +224,11 @@ def _apply_axis_rotation(stroke: dict[str, Any], delta_deg: float) -> dict[str, 
     if isinstance(out.get("centerline_simplified"), list):
         out["centerline_simplified"] = [
             [_round1(q[0]), _round1(q[1])] for q in _rotate_xy(out["centerline_simplified"], cx, cy, delta_deg)
+        ]
+    # bridge._stroke_ir prefers centerline_fine; rotate it with the same pivot/angle.
+    if isinstance(out.get("centerline_fine"), list):
+        out["centerline_fine"] = [
+            [_round1(q[0]), _round1(q[1])] for q in _rotate_xy(out["centerline_fine"], cx, cy, delta_deg)
         ]
     if isinstance(out.get("turn_pts"), list):
         out["turn_pts"] = [
