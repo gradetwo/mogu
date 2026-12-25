@@ -13,37 +13,61 @@ from PIL import Image, ImageDraw, ImageFont
 DEFAULT_SIZES = (16, 24, 48, 96)
 
 
-def _cell_topology(sub: np.ndarray, ink_thresh: int = 200) -> tuple[int, int]:
+try:
+    import cv2 as _cv2  # type: ignore
+except Exception:  # noqa: BLE001
+    _cv2 = None
+
+try:
+    from scipy import ndimage as _ndimage  # type: ignore
+except Exception:  # noqa: BLE001
+    _ndimage = None
+
+
+def _cell_topology(
+    sub: np.ndarray,
+    ink_thresh: int = 200,
+    *,
+    ink_mask: np.ndarray | None = None,
+) -> tuple[int, int]:
     """Return (ink_connected_components, enclosed_background_holes) for one glyph cell.
 
     Uses OpenCV when available with a lightweight scipy fallback; never raises.
     """
-    ink = (sub < ink_thresh).astype(np.uint8)
-    if not ink.any():
+    ink = (sub < ink_thresh).astype(np.uint8) if ink_mask is None else ink_mask.view(np.uint8)
+    if ink_mask is None and not ink.any():
         return 0, 0
-    try:
-        import cv2  # type: ignore
-
-        n_ink, _ = cv2.connectedComponents(ink, connectivity=8)
-        ink_comps = max(0, int(n_ink) - 1)
-        bg = (1 - ink).astype(np.uint8)
-        n_bg, labels = cv2.connectedComponents(bg, connectivity=4)
-        border = set(int(v) for v in np.concatenate([labels[0, :], labels[-1, :], labels[:, 0], labels[:, -1]]))
-        holes = sum(1 for lab in range(1, int(n_bg)) if lab not in border)
-        return ink_comps, int(holes)
-    except Exception:  # noqa: BLE001
+    if _cv2 is not None:
         try:
-            from scipy import ndimage  # type: ignore
-
-            _, n_ink = ndimage.label(ink, structure=np.ones((3, 3), dtype=int))
+            n_ink, _ = _cv2.connectedComponents(ink, connectivity=8)
+            ink_comps = max(0, int(n_ink) - 1)
+            bg = np.subtract(1, ink, dtype=np.uint8)
+            n_bg, labels = _cv2.connectedComponents(bg, connectivity=4)
+            if n_bg <= 2:
+                return ink_comps, 0
+            border = set(np.unique(labels[0, :]).tolist())
+            border.update(np.unique(labels[-1, :]).tolist())
+            border.update(np.unique(labels[:, 0]).tolist())
+            border.update(np.unique(labels[:, -1]).tolist())
+            holes = sum(1 for lab in range(1, int(n_bg)) if lab not in border)
+            return ink_comps, int(holes)
+        except Exception:  # noqa: BLE001
+            pass
+    if _ndimage is not None:
+        try:
+            _, n_ink = _ndimage.label(ink, structure=np.ones((3, 3), dtype=int))
             ink_comps = max(0, int(n_ink))
             bg = 1 - ink
-            bg_lab, n_bg = ndimage.label(bg)
-            border = set(int(v) for v in np.concatenate([bg_lab[0, :], bg_lab[-1, :], bg_lab[:, 0], bg_lab[:, -1]]))
+            bg_lab, n_bg = _ndimage.label(bg)
+            border = set(np.unique(bg_lab[0, :]).tolist())
+            border.update(np.unique(bg_lab[-1, :]).tolist())
+            border.update(np.unique(bg_lab[:, 0]).tolist())
+            border.update(np.unique(bg_lab[:, -1]).tolist())
             holes = sum(1 for lab in range(1, int(n_bg) + 1) if lab not in border)
             return ink_comps, int(holes)
         except Exception:  # noqa: BLE001
             return 1, 0
+    return 1, 0
 
 
 def verify_ttf_raster_ink(
@@ -111,7 +135,8 @@ def verify_ttf_raster_ink(
         for i, ch in enumerate(chunk):
             r, c = divmod(i, grid_cols)
             sub = arr[r * cell : (r + 1) * cell, c * cell : (c + 1) * cell]
-            ink_px = int(np.sum(sub < 200))
+            ink_mask = sub < 200
+            ink_px = int(np.count_nonzero(ink_mask))
             ink_ratio = ink_px / cell_area
             ink_ratios.append(ink_ratio)
             issues: list[str] = []
@@ -119,10 +144,11 @@ def verify_ttf_raster_ink(
                 blank_chars.append(ch)
                 issues.append("blank")
             else:
-                ink_comps, holes = _cell_topology(sub)
-                ys, xs = np.nonzero(sub < 200)
-                bbox_h = int(ys.max() - ys.min() + 1) if ys.size else 1
-                bbox_w = int(xs.max() - xs.min() + 1) if xs.size else 1
+                ink_comps, holes = _cell_topology(sub, ink_mask=ink_mask)
+                row_has = np.flatnonzero(ink_mask.any(axis=1))
+                col_has = np.flatnonzero(ink_mask.any(axis=0))
+                bbox_h = int(row_has[-1] - row_has[0] + 1) if row_has.size else 1
+                bbox_w = int(col_has[-1] - col_has[0] + 1) if col_has.size else 1
                 bbox_area = max(1, bbox_h * bbox_w)
                 bbox_ink_ratio = ink_px / float(bbox_area)
                 em_ink_ratio = ink_px / float(max(1, size * size))

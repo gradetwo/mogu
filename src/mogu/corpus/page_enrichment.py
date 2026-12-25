@@ -78,7 +78,7 @@ def _resolve_enrich_lake(
         return None
     dbp = _sqlite_db_path(conn)
     if not dbp:
-        if str(stage_store or "auto").lower() == "parquet":
+        if str(stage_store or "auto").lower() in ("parquet", "lake"):
             raise RuntimeError("native page enrichment needs a file-backed SQLite connection for the control tables")
         return None
     from mogu.store import lakehouse as _lh
@@ -88,7 +88,7 @@ def _resolve_enrich_lake(
     lake = Path(lake).resolve()
     if _lh.table_exists_native(lake, "corpus_stage2"):
         return lake
-    if str(stage_store or "auto").lower() == "parquet":
+    if str(stage_store or "auto").lower() in ("parquet", "lake"):
         raise FileNotFoundError(f"native corpus_stage2 is missing under {lake}")
     return None
 
@@ -103,13 +103,8 @@ def _query_dicts(
     if lake is not None:
         from mogu.store import lakehouse as _lh
         dbp = _sqlite_db_path(conn)
-        qcon = _lh.open_query_connection(dbp, lake, include_sqlite=True)
-        try:
-            cur = qcon.execute(sql, params)
-            cols = [str(d[0]) for d in (cur.description or [])]
-            return [dict(zip(cols, r)) for r in cur.fetchall()]
-        finally:
-            qcon.close()
+        cols, tuples = _lh.query_lake_tuples(dbp, lake, sql, params, include_sqlite=True)
+        return [dict(zip(cols, r)) for r in tuples]
     cur = conn.execute(sql, params)
     cols = [str(d[0]) for d in (cur.description or [])]
     return [dict(zip(cols, r)) for r in cur.fetchall()]
@@ -126,34 +121,38 @@ def _backfill_native_stage2(
     from mogu.store import lakehouse as _lh
 
     src_ids = sorted(author_by_source)
-    qcon = _lh.open_query_connection(db_path, lake, include_sqlite=False)
+    writer = _lh.ParquetStageWriter(
+        lake, db_path, "corpus_stage2", mode="upsert", primary_key=("record_id",),
+    )
+    updated = 0
+    qcon = _lh.open_query_connection(None, lake, include_sqlite=False)
     try:
-        placeholders = ",".join("?" for _ in src_ids)
-        cur = qcon.execute(
-            f"SELECT * FROM corpus_stage2 WHERE source_id IN ({placeholders}) "
-            "AND (calligrapher IS NULL OR TRIM(calligrapher) = '')",
-            src_ids,
-        )
-        cols = [str(d[0]) for d in (cur.description or [])]
-        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+        for i in range(0, len(src_ids), 200):
+            chunk_ids = src_ids[i:i + 200]
+            placeholders = ",".join("?" for _ in chunk_ids)
+            cur = qcon.execute(
+                f"SELECT * FROM corpus_stage2 WHERE source_id IN ({placeholders}) "
+                "AND (calligrapher IS NULL OR TRIM(calligrapher) = '')",
+                chunk_ids,
+            )
+            cols = [str(d[0]) for d in (cur.description or [])]
+            while True:
+                batch = cur.fetchmany(2000)
+                if not batch:
+                    break
+                out_rows: list[dict[str, Any]] = []
+                for raw in batch:
+                    r = dict(zip(cols, raw))
+                    author = author_by_source.get(str(r.get("source_id") or ""))
+                    if not author:
+                        continue
+                    r["calligrapher"] = author
+                    out_rows.append(r)
+                if out_rows:
+                    updated += writer.append(out_rows)
     finally:
         qcon.close()
-    updated = 0
-    out_rows: list[dict[str, Any]] = []
-    for r in rows:
-        author = author_by_source.get(str(r.get("source_id") or ""))
-        if not author:
-            continue
-        r = dict(r)
-        r["calligrapher"] = author
-        out_rows.append(r)
-        updated += 1
-    if out_rows:
-        writer = _lh.ParquetStageWriter(
-            lake, db_path, "corpus_stage2", mode="upsert", primary_key=("record_id",),
-        )
-        for i in range(0, len(out_rows), 2000):
-            writer.append(out_rows[i:i + 2000])
+    if updated:
         # Append-only parts are immediately visible through DuckDB views.  Only
         # compact once enough parts accumulate, to avoid rewriting the large
         # Stage 2 base after every small enrichment batch.

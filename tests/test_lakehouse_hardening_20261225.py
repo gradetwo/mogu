@@ -301,3 +301,103 @@ def test_lakerow_shared_index_and_cached_query_connection(tmp_path: Path) -> Non
     r2 = lh.query_lake_one(db, lake, "SELECT COUNT(*) AS n FROM corpus_stage0")
     assert r2 is not None and int(r2["n"]) == 201
     lh.close_cached_query_connections(lake)
+
+
+def test_yanshi_refine_missing_local_relpath_does_not_crash(tmp_cfg, tmp_path: Path, monkeypatch) -> None:
+    from mogu.corpus import yanshi_refine as yr
+
+    cfg = tmp_cfg
+    db = tmp_path / "mogu.db"
+    db_mod.init_db(db, include_stage_tables=True).close()
+
+    monkeypatch.setattr(
+        yr,
+        "select_low_confidence_rows",
+        lambda *a, **kw: [{
+            "record_id": "rec_missing_img",
+            "char": "永",
+            "script": "kai",
+            "calligrapher": "欧阳询",
+            "confidence": {"score": 0.2},
+            "stroke_count": 5,
+            "strokes": [],
+            "structural": {},
+            "local_relpath": None,
+            "bbox_norm": None,
+        }],
+    )
+    summary = yr.run_refine_low_confidence(
+        cfg, db_path=db, cache_dir=tmp_path / "cache", progress=False, stage_store="sqlite"
+    )
+    assert summary["errors"] == 1
+    assert summary["results"][0]["error"] == "image_missing"
+
+
+def test_page_enrichment_streamed_backfill_and_lake_mode(tmp_path: Path) -> None:
+    from mogu.corpus import page_enrichment as pe
+
+    db = tmp_path / "mogu.db"
+    lake = tmp_path / "lake"
+    conn = db_mod.init_db(db, include_stage_tables=False)
+    try:
+        # 205 sources exercises >1 chunk in _backfill_native_stage2 (chunk size 200)
+        writer = lh.ParquetStageWriter(lake, db, "corpus_stage2", mode="upsert")
+        rows = [
+            {
+                "record_id": f"r_{i}",
+                "source_id": f"s_{i}",
+                "dataset_id": "ds_1",
+                "char": "永",
+                "script": "kai",
+                "effective_script": "kai",
+                "calligrapher": "",
+                "status": "ok",
+                "quality_grade": "A",
+                "rule_mode": "kai",
+                "stroke_count": 5,
+                "direction_fixes": 0,
+                "axis_adjusted": 0,
+                "axis_jitter_before_deg": 0.0,
+                "axis_jitter_after_deg": 0.0,
+                "wobble_before": 0.0,
+                "wobble_after": 0.0,
+                "structural_json": "{}",
+                "style_json": "{}",
+                "strokes_z": b"",
+                "prior_log_json": "{}",
+                "created_at": "2026-12-25T00:00:00Z",
+            }
+            for i in range(205)
+        ]
+        writer.append(rows)
+        lh.compact_table(lake, "corpus_stage2", quiet=True)
+        lh.update_lake_manifest(lake, db_path=db, native_tables=["corpus_stage2"])
+
+        assert pe._resolve_enrich_lake(conn, lake, stage_store="lake") == lake.resolve()
+
+        author_map = {f"s_{i}": "颜真卿" for i in range(205)}
+        updated = pe._backfill_native_stage2(lake, str(db), author_map)
+        assert updated == 205
+        cnt = lh.query_lake_one(db, lake, "SELECT COUNT(*) FROM corpus_stage2 WHERE calligrapher = '颜真卿'")
+        assert cnt is not None and int(cnt[0]) == 205
+    finally:
+        conn.close()
+
+
+def test_render_cell_topology_mask_fast_path_exact_equivalence() -> None:
+    import numpy as np
+    from mogu.font.render import _cell_topology
+
+    # Hollow square ("口"): 1 ink component, 1 enclosed hole
+    cell = np.full((64, 64), 255, dtype=np.uint8)
+    cell[10:54, 10:54] = 0
+    cell[20:44, 20:44] = 255
+    assert _cell_topology(cell) == (1, 1)
+    assert _cell_topology(cell, ink_mask=(cell < 200)) == (1, 1)
+
+    # Two disjoint solid blocks: 2 ink components, 0 holes
+    cell2 = np.full((64, 64), 255, dtype=np.uint8)
+    cell2[10:25, 10:25] = 0
+    cell2[35:50, 35:50] = 0
+    assert _cell_topology(cell2) == (2, 0)
+    assert _cell_topology(cell2, ink_mask=(cell2 < 200)) == (2, 0)

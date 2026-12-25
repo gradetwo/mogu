@@ -10,6 +10,7 @@ unlabeled and continue to be counted as ``unlabeled_skipped`` downstream.
 from __future__ import annotations
 
 import sqlite3
+import sys
 from pathlib import Path
 from collections import defaultdict
 from typing import Any
@@ -246,20 +247,14 @@ def _write_back_native_stage1(
         except Exception:
             pass
     if updated_rows:
-        try:
-            _lh.maybe_compact_table(lake, "corpus_stage1", min_parts=8)
-        except Exception:
-            pass
-        try:
-            _lh.refresh_typed_projections(lake, db_path=db_path, tables=("corpus_stage1_features",))
-        except Exception:
-            pass
-        try:
-            _lh.refresh_lake_duckdb(lake, db_path=None)
-        except Exception:
-            pass
-        try:
-            _lh.update_lake_manifest(lake, db_path=db_path, native_tables=_lh.native_table_names(lake))
-        except Exception:
-            pass
+        for label, fn in (
+            ("maybe_compact_table", lambda: _lh.maybe_compact_table(lake, "corpus_stage1", min_parts=8)),
+            ("refresh_typed_projections", lambda: _lh.refresh_typed_projections(lake, db_path=db_path, tables=("corpus_stage1_features",))),
+            ("refresh_lake_duckdb", lambda: _lh.refresh_lake_duckdb(lake, db_path=None)),
+            ("update_lake_manifest", lambda: _lh.update_lake_manifest(lake, db_path=db_path, native_tables=_lh.native_table_names(lake))),
+        ):
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001
+                print(f"[script-infer] WARN {label} failed: {exc}", file=sys.stderr, flush=True)
     return int(updated_rows)

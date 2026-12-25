@@ -253,7 +253,7 @@ def select_low_confidence_rows(
             dbp = str(db_path or _sqlite_main_path(conn))
             if not dbp:
                 raise RuntimeError("select_low_confidence_rows native mode needs db_path or a file-backed SQLite connection")
-            qcon = _lh.open_query_connection(dbp, lake, include_sqlite=True)
+            qcon = _lh.open_query_connection(None, lake, include_sqlite=False)
             try:
                 # Scan only Stage 1 scoring columns with no SQLite control-table
                 # joins; controls (bbox/image path) and full Stage 1 rows are
@@ -340,17 +340,22 @@ def select_low_confidence_rows(
                 qcon_h = _lh_hydrate.open_query_connection(dbp_h, lake_h, include_sqlite=True)
                 try:
                     rids = [str(c["record_id"]) for c in selected]
-                    ph = ",".join("?" for _ in rids)
-                    cur = qcon_h.execute(
-                        "SELECT s1.*, c.bbox_norm_json AS _ctrl_bbox, im.local_relpath AS _ctrl_relpath "
-                        "FROM corpus_stage1 s1 "
-                        "JOIN corpus_characters c ON c.record_id = s1.record_id "
-                        "JOIN corpus_images im ON im.source_id = s1.source_id "
-                        f"WHERE s1.record_id IN ({ph})",
-                        rids,
-                    )
-                    cols = [str(d[0]) for d in (cur.description or [])]
-                    full_rows = {str(r[0]): dict(zip(cols, r)) for r in cur.fetchall()}
+                    full_rows: dict[str, dict[str, Any]] = {}
+                    for i in range(0, len(rids), 500):
+                        chunk_ids = rids[i:i + 500]
+                        ph = ",".join("?" for _ in chunk_ids)
+                        cur = qcon_h.execute(
+                            "SELECT s1.*, c.bbox_norm_json AS _ctrl_bbox, im.local_relpath AS _ctrl_relpath "
+                            "FROM corpus_stage1 s1 "
+                            "JOIN corpus_characters c ON c.record_id = s1.record_id "
+                            "JOIN corpus_images im ON im.source_id = s1.source_id "
+                            f"WHERE s1.record_id IN ({ph})",
+                            chunk_ids,
+                        )
+                        cols = [str(d[0]) for d in (cur.description or [])]
+                        for r in cur.fetchall():
+                            d = dict(zip(cols, r))
+                            full_rows[str(d.get("record_id") or r[0])] = d
                     for c in selected:
                         full = full_rows.get(str(c["record_id"]))
                         if not full:
@@ -435,7 +440,12 @@ def run_refine_low_confidence(
             }
             if progress:
                 print(f"[yanshi-refine] {rec} {row['char']} score={row['confidence']['score']} strokes={row['stroke_count']}", flush=True)
-            gray = load_gray_image(cache / row["local_relpath"])
+            relpath = row.get("local_relpath")
+            if not relpath:
+                entry["error"] = "image_missing"
+                results.append(entry)
+                continue
+            gray = load_gray_image(cache / relpath)
             if gray is None:
                 entry["error"] = "image_missing"
                 results.append(entry)
@@ -534,14 +544,18 @@ def run_refine_low_confidence(
                     "structural_json": structural_text,
                 }
                 if native_mode and write:
-                    base = dict(row.get("_stage1_row") or {})
-                    base.update({
-                        "record_id": rec,
-                        "stroke_count": len(new_strokes),
-                        "stroke_keypoints_z": compressed_strokes,
-                        "structural_json": structural_text,
-                    })
-                    native_updates.append(base)
+                    hydrated = row.get("_stage1_row")
+                    if not isinstance(hydrated, dict) or not hydrated:
+                        entry["error"] = "stage1_row_hydration_missing"
+                    else:
+                        base = dict(hydrated)
+                        base.update({
+                            "record_id": rec,
+                            "stroke_count": len(new_strokes),
+                            "stroke_keypoints_z": compressed_strokes,
+                            "structural_json": structural_text,
+                        })
+                        native_updates.append(base)
             results.append(entry)
         written_rows = 0
         if write:

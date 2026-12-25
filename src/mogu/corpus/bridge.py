@@ -575,9 +575,10 @@ def _resolve_master_filter(
     if lake is not None:
         from mogu.store import lakehouse as _lh
         rows = _lh.query_lake_rows(
-            repo.db_path, lake,
+            None, lake,
             "SELECT calligrapher, script_category FROM corpus_stage3_master_assets WHERE master_key = ? LIMIT 1",
             [m],
+            include_sqlite=False,
         )
         row = rows[0] if rows else None
     else:
@@ -644,7 +645,10 @@ def ingest_stage2_glyphs(
         f"WHERE {where}"
     )
     if lake is not None:
-        _row = _lh.query_lake_one(cfg.paths.db_path, lake, f"SELECT COUNT(*) AS n {from_sql}", params)
+        _rows = _lh.query_lake_rows(
+            None, lake, f"SELECT COUNT(*) AS n {from_sql}", params, include_sqlite=False
+        )
+        _row = _rows[0] if _rows else None
         total_candidates = int(_row[0] or 0) if _row is not None else 0
     else:
         total_candidates = int(repo.conn.execute(f"SELECT COUNT(*) {from_sql}", params).fetchone()[0] or 0)
@@ -681,7 +685,7 @@ def ingest_stage2_glyphs(
     fetch_n = max(1, int(batch_size))
     cursor = None if lake is not None else repo.conn.execute(sql, query_params)
     lake_iter = (
-        _lh.iter_lake_rows(cfg.paths.db_path, lake, sql, query_params, batch_size=fetch_n)
+        _lh.iter_lake_rows(None, lake, sql, query_params, batch_size=fetch_n, include_sqlite=False)
         if lake is not None else None
     )
     try:
@@ -703,7 +707,7 @@ def ingest_stage2_glyphs(
                     break
                 seen += 1
                 # Force a plain dict even if the sqlite connection has a custom row_factory.
-                row = dict(zip(raw.keys(), tuple(raw)))
+                row = raw.as_dict() if hasattr(raw, "as_dict") else dict(zip(raw.keys(), tuple(raw)))
                 # Re-query calligrapher? row has it; compute deterministic target master_id to skip early.
                 ch = str(row.get("char") or "")
                 script = str(row.get("script") or "").strip().lower()
