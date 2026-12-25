@@ -25,6 +25,7 @@ from fontTools.ttLib import TTFont
 
 from mogu import __version__ as MOGU_VERSION
 from mogu.config import MoguConfig
+from mogu.ir.canonical import atomic_write_json
 from mogu.font.coverage import analyze_ttf_coverage, gb2312_hanzi_set
 from mogu.font.outlines import fit_quadratic_bezier_contours, glyph_ir_to_stroke_polygons
 from mogu.font.homogenize import homogenize_glyph_contours
@@ -1166,7 +1167,7 @@ def build_ttf_font(
         "built_at": datetime.now(timezone.utc).isoformat(),
     }
     manifest_path = out_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(manifest_path, manifest)
 
     gc_outline_cache(cache_dir)
     return FontBuildResult(

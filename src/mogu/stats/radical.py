@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -63,10 +65,17 @@ def build_radical_bank(
             })
 
     prototypes.sort(key=lambda p: (-p["confidence"], p["component_id"], p["slot"]))
-    tmp = bank_path.with_suffix(".jsonl.tmp")
-    tmp.write_text(
-        "\n".join(json.dumps(p, ensure_ascii=False) for p in prototypes) + ("\n" if prototypes else ""),
-        encoding="utf-8",
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(bank_path.parent), prefix=f".{bank_path.name}.", suffix=".tmp"
     )
-    tmp.replace(bank_path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(json.dumps(p, ensure_ascii=False) for p in prototypes) + ("\n" if prototypes else ""))
+        os.replace(tmp_name, bank_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return {"master_id": master_id, "prototype_count": len(prototypes), "path": str(bank_path)}

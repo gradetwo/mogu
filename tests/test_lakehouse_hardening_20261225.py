@@ -401,3 +401,20 @@ def test_render_cell_topology_mask_fast_path_exact_equivalence() -> None:
     cell2[35:50, 35:50] = 0
     assert _cell_topology(cell2) == (2, 0)
     assert _cell_topology(cell2, ink_mask=(cell2 < 200)) == (2, 0)
+
+
+def test_atomic_write_json_concurrent_identical_payloads_no_collision(tmp_path: Path) -> None:
+    from mogu.ir.canonical import atomic_write_json
+
+    target = tmp_path / "manifest.json"
+    payload = {"build_id": "b1", "qa_status": "passed", "glyph_count": 6763}
+
+    def _write_many(_: int) -> list[str]:
+        return [atomic_write_json(target, payload) for _ in range(25)]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_write_many, range(8)))
+    hashes = {h for sub in results for h in sub}
+    assert len(hashes) == 1
+    assert json.loads(target.read_text(encoding="utf-8")) == payload
+    assert not list(tmp_path.glob("*.tmp"))

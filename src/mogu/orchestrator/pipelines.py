@@ -31,7 +31,7 @@ from mogu.font.outlines import glyph_ir_to_stroke_polygons
 from mogu.font.render import render_font_qa_sheets
 from mogu.ingest.curator import consume_crop_manifest
 from mogu.ingest.fit_ingest import ingest_fit_run
-from mogu.ir.canonical import canonical_script, canonical_sha256, make_glyph_id, sha256_file
+from mogu.ir.canonical import atomic_write_json, canonical_script, canonical_sha256, make_glyph_id, sha256_file
 from mogu.ir.validate import validate_ir
 from mogu.orchestrator.cache import IdempotencyCache
 from mogu.orchestrator.jobs import JobStateMachine
@@ -518,7 +518,7 @@ def run_plate_pipeline(
                 draft_transcription=draft_transcription,
             )
         manifest_path = run_dir / "crop_manifest.json"
-        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(manifest_path, manifest)
 
         # 2. Initial fit-plate
         sm.transition("fit_queued", payload={"glyph_count": len(manifest.get("chars") or manifest.get("glyphs") or [])})
@@ -1593,7 +1593,7 @@ def run_font_pipeline(
                 _m["l1_skeleton_bridged_count"] = skeleton_bridged_count
                 _m["l1_skeleton_fallback_available_count"] = len(skeleton_fallback_irs)
                 _m["l1_skeleton_source"] = f"layer1_categories/{resolved_style}/skeleton.jsonl"
-                res.manifest_path.write_text(json.dumps(_m, ensure_ascii=False, indent=2), encoding="utf-8")
+                atomic_write_json(res.manifest_path, _m)
             except Exception:
                 pass
         sheets = render_font_qa_sheets(
@@ -1741,7 +1741,7 @@ def run_font_pipeline(
                     manifest_err = json.loads(res.manifest_path.read_text(encoding="utf-8"))
                     manifest_err["yanshi_qa_status"] = "error"
                     manifest_err["yanshi_qa"] = {"status": "error", "failure_reason": yanshi_qa_report["failure_reason"]}
-                    res.manifest_path.write_text(json.dumps(manifest_err, ensure_ascii=False, indent=2), encoding="utf-8")
+                    atomic_write_json(res.manifest_path, manifest_err)
             else:
                 yanshi_qa_status = "skipped_no_binary"
 
@@ -1774,7 +1774,7 @@ def run_font_pipeline(
                 f"blank_or_structural_glyph_defects:blank={raster_check.get('blank_chars', [])[:10]} "
                 f"structural={list(structural_issues.items())[:10]}"
             )
-            res.manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_json(res.manifest_path, manifest_data)
             repo.update_font_qa_status(res.build_id, qa_status)
             sm.transition("failed", payload={"qa_status": qa_status, "blank_count": raster_check.get("blank_count")})
         elif render_only or (qa_provider is None and not cfg.vision.model_font_qa):
@@ -1794,7 +1794,7 @@ def run_font_pipeline(
             manifest_data["raster_check"] = raster_check
             if quarantined_glyphs:
                 manifest_data["quarantined_glyphs"] = quarantined_glyphs
-            res.manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_json(res.manifest_path, manifest_data)
             repo.update_font_qa_status(res.build_id, qa_status)
         elif not render_only and (qa_provider is not None or cfg.vision.model_font_qa):
             sm.transition("font_qa_reviewing", payload={"build_id": res.build_id})
@@ -1859,7 +1859,7 @@ def run_font_pipeline(
             manifest_data["raster_check"] = raster_check
             if quarantined_glyphs:
                 manifest_data["quarantined_glyphs"] = quarantined_glyphs
-            res.manifest_path.write_text(json.dumps(manifest_data, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_json(res.manifest_path, manifest_data)
 
             repo.update_font_qa_status(res.build_id, qa_status)
             sm.transition("published" if qa_status in ("passed", "passed_sampled") else "failed", payload={"qa_status": qa_status})
@@ -1870,7 +1870,7 @@ def run_font_pipeline(
                 _m2["l1_skeleton_bridged_count"] = skeleton_bridged_count
                 _m2["l1_skeleton_fallback_available_count"] = len(skeleton_fallback_irs)
                 _m2["l1_skeleton_source"] = f"layer1_categories/{resolved_style}/skeleton.jsonl"
-                res.manifest_path.write_text(json.dumps(_m2, ensure_ascii=False, indent=2), encoding="utf-8")
+                atomic_write_json(res.manifest_path, _m2)
             except Exception:
                 pass
         # This new build is now the latest artifact for the master; older

@@ -298,6 +298,10 @@ int fit_quad_bezier_ring_c(
     /* Fit spans using iterative stack of (start, end) indices in span buffer */
     double *sx = (double *)malloc((size_t)(n + 2) * sizeof(double));
     double *sy = (double *)malloc((size_t)(n + 2) * sizeof(double));
+    if (!sx || !sy) {
+        free(sx); free(sy); free(dx_arr); free(dy_arr); free(corners);
+        return 0;
+    }
     int stack_s[256], stack_e[256];
     int out_n = 0;
 

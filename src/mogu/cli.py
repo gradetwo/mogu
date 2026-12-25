@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from mogu.ir.canonical import atomic_write_json
 import sqlite3
 import sys
 import time
@@ -705,7 +706,7 @@ def _cmd_font(args: argparse.Namespace) -> int:
                     _bm["l1_skeleton_bridged_count"] = skeleton_bridged
                     _bm["l1_skeleton_fallback_available_count"] = len(skeleton_fallback)
                     _bm["l1_skeleton_source"] = f"layer1_categories/{style}/skeleton.jsonl"
-                    res.manifest_path.write_text(json.dumps(_bm, ensure_ascii=False, indent=2), encoding="utf-8")
+                    atomic_write_json(res.manifest_path, _bm)
                 except Exception:
                     pass
             _print_json(
@@ -762,7 +763,7 @@ def _cmd_font(args: argparse.Namespace) -> int:
         manifest["qa_status"] = qa_status
         manifest["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
         manifest["raster_check"] = sheets.get("raster_check", {})
-        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_json(manifest_path, manifest)
 
         repo = _open_repo(cfg)
         try:
@@ -1225,8 +1226,8 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             _lh.update_lake_manifest(lake_dir, db_path=db_path, native_tables=sorted(native))
             try:
                 _lh.refresh_lake_duckdb(lake_dir, db_path=None)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                print(f"[lake-compact] WARN refresh_lake_duckdb failed: {exc}", file=sys.stderr, flush=True)
         out = {
             "lake_dir": str(lake_dir),
             "requested": len(targets),

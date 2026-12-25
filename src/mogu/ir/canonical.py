@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import tempfile
 import math
 from pathlib import Path
 from typing import Any
@@ -84,13 +86,23 @@ def sha256_json(obj: Any) -> str:
 
 
 def atomic_write_json(path: Path, payload: Any, *, indent: int | None = 2) -> str:
-    """Atomically write JSON to disk and return its sha256."""
+    """Atomically write JSON to disk via unique sibling temp file and return its sha256."""
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, ensure_ascii=False, indent=indent)
     data = text.encode("utf-8")
-    tmp = path.with_name(f".{path.name}.tmp.{hashlib.md5(data).hexdigest()[:8]}")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return sha256_bytes(data)
 
 

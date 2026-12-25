@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -310,11 +311,30 @@ def _view_dependencies_available(view_name: str, select_sql: str, exported: set[
     return True
 
 
+def _unique_tmp_path(target: Path) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+    )
+    os.close(fd)
+    return Path(tmp_name)
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 _CREATED_WATERMARK_TABLES = frozenset({
@@ -472,9 +492,7 @@ def export_sqlite_to_parquet(
 
     for table in selected:
         out_path = table_parquet_path(lake, table)
-        tmp_path = out_path.with_suffix(".parquet.tmp")
-        if tmp_path.exists():
-            tmp_path.unlink()
+        tmp_path = _unique_tmp_path(out_path)
         t_table = time.perf_counter()
         table_engine = used_engine
         sig: dict[str, Any] = {}
@@ -806,7 +824,7 @@ def export_glyph_irs_parquet(
     db_p = Path(db_path)
     out_p = table_parquet_path(lake_dir, "glyph_irs")
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_p = out_p.with_suffix(".parquet.tmp")
+    tmp_p = _unique_tmp_path(out_p)
 
     con = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row

@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import tempfile
 from array import array
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from collections import defaultdict
@@ -820,7 +821,9 @@ def build_category_skeleton(
             })
 
     skel_jsonl = out_dir / "skeleton.jsonl"
-    tmp_jsonl = skel_jsonl.with_suffix(".jsonl.tmp")
+    _fd_j, _tmp_j = tempfile.mkstemp(dir=str(out_dir), prefix=".skeleton.", suffix=".jsonl.tmp")
+    os.close(_fd_j)
+    tmp_jsonl = Path(_tmp_j)
     npz_chars: list[str] = []
     npz_means: list[np.ndarray] = []
     npz_widths: list[float] = []

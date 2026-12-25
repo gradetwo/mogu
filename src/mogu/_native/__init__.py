@@ -10,7 +10,9 @@ from __future__ import annotations
 import ctypes
 from pathlib import Path
 import shutil
+import os
 import subprocess
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -33,18 +35,26 @@ def _load_native_lib() -> ctypes.CDLL | None:
         if need_build and _SRC.exists():
             cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
             if cc:
-                tmp_so = _SO.with_suffix(".so.tmp")
-                res = subprocess.run(
-                    [cc, "-O3", "-shared", "-fPIC", str(_SRC), "-lm", "-o", str(tmp_so)],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=30,
-                    check=False,
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(_SO.parent), prefix=".mogu_fast.", suffix=".so.tmp"
                 )
-                if res.returncode == 0 and tmp_so.exists():
-                    tmp_so.replace(_SO)
-                else:
+                os.close(fd)
+                tmp_so = Path(tmp_name)
+                try:
+                    res = subprocess.run(
+                        [cc, "-O3", "-shared", "-fPIC", str(_SRC), "-lm", "-o", str(tmp_so)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=30,
+                        check=False,
+                    )
+                    if res.returncode == 0 and tmp_so.exists():
+                        os.replace(tmp_so, _SO)
+                    else:
+                        tmp_so.unlink(missing_ok=True)
+                except Exception:
                     tmp_so.unlink(missing_ok=True)
+                    raise
         if not _SO.exists():
             return None
         lib = ctypes.CDLL(str(_SO))

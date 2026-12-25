@@ -15,6 +15,7 @@ the source GlyphIR (bad boolean union, missing contour, wrong metrics, etc.).
 from __future__ import annotations
 
 import json
+from mogu.ir.canonical import atomic_write_json
 import math
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -305,7 +306,7 @@ def run_yanshi_font_qa(
         "mean_score": round(sum(float(r.get("score", 0.0)) for r in scored) / max(1, len(scored)), 4),
         "results": results,
     }
-    report_file.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(report_file, report)
     return report
 
 
@@ -344,7 +345,7 @@ def attach_yanshi_qa_to_manifest(
     if qa_status in ("passed", "passed_structural", "flagged"):
         manifest["qa_status"] = qa_status
         manifest["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
-    mp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_json(mp, manifest)
     fid = font_id or manifest.get("build_id") or manifest.get("font_id")
     if repo is not None and fid and hasattr(repo, "conn"):
         try:

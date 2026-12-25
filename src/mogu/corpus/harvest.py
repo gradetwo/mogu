@@ -13,6 +13,8 @@ from __future__ import annotations
 import concurrent.futures
 import gzip
 import json
+import os
+import tempfile
 import math
 import random
 import time
@@ -136,9 +138,19 @@ def _read_json(path: Path) -> Any:
 
 def _write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(value, ensure_ascii=False, indent=1))
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _parse_json_maybe(value: Any) -> Any:
@@ -1100,12 +1112,21 @@ def harvest_corpus(
         deduped.append(r)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
-    with tmp.open("wb") as fb:
-        with gzip.GzipFile(filename="", mode="wb", fileobj=fb, compresslevel=6, mtime=0) as gz:
-            for r in deduped:
-                gz.write((json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
-    tmp.replace(out_path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(out_path.parent), prefix=f".{out_path.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "wb") as fb:
+            with gzip.GzipFile(filename="", mode="wb", fileobj=fb, compresslevel=6, mtime=0) as gz:
+                for r in deduped:
+                    gz.write((json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+        os.replace(tmp_name, out_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     cb_char_count = sum(1 for r in cb_records if r.get("record_type") == "character")
     summary = {
         "schema_version": "mogu-corpus-harvest-summary/1.0",
