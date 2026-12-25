@@ -58,13 +58,25 @@ def union_and_validate_polygons(
     if not polygons:
         raise OutlineValidationError("No stroke polygons provided")
 
+    try:
+        from mogu._native import clean_simple_polygon_native as _clean_simple_poly_native
+    except Exception:
+        _clean_simple_poly_native = None
+
     builder = pathops.OpBuilder()
     added = 0
+    r_clean = float(cleanup_radius) if cleanup_radius and cleanup_radius > 0 else 0.0
+
     def _iter_valid_polys(
         pts_in: list[tuple[float, float]],
     ) -> list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]]:
         if len(pts_in) < 3:
             return []
+        if _clean_simple_poly_native is not None:
+            fast = _clean_simple_poly_native(pts_in, cleanup_radius=r_clean, min_area=1.0, force_ccw=True)
+            if fast is not None:
+                m_cnt, ring = fast
+                return [(ring, [])] if m_cnt >= 3 else []
         try:
             g = Polygon(pts_in)
             if not g.is_valid:
@@ -175,39 +187,48 @@ def union_and_validate_polygons(
     # Remove tiny noise islands/specks and enforce a consistent nesting orientation:
     # even-depth rings (outer boundaries) are CCW (+), odd-depth rings (counters) are CW (-).
     ring_min = float(min_ring_area) if min_ring_area and min_ring_area > 0 else upm_val * upm_val * 0.00003
-    kept: list[tuple[list[tuple[float, float]], Polygon]] = []
-    for c in contours:
-        try:
-            pg = Polygon(c)
-            if pg.is_empty or pg.area < ring_min:
+    if len(contours) == 1:
+        c0 = contours[0]
+        a0 = _polygon_area(c0)
+        if abs(a0) < ring_min:
+            raise OutlineValidationError("All union contours were below minimum ring area")
+        contours = [list(reversed(c0)) if a0 < 0 else c0]
+    else:
+        kept: list[tuple[list[tuple[float, float]], Polygon]] = []
+        for c in contours:
+            if abs(_polygon_area(c)) < ring_min:
                 continue
-            kept.append((c, pg))
-        except Exception:  # noqa: BLE001
-            continue
-    if not kept:
-        raise OutlineValidationError("All union contours were below minimum ring area")
-    normalised: list[list[tuple[float, float]]] = []
-    for i, (ring, pg) in enumerate(kept):
-        try:
-            probe = pg.representative_point()
-        except Exception:  # noqa: BLE001
-            probe = None
-        depth = 0
-        if probe is not None:
-            for j, (_other_ring, other_pg) in enumerate(kept):
-                if i == j:
+            try:
+                pg = Polygon(c)
+                if pg.is_empty or pg.area < ring_min:
                     continue
-                try:
-                    if other_pg.contains(probe):
-                        depth += 1
-                except Exception:  # noqa: BLE001
-                    continue
-        want_positive = (depth % 2 == 0)
-        area = _polygon_area(ring)
-        if (area >= 0) != want_positive:
-            ring = list(reversed(ring))
-        normalised.append(ring)
-    contours = normalised
+                kept.append((c, pg))
+            except Exception:  # noqa: BLE001
+                continue
+        if not kept:
+            raise OutlineValidationError("All union contours were below minimum ring area")
+        normalised: list[list[tuple[float, float]]] = []
+        for i, (ring, pg) in enumerate(kept):
+            try:
+                probe = pg.representative_point()
+            except Exception:  # noqa: BLE001
+                probe = None
+            depth = 0
+            if probe is not None:
+                for j, (_other_ring, other_pg) in enumerate(kept):
+                    if i == j:
+                        continue
+                    try:
+                        if other_pg.contains(probe):
+                            depth += 1
+                    except Exception:  # noqa: BLE001
+                        continue
+            want_positive = (depth % 2 == 0)
+            area = _polygon_area(ring)
+            if (area >= 0) != want_positive:
+                ring = list(reversed(ring))
+            normalised.append(ring)
+        contours = normalised
     lo, hi = -margin_em, upm_val + margin_em
     for contour in contours:
         for x, y in contour:
@@ -226,6 +247,11 @@ def union_and_validate_polygons(
 
     validated_contours: list[list[tuple[float, float]]] = []
     for idx, contour in enumerate(contours):
+        if _clean_simple_poly_native is not None:
+            chk = _clean_simple_poly_native(contour, cleanup_radius=0.0, min_area=1.0, force_ccw=False)
+            if chk is not None and chk[0] >= 3:
+                validated_contours.append(contour)
+                continue
         poly = Polygon(contour)
         if not poly.is_valid:
             repaired = poly.buffer(0)

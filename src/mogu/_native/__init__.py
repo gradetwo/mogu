@@ -162,6 +162,14 @@ def _load_native_lib() -> ctypes.CDLL | None:
         ]
         lib.stroke_morphology_metrics_c.restype = ctypes.c_int
 
+        lib.clean_simple_polygon_c.argtypes = [
+            c_dbl_p, ctypes.c_int,
+            ctypes.c_double, ctypes.c_double,
+            ctypes.c_int,
+            c_dbl_p,
+        ]
+        lib.clean_simple_polygon_c.restype = ctypes.c_int
+
         _LIB = lib
     except Exception:
         _LIB = None
@@ -732,3 +740,48 @@ def stroke_morphology_metrics_native(
         float(out[0]), int(out[1]), int(out[2]), float(out[3]), float(out[4]), float(out[5]),
         None, None, None, 0, None, None,
     )
+
+
+def clean_simple_polygon_native(
+    pts: list[tuple[float, float]] | np.ndarray,
+    *,
+    cleanup_radius: float = 0.6,
+    min_area: float = 1.0,
+    force_ccw: bool = True,
+) -> tuple[int, list[tuple[float, float]]] | None:
+    """Fast C99 simple-polygon validator & CCW orienter.
+
+    Returns:
+        (m, ring) where m > 0 means a clean simple polygon (safe to bypass Shapely),
+        (0, []) means degenerate or below min_area (safe to skip),
+        None means native unavailable OR complex/spiky/self-intersecting (fallback to Shapely).
+    """
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    n = len(pts)
+    if n < 3:
+        return (0, [])
+    if n > 512:
+        return None
+    arr = np.ascontiguousarray(pts, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 2:
+        return None
+    out = np.empty((n, 2), dtype=np.float64)
+    m = int(
+        lib.clean_simple_polygon_c(
+            arr.ctypes.data,
+            n,
+            float(cleanup_radius),
+            float(min_area),
+            1 if force_ccw else 0,
+            out.ctypes.data,
+        )
+    )
+    if m < 0:
+        return None
+    if m == 0:
+        return (0, [])
+    xs = out[:m, 0].tolist()
+    ys = out[:m, 1].tolist()
+    return (m, list(zip(xs, ys)))

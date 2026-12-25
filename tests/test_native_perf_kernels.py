@@ -104,3 +104,30 @@ def test_stroke_morphology_metrics_native_exact_parity():
         nat.stroke_morphology_metrics_native = orig
 
     assert res_nat == res_py
+
+
+def test_clean_simple_polygon_native_fast_path_and_fallbacks():
+    # Clean CW square -> fast path reverses to CCW
+    cw_sq = [(100.0, 100.0), (100.0, 500.0), (500.0, 500.0), (500.0, 100.0)]
+    res = nat.clean_simple_polygon_native(cw_sq, cleanup_radius=0.6, min_area=1.0, force_ccw=True)
+    assert res is not None
+    m, ring = res
+    assert m == 4 and len(ring) == 4
+    # Signed area must be positive (CCW)
+    area = 0.5 * sum(ring[i][0] * ring[(i + 1) % 4][1] - ring[(i + 1) % 4][0] * ring[i][1] for i in range(4))
+    assert area > 0
+
+    # Hairline spike -> must return None to fall back to Shapely morphological opening
+    sq_spike = [
+        (100.0, 100.0), (500.0, 100.0), (500.0, 299.0), (760.0, 299.0),
+        (760.0, 300.0), (500.0, 300.0), (500.0, 500.0), (100.0, 500.0),
+    ]
+    assert nat.clean_simple_polygon_native(sq_spike, cleanup_radius=0.6, min_area=1.0, force_ccw=True) is None
+
+    # Self-intersecting bowtie -> must return None to fall back to Shapely buffer(0)
+    bowtie = [(0.0, 0.0), (100.0, 100.0), (100.0, 0.0), (0.0, 100.0)]
+    assert nat.clean_simple_polygon_native(bowtie, cleanup_radius=0.0, min_area=1.0, force_ccw=True) is None
+
+    # Tiny degenerate triangle below min_area -> fast skip (0, [])
+    tiny = [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5)]
+    assert nat.clean_simple_polygon_native(tiny, cleanup_radius=0.6, min_area=1.0, force_ccw=True) == (0, [])

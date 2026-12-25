@@ -1624,3 +1624,177 @@ int stroke_morphology_metrics_c(
     }
     return 0;
 }
+
+
+/* =========================================================================
+ * 16. Fast simple-polygon validator & CCW orienter for font/union.py
+ *
+ * Checks whether a polygon ring is strictly simple (no self-intersections
+ * or touching non-adjacent edges), has |area| >= min_area, and (when
+ * cleanup_radius > 0) has no hairline spurs, thin necks, or sharp needle
+ * spikes that morphological opening buffer(-r).buffer(+r) would trim.
+ *
+ * Returns:
+ *   > 0 : cleaned CCW vertex count written to out_pts (safe to bypass Shapely)
+ *     0 : degenerate / empty / area < min_area (safe to skip without Shapely)
+ *    -1 : self-intersecting, thin-necked, spiky, or too large -> fallback to Shapely
+ * ========================================================================= */
+static inline double _orient2d_sign(double ax, double ay, double bx, double by, double cx, double cy) {
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+static inline int _on_segment(double ax, double ay, double bx, double by, double px, double py) {
+    double minx = ax < bx ? ax : bx, maxx = ax > bx ? ax : bx;
+    double miny = ay < by ? ay : by, maxy = ay > by ? ay : by;
+    return px >= minx - 1e-9 && px <= maxx + 1e-9 && py >= miny - 1e-9 && py <= maxy + 1e-9;
+}
+
+static inline int _segs_intersect(
+    double ax, double ay, double bx, double by,
+    double cx, double cy, double dx, double dy
+) {
+    double o1 = _orient2d_sign(ax, ay, bx, by, cx, cy);
+    double o2 = _orient2d_sign(ax, ay, bx, by, dx, dy);
+    double o3 = _orient2d_sign(cx, cy, dx, dy, ax, ay);
+    double o4 = _orient2d_sign(cx, cy, dx, dy, bx, by);
+    if (((o1 > 0.0 && o2 < 0.0) || (o1 < 0.0 && o2 > 0.0)) &&
+        ((o3 > 0.0 && o4 < 0.0) || (o3 < 0.0 && o4 > 0.0))) {
+        return 1;
+    }
+    if (fabs(o1) <= 1e-9 && _on_segment(ax, ay, bx, by, cx, cy)) return 1;
+    if (fabs(o2) <= 1e-9 && _on_segment(ax, ay, bx, by, dx, dy)) return 1;
+    if (fabs(o3) <= 1e-9 && _on_segment(cx, cy, dx, dy, ax, ay)) return 1;
+    if (fabs(o4) <= 1e-9 && _on_segment(cx, cy, dx, dy, bx, by)) return 1;
+    return 0;
+}
+
+static inline double _pt_seg_dist2(double px, double py, double ax, double ay, double bx, double by) {
+    double vx = bx - ax, vy = by - ay;
+    double l2 = vx * vx + vy * vy;
+    if (l2 <= 1e-18) {
+        double dx = px - ax, dy = py - ay;
+        return dx * dx + dy * dy;
+    }
+    double t = ((px - ax) * vx + (py - ay) * vy) / l2;
+    if (t < 0.0) t = 0.0;
+    else if (t > 1.0) t = 1.0;
+    double qx = ax + t * vx - px;
+    double qy = ay + t * vy - py;
+    return qx * qx + qy * qy;
+}
+
+int clean_simple_polygon_c(
+    const double *pts_in,
+    int n_in,
+    double cleanup_radius,
+    double min_area,
+    int force_ccw,
+    double *out_pts
+) {
+    if (n_in < 3 || n_in > 512) return (n_in < 3) ? 0 : -1;
+
+    /* 1. Dedupe consecutive vertices and validate finiteness */
+    int m = 0;
+    for (int i = 0; i < n_in; ++i) {
+        double x = pts_in[2 * i];
+        double y = pts_in[2 * i + 1];
+        if (!isfinite(x) || !isfinite(y)) return -1;
+        if (m > 0) {
+            double dx = x - out_pts[2 * (m - 1)];
+            double dy = y - out_pts[2 * (m - 1) + 1];
+            if (dx * dx + dy * dy <= 1e-12) continue;
+        }
+        out_pts[2 * m] = x;
+        out_pts[2 * m + 1] = y;
+        ++m;
+    }
+    while (m > 1) {
+        double dx = out_pts[2 * (m - 1)] - out_pts[0];
+        double dy = out_pts[2 * (m - 1) + 1] - out_pts[1];
+        if (dx * dx + dy * dy <= 1e-12) --m;
+        else break;
+    }
+    if (m < 3) return 0;
+
+    /* 2. Signed area */
+    double area2 = 0.0;
+    for (int i = 0; i < m; ++i) {
+        int ni = (i + 1 == m) ? 0 : i + 1;
+        area2 += out_pts[2 * i] * out_pts[2 * ni + 1] - out_pts[2 * ni] * out_pts[2 * i + 1];
+    }
+    double area = 0.5 * area2;
+
+    /* 3. Sharp needle-spike check when morphological opening is requested */
+    double margin = (cleanup_radius > 0.0) ? (2.5 * cleanup_radius + 1e-6) : 0.0;
+    double margin2 = margin * margin;
+    if (cleanup_radius > 0.0) {
+        for (int i = 0; i < m; ++i) {
+            int pi = (i == 0) ? m - 1 : i - 1;
+            int ni = (i + 1 == m) ? 0 : i + 1;
+            double v1x = out_pts[2 * i] - out_pts[2 * pi];
+            double v1y = out_pts[2 * i + 1] - out_pts[2 * pi + 1];
+            double v2x = out_pts[2 * ni] - out_pts[2 * i];
+            double v2y = out_pts[2 * ni + 1] - out_pts[2 * i + 1];
+            double l1 = sqrt(v1x * v1x + v1y * v1y);
+            double l2 = sqrt(v2x * v2x + v2y * v2y);
+            if (l1 <= 1e-9 || l2 <= 1e-9) return -1;
+            double cos_a = (v1x * v2x + v1y * v2y) / (l1 * l2);
+            /* Hairline foldback / needle tip (turn > ~145 deg -> interior < ~35 deg) */
+            if (cos_a < -0.82) return -1;
+        }
+    }
+
+    /* 4. Precompute edge AABBs (stack-allocated; m <= 512) */
+    double exmin[512], exmax[512], eymin[512], eymax[512];
+    for (int i = 0; i < m; ++i) {
+        int ni = (i + 1 == m) ? 0 : i + 1;
+        double x0 = out_pts[2 * i], y0 = out_pts[2 * i + 1];
+        double x1 = out_pts[2 * ni], y1 = out_pts[2 * ni + 1];
+        exmin[i] = (x0 < x1 ? x0 : x1) - margin;
+        exmax[i] = (x0 > x1 ? x0 : x1) + margin;
+        eymin[i] = (y0 < y1 ? y0 : y1) - margin;
+        eymax[i] = (y0 > y1 ? y0 : y1) + margin;
+    }
+
+    /* 5. Non-adjacent edge pair intersection & thin-neck check */
+    for (int i = 0; i < m; ++i) {
+        int ni = (i + 1 == m) ? 0 : i + 1;
+        double ax = out_pts[2 * i], ay = out_pts[2 * i + 1];
+        double bx = out_pts[2 * ni], by = out_pts[2 * ni + 1];
+        double iminx = exmin[i], imaxx = exmax[i], iminy = eymin[i], imaxy = eymax[i];
+        int j_end = (i == 0) ? (m - 1) : m;
+        for (int j = i + 2; j < j_end; ++j) {
+            if (imaxx < exmin[j] || exmax[j] < iminx || imaxy < eymin[j] || eymax[j] < iminy) {
+                continue;
+            }
+            int nj = (j + 1 == m) ? 0 : j + 1;
+            double cx = out_pts[2 * j], cy = out_pts[2 * j + 1];
+            double dx = out_pts[2 * nj], dy = out_pts[2 * nj + 1];
+            if (_segs_intersect(ax, ay, bx, by, cx, cy, dx, dy)) {
+                return -1;
+            }
+            if (margin2 > 0.0) {
+                if (_pt_seg_dist2(ax, ay, cx, cy, dx, dy) <= margin2) return -1;
+                if (_pt_seg_dist2(bx, by, cx, cy, dx, dy) <= margin2) return -1;
+                if (_pt_seg_dist2(cx, cy, ax, ay, bx, by) <= margin2) return -1;
+                if (_pt_seg_dist2(dx, dy, ax, ay, bx, by) <= margin2) return -1;
+            }
+        }
+    }
+
+    /* 6. Reject tiny simple polygons only after confirming no self-intersection (e.g. symmetric bowtie) */
+    if (fabs(area) < min_area) return 0;
+
+    /* 7. Enforce CCW orientation if requested */
+    if (force_ccw && area < 0.0) {
+        for (int i = 0; i < m / 2; ++i) {
+            int j = m - 1 - i;
+            double tx = out_pts[2 * i], ty = out_pts[2 * i + 1];
+            out_pts[2 * i] = out_pts[2 * j];
+            out_pts[2 * i + 1] = out_pts[2 * j + 1];
+            out_pts[2 * j] = tx;
+            out_pts[2 * j + 1] = ty;
+        }
+    }
+    return m;
+}
