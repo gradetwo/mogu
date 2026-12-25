@@ -23,8 +23,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
 import sqlite3
 from mogu.store.db import connect as _db_connect
+import tempfile
 import time
 import zlib
 from collections import Counter, defaultdict
@@ -992,7 +994,75 @@ def flatten_morphology_metrics(morph: dict[str, Any] | None) -> dict[str, float]
 _WORKER: dict[str, Any] = {}
 
 
-def _worker_init(db_path: str, cache_dir: str, lake_dir: str | None = None) -> None:
+def _build_stage2_cache(
+    db_path: str | Path,
+    lake: str | Path,
+    out_path: Path,
+    *,
+    datasets: list[str] | None = None,
+    progress: bool = True,
+) -> int:
+    """Materialize the exact Stage 2 columns used by Morphology once.
+
+    Native Parquet Stage 2 lives in one 390k-row / ~1.3 GB table.  Querying it
+    through DuckDB once per source page (17.5k pages) rescans the full file
+    every time, turning a ~9 min pass into many hours.  Copying the needed
+    columns into a temporary indexed SQLite lookup lets workers answer each
+    source query in milliseconds while keeping the lake as the source of truth.
+    """
+    t0 = time.time()
+    from mogu.store import lakehouse as _lh
+
+    where = ""
+    params: list[Any] = []
+    if datasets:
+        ph = ",".join("?" for _ in datasets)
+        where = f" WHERE dataset_id IN ({ph})"
+        params.extend(datasets)
+    q = (
+        "SELECT record_id, source_id, status, effective_script, strokes_z, "
+        "structural_json, style_json FROM corpus_stage2" + where
+    )
+    qcon = _lh.open_query_connection(db_path, lake, include_sqlite=False)
+    cache_conn = sqlite3.connect(str(out_path))
+    try:
+        cache_conn.execute("PRAGMA journal_mode=OFF")
+        cache_conn.execute("PRAGMA synchronous=OFF")
+        cache_conn.execute("PRAGMA temp_store=MEMORY")
+        cache_conn.execute(
+            """CREATE TABLE stage2_cache(
+                   record_id TEXT PRIMARY KEY,
+                   source_id TEXT,
+                   status TEXT,
+                   effective_script TEXT,
+                   strokes_z BLOB,
+                   structural_json TEXT,
+                   style_json TEXT)"""
+        )
+        cur = qcon.execute(q, params)
+        copied = 0
+        insert_sql = "INSERT OR REPLACE INTO stage2_cache VALUES (?,?,?,?,?,?,?)"
+        while True:
+            batch = cur.fetchmany(2000)
+            if not batch:
+                break
+            cache_conn.executemany(insert_sql, [tuple(r) for r in batch])
+            copied += len(batch)
+        cache_conn.execute("CREATE INDEX idx_stage2_cache_source ON stage2_cache(source_id)")
+        cache_conn.commit()
+        if progress:
+            print(
+                f"[Morphology] staged native Stage2 cache: {copied} rows "
+                f"in {time.time()-t0:.1f}s",
+                flush=True,
+            )
+        return copied
+    finally:
+        cache_conn.close()
+        qcon.close()
+
+
+def _worker_init(db_path: str, cache_dir: str, stage2_cache_path: str | None = None) -> None:
     # Keep OpenCV single-threaded inside forked workers: importing the full CLI can
     # initialise external thread pools, which otherwise make forked workers crawl.
     try:
@@ -1005,14 +1075,13 @@ def _worker_init(db_path: str, cache_dir: str, lake_dir: str | None = None) -> N
     _WORKER["db_path"] = str(db_path)
     _WORKER["cache_dir"] = Path(cache_dir)
     _WORKER["conn"] = conn
-    _WORKER["lake_dir"] = lake_dir
-    _WORKER["lake_conn"] = None
-    if lake_dir:
-        from mogu.store import lakehouse as _lh
-        # One read-only DuckDB connection per worker: sqlite_scan exposes the
-        # control tables (characters/images) and native lake views expose the
-        # Parquet-backed Stage 2 rows in a single SQL join.
-        _WORKER["lake_conn"] = _lh.open_query_connection(db_path, lake_dir, include_sqlite=True)
+    _WORKER["stage2_conn"] = None
+    if stage2_cache_path:
+        # Read-only, indexed lookup over a per-run materialization of Stage 2:
+        # no worker touches the full native Parquet table.
+        s2conn = sqlite3.connect(f"file:{stage2_cache_path}?mode=ro", uri=True)
+        s2conn.row_factory = sqlite3.Row
+        _WORKER["stage2_conn"] = s2conn
 
 
 def _process_source(source_id: str) -> dict[str, Any]:
@@ -1025,12 +1094,31 @@ def _process_source(source_id: str) -> dict[str, Any]:
            FROM corpus_characters c
            LEFT JOIN corpus_stage2 s2 ON s2.record_id = c.record_id
            WHERE c.source_id = ? ORDER BY COALESCE(c.char_index, 0), c.record_id"""
-    lake_conn = st.get("lake_conn")
-    if lake_conn is not None:
-        from mogu.store import lakehouse as _lh
-        cur = lake_conn.execute(query_sql, [source_id])
-        cols = [str(d[0]) for d in (cur.description or [])]
-        chars = [_lh.LakeRow(cols, tuple(r)) for r in cur.fetchall()]
+    stage2_conn: sqlite3.Connection | None = st.get("stage2_conn")
+    if stage2_conn is not None:
+        s2_map = {
+            str(r["record_id"]): r
+            for r in stage2_conn.execute(
+                "SELECT record_id, status, effective_script, strokes_z, structural_json, style_json "
+                "FROM stage2_cache WHERE source_id = ?",
+                (source_id,),
+            )
+        }
+        chars = []
+        for r in conn.execute(
+            """SELECT record_id, source_id, dataset_id, char, bbox_norm_json, line_index, char_index
+               FROM corpus_characters WHERE source_id = ?
+               ORDER BY COALESCE(char_index, 0), record_id""",
+            (source_id,),
+        ):
+            d = dict(r)
+            s2 = s2_map.get(str(d["record_id"]))
+            d["s2_status"] = s2["status"] if s2 is not None else None
+            d["effective_script"] = s2["effective_script"] if s2 is not None else None
+            d["strokes_z"] = s2["strokes_z"] if s2 is not None else None
+            d["structural_json"] = s2["structural_json"] if s2 is not None else None
+            d["style_json"] = s2["style_json"] if s2 is not None else None
+            chars.append(d)
     else:
         chars = conn.execute(query_sql, (source_id,)).fetchall()
     if not chars:
@@ -1178,6 +1266,8 @@ def run_morphology(
     lake = _lh.resolve_stage_lake_dir(db_path, lake_dir, stage_store=stage_store)
     conn = init_db(db_path, include_stage_tables=(lake is None))
     pwriter = None
+    stage2_cache_dir: Path | None = None
+    stage2_cache_path: Path | None = None
     try:
         if lake is not None:
             qcon = _lh.open_query_connection(db_path, lake, include_sqlite=True)
@@ -1221,6 +1311,12 @@ def run_morphology(
                 source_ids = [s for s in source_ids if s not in done]
         if progress:
             print(f"[Morphology] sources={len(source_ids)}, workers={workers}", flush=True)
+        if lake is not None and source_ids:
+            stage2_cache_dir = Path(tempfile.mkdtemp(prefix="mogu_morph_stage2_"))
+            stage2_cache_path = stage2_cache_dir / "stage2_cache.sqlite"
+            _build_stage2_cache(
+                db_path, lake, stage2_cache_path, datasets=datasets, progress=progress
+            )
 
         status_counts: Counter[str] = Counter()
         ink_counts: Counter[str] = Counter()
@@ -1243,7 +1339,11 @@ def run_morphology(
             with ProcessPoolExecutor(
                 max_workers=workers,
                 initializer=_worker_init,
-                initargs=(str(db_path), str(cache_dir), str(lake) if lake is not None else None),
+                initargs=(
+                    str(db_path),
+                    str(cache_dir),
+                    str(stage2_cache_path) if stage2_cache_path is not None else None,
+                ),
             ) as ex:
                 for res in ex.map(_process_source, source_ids, chunksize=8):
                     rows = res.get("rows") or []
@@ -1349,6 +1449,8 @@ def run_morphology(
         return summary
     finally:
         conn.close()
+        if stage2_cache_dir is not None:
+            shutil.rmtree(stage2_cache_dir, ignore_errors=True)
 
 
 def summarize_morphology(
