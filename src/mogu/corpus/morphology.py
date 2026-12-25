@@ -1174,9 +1174,9 @@ def run_morphology(
     if workers is None:
         workers = max(1, min(4, os.cpu_count() or 1))
     cache_dir = Path(cache_dir) if cache_dir else (Path.home() / ".cache" / "mogu_corpus_images")
-    conn = init_db(db_path)
     from mogu.store import lakehouse as _lh
     lake = _lh.resolve_stage_lake_dir(db_path, lake_dir, stage_store=stage_store)
+    conn = init_db(db_path, include_stage_tables=(lake is None))
     pwriter = None
     try:
         if lake is not None:
@@ -1297,17 +1297,18 @@ def run_morphology(
             )
             _lh.update_lake_manifest(lake, db_path=db_path, native_tables=tables)
 
-            def _count(sql: str) -> int:
-                row = _lh.query_lake_one(db_path, lake, sql)
-                return int(row[0]) if row is not None and row[0] is not None else 0
+            with _lh.LakeQuerySession(db_path, lake, include_sqlite=False) as qs:
+                def _count(sql: str) -> int:
+                    row = qs.query_one(sql)
+                    return int(row[0]) if row is not None and row[0] is not None else 0
 
-            total_rows = _count("SELECT COUNT(*) FROM corpus_morphology")
-            coverage = {
-                "stage2_ok_rows": _count("SELECT COUNT(*) FROM corpus_stage2 WHERE status='ok'"),
-                "morphology_rows_total": total_rows,
-                "morphology_ok_rows": _count("SELECT COUNT(*) FROM corpus_morphology WHERE status='ok'"),
-                "ink_ok_rows": _count("SELECT COUNT(*) FROM corpus_morphology WHERE ink_status='ok'"),
-            }
+                total_rows = _count("SELECT COUNT(*) FROM corpus_morphology")
+                coverage = {
+                    "stage2_ok_rows": _count("SELECT COUNT(*) FROM corpus_stage2 WHERE status='ok'"),
+                    "morphology_rows_total": total_rows,
+                    "morphology_ok_rows": _count("SELECT COUNT(*) FROM corpus_morphology WHERE status='ok'"),
+                    "ink_ok_rows": _count("SELECT COUNT(*) FROM corpus_morphology WHERE ink_status='ok'"),
+                }
         else:
             total_rows = int(conn.execute("SELECT COUNT(*) FROM corpus_morphology").fetchone()[0])
             coverage = {

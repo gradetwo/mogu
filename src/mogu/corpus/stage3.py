@@ -1396,7 +1396,7 @@ def run_stage3(
     elif stage_store == "parquet":
         raise FileNotFoundError(f"stage_store=parquet requested but no native lake at {lake_dir or _lh.default_lake_dir(db_path)}")
     native_stage = bool(lake_used and lake_used.get("reader") == "duckdb_parquet_native")
-    conn = init_db(db_path)
+    conn = init_db(db_path, include_stage_tables=False) if native_stage else init_db(db_path)
     try:
         if chassis_path is None:
             chassis_path = db_path.parent / "layer0_structural" / "chassis_10k.jsonl"

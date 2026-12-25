@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sqlite3
 import time
 from pathlib import Path
@@ -111,12 +112,17 @@ def _write_migration_base(
         reused = True
         rows = int(meta.get("rows") or 0)
     else:
-        tmp = d / "base.parquet.import.tmp"
-        if tmp.exists():
-            tmp.unlink()
+        tmp = lh._unique_tmp_path(base)
         if reuse_legacy_parquet and _legacy_parquet_matches(lake, table, db_path, sqlite_rows):
             legacy = lake / "tables" / f"{table}.parquet"
-            os.replace(legacy, tmp)
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            try:
+                os.link(legacy, tmp)
+            except OSError:
+                shutil.copy2(legacy, tmp)
             engine = "legacy-parquet-reuse"
             reused = True
         else:
@@ -329,7 +335,22 @@ def migrate_stage_tables(
         if progress:
             print(f"[migrate] dropping {len(existing_to_drop)} SQLite bulk tables "
                   f"({'schema-unlink+VACUUM fast path' if vacuum else 'DROP TABLE'})...", flush=True)
-        if vacuum:
+        lh.close_cached_query_connections(lake)
+        use_fast_unlink = bool(vacuum)
+        if use_fast_unlink:
+            try:
+                free_bytes = int(shutil.disk_usage(db.parent).free)
+                if free_bytes < int(sqlite_size_before * 1.15):
+                    use_fast_unlink = False
+                    if progress:
+                        print(
+                            f"[migrate] WARN low disk space ({free_bytes} bytes free vs "
+                            f"{sqlite_size_before} bytes DB); falling back to standard DROP TABLE",
+                            flush=True,
+                        )
+            except OSError:
+                pass
+        if use_fast_unlink:
             # DROP TABLE on multi-GB blob tables walks every overflow page and took
             # >10 minutes on the 12GB corpus DB.  Unlinking the table/index entries
             # from sqlite_master leaves their pages unreferenced (integrity_check
@@ -342,20 +363,22 @@ def migrate_stage_tables(
                 if existing_to_drop:
                     qs = ",".join("?" for _ in existing_to_drop)
                     con.execute("PRAGMA writable_schema=ON")
-                    con.execute(
-                        f"DELETE FROM sqlite_master WHERE name IN ({qs}) "
-                        f"OR (tbl_name IN ({qs}) AND type IN ('index','trigger','view'))",
-                        existing_to_drop + existing_to_drop,
-                    )
                     try:
-                        con.execute(f"DELETE FROM sqlite_sequence WHERE name IN ({qs})", existing_to_drop)
-                    except sqlite3.DatabaseError:
-                        pass
-                    try:
-                        con.execute(f"DELETE FROM sqlite_stat1 WHERE tbl IN ({qs})", existing_to_drop)
-                    except sqlite3.DatabaseError:
-                        pass
-                    con.execute("PRAGMA writable_schema=RESET")
+                        con.execute(
+                            f"DELETE FROM sqlite_master WHERE name IN ({qs}) "
+                            f"OR (tbl_name IN ({qs}) AND type IN ('index','trigger','view'))",
+                            existing_to_drop + existing_to_drop,
+                        )
+                        try:
+                            con.execute(f"DELETE FROM sqlite_sequence WHERE name IN ({qs})", existing_to_drop)
+                        except sqlite3.DatabaseError:
+                            pass
+                        try:
+                            con.execute(f"DELETE FROM sqlite_stat1 WHERE tbl IN ({qs})", existing_to_drop)
+                        except sqlite3.DatabaseError:
+                            pass
+                    finally:
+                        con.execute("PRAGMA writable_schema=RESET")
                     dropped = list(existing_to_drop)
             finally:
                 con.close()

@@ -1583,7 +1583,9 @@ def run_stage01(
     cache = Path(cache_dir)
     if not db.exists():
         raise FileNotFoundError(f"database not found: {db}")
-    init_db(db).close()
+    from mogu.store import lakehouse as _lh
+    _resolved_lake = _lh.resolve_stage_lake_dir(db, lake_dir, stage_store=stage_store)
+    init_db(db, include_stage_tables=(_resolved_lake is None)).close()
     if chassis_path is None:
         default_chassis = db.parent / "layer0_structural" / "chassis_10k.jsonl"
         if not default_chassis.exists():

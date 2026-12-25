@@ -23,14 +23,29 @@ keep the legacy SQLite path for backwards compatibility and small unit tests.
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import json
 import os
 import shutil
 import sqlite3
+import tempfile
+import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - non-Windows fallback
+    msvcrt = None  # type: ignore[assignment]
 
 SCHEMA_VERSION = "mogu-lakehouse/1.0"
 STAGE_TABLES: tuple[str, ...] = (
@@ -82,11 +97,97 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_thread_lock(lock_path: Path) -> threading.Lock:
+    key = str(lock_path.resolve())
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _FILE_LOCKS[key] = lock
+        return lock
+
+
+@contextlib.contextmanager
+def _path_lock(lock_path: Path) -> Iterator[None]:
+    """Acquire intra-process threading lock and cross-process file lock."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    tlock = _get_thread_lock(lock_path)
+    with tlock:
+        if fcntl is not None:
+            with lock_path.open("a+", encoding="utf-8") as lfh:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+            return
+        if msvcrt is not None:
+            with lock_path.open("a+b") as lfh:
+                lfh.seek(0, os.SEEK_END)
+                if lfh.tell() == 0:
+                    lfh.write(b"0")
+                    lfh.flush()
+                lfh.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(lfh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.02)
+                try:
+                    yield
+                finally:
+                    lfh.seek(0)
+                    msvcrt.locking(lfh.fileno(), msvcrt.LK_UNLCK, 1)
+            return
+        yield
+
+
+@contextlib.contextmanager
+def _table_lock(lake_dir: str | Path, table: str) -> Iterator[None]:
+    d = table_dir(lake_dir, table)
+    with _path_lock(d / ".lock"):
+        yield
+
+
+@contextlib.contextmanager
+def _manifest_lock(lake_dir: str | Path) -> Iterator[None]:
+    with _path_lock(Path(lake_dir) / ".manifest.lock"):
+        yield
+
+
+def _unique_tmp_path(target: Path) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    os.close(fd)
+    return Path(tmp_name)
+
+
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2))
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def _quote_ident(name: str) -> str:
@@ -140,9 +241,9 @@ def resolve_stage_lake_dir(
     if mode == "sqlite":
         return None
     cand = Path(lake_dir).resolve() if lake_dir else default_lake_dir(db_path)
-    if mode == "parquet":
+    if mode in ("parquet", "lake"):
         return cand
-    if mode not in ("auto", "lake", "parquet"):
+    if mode != "auto":
         raise ValueError(f"Unknown stage_store mode: {stage_store}")
     return cand if is_native_lake(cand) else None
 
@@ -159,6 +260,7 @@ def read_table_meta(lake_dir: str | Path, table: str) -> dict[str, Any]:
 
 def write_table_meta(lake_dir: str | Path, table: str, meta: dict[str, Any]) -> None:
     _atomic_write_json(table_meta_path(lake_dir, table), meta)
+    close_cached_query_connections(lake_dir)
 
 
 def native_table_names(lake_dir: str | Path | None) -> list[str]:
@@ -191,22 +293,27 @@ def native_lake_valid(lake_dir: str | Path) -> bool:
 
 
 def _sqlite_table_schema(db_path: str | Path, table: str) -> list[tuple[str, str]]:
-    """Return [(column, sqlite_type)] for a table, initialising the schema if needed."""
+    """Return [(column, sqlite_type)] for a table without recreating dropped SQLite stage tables."""
     p = Path(db_path)
-    con = sqlite3.connect(str(p))
-    try:
-        info = con.execute(f"PRAGMA table_info({_quote_ident(table)})").fetchall()
-        if not info:
-            # Ensure the control DB still knows the canonical schema so writers
-            # can run against a freshly migrated / newly created database.
-            from mogu.store.db import init_db
-            con.close()
-            init_db(p).close()
-            con = sqlite3.connect(str(p))
+    info: list[Any] = []
+    if p.exists():
+        con = sqlite3.connect(str(p))
+        try:
             info = con.execute(f"PRAGMA table_info({_quote_ident(table)})").fetchall()
-        return [(str(r[1]), str(r[2] or "TEXT")) for r in info]
-    finally:
-        con.close()
+        finally:
+            con.close()
+    if not info:
+        # Inspect canonical schema in an ephemeral in-memory DB so migrated
+        # control-plane SQLite files never get empty stage tables recreated.
+        from mogu.store.db import SCHEMA_SQL
+
+        mem = sqlite3.connect(":memory:")
+        try:
+            mem.executescript(SCHEMA_SQL)
+            info = mem.execute(f"PRAGMA table_info({_quote_ident(table)})").fetchall()
+        finally:
+            mem.close()
+    return [(str(r[1]), str(r[2] or "TEXT")) for r in info]
 
 
 def _arrow_type_for(sql_type: str):
@@ -241,10 +348,17 @@ def _write_empty_base(lake_dir: str | Path, table: str, meta: dict[str, Any]) ->
     d = table_dir(lake_dir, table)
     d.mkdir(parents=True, exist_ok=True)
     base = d / "base.parquet"
-    tmp = d / "base.parquet.tmp"
-    tbl = pa.Table.from_arrays([pa.array([], type=t) for t in types], schema=schema)
-    pq.write_table(tbl, str(tmp), compression="zstd")
-    os.replace(tmp, base)
+    tmp = _unique_tmp_path(base)
+    try:
+        tbl = pa.Table.from_arrays([pa.array([], type=t) for t in types], schema=schema)
+        pq.write_table(tbl, str(tmp), compression="zstd")
+        os.replace(tmp, base)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def initialize_native_table(
@@ -299,7 +413,31 @@ def _rows_to_table(rows: list[dict[str, Any]], meta: dict[str, Any]):
     cols = list(meta.get("columns") or [])
     arrays = []
     for c, typ in zip(cols, types):
-        arrays.append(pa.array([_coerce(r.get(c), typ) for r in rows], type=typ))
+        if pa.types.is_string(typ) or pa.types.is_large_string(typ):
+            vals = [
+                None if (v := r.get(c)) is None else (v if type(v) is str else _coerce(v, typ))
+                for r in rows
+            ]
+        elif pa.types.is_integer(typ):
+            vals = [
+                None if (v := r.get(c)) is None else (v if type(v) is int else _coerce(v, typ))
+                for r in rows
+            ]
+        elif pa.types.is_floating(typ):
+            vals = [
+                None if (v := r.get(c)) is None else (
+                    v if type(v) is float else (float(v) if type(v) is int else _coerce(v, typ))
+                )
+                for r in rows
+            ]
+        elif pa.types.is_binary(typ) or pa.types.is_large_binary(typ):
+            vals = [
+                None if (v := r.get(c)) is None else (v if type(v) is bytes else _coerce(v, typ))
+                for r in rows
+            ]
+        else:
+            vals = [_coerce(r.get(c), typ) for r in rows]
+        arrays.append(pa.array(vals, type=typ))
     return pa.Table.from_arrays(arrays, schema=schema)
 
 
@@ -307,36 +445,66 @@ def _write_part_file(rows: list[dict[str, Any]], meta: dict[str, Any], path: Pat
     import pyarrow.parquet as pq
 
     tbl = _rows_to_table(rows, meta)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    pq.write_table(tbl, str(tmp), compression="zstd")
-    os.replace(tmp, path)
+    tmp = _unique_tmp_path(path)
+    try:
+        pq.write_table(tbl, str(tmp), compression="zstd")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _view_columns_sql(meta: dict[str, Any]) -> str:
     return ", ".join(_quote_ident(c) for c in (meta.get("columns") or []))
 
 
+def _committed_parquet_files(lake_dir: str | Path, table: str, meta: dict[str, Any]) -> list[Path]:
+    """Return only committed Parquet files referenced by meta.json (ignores orphan parts)."""
+    d = table_dir(lake_dir, table).resolve()
+    files: list[Path] = []
+    base = d / str(meta.get("base") or "base.parquet")
+    if base.exists():
+        files.append(base)
+    seen = {base.name}
+    for part in meta.get("parts") or []:
+        fname = str(part.get("file") or "")
+        if not fname or fname in seen:
+            continue
+        p = d / fname
+        if p.exists():
+            files.append(p)
+            seen.add(fname)
+    return files
+
+
 def _dedupe_select_sql(lake_dir: str | Path, table: str, meta: dict[str, Any]) -> str:
     cols_sql = _view_columns_sql(meta)
-    d = table_dir(lake_dir, table).resolve()
-    glob = str(d / "*.parquet")
+    files = _committed_parquet_files(lake_dir, table, meta)
+    if not files:
+        base = table_dir(lake_dir, table).resolve() / str(meta.get("base") or "base.parquet")
+        return f"SELECT {cols_sql} FROM read_parquet({_sql_literal(str(base))}, union_by_name=true)"
+    files_sql = "[" + ", ".join(_sql_literal(str(f)) for f in files) + "]"
     pk = meta.get("primary_key") or []
     parts = meta.get("parts") or []
     if meta.get("dedupe", True) and pk and parts:
         inner = (
-            f"SELECT *, filename, "
+            f"SELECT *, filename, file_row_number, "
             f"COALESCE(TRY_CAST(regexp_extract(filename, 'part-([0-9]+)\\.parquet$', 1) AS BIGINT), 0) AS __seq "
-            f"FROM read_parquet({_sql_literal(glob)}, union_by_name=true, filename=true)"
+            f"FROM read_parquet({files_sql}, union_by_name=true, filename=true, file_row_number=true)"
         )
         pk_sql = ", ".join(_quote_ident(c) for c in pk)
         return (
             f"SELECT {cols_sql} FROM ({inner}) "
-            f"QUALIFY ROW_NUMBER() OVER (PARTITION BY {pk_sql} ORDER BY __seq DESC, filename DESC) = 1"
+            f"QUALIFY ROW_NUMBER() OVER ("
+            f"PARTITION BY {pk_sql} ORDER BY __seq DESC, filename DESC, file_row_number DESC"
+            f") = 1"
         )
-    return (
-        f"SELECT {cols_sql} FROM read_parquet({_sql_literal(glob)}, "
-        f"union_by_name=true, filename=true)"
-    )
+    if len(files) == 1:
+        return f"SELECT {cols_sql} FROM read_parquet({_sql_literal(str(files[0]))}, union_by_name=true)"
+    return f"SELECT {cols_sql} FROM read_parquet({files_sql}, union_by_name=true)"
 
 
 def _parquet_rows(path: Path) -> int:
@@ -353,46 +521,51 @@ def compact_table(lake_dir: str | Path, table: str, *, quiet: bool = True) -> di
     import duckdb
 
     lake = Path(lake_dir).resolve()
-    meta = read_table_meta(lake, table)
-    if not meta:
-        raise KeyError(f"Unknown native lake table: {table}")
-    parts = list(meta.get("parts") or [])
-    if not parts:
-        return {"table": table, "compacted": False, "rows": int(meta.get("rows") or 0), "parts": 0}
-    d = table_dir(lake, table)
-    base = d / "base.parquet"
-    tmp = d / "base.parquet.tmp"
-    if tmp.exists():
-        tmp.unlink()
-    con = duckdb.connect()
-    try:
-        from mogu.store.analytics import _apply_duckdb_safe_limits
-        _apply_duckdb_safe_limits(con)
-        select_sql = _dedupe_select_sql(lake, table, meta)
-        con.execute(
-            f"COPY ({select_sql}) TO {_sql_literal(str(tmp))} "
-            f"(FORMAT PARQUET, COMPRESSION ZSTD)"
-        )
-    finally:
-        con.close()
-    rows = _parquet_rows(tmp)
-    os.replace(tmp, base)
-    removed = 0
-    for part in parts:
-        p = d / str(part.get("file") or "")
-        if p.exists() and p.name != base.name:
+    with _table_lock(lake, table):
+        meta = read_table_meta(lake, table)
+        if not meta:
+            raise KeyError(f"Unknown native lake table: {table}")
+        parts = list(meta.get("parts") or [])
+        if not parts:
+            return {"table": table, "compacted": False, "rows": int(meta.get("rows") or 0), "parts": 0}
+        d = table_dir(lake, table)
+        base = d / "base.parquet"
+        tmp = _unique_tmp_path(base)
+        con = duckdb.connect()
+        try:
+            from mogu.store.analytics import _apply_duckdb_safe_limits
+            _apply_duckdb_safe_limits(con)
+            select_sql = _dedupe_select_sql(lake, table, meta)
+            con.execute(
+                f"COPY ({select_sql}) TO {_sql_literal(str(tmp))} "
+                f"(FORMAT PARQUET, COMPRESSION ZSTD)"
+            )
+            rows = _parquet_rows(tmp)
+            os.replace(tmp, base)
+        except Exception:
             try:
-                p.unlink()
-                removed += 1
+                tmp.unlink()
             except OSError:
                 pass
-    meta["parts"] = []
-    meta["base_rows"] = rows
-    meta["rows"] = rows
-    meta["next_seq"] = 1
-    meta["updated_at"] = utc_now()
-    meta["last_compacted_at"] = meta["updated_at"]
-    write_table_meta(lake, table, meta)
+            raise
+        finally:
+            con.close()
+        removed = 0
+        for part in parts:
+            p = d / str(part.get("file") or "")
+            if p.exists() and p.name != base.name:
+                try:
+                    p.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        meta["parts"] = []
+        meta["base_rows"] = rows
+        meta["rows"] = rows
+        meta["next_seq"] = 1
+        meta["updated_at"] = utc_now()
+        meta["last_compacted_at"] = meta["updated_at"]
+        write_table_meta(lake, table, meta)
     if not quiet:
         print(f"[lakehouse] compacted {table}: {rows} rows, removed {removed} parts", flush=True)
     return {"table": table, "compacted": True, "rows": rows, "removed_parts": removed}
@@ -449,17 +622,16 @@ class ParquetStageWriter:
         self.mode = mode
         if mode not in ("upsert", "replace"):
             raise ValueError(f"Unknown writer mode: {mode}")
-        self.meta = initialize_native_table(
-            self.lake_dir, table, db_path=self.db_path,
-            columns=columns, primary_key=primary_key,
-        )
+        with _table_lock(self.lake_dir, table):
+            self.meta = initialize_native_table(
+                self.lake_dir, table, db_path=self.db_path,
+                columns=columns, primary_key=primary_key,
+            )
         self._dir = table_dir(self.lake_dir, table)
-        self._staging = self._dir / ".replace"
+        self._staging = self._dir / f".replace.{os.getpid()}.{uuid.uuid4().hex[:8]}"
         self._staged: list[dict[str, Any]] = []
         self._staged_rows = 0
         if mode == "replace":
-            if self._staging.exists():
-                shutil.rmtree(self._staging)
             self._staging.mkdir(parents=True, exist_ok=True)
 
     @property
@@ -483,20 +655,23 @@ class ParquetStageWriter:
             })
             self._staged_rows += len(rows_list)
             return len(rows_list)
-        seq = int(self.meta.get("next_seq") or 1)
-        path = self._dir / f"part-{seq:06d}.parquet"
-        _write_part_file(rows_list, self.meta, path)
-        self.meta.setdefault("parts", []).append({
-            "file": path.name, "rows": len(rows_list),
-            "bytes": int(path.stat().st_size), "seq": seq,
-            "written_at": utc_now(),
-        })
-        self.meta["next_seq"] = seq + 1
-        self.meta["rows"] = int(self.meta.get("base_rows") or 0) + sum(
-            int(p.get("rows") or 0) for p in self.meta["parts"]
-        )
-        self.meta["updated_at"] = utc_now()
-        write_table_meta(self.lake_dir, self.table, self.meta)
+        with _table_lock(self.lake_dir, self.table):
+            meta = read_table_meta(self.lake_dir, self.table) or self.meta
+            seq = int(meta.get("next_seq") or 1)
+            path = self._dir / f"part-{seq:06d}.parquet"
+            _write_part_file(rows_list, meta, path)
+            meta.setdefault("parts", []).append({
+                "file": path.name, "rows": len(rows_list),
+                "bytes": int(path.stat().st_size), "seq": seq,
+                "written_at": utc_now(),
+            })
+            meta["next_seq"] = seq + 1
+            meta["rows"] = int(meta.get("base_rows") or 0) + sum(
+                int(p.get("rows") or 0) for p in meta["parts"]
+            )
+            meta["updated_at"] = utc_now()
+            write_table_meta(self.lake_dir, self.table, meta)
+            self.meta = meta
         self._staged_rows += len(rows_list)
         return len(rows_list)
 
@@ -504,46 +679,70 @@ class ParquetStageWriter:
         """Atomically publish staged replace batches as the new base file."""
         import duckdb
 
-        d = self._dir
-        base = d / "base.parquet"
-        tmp = d / "base.parquet.tmp"
-        if tmp.exists():
-            tmp.unlink()
-        old_parts = [p for p in d.glob("part-*.parquet")]
-        if self._staged_rows == 0:
-            _write_empty_base(self.lake_dir, self.table, self.meta)
-        else:
-            glob = str(self._staging / "*.parquet")
-            cols_sql = _view_columns_sql(self.meta)
-            con = duckdb.connect()
-            try:
-                from mogu.store.analytics import _apply_duckdb_safe_limits
-                _apply_duckdb_safe_limits(con)
-                con.execute(
-                    f"COPY (SELECT {cols_sql} FROM read_parquet("
-                    f"{_sql_literal(glob)}, union_by_name=true)) TO "
-                    f"{_sql_literal(str(tmp))} (FORMAT PARQUET, COMPRESSION ZSTD)"
-                )
-            finally:
-                con.close()
-            os.replace(tmp, base)
-        for p in old_parts:
-            try:
-                p.unlink()
-            except OSError:
-                pass
-        shutil.rmtree(self._staging, ignore_errors=True)
-        rows = _parquet_rows(base) if self._staged_rows else 0
-        self.meta.update({
-            "parts": [],
-            "base_rows": rows,
-            "rows": rows,
-            "next_seq": 1,
-            "updated_at": utc_now(),
-            "last_compacted_at": utc_now(),
-        })
-        write_table_meta(self.lake_dir, self.table, self.meta)
-        return {"table": self.table, "rows": rows, "bytes": int(base.stat().st_size)}
+        with _table_lock(self.lake_dir, self.table):
+            meta = read_table_meta(self.lake_dir, self.table) or self.meta
+            d = self._dir
+            base = d / "base.parquet"
+            old_parts = [p for p in d.glob("part-*.parquet")]
+            if self._staged_rows == 0:
+                _write_empty_base(self.lake_dir, self.table, meta)
+            else:
+                tmp = _unique_tmp_path(base)
+                staged_files = [
+                    str(self._staging / Path(str(s["file"])).name)
+                    for s in self._staged
+                    if (self._staging / Path(str(s["file"])).name).exists()
+                ]
+                files_sql = "[" + ", ".join(_sql_literal(f) for f in staged_files) + "]"
+                cols_sql = _view_columns_sql(meta)
+                pk = meta.get("primary_key") or []
+                if meta.get("dedupe", True) and pk:
+                    pk_sql = ", ".join(_quote_ident(c) for c in pk)
+                    select_sql = (
+                        f"SELECT {cols_sql} FROM ("
+                        f"SELECT *, filename, file_row_number "
+                        f"FROM read_parquet({files_sql}, union_by_name=true, filename=true, file_row_number=true)"
+                        f") QUALIFY ROW_NUMBER() OVER ("
+                        f"PARTITION BY {pk_sql} ORDER BY filename DESC, file_row_number DESC"
+                        f") = 1"
+                    )
+                else:
+                    select_sql = f"SELECT {cols_sql} FROM read_parquet({files_sql}, union_by_name=true)"
+                con = duckdb.connect()
+                try:
+                    from mogu.store.analytics import _apply_duckdb_safe_limits
+                    _apply_duckdb_safe_limits(con)
+                    con.execute(
+                        f"COPY ({select_sql}) TO "
+                        f"{_sql_literal(str(tmp))} (FORMAT PARQUET, COMPRESSION ZSTD)"
+                    )
+                    os.replace(tmp, base)
+                except Exception:
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
+                finally:
+                    con.close()
+            for p in old_parts:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            shutil.rmtree(self._staging, ignore_errors=True)
+            rows = _parquet_rows(base) if self._staged_rows else 0
+            meta.update({
+                "parts": [],
+                "base_rows": rows,
+                "rows": rows,
+                "next_seq": 1,
+                "updated_at": utc_now(),
+                "last_compacted_at": utc_now(),
+            })
+            write_table_meta(self.lake_dir, self.table, meta)
+            self.meta = meta
+            return {"table": self.table, "rows": rows, "bytes": int(base.stat().st_size)}
 
     def compact(self) -> dict[str, Any]:
         if self.mode == "replace":
@@ -721,24 +920,26 @@ def refresh_typed_projections(
 
 def _build_morphology_metrics_projection(lake: Path) -> dict[str, Any]:
     """Bounded-memory streaming build of ``corpus_morphology_metrics``."""
-    import json as _json
     import pyarrow as pa
     import pyarrow.parquet as pq
 
     from mogu.corpus.morphology import MORPHOLOGY_KEYS
+    from mogu.ir import fast_json
 
     t0 = time.perf_counter()
     base_cols = ["record_id", "source_id", "dataset_id", "char", "effective_script", "status", "ink_status"]
+    n_base = len(base_cols)
     fields = [pa.field(c, pa.string(), nullable=True) for c in base_cols]
     fields += [pa.field(str(k), pa.float64(), nullable=True) for k in MORPHOLOGY_KEYS]
     schema = pa.schema(fields)
     keys = [str(k) for k in MORPHOLOGY_KEYS]
+    key_indices = list(enumerate(keys))
+    n_keys = len(keys)
+    _loads = fast_json.loads
     d = table_dir(lake, "corpus_morphology_metrics")
     d.mkdir(parents=True, exist_ok=True)
     base = d / "base.parquet"
-    tmp = d / "base.parquet.tmp"
-    if tmp.exists():
-        tmp.unlink()
+    tmp = _unique_tmp_path(base)
     con = open_query_connection(None, lake, include_sqlite=False)
     writer = None
     rows = 0
@@ -752,43 +953,70 @@ def _build_morphology_metrics_projection(lake: Path) -> dict[str, Any]:
             batch = cur.fetchmany(5000)
             if not batch:
                 break
-            cols = {c: [] for c in base_cols}
-            mcols = {k: [] for k in keys}
+            b_lists: list[list[str | None]] = [[] for _ in range(n_base)]
+            m_lists: list[list[float | None]] = [[] for _ in range(n_keys)]
             for r in batch:
-                for i, c in enumerate(base_cols):
-                    cols[c].append(None if r[i] is None else str(r[i]))
+                for i in range(n_base):
+                    v = r[i]
+                    b_lists[i].append(None if v is None else (v if type(v) is str else str(v)))
                 mj_raw = r[7]
-                mj: dict[str, Any] = {}
                 if mj_raw:
                     try:
-                        parsed = _json.loads(mj_raw)
-                        if isinstance(parsed, dict):
-                            mj = parsed
+                        parsed = _loads(mj_raw)
+                        mj = parsed if type(parsed) is dict else None
                     except Exception:
-                        mj = {}
-                for k in keys:
-                    v = mj.get(k)
-                    fv = None
-                    if v is not None and not isinstance(v, (dict, list, bool)):
-                        try:
-                            fv = float(v)
-                        except (TypeError, ValueError):
-                            fv = None
-                    mcols[k].append(fv)
-            arrays = [pa.array(cols[c], type=pa.string()) for c in base_cols]
-            arrays += [pa.array(mcols[k], type=pa.float64()) for k in keys]
+                        mj = None
+                else:
+                    mj = None
+                if mj:
+                    _get = mj.get
+                    for j, k in key_indices:
+                        v = _get(k)
+                        tv = type(v)
+                        if tv is float:
+                            m_lists[j].append(v)
+                        elif tv is int:
+                            m_lists[j].append(float(v))
+                        elif v is None or tv is bool or tv is dict or tv is list:
+                            m_lists[j].append(None)
+                        else:
+                            try:
+                                m_lists[j].append(float(v))
+                            except (TypeError, ValueError):
+                                m_lists[j].append(None)
+                else:
+                    for j in range(n_keys):
+                        m_lists[j].append(None)
+            arrays = [pa.array(b_lists[i], type=pa.string()) for i in range(n_base)]
+            arrays += [pa.array(m_lists[j], type=pa.float64()) for j in range(n_keys)]
             tbl = pa.Table.from_arrays(arrays, schema=schema)
             if writer is None:
                 writer = pq.ParquetWriter(str(tmp), schema, compression="zstd")
             writer.write_table(tbl)
             rows += len(batch)
-    finally:
         if writer is not None:
             writer.close()
+            writer = None
+        else:
+            pq.write_table(
+                pa.Table.from_arrays([pa.array([], type=f.type) for f in schema], schema=schema),
+                str(tmp),
+                compression="zstd",
+            )
+        os.replace(tmp, base)
+    except Exception:
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    finally:
         con.close()
-    if writer is None:
-        pq.write_table(pa.Table.from_arrays([pa.array([], type=f.type) for f in schema], schema=schema), str(tmp), compression="zstd")
-    os.replace(tmp, base)
     meta = {
         "schema_version": SCHEMA_VERSION,
         "table": "corpus_morphology_metrics",
@@ -813,17 +1041,22 @@ def _write_derived_projection(con, lake: Path, name: str, select_sql: str, sourc
     d = table_dir(lake, name)
     d.mkdir(parents=True, exist_ok=True)
     base = d / "base.parquet"
-    tmp = d / "base.parquet.tmp"
-    if tmp.exists():
-        tmp.unlink()
-    con.execute(
-        f"COPY ({select_sql}) TO {_sql_literal(str(tmp))} "
-        f"(FORMAT PARQUET, COMPRESSION ZSTD)"
-    )
-    # Derive column names from DuckDB description without scanning the Parquet file.
-    cur = con.execute(f"SELECT * FROM ({select_sql}) LIMIT 0")
-    cols = [str(x[0]) for x in (cur.description or [])]
-    os.replace(tmp, base)
+    tmp = _unique_tmp_path(base)
+    try:
+        con.execute(
+            f"COPY ({select_sql}) TO {_sql_literal(str(tmp))} "
+            f"(FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+        # Derive column names from DuckDB description without scanning the Parquet file.
+        cur = con.execute(f"SELECT * FROM ({select_sql}) LIMIT 0")
+        cols = [str(x[0]) for x in (cur.description or [])]
+        os.replace(tmp, base)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     rows = _parquet_rows(base)
     meta = {
         "schema_version": SCHEMA_VERSION,
@@ -888,15 +1121,148 @@ def open_query_connection(
     return con
 
 
+_QUERY_CACHE = threading.local()
+_QUERY_CACHE_MAX = 4
+
+
+def _lake_cache_signature(
+    lake: Path | None,
+    db_path: Path | None,
+    include_sqlite: bool,
+) -> tuple[Any, ...]:
+    items: list[Any] = []
+    if lake is not None:
+        mp = lake_manifest_path(lake)
+        if mp.exists():
+            st = mp.stat()
+            items.append(("manifest", st.st_mtime_ns, st.st_size))
+        root = lake / "tables"
+        if root.exists():
+            for child in sorted(root.iterdir()):
+                if child.is_dir():
+                    tm = child / "meta.json"
+                    if tm.exists():
+                        st = tm.stat()
+                        items.append((child.name, st.st_mtime_ns, st.st_size))
+                elif child.suffix == ".parquet":
+                    st = child.stat()
+                    items.append((child.name, st.st_mtime_ns, st.st_size))
+    if include_sqlite and db_path is not None and db_path.exists():
+        st = db_path.stat()
+        items.append(("sqlite", st.st_mtime_ns, st.st_size))
+    return tuple(items)
+
+
+def _get_cached_query_connection(
+    db_path: str | Path | None,
+    lake_dir: str | Path,
+    *,
+    include_sqlite: bool = True,
+):
+    lake = Path(lake_dir).resolve()
+    db = Path(db_path).resolve() if db_path is not None else None
+    key = (str(lake), str(db) if db is not None else "", bool(include_sqlite))
+    sig = _lake_cache_signature(lake, db, include_sqlite)
+    cache: dict[tuple[str, str, bool], tuple[tuple[Any, ...], Any]] | None = getattr(_QUERY_CACHE, "conns", None)
+    if cache is None:
+        cache = {}
+        _QUERY_CACHE.conns = cache
+    entry = cache.get(key)
+    if entry is not None:
+        old_sig, con = entry
+        if old_sig == sig:
+            return con
+        try:
+            con.close()
+        except Exception:
+            pass
+        cache.pop(key, None)
+    while len(cache) >= _QUERY_CACHE_MAX:
+        oldest_key = next(iter(cache))
+        _, old_con = cache.pop(oldest_key)
+        try:
+            old_con.close()
+        except Exception:
+            pass
+    con = open_query_connection(db, lake, include_sqlite=include_sqlite)
+    cache[key] = (sig, con)
+    return con
+
+
+def close_cached_query_connections(lake_dir: str | Path | None = None) -> None:
+    """Close thread-local cached DuckDB query connections (all or for one lake)."""
+    cache: dict[tuple[str, str, bool], tuple[tuple[Any, ...], Any]] | None = getattr(_QUERY_CACHE, "conns", None)
+    if not cache:
+        return
+    target = str(Path(lake_dir).resolve()) if lake_dir is not None else None
+    for k in list(cache.keys()):
+        if target is None or k[0] == target:
+            _, con = cache.pop(k, (None, None))
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+
+atexit.register(close_cached_query_connections)
+
+
+class LakeQuerySession:
+    """Context manager reusing a single DuckDB connection across multiple queries."""
+
+    def __init__(
+        self,
+        db_path: str | Path | None,
+        lake_dir: str | Path,
+        *,
+        include_sqlite: bool = True,
+    ) -> None:
+        self._db_path = db_path
+        self._lake_dir = lake_dir
+        self._include_sqlite = include_sqlite
+        self.con = None
+
+    def __enter__(self) -> "LakeQuerySession":
+        self.con = open_query_connection(
+            self._db_path, self._lake_dir, include_sqlite=self._include_sqlite
+        )
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.con is not None:
+            try:
+                self.con.close()
+            finally:
+                self.con = None
+
+    def query_rows(self, sql: str, params: Iterable[Any] | None = None) -> list["LakeRow"]:
+        assert self.con is not None
+        cur = self.con.execute(sql, list(params or []))
+        cols = [str(d[0]) for d in (cur.description or [])]
+        col_idx = {c: i for i, c in enumerate(cols)}
+        return [LakeRow(cols, tuple(r), col_idx=col_idx) for r in cur.fetchall()]
+
+    def query_one(self, sql: str, params: Iterable[Any] | None = None) -> "LakeRow | None":
+        rows = self.query_rows(sql, params)
+        return rows[0] if rows else None
+
+
 class LakeRow:
     """sqlite3.Row-like wrapper for DuckDB tuples (supports int and str indexing)."""
 
     __slots__ = ("_cols", "_vals", "_idx")
 
-    def __init__(self, cols: list[str], vals: tuple[Any, ...]) -> None:
+    def __init__(
+        self,
+        cols: list[str],
+        vals: tuple[Any, ...],
+        *,
+        col_idx: dict[str, int] | None = None,
+    ) -> None:
         self._cols = cols
         self._vals = vals
-        self._idx = {c: i for i, c in enumerate(cols)}
+        self._idx = col_idx if col_idx is not None else {c: i for i, c in enumerate(cols)}
 
     def __getitem__(self, key: Any) -> Any:
         if isinstance(key, int):
@@ -931,13 +1297,10 @@ def query_lake_tuples(
     *,
     include_sqlite: bool = True,
 ) -> tuple[list[str], list[tuple[Any, ...]]]:
-    con = open_query_connection(db_path, lake_dir, include_sqlite=include_sqlite)
-    try:
-        cur = con.execute(sql, list(params or []))
-        cols = [str(d[0]) for d in (cur.description or [])]
-        return cols, [tuple(r) for r in cur.fetchall()]
-    finally:
-        con.close()
+    con = _get_cached_query_connection(db_path, lake_dir, include_sqlite=include_sqlite)
+    cur = con.execute(sql, list(params or []))
+    cols = [str(d[0]) for d in (cur.description or [])]
+    return cols, [tuple(r) for r in cur.fetchall()]
 
 
 def query_lake_rows(
@@ -949,7 +1312,8 @@ def query_lake_rows(
     include_sqlite: bool = True,
 ) -> list[LakeRow]:
     cols, tuples = query_lake_tuples(db_path, lake_dir, sql, params, include_sqlite=include_sqlite)
-    return [LakeRow(cols, r) for r in tuples]
+    col_idx = {c: i for i, c in enumerate(cols)}
+    return [LakeRow(cols, r, col_idx=col_idx) for r in tuples]
 
 
 def query_lake_one(
@@ -975,12 +1339,13 @@ def iter_lake_rows(
     try:
         cur = con.execute(sql, list(params or []))
         cols = [str(d[0]) for d in (cur.description or [])]
+        col_idx = {c: i for i, c in enumerate(cols)}
         while True:
             batch = cur.fetchmany(max(1, int(batch_size)))
             if not batch:
                 break
             for r in batch:
-                yield LakeRow(cols, tuple(r))
+                yield LakeRow(cols, tuple(r), col_idx=col_idx)
     finally:
         con.close()
 
@@ -1005,8 +1370,10 @@ def query_stage_rows(
     con = sqlite3.connect(str(db_path))
     con.row_factory = sqlite3.Row
     try:
-        rows = con.execute(sql, list(params or [])).fetchall()
-        return [LakeRow(list(r.keys()), tuple(r)) for r in rows]
+        cur = con.execute(sql, list(params or []))
+        cols = [str(d[0]) for d in (cur.description or [])]
+        col_idx = {c: i for i, c in enumerate(cols)}
+        return [LakeRow(cols, tuple(r), col_idx=col_idx) for r in cur.fetchall()]
     finally:
         con.close()
 
@@ -1028,12 +1395,14 @@ def iter_stage_rows(
     con.row_factory = sqlite3.Row
     try:
         cur = con.execute(sql, list(params or []))
+        cols = [str(d[0]) for d in (cur.description or [])]
+        col_idx = {c: i for i, c in enumerate(cols)}
         while True:
             batch = cur.fetchmany(max(1, int(batch_size)))
             if not batch:
                 break
             for r in batch:
-                yield LakeRow(list(r.keys()), tuple(r))
+                yield LakeRow(cols, tuple(r), col_idx=col_idx)
     finally:
         con.close()
 
@@ -1078,6 +1447,19 @@ def update_lake_manifest(
     views in sync so tooling that reads either representation sees valid paths.
     """
     lake = Path(lake_dir).resolve()
+    with _manifest_lock(lake):
+        return _update_lake_manifest_locked(
+            lake, db_path=db_path, native_tables=native_tables, extra=extra
+        )
+
+
+def _update_lake_manifest_locked(
+    lake: Path,
+    *,
+    db_path: str | Path | None = None,
+    native_tables: Iterable[str] | None = None,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     m = read_lake_manifest(lake)
     if db_path is not None:
         m["db_path"] = str(Path(db_path).resolve())
@@ -1119,6 +1501,7 @@ def update_lake_manifest(
     if extra:
         m.update(extra)
     _atomic_write_json(lake_manifest_path(lake), m)
+    close_cached_query_connections(lake)
     return m
 
 

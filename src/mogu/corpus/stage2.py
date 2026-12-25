@@ -682,9 +682,9 @@ def run_stage2(
 ) -> dict[str, Any]:
     t0 = time.time()
     db = Path(db_path)
-    conn = init_db(db)
     from mogu.store import lakehouse as _lh
     lake = _lh.resolve_stage_lake_dir(db, lake_dir, stage_store=stage_store)
+    conn = init_db(db, include_stage_tables=(lake is None))
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         sql, params = _stage1_query(datasets=datasets, limit=limit, skip_existing=skip_existing)
@@ -708,7 +708,7 @@ def run_stage2(
                 def _chunks():
                     buf: list[dict[str, Any]] = []
                     for r in row_iter:
-                        buf.append(dict(r))
+                        buf.append(r.as_dict())
                         if len(buf) >= max(1, batch_size):
                             yield buf
                             buf = []

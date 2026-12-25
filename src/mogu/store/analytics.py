@@ -871,12 +871,15 @@ def load_glyph_irs_from_parquet(
     glyph_ids: list[str] | set[str],
     *,
     expected_sha256: dict[str, str] | None = None,
+    require_sha256: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """Bulk-load parsed GlyphIR dicts for requested ids from ``glyph_irs.parquet``.
 
-    When ``expected_sha256`` is supplied, cached rows whose ``ir_sha256`` differs
-    from the current ``glyphs`` row are ignored so callers fall back to reading
-    the fresh on-disk IR.  Legacy caches without the hash column yield ``{}``.
+    Uses PyArrow predicate pushdown on ``glyph_id`` so requesting a subset of
+    glyphs does not materialize every ``ir_json`` blob in the corpus.  When
+    ``expected_sha256`` is supplied, cached rows whose ``ir_sha256`` differs
+    from the current ``glyphs`` row are ignored; when ``require_sha256=True``,
+    rows missing a verifiable hash are also skipped.
     """
     import pyarrow.parquet as pq
     from mogu.ir import fast_json
@@ -884,21 +887,38 @@ def load_glyph_irs_from_parquet(
     pq_path = table_parquet_path(lake_dir, "glyph_irs")
     if not pq_path.exists() or not glyph_ids:
         return {}
-    id_set = set(glyph_ids)
-    try:
-        tbl = pq.ParquetFile(str(pq_path)).read(columns=["glyph_id", "ir_json", "ir_sha256"])
-    except Exception:
+    id_set = {str(g) for g in glyph_ids}
+    if not id_set:
         return {}
+    cols = ["glyph_id", "ir_json", "ir_sha256"]
+    try:
+        tbl = pq.read_table(
+            str(pq_path),
+            columns=cols,
+            filters=[("glyph_id", "in", sorted(id_set))],
+        )
+    except Exception:
+        try:
+            tbl = pq.ParquetFile(str(pq_path)).read(columns=cols)
+        except Exception:
+            return {}
     gids = tbl.column("glyph_id").to_pylist()
     jsons = tbl.column("ir_json").to_pylist()
     hashes = tbl.column("ir_sha256").to_pylist()
+    _loads = fast_json.loads
     out: dict[str, dict[str, Any]] = {}
     for gid, raw, sha in zip(gids, jsons, hashes):
-        if gid not in id_set or not raw:
+        sgid = str(gid)
+        if sgid not in id_set or not raw:
             continue
         if expected_sha256 is not None:
-            exp = expected_sha256.get(str(gid))
-            if exp and str(sha or "") != str(exp):
+            exp = expected_sha256.get(sgid)
+            if exp:
+                if str(sha or "") != str(exp):
+                    continue
+            elif require_sha256:
                 continue
-        out[str(gid)] = fast_json.loads(raw)
+        elif require_sha256:
+            continue
+        out[sgid] = _loads(raw)
     return out

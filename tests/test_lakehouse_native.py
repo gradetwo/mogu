@@ -216,7 +216,8 @@ def test_migrated_corpus_native_stage2_stage3_bridge_and_incremental_l1_l2(tmp_c
     assert s3["coverage"]["master_assets"] == 2
     assert lh.query_lake_one(db, lake, "SELECT COUNT(*) FROM corpus_stage3")[0] == 15
     con = sqlite3.connect(db)
-    assert con.execute("SELECT COUNT(*) FROM corpus_stage3").fetchone()[0] == 0
+    tbl = con.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='corpus_stage3'").fetchone()
+    assert tbl is None
     con.close()
     assert summarize_stage3(db, stage_store="auto")["coverage"]["stage3_bank_rows"] == 15
 

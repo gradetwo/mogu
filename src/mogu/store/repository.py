@@ -287,10 +287,15 @@ class Repository:
         cached: dict[str, dict[str, Any]] = {}
         if lake_dir is not None:
             try:
-                from mogu.store.analytics import lake_is_fresh, load_glyph_irs_from_parquet
+                from mogu.store.analytics import lake_is_fresh, load_glyph_irs_from_parquet, read_manifest
                 # glyph_irs.parquet is a materialized snapshot of mutable IR files;
                 # never serve it when the lake manifest no longer matches SQLite.
+                # In Parquet-native mode lake_is_fresh checks stage tables rather
+                # than the SQLite control fingerprint, so require an exact
+                # ir_sha256 match before trusting cached glyph IRs.
                 if lake_is_fresh(lake_dir, self.db_path):
+                    m = read_manifest(lake_dir)
+                    native_storage = (m.get("stage_storage") == "parquet")
                     expected_hashes = {
                         str(r["glyph_id"]): str(r.get("ir_sha256") or "")
                         for r in glyph_rows if r.get("ir_sha256")
@@ -299,6 +304,7 @@ class Repository:
                         lake_dir,
                         [str(r["glyph_id"]) for r in glyph_rows],
                         expected_sha256=expected_hashes,
+                        require_sha256=native_storage,
                     )
             except Exception:
                 cached = {}

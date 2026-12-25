@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-SCHEMA_SQL = """
+CONTROL_SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
 
@@ -207,7 +207,13 @@ CREATE TABLE IF NOT EXISTS corpus_images (
   FOREIGN KEY(source_id) REFERENCES corpus_sources(source_id)
 );
 CREATE INDEX IF NOT EXISTS idx_corpus_images_dataset ON corpus_images(dataset_id, status);
+CREATE INDEX IF NOT EXISTS idx_corpus_characters_created ON corpus_characters(created_at);
+CREATE INDEX IF NOT EXISTS idx_corpus_sources_created ON corpus_sources(created_at);
+CREATE INDEX IF NOT EXISTS idx_corpus_annotations_created ON corpus_annotations(created_at);
+CREATE INDEX IF NOT EXISTS idx_glyphs_created ON glyphs(created_at);
+"""
 
+STAGE_SCHEMA_SQL = """
 -- Stage 0: visual/provenance screening for every harvested character.
 CREATE TABLE IF NOT EXISTS corpus_stage0 (
   record_id TEXT PRIMARY KEY,
@@ -316,10 +322,6 @@ CREATE INDEX IF NOT EXISTS idx_corpus_morphology_source ON corpus_morphology(sou
 CREATE INDEX IF NOT EXISTS idx_corpus_morphology_script ON corpus_morphology(effective_script, status);
 CREATE INDEX IF NOT EXISTS idx_corpus_morphology_ink ON corpus_morphology(ink_status);
 CREATE INDEX IF NOT EXISTS idx_corpus_morphology_created ON corpus_morphology(created_at);
-CREATE INDEX IF NOT EXISTS idx_corpus_characters_created ON corpus_characters(created_at);
-CREATE INDEX IF NOT EXISTS idx_corpus_sources_created ON corpus_sources(created_at);
-CREATE INDEX IF NOT EXISTS idx_corpus_annotations_created ON corpus_annotations(created_at);
-CREATE INDEX IF NOT EXISTS idx_glyphs_created ON glyphs(created_at);
 
 -- Stage 3: 5-category full-charset statistical skeleton bank (5 x 10,200 records).
 CREATE TABLE IF NOT EXISTS corpus_stage3 (
@@ -377,6 +379,8 @@ CREATE TABLE IF NOT EXISTS corpus_stage3_master_assets (
 CREATE INDEX IF NOT EXISTS idx_corpus_stage3_master_author ON corpus_stage3_master_assets(calligrapher, script_category);
 """
 
+SCHEMA_SQL = CONTROL_SCHEMA_SQL + "\n" + STAGE_SCHEMA_SQL
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -395,9 +399,9 @@ def ensure_glyph_columns(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
-def init_db(db_path: Path) -> sqlite3.Connection:
+def init_db(db_path: Path, *, include_stage_tables: bool = True) -> sqlite3.Connection:
     conn = connect(db_path)
-    conn.executescript(SCHEMA_SQL)
+    conn.executescript(SCHEMA_SQL if include_stage_tables else CONTROL_SCHEMA_SQL)
     ensure_glyph_columns(conn)
     conn.commit()
     return conn
