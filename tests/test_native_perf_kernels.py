@@ -273,3 +273,24 @@ def test_simplify_closed_contour_and_nesting_depths_native():
     r_aside = [(600.0, 0.0), (800.0, 0.0), (800.0, 200.0), (600.0, 200.0)]
     depths = nat.contour_nesting_depths_native([r0, r1, r2, r_aside])
     assert depths == [0, 1, 2, 0]
+
+
+def test_master_style_pack_parallel_exact_parity(tmp_cfg, tmp_repo):
+    from mogu.stats.category import build_category_skeleton
+    from mogu.stats.master_style import build_master_style_pack
+    from tests.conftest import make_sample_ir, save_ir_to_repo
+
+    chars = ["永", "木", "大", "中", "国", "人"]
+    for i in range(18):
+        ch = chars[i % len(chars)]
+        ir = make_sample_ir(char=ch, glyph_id=f"m_par/w_1/{ch}/g{i:03d}")
+        ir["provenance"]["master_id"] = "m_par"
+        ir["source"]["master_id"] = "m_par"
+        save_ir_to_repo(tmp_cfg, tmp_repo, ir, accepted=True)
+
+    build_category_skeleton(tmp_cfg, tmp_repo, script="kai", full_charset=False, workers=1)
+    sp1 = build_master_style_pack(tmp_cfg, tmp_repo, master_id="m_par", workers=1)
+    sp2 = build_master_style_pack(tmp_cfg, tmp_repo, master_id="m_par", workers=2)
+    sp1.pop("built_at", None)
+    sp2.pop("built_at", None)
+    assert sp1 == sp2

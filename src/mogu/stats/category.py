@@ -202,6 +202,349 @@ def _category_process_chunk(chunk: list[tuple[str, str, str]]) -> list[tuple[Any
     return out
 
 
+
+_CAT_P2_STATE: dict[str, Any] = {}
+
+
+def _category_pass2_worker_init(
+    cat: str,
+    version: str,
+    chassis_map: dict[str, Any],
+    learned_comp_box: dict[tuple[str, str], list[float]],
+    learned_comp_any_box: dict[str, list[float]],
+    template_bank: dict[str, list[dict[str, Any]]],
+    stroke_stats: dict[str, Any],
+) -> None:
+    global _CAT_P2_STATE
+    _CAT_P2_STATE = {
+        "cat": cat,
+        "version": version,
+        "chassis_map": chassis_map,
+        "learned_comp_box": learned_comp_box,
+        "learned_comp_any_box": learned_comp_any_box,
+        "template_bank": template_bank,
+        "stroke_stats": stroke_stats,
+    }
+
+
+def _category_build_char_record(
+    row: dict[str, Any],
+    obs_locators: list[tuple[str, str, float]],
+    *,
+    cat: str,
+    version: str,
+    chassis_map: dict[str, Any],
+    learned_comp_box: dict[tuple[str, str], list[float]],
+    learned_comp_any_box: dict[str, list[float]],
+    template_bank: dict[str, list[dict[str, Any]]],
+    stroke_stats: dict[str, Any],
+    load_ir_fn: Any,
+) -> tuple[str, int, str, tuple[str, np.ndarray, float, float] | None]:
+    ch = row["char"]
+    op = row.get("structure_op") or row.get("ids_operator") or "single"
+    comps = row.get("components") or [{"slot": "single", "radical": ch}]
+    priors = list(row.get("stroke_order_priors") or ["heng"] * max(1, int(row.get("stroke_count", 1))))
+    obs_irs: list[dict[str, Any]] = []
+    chassis_entry = chassis_map.get(ch)
+    for _gid, _ir_path, _w in obs_locators:
+        ir0 = normalize_ir_for_components(load_ir_fn(_ir_path), chassis_entry)
+        prov0 = ir0.get("provenance") if isinstance(ir0.get("provenance"), dict) else {}
+        conf0 = float(ir0.get("quality", {}).get("confidence", 0.75))
+        obs_irs.append({
+            "char": ch,
+            "provenance": {"master_id": prov0.get("master_id", "")},
+            "quality": {"confidence": conf0},
+            "_weight": float(_w),
+            "strokes": [
+                {
+                    "kind": st.get("kind"),
+                    "centerline_em": st.get("centerline_em") or [],
+                    "widths_em": st.get("widths_em") or [],
+                    "component_slot": st.get("component_slot", 0),
+                }
+                for st in (ir0.get("strokes") or [])
+            ],
+        })
+    n_obs = len(obs_irs)
+    n_masters = len({ir["provenance"]["master_id"] for ir in obs_irs})
+
+    slot_boxes = OP_SLOT_LAYOUTS.get(op, OP_SLOT_LAYOUTS["single"])
+    comp_boxes = [slot_boxes[min(i, len(slot_boxes) - 1)] for i in range(len(comps))]
+
+    _template_hits: list[dict[str, Any]] = []
+    npz_entry: tuple[str, np.ndarray, float, float] | None = None
+    if n_obs >= 2:
+        source = "observed"
+        backoff_levels = [0] * len(comps)
+        ref_ir = obs_irs[0]
+        ref_strokes = ref_ir["strokes"]
+        ref_resampled = [
+            resample_centerline(st["centerline_em"], st["widths_em"], k=16) for st in ref_strokes
+        ]
+        ref_curves = [c for c, _ in ref_resampled]
+        ref_kinds = [st["kind"] for st in ref_strokes]
+
+        aligned_curves: list[list[np.ndarray]] = [[c] for c, _ in ref_resampled]
+        aligned_widths: list[list[float]] = [[float(np.mean(w))] for _, w in ref_resampled]
+        aligned_weights: list[list[float]] = [
+            [float(obs_irs[0].get("_weight", 1.0))] for _ in ref_strokes
+        ]
+        for ir in obs_irs[1:]:
+            cand_strokes = ir["strokes"]
+            if not cand_strokes:
+                continue
+            ir_w = max(0.05, float(ir.get("_weight", 1.0)))
+            cand_resampled = [
+                resample_centerline(st["centerline_em"], st["widths_em"], k=16) for st in cand_strokes
+            ]
+            cand_curves = [c for c, _ in cand_resampled]
+            cand_kinds = [st["kind"] for st in cand_strokes]
+            matches = match_strokes_hungarian(
+                ref_curves,
+                cand_curves,
+                ref_kinds=ref_kinds,
+                cand_kinds=cand_kinds,
+            )
+            for r_idx, c_idx, _cost in matches:
+                aligned_curves[r_idx].append(cand_curves[c_idx])
+                aligned_widths[r_idx].append(float(np.mean(cand_resampled[c_idx][1])))
+                aligned_weights[r_idx].append(ir_w)
+
+        out_strokes = []
+        char_mean_stack = []
+        char_widths = []
+        char_stds = []
+        for s_idx, ref_st in enumerate(ref_strokes):
+            curves = aligned_curves[s_idx]
+            widths = aligned_widths[s_idx]
+            swts = np.asarray(aligned_weights[s_idx], dtype=np.float64)
+            swts_norm = swts / max(1e-9, float(np.sum(swts)))
+            pca = compute_pca_modes(curves, max_modes=4, weights=swts)
+            w_mean = round(float(np.dot(np.asarray(widths, dtype=np.float64), swts_norm)), 2) if widths else 24.0
+            weighted_cl = np.tensordot(swts_norm, np.stack(curves, axis=0), axes=(0, 0)) if curves else None
+            cl_mean_out = (
+                [[round(float(x), 2), round(float(y), 2)] for x, y in weighted_cl]
+                if weighted_cl is not None
+                else pca["mean"]
+            )
+            out_strokes.append({
+                "index": s_idx + 1,
+                "kind": ref_st["kind"],
+                "slot": ref_st.get("component_slot", 0),
+                "n": len(curves),
+                "n_eff": round(float((np.sum(swts) ** 2) / max(1e-9, float(np.sum(swts ** 2)))), 3),
+                "centerline_mean_em": cl_mean_out,
+                "centerline_std_em": pca["std"],
+                "width_mean_em": w_mean,
+                "pca_modes": [
+                    {
+                        "mode": m["mode"],
+                        "var": m["var"],
+                        "basis": [round(float(v), 5) for v in m.get("basis", [])],
+                    }
+                    for m in pca["pca_modes"]
+                ],
+            })
+            if cl_mean_out:
+                char_mean_stack.append(np.asarray(cl_mean_out, dtype=np.float32))
+                char_widths.append(w_mean)
+                char_stds.append(float(pca["std"]))
+        obs_wts = np.asarray([max(0.05, float(ir.get("_weight", 1.0))) for ir in obs_irs], dtype=np.float64)
+        obs_confs = np.asarray([float(ir.get("quality", {}).get("confidence", 0.75)) for ir in obs_irs], dtype=np.float64)
+        mean_conf = float(np.dot(obs_confs, obs_wts) / max(1e-9, float(np.sum(obs_wts))))
+        confidence = round(min(0.98, 0.65 + 0.25 * (1.0 - math.exp(-n_obs / 4.0)) + 0.08 * mean_conf), 4)
+        if char_mean_stack:
+            npz_entry = (
+                ch,
+                np.mean(np.stack(char_mean_stack, axis=0), axis=0),
+                float(np.mean(char_widths)),
+                float(np.mean(char_stds)),
+            )
+    elif n_obs == 1:
+        source = "mixed"
+        backoff_levels = [1] * len(comps)
+        ir0 = obs_irs[0]
+        out_strokes = []
+        for s_idx, st in enumerate(ir0["strokes"]):
+            c_k, w_k = resample_centerline(st["centerline_em"], st["widths_em"], k=16)
+            out_strokes.append({
+                "index": s_idx + 1,
+                "kind": st["kind"],
+                "slot": st.get("component_slot", 0),
+                "n": 1,
+                "centerline_mean_em": c_k.round(2).tolist(),
+                "centerline_std_em": 0.0,
+                "width_mean_em": round(float(np.mean(w_k)), 2),
+                "pca_modes": [],
+            })
+        c0 = float(ir0.get("quality", {}).get("confidence", 0.70))
+        confidence = round(min(0.85, 0.55 + 0.25 * c0), 4)
+    else:
+        source = "assembled"
+        backoff_levels = []
+        comp_hits = 0
+        assembled_boxes: list[list[float]] = []
+        for idx_c, c_obj in enumerate(comps):
+            rad = str(c_obj["radical"])
+            sl = str(c_obj["slot"])
+            fallback_box = comp_boxes[idx_c]
+            if (rad, sl) in learned_comp_box:
+                backoff_levels.append(0)
+                comp_hits += 1
+                assembled_boxes.append(learned_comp_box[(rad, sl)])
+            elif rad in learned_comp_any_box:
+                backoff_levels.append(2)
+                comp_hits += 1
+                lb = learned_comp_any_box[rad]
+                assembled_boxes.append(
+                    [
+                        round(0.5 * lb[0] + 0.5 * fallback_box[0], 2),
+                        round(0.5 * lb[1] + 0.5 * fallback_box[1], 2),
+                        round(0.5 * lb[2] + 0.5 * fallback_box[2], 2),
+                        round(0.5 * lb[3] + 0.5 * fallback_box[3], 2),
+                    ]
+                )
+            else:
+                backoff_levels.append(3)
+                assembled_boxes.append(fallback_box)
+        comp_boxes = [
+            [max(0.0, min(1000.0, float(v))) for v in b] for b in assembled_boxes
+        ]
+
+        out_strokes = []
+        total_st = max(1, len(priors))
+        template_hits: list[dict[str, Any]] = []
+        covered_components = 0
+        prior_cursor = 0
+        uncovered_left = sum(
+            1 for c_obj in comps
+            if select_component_template(
+                template_bank.get(str(c_obj["radical"]), []),
+                slot_name=str(c_obj["slot"]), op=op,
+            ) is None
+        )
+        for idx_c, c_obj in enumerate(comps):
+            rad = str(c_obj["radical"])
+            sl = str(c_obj["slot"])
+            tpl = select_component_template(
+                template_bank.get(rad, []), slot_name=sl, op=op
+            )
+            if tpl is not None:
+                eff_tpl = tpl
+                if str(tpl.get("component_slot_name") or "single").lower() != sl.lower():
+                    eff_tpl = adapt_component_cross_slot(tpl, target_slot_name=sl)
+                mapped = map_template_to_box(eff_tpl, comp_boxes[idx_c], idx_c)
+                if mapped:
+                    out_strokes.extend(mapped)
+                    covered_components += 1
+                    template_hits.append({
+                        "radical": rad,
+                        "slot": sl,
+                        "source_char": tpl.get("char"),
+                        "stroke_count": len(mapped),
+                    })
+                    continue
+            if uncovered_left > 0:
+                take_n = max(1, int(round((total_st - prior_cursor) / uncovered_left)))
+            else:
+                take_n = 1
+            take_n = min(take_n, max(1, total_st - prior_cursor))
+            for j in range(take_n):
+                kind = str(priors[(prior_cursor + j) % len(priors)]) if priors else "heng"
+                st_stat = stroke_stats.get(kind, {})
+                w_mean = float(st_stat.get("width_mean_em", {}).get("median", 24.0)) if st_stat else 24.0
+                cl = _default_stroke_centerline(kind, comp_boxes[idx_c], j, take_n)
+                out_strokes.append({
+                    "index": len(out_strokes) + 1,
+                    "kind": kind,
+                    "slot": idx_c,
+                    "n": int(st_stat.get("n", 0)),
+                    "centerline_mean_em": cl,
+                    "centerline_std_em": 8.0,
+                    "width_mean_em": round(w_mean, 2),
+                    "pca_modes": [],
+                })
+            prior_cursor += take_n
+            uncovered_left -= 1
+        for si_out, st_out in enumerate(out_strokes):
+            st_out["index"] = si_out + 1
+
+        mean_backoff = float(np.mean(backoff_levels)) if backoff_levels else 3.0
+        hit_ratio = covered_components / max(1, len(comps))
+        template_bonus = 0.12 * hit_ratio if covered_components > 0 else 0.0
+        complexity_pen = min(0.12, 0.005 * max(0, len(out_strokes) - 4))
+        op_bonus = 0.03 if op != "single" else 0.0
+        confidence = round(
+            max(
+                0.18,
+                min(
+                    0.68,
+                    0.50
+                    - 0.08 * max(0.0, mean_backoff - 1.0)
+                    + 0.14 * hit_ratio
+                    + template_bonus
+                    + op_bonus
+                    - complexity_pen,
+                ),
+            ),
+            4,
+        )
+        _template_hits = template_hits
+
+    rec = {
+        "char": ch,
+        "script": cat,
+        "ids": row.get("ids", ch),
+        "ids_operator": op,
+        "components": comps,
+        "stroke_order_priors": priors,
+        "source": source,
+        "n_observed_glyphs": n_obs,
+        "n_observed_masters": n_masters,
+        "confidence": confidence,
+        "evidence": {
+            "n_glyphs": n_obs,
+            "n_masters": n_masters,
+            "backoff_levels": backoff_levels,
+            **({"template_hits": _template_hits} if source == "assembled" else {}),
+        },
+        "strokes": out_strokes,
+        "layout": {
+            "component_boxes_em": comp_boxes,
+            "zhonggong_ratio": SCRIPT_ZHONGGONG_PRIOR.get(cat, 0.36),
+        },
+        "builder_version": version,
+    }
+    try:
+        from mogu.stats.script_grammar import apply_script_geometry_grammar
+
+        rec = apply_script_geometry_grammar(rec)
+    except Exception:
+        pass
+    return source, n_obs, json.dumps(rec, ensure_ascii=False), npz_entry
+
+
+def _category_pass2_chunk(
+    chunk: list[tuple[dict[str, Any], list[tuple[str, str, float]]]],
+) -> list[tuple[str, int, str, tuple[str, np.ndarray, float, float] | None]]:
+    st = _CAT_P2_STATE
+    return [
+        _category_build_char_record(
+            row,
+            obs_locators,
+            cat=st["cat"],
+            version=st["version"],
+            chassis_map=st["chassis_map"],
+            learned_comp_box=st["learned_comp_box"],
+            learned_comp_any_box=st["learned_comp_any_box"],
+            template_bank=st["template_bank"],
+            stroke_stats=st["stroke_stats"],
+            load_ir_fn=fast_json.loads_file,
+        )
+        for row, obs_locators in chunk
+    ]
+
+
 def build_category_skeleton(
     cfg: MoguConfig,
     repo: Repository,
@@ -443,307 +786,68 @@ def build_category_skeleton(
     support_sum_n_obs = 0
     support_max_n_obs = 0
     support_chars = 0
+    p2_tasks = [(row, by_char_rows.pop(row["char"], [])) for row in chassis_rows]
+    p2_min = 64 if workers is None else 2
+    p2_use_proc = (
+        n_proc_workers > 1
+        and len(p2_tasks) >= p2_min
+        and type(repo).load_ir is Repository.load_ir
+    )
     with tmp_jsonl.open("w", encoding="utf-8") as fout:
-        for row in chassis_rows:
-            ch = row["char"]
-            op = row.get("structure_op") or row.get("ids_operator") or "single"
-            comps = row.get("components") or [{"slot": "single", "radical": ch}]
-            priors = list(row.get("stroke_order_priors") or ["heng"] * max(1, int(row.get("stroke_count", 1))))
-            obs_locators = by_char_rows.pop(ch, [])
-            obs_irs: list[dict[str, Any]] = []
-            for _gid, _ir_path, _w in obs_locators:
-                ir0 = normalize_ir_for_components(
-                    repo.load_ir({"ir_path": _ir_path}), chassis_map.get(ch)
-                )
-                prov0 = ir0.get("provenance") if isinstance(ir0.get("provenance"), dict) else {}
-                conf0 = float(ir0.get("quality", {}).get("confidence", 0.75))
-                obs_irs.append({
-                    "char": ch,
-                    "provenance": {"master_id": prov0.get("master_id", "")},
-                    "quality": {"confidence": conf0},
-                    "_weight": float(_w),
-                    "strokes": [
-                        {
-                            "kind": st.get("kind"),
-                            "centerline_em": st.get("centerline_em") or [],
-                            "widths_em": st.get("widths_em") or [],
-                            "component_slot": st.get("component_slot", 0),
-                        }
-                        for st in (ir0.get("strokes") or [])
-                    ],
-                })
-            del obs_locators
-            n_obs = len(obs_irs)
-            n_masters = len({ir["provenance"]["master_id"] for ir in obs_irs})
-
-            slot_boxes = OP_SLOT_LAYOUTS.get(op, OP_SLOT_LAYOUTS["single"])
-            comp_boxes = [slot_boxes[min(i, len(slot_boxes) - 1)] for i in range(len(comps))]
-
-            _template_hits: list[dict[str, Any]] = []
-            if n_obs >= 2:
-                source = "observed"
-                backoff_levels = [0] * len(comps)
-                # Align strokes across observed IRs using Hungarian matching on (kind, relative_order, K=16 centerline)
-                ref_ir = obs_irs[0]
-                ref_strokes = ref_ir["strokes"]
-                ref_resampled = [
-                    resample_centerline(st["centerline_em"], st["widths_em"], k=16) for st in ref_strokes
-                ]
-                ref_curves = [c for c, _ in ref_resampled]
-                ref_kinds = [st["kind"] for st in ref_strokes]
-
-                aligned_curves: list[list[np.ndarray]] = [[c] for c, _ in ref_resampled]
-                aligned_widths: list[list[float]] = [[float(np.mean(w))] for _, w in ref_resampled]
-
-                aligned_weights: list[list[float]] = [
-                    [float(obs_irs[0].get("_weight", 1.0))] for _ in ref_strokes
-                ]
-                for ir in obs_irs[1:]:
-                    cand_strokes = ir["strokes"]
-                    if not cand_strokes:
-                        continue
-                    ir_w = max(0.05, float(ir.get("_weight", 1.0)))
-                    cand_resampled = [
-                        resample_centerline(st["centerline_em"], st["widths_em"], k=16) for st in cand_strokes
-                    ]
-                    cand_curves = [c for c, _ in cand_resampled]
-                    cand_kinds = [st["kind"] for st in cand_strokes]
-                    matches = match_strokes_hungarian(
-                        ref_curves,
-                        cand_curves,
-                        ref_kinds=ref_kinds,
-                        cand_kinds=cand_kinds,
-                    )
-                    for r_idx, c_idx, _cost in matches:
-                        aligned_curves[r_idx].append(cand_curves[c_idx])
-                        aligned_widths[r_idx].append(float(np.mean(cand_resampled[c_idx][1])))
-                        aligned_weights[r_idx].append(ir_w)
-
-                out_strokes = []
-                char_mean_stack = []
-                char_widths = []
-                char_stds = []
-                for s_idx, ref_st in enumerate(ref_strokes):
-                    curves = aligned_curves[s_idx]
-                    widths = aligned_widths[s_idx]
-                    swts = np.asarray(aligned_weights[s_idx], dtype=np.float64)
-                    swts_norm = swts / max(1e-9, float(np.sum(swts)))
-                    pca = compute_pca_modes(curves, max_modes=4, weights=swts)
-                    # Provenance-weighted centerline mean & stroke width
-                    w_mean = round(float(np.dot(np.asarray(widths, dtype=np.float64), swts_norm)), 2) if widths else 24.0
-                    weighted_cl = np.tensordot(swts_norm, np.stack(curves, axis=0), axes=(0, 0)) if curves else None
-                    cl_mean_out = (
-                        [[round(float(x), 2), round(float(y), 2)] for x, y in weighted_cl]
-                        if weighted_cl is not None
-                        else pca["mean"]
-                    )
-                    out_strokes.append({
-                        "index": s_idx + 1,
-                        "kind": ref_st["kind"],
-                        "slot": ref_st.get("component_slot", 0),
-                        "n": len(curves),
-                        "n_eff": round(float((np.sum(swts) ** 2) / max(1e-9, float(np.sum(swts ** 2)))), 3),
-                        "centerline_mean_em": cl_mean_out,
-                        "centerline_std_em": pca["std"],
-                        "width_mean_em": w_mean,
-                        "pca_modes": [
-                            {
-                                "mode": m["mode"],
-                                "var": m["var"],
-                                "basis": [round(float(v), 5) for v in m.get("basis", [])],
-                            }
-                            for m in pca["pca_modes"]
-                        ],
-                    })
-                    if cl_mean_out:
-                        char_mean_stack.append(np.asarray(cl_mean_out, dtype=np.float32))
-                        char_widths.append(w_mean)
-                        char_stds.append(float(pca["std"]))
-                obs_wts = np.asarray([max(0.05, float(ir.get("_weight", 1.0))) for ir in obs_irs], dtype=np.float64)
-                obs_confs = np.asarray([float(ir.get("quality", {}).get("confidence", 0.75)) for ir in obs_irs], dtype=np.float64)
-                mean_conf = float(np.dot(obs_confs, obs_wts) / max(1e-9, float(np.sum(obs_wts))))
-                confidence = round(min(0.98, 0.65 + 0.25 * (1.0 - math.exp(-n_obs / 4.0)) + 0.08 * mean_conf), 4)
-                if char_mean_stack:
-                    npz_chars.append(ch)
-                    npz_means.append(np.mean(np.stack(char_mean_stack, axis=0), axis=0))
-                    npz_widths.append(float(np.mean(char_widths)))
-                    npz_stds.append(float(np.mean(char_stds)))
-            elif n_obs == 1:
-                source = "mixed"
-                backoff_levels = [1] * len(comps)
-                ir0 = obs_irs[0]
-                out_strokes = []
-                for s_idx, st in enumerate(ir0["strokes"]):
-                    c_k, w_k = resample_centerline(st["centerline_em"], st["widths_em"], k=16)
-                    out_strokes.append({
-                        "index": s_idx + 1,
-                        "kind": st["kind"],
-                        "slot": st.get("component_slot", 0),
-                        "n": 1,
-                        "centerline_mean_em": c_k.round(2).tolist(),
-                        "centerline_std_em": 0.0,
-                        "width_mean_em": round(float(np.mean(w_k)), 2),
-                        "pca_modes": [],
-                    })
-                c0 = float(ir0.get("quality", {}).get("confidence", 0.70))
-                confidence = round(min(0.85, 0.55 + 0.25 * c0), 4)
-            else:
-                source = "assembled"
-                backoff_levels = []
-                comp_hits = 0
-                assembled_boxes: list[list[float]] = []
-                for idx_c, c_obj in enumerate(comps):
-                    rad = str(c_obj["radical"])
-                    sl = str(c_obj["slot"])
-                    fallback_box = comp_boxes[idx_c]
-                    if (rad, sl) in learned_comp_box:
-                        backoff_levels.append(0)
-                        comp_hits += 1
-                        assembled_boxes.append(learned_comp_box[(rad, sl)])
-                    elif rad in learned_comp_any_box:
-                        backoff_levels.append(2)
-                        comp_hits += 1
-                        # Blend learned bbox aspect with canonical slot placement
-                        lb = learned_comp_any_box[rad]
-                        assembled_boxes.append(
-                            [
-                                round(0.5 * lb[0] + 0.5 * fallback_box[0], 2),
-                                round(0.5 * lb[1] + 0.5 * fallback_box[1], 2),
-                                round(0.5 * lb[2] + 0.5 * fallback_box[2], 2),
-                                round(0.5 * lb[3] + 0.5 * fallback_box[3], 2),
-                            ]
-                        )
-                    else:
-                        backoff_levels.append(3)
-                        assembled_boxes.append(fallback_box)
-                # Prefer canonical IDS slot boxes for template placement; blend learned boxes
-                # is already explicit above, but clamp to valid canvas bounds.
-                comp_boxes = [
-                    [max(0.0, min(1000.0, float(v))) for v in b] for b in assembled_boxes
-                ]
-
-                # Reuse observed radical stroke templates whenever the radical exists in the
-                # training pool.  This is the core "部件复用" generalizer: actual centerlines,
-                # kinds and relative widths are transplanted into target component boxes.
-                out_strokes: list[dict[str, Any]] = []
-                total_st = max(1, len(priors))
-                template_hits: list[dict[str, Any]] = []
-                covered_components = 0
-                # Cursor over global chassis priors for uncovered components.
-                prior_cursor = 0
-                uncovered_left = sum(
-                    1 for c_obj in comps
-                    if select_component_template(
-                        template_bank.get(str(c_obj["radical"]), []),
-                        slot_name=str(c_obj["slot"]), op=op,
-                    ) is None
-                )
-                for idx_c, c_obj in enumerate(comps):
-                    rad = str(c_obj["radical"])
-                    sl = str(c_obj["slot"])
-                    tpl = select_component_template(
-                        template_bank.get(rad, []), slot_name=sl, op=op
-                    )
-                    if tpl is not None:
-                        eff_tpl = tpl
-                        if str(tpl.get("component_slot_name") or "single").lower() != sl.lower():
-                            eff_tpl = adapt_component_cross_slot(tpl, target_slot_name=sl)
-                        mapped = map_template_to_box(eff_tpl, comp_boxes[idx_c], idx_c)
-                        if mapped:
-                            out_strokes.extend(mapped)
-                            covered_components += 1
-                            template_hits.append({
-                                "radical": rad,
-                                "slot": sl,
-                                "source_char": tpl.get("char"),
-                                "stroke_count": len(mapped),
-                            })
-                            continue
-                    # Fallback: synthesize generic geometry from remaining chassis priors.
-                    if uncovered_left > 0:
-                        take_n = max(1, int(round((total_st - prior_cursor) / uncovered_left)))
-                    else:
-                        take_n = 1
-                    take_n = min(take_n, max(1, total_st - prior_cursor))
-                    for j in range(take_n):
-                        kind = str(priors[(prior_cursor + j) % len(priors)]) if priors else "heng"
-                        st_stat = stroke_stats.get(kind, {})
-                        w_mean = float(st_stat.get("width_mean_em", {}).get("median", 24.0)) if st_stat else 24.0
-                        cl = _default_stroke_centerline(kind, comp_boxes[idx_c], j, take_n)
-                        out_strokes.append({
-                            "index": len(out_strokes) + 1,
-                            "kind": kind,
-                            "slot": idx_c,
-                            "n": int(st_stat.get("n", 0)),
-                            "centerline_mean_em": cl,
-                            "centerline_std_em": 8.0,
-                            "width_mean_em": round(w_mean, 2),
-                            "pca_modes": [],
-                        })
-                    prior_cursor += take_n
-                    uncovered_left -= 1
-                for si_out, st_out in enumerate(out_strokes):
-                    st_out["index"] = si_out + 1
-
-                mean_backoff = float(np.mean(backoff_levels)) if backoff_levels else 3.0
-                hit_ratio = covered_components / max(1, len(comps))
-                template_bonus = 0.12 * hit_ratio if covered_components > 0 else 0.0
-                complexity_pen = min(0.12, 0.005 * max(0, len(out_strokes) - 4))
-                op_bonus = 0.03 if op != "single" else 0.0
-                confidence = round(
-                    max(
-                        0.18,
-                        min(
-                            0.68,
-                            0.50
-                            - 0.08 * max(0.0, mean_backoff - 1.0)
-                            + 0.14 * hit_ratio
-                            + template_bonus
-                            + op_bonus
-                            - complexity_pen,
-                        ),
-                    ),
-                    4,
-                )
-                # Store template provenance on evidence below.
-                _template_hits = template_hits
-
+        def _write_p2_result(res: tuple[str, int, str, tuple[str, np.ndarray, float, float] | None]) -> None:
+            nonlocal support_sum_n_obs, support_max_n_obs, support_chars
+            source, n_obs, line_str, npz_entry = res
             counts[source] += 1
             support_sum_n_obs += n_obs
             support_max_n_obs = max(support_max_n_obs, n_obs)
             if n_obs > 0:
                 support_chars += 1
-            rec = {
-                "char": ch,
-                "script": cat,
-                "ids": row.get("ids", ch),
-                "ids_operator": op,
-                "components": comps,
-                "stroke_order_priors": priors,
-                "source": source,
-                "n_observed_glyphs": n_obs,
-                "n_observed_masters": n_masters,
-                "confidence": confidence,
-                "evidence": {
-                    "n_glyphs": n_obs,
-                    "n_masters": n_masters,
-                    "backoff_levels": backoff_levels,
-                    **({"template_hits": _template_hits} if source == "assembled" else {}),
-                },
-                "strokes": out_strokes,
-                "layout": {
-                    "component_boxes_em": comp_boxes,
-                    "zhonggong_ratio": SCRIPT_ZHONGGONG_PRIOR.get(cat, 0.36),
-                },
-                "builder_version": version,
-            }
-            try:
-                from mogu.stats.script_grammar import apply_script_geometry_grammar
+            if npz_entry is not None:
+                ch_n, mean_arr, w_m, s_m = npz_entry
+                npz_chars.append(ch_n)
+                npz_means.append(mean_arr)
+                npz_widths.append(w_m)
+                npz_stds.append(s_m)
+            fout.write(line_str + "\n")
 
-                rec = apply_script_geometry_grammar(rec)
+        p2_done = False
+        if p2_use_proc:
+            p2_workers = min(n_proc_workers, len(p2_tasks))
+            p2_chunk_sz = max(1, min(128, (len(p2_tasks) + p2_workers * 4 - 1) // (p2_workers * 4)))
+            p2_chunks = [p2_tasks[i:i + p2_chunk_sz] for i in range(0, len(p2_tasks), p2_chunk_sz)]
+            try:
+                with ProcessPoolExecutor(
+                    max_workers=p2_workers,
+                    initializer=_category_pass2_worker_init,
+                    initargs=(
+                        cat, version, chassis_map,
+                        learned_comp_box, learned_comp_any_box,
+                        dict(template_bank), stroke_stats,
+                    ),
+                ) as pool:
+                    for res_chunk in pool.map(_category_pass2_chunk, p2_chunks):
+                        for res in res_chunk:
+                            _write_p2_result(res)
+                p2_done = True
             except Exception:
-                pass
-            fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                p2_done = False
+
+        if not p2_done:
+            _repo_load = lambda ir_p: repo.load_ir({"ir_path": ir_p})
+            for row, obs_locators in p2_tasks:
+                res = _category_build_char_record(
+                    row,
+                    obs_locators,
+                    cat=cat,
+                    version=version,
+                    chassis_map=chassis_map,
+                    learned_comp_box=learned_comp_box,
+                    learned_comp_any_box=learned_comp_any_box,
+                    template_bank=template_bank,
+                    stroke_stats=stroke_stats,
+                    load_ir_fn=_repo_load,
+                )
+                _write_p2_result(res)
 
     tmp_jsonl.replace(skel_jsonl)
 

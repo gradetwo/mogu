@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -146,6 +148,19 @@ def _load_category_advanced_prior(path: Path) -> dict[str, Any] | None:
         return None
 
 
+
+
+def _master_adv_chunk(
+    irs: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], float, float]]:
+    out: list[tuple[dict[str, Any], float, float]] = []
+    for ir_k in irs:
+        adv_d = extract_glyph_advanced_features(ir_k)
+        pol = observation_policy_for_ir(ir_k)
+        out.append((adv_d, float(pol.get("geometry_scale", 1.0)), float(pol.get("width_scale", 1.0))))
+    return out
+
+
 def build_master_style_pack(
     cfg: MoguConfig,
     repo: Repository,
@@ -155,6 +170,7 @@ def build_master_style_pack(
     include_tracing_copy: bool = True,
     version: str = "2.0.0",
     _cache: dict[str, Any] | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """Build schema-validated L2 style_pack.json + outliers.jsonl + exemplars.jsonl for a master."""
     out_dir = cfg.paths.layer2_dir / master_id
@@ -270,13 +286,32 @@ def build_master_style_pack(
         adv_p, lambda: _load_category_advanced_prior(adv_p), None
     )
     kept_adv_docs: list[dict[str, Any]] = []
-    kept_adv_weights: list[float] = []
+    kept_adv_weights: list[float] = [w_k for _r, _ir_k, w_k, _gm_k in kept]
     kept_adv_scales: list[tuple[float, float]] = []
-    for _r, ir_k, w_k, _gm_k in kept:
-        kept_adv_docs.append(extract_glyph_advanced_features(ir_k))
-        kept_adv_weights.append(w_k)
-        pol = observation_policy_for_ir(ir_k)
-        kept_adv_scales.append((float(pol.get("geometry_scale", 1.0)), float(pol.get("width_scale", 1.0))))
+    n_adv_workers = max(1, min(8, os.cpu_count() or 1)) if workers is None else max(1, int(workers))
+    min_adv_par = 64 if workers is None else 2
+    adv_done = False
+    if n_adv_workers > 1 and len(kept) >= min_adv_par:
+        n_adv_workers = min(n_adv_workers, len(kept))
+        kept_irs_only = [ir_k for _r, ir_k, _w_k, _gm_k in kept]
+        chunk_sz = max(1, min(128, (len(kept_irs_only) + n_adv_workers * 4 - 1) // (n_adv_workers * 4)))
+        chunks = [kept_irs_only[i:i + chunk_sz] for i in range(0, len(kept_irs_only), chunk_sz)]
+        try:
+            with ProcessPoolExecutor(max_workers=n_adv_workers) as pool:
+                for res_chunk in pool.map(_master_adv_chunk, chunks):
+                    for adv_d, g_sc, w_sc in res_chunk:
+                        kept_adv_docs.append(adv_d)
+                        kept_adv_scales.append((g_sc, w_sc))
+            adv_done = True
+        except Exception:
+            kept_adv_docs.clear()
+            kept_adv_scales.clear()
+            adv_done = False
+    if not adv_done:
+        for _r, ir_k, _w_k, _gm_k in kept:
+            kept_adv_docs.append(extract_glyph_advanced_features(ir_k))
+            pol = observation_policy_for_ir(ir_k)
+            kept_adv_scales.append((float(pol.get("geometry_scale", 1.0)), float(pol.get("width_scale", 1.0))))
 
     # Material distribution
     brush_weights: dict[str, float] = defaultdict(float)
