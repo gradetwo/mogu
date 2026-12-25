@@ -130,6 +130,7 @@ def _export_with_duckdb(db_path: Path, out_path: Path, table: str, *, timeout_se
     import duckdb
 
     con = duckdb.connect()
+    _apply_duckdb_safe_limits(con)
     try:
         try:
             con.execute("LOAD sqlite")
@@ -257,6 +258,7 @@ def _register_duckdb_views(
 
     db_file.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(db_file))
+    _apply_duckdb_safe_limits(con)
     views: list[str] = []
     try:
         for table in exported:
@@ -375,6 +377,7 @@ def _parquet_row_count(path: Path) -> int:
             import duckdb
 
             con = duckdb.connect()
+            _apply_duckdb_safe_limits(con)
             try:
                 return int(con.execute(
                     f"SELECT COUNT(*) FROM read_parquet({_sql_literal(str(path))})"
@@ -655,6 +658,30 @@ def lake_stats(lake_dir: str | Path, db_path: str | Path | None = None) -> dict[
     }
 
 
+def _apply_duckdb_safe_limits(con) -> None:
+    """Bound DuckDB memory/threads so large lake scans cannot OOM the host.
+
+    Stage 3 streams ~600k rows including multi-GB ``strokes_z`` blobs with a
+    three-way JOIN + ORDER BY. Without an explicit memory limit DuckDB grabs
+    nearly all host RAM (~7 GB on an 8 GB box), leaving no headroom for the
+    Python-side aggregation and causing the kernel OOM killer to terminate the
+    process silently. Override via MOGU_DUCKDB_MEMORY_LIMIT / MOGU_DUCKDB_THREADS.
+    """
+    import os
+
+    mem = os.environ.get("MOGU_DUCKDB_MEMORY_LIMIT", "3GB")
+    threads = os.environ.get("MOGU_DUCKDB_THREADS", "2")
+    for stmt in (
+        f"SET memory_limit='{mem}'",
+        f"SET threads={threads}",
+        "SET preserve_insertion_order=false",
+    ):
+        try:
+            con.execute(stmt)
+        except Exception:  # noqa: BLE001 - older DuckDB / read-only edge cases
+            pass
+
+
 def connect_duckdb(lake_dir: str | Path, *, read_only: bool = True):
     """Open the persistent DuckDB analytics database for ad-hoc SQL queries."""
     import duckdb
@@ -662,6 +689,7 @@ def connect_duckdb(lake_dir: str | Path, *, read_only: bool = True):
     p = duckdb_path(lake_dir)
     if p.exists():
         con = duckdb.connect(str(p), read_only=read_only)
+        _apply_duckdb_safe_limits(con)
         return con
     # Rebuild an ephemeral connection from Parquet files if lake.duckdb is missing.
     lake = Path(lake_dir)
@@ -671,6 +699,7 @@ def connect_duckdb(lake_dir: str | Path, *, read_only: bool = True):
             f"CREATE OR REPLACE VIEW {_quote_ident(parquet.stem)} AS "
             f"SELECT * FROM read_parquet({_sql_literal(str(parquet.resolve()))})"
         )
+    _apply_duckdb_safe_limits(con)
     return con
 
 
