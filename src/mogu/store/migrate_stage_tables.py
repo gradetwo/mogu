@@ -307,6 +307,18 @@ def migrate_stage_tables(
     if verify and progress:
         print("[migrate] verification passed; switching manifest to native Parquet", flush=True)
     if full_cutover:
+        # Once every stage table has a verified native base, stale legacy flat
+        # files must not shadow it or keep old manifest paths alive.
+        removed_legacy: list[str] = []
+        legacy_dir = lake / "tables"
+        for table in selected:
+            legacy_file = legacy_dir / f"{table}.parquet"
+            if legacy_file.exists() and (legacy_dir / table / "base.parquet").exists():
+                try:
+                    legacy_file.unlink()
+                    removed_legacy.append(table)
+                except OSError:
+                    pass
         lh.update_lake_manifest(lake, db_path=db, native_tables=native_tables)
 
     dropped: list[str] = []

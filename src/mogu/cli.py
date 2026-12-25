@@ -173,7 +173,7 @@ def _run_physics_prior_phase(
     master_ids: list[str],
     *,
     default_workers: int = 1,
-    limit: int = 6,
+    limit: int = 12,
     cache_dir: str | Path | None = None,
     skip_fresh: bool = True,
 ) -> dict[str, Any]:
@@ -646,13 +646,21 @@ def _cmd_font(args: argparse.Namespace) -> int:
             glyph_irs = [repo.load_ir(r) for r in glyph_rows]
             style = canonical_script(args.script or (glyph_rows[0].get("script", "kai") if glyph_rows else "kai"))
             skeleton_bridged = 0
+            skeleton_fallback: dict[str, dict] = {}
             if getattr(args, "skeletons", True) and glyph_irs:
                 try:
                     from mogu.corpus.bridge import load_category_skeleton_irs
 
                     skel_path = cfg.paths.layer1_dir / style / "skeleton.jsonl"
                     existing = {str(g.get("char") or "") for g in glyph_irs}
-                    sk_irs = load_category_skeleton_irs(skel_path, script=style, exclude_chars=existing)
+                    all_sk_irs = load_category_skeleton_irs(skel_path, script=style)
+                    sk_irs = []
+                    for _sk in all_sk_irs:
+                        _ch = str(_sk.get("char") or "")
+                        if _ch in existing:
+                            skeleton_fallback[_ch] = json.loads(json.dumps(_sk))
+                        else:
+                            sk_irs.append(_sk)
                     if sk_irs:
                         glyph_irs.extend(sk_irs)
                         skeleton_bridged = len(sk_irs)
@@ -678,6 +686,7 @@ def _cmd_font(args: argparse.Namespace) -> int:
                 charset=args.charset,
                 script=style,
                 physics_prior=physics_prior,
+                fallback_glyph_irs=skeleton_fallback or None,
             )
             repo.create_font_build(
                 build_id=res.build_id,
@@ -694,6 +703,7 @@ def _cmd_font(args: argparse.Namespace) -> int:
                 try:
                     _bm = json.loads(res.manifest_path.read_text(encoding="utf-8"))
                     _bm["l1_skeleton_bridged_count"] = skeleton_bridged
+                    _bm["l1_skeleton_fallback_available_count"] = len(skeleton_fallback)
                     _bm["l1_skeleton_source"] = f"layer1_categories/{style}/skeleton.jsonl"
                     res.manifest_path.write_text(json.dumps(_bm, ensure_ascii=False, indent=2), encoding="utf-8")
                 except Exception:
@@ -705,6 +715,8 @@ def _cmd_font(args: argparse.Namespace) -> int:
                     "manifest_path": str(res.manifest_path),
                     "compiled_count": res.compiled_count,
                     "l1_skeleton_bridged_count": skeleton_bridged,
+                    "l1_skeleton_fallback_available_count": len(skeleton_fallback),
+                    "fallback_count": len(res.fallback_glyphs),
                     "failed_count": len(res.failed_glyphs),
                     "gb2312_covered": res.coverage["gb2312_covered"],
                     "charset": args.charset,
@@ -722,7 +734,11 @@ def _cmd_font(args: argparse.Namespace) -> int:
             return 2
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         ttf_path = Path(manifest["ttf_path"])
-        sheets = render_font_qa_sheets(ttf_path, build_dir / "qa_sheets")
+        _qa_script = manifest.get("style") or manifest.get("script")
+        if not _qa_script:
+            _mid = str(manifest.get("master_id") or "").lower()
+            _qa_script = next((x for x in ("running", "cursive", "clerical", "seal", "kai") if x in _mid), "kai")
+        sheets = render_font_qa_sheets(ttf_path, build_dir / "qa_sheets", script=str(_qa_script))
         coverage = analyze_ttf_coverage(ttf_path)
         if args.render_only:
             _print_json({"build_id": args.build_id, "sheets": sheets, "coverage": coverage})
@@ -831,11 +847,47 @@ def _cmd_review(args: argparse.Namespace) -> int:
     if args.review_cmd == "list":
         _print_json(queue.list_items(status=None if args.all else "pending"))
         return 0
+    if args.review_cmd == "stats":
+        _print_json(queue.stats())
+        return 0
+    if args.review_cmd == "triage":
+        _print_json(queue.triage_stale_builds(cfg.paths.fonts_dir, dry_run=bool(getattr(args, "dry_run", False))))
+        return 0
     if args.review_cmd == "apply":
         repo = _open_repo(cfg)
         try:
             updated = queue.apply_human_verdict(args.item, verdict=args.verdict, note=args.note or "", repo=repo)
             _print_json(updated)
+            return 0
+        finally:
+            repo.close()
+    if args.review_cmd == "apply-batch":
+        if bool(getattr(args, "dry_run", False)):
+            res = queue.apply_batch(
+                verdict=args.verdict,
+                note=args.note or "",
+                item_ids=[x.strip() for x in (args.items or "").split(",") if x.strip()] or None,
+                reason_code=args.reason_code,
+                reason_contains=args.reason_contains,
+                build_id=args.build_id,
+                repo=None,
+                dry_run=True,
+            )
+            _print_json(res)
+            return 0
+        repo = _open_repo(cfg)
+        try:
+            res = queue.apply_batch(
+                verdict=args.verdict,
+                note=args.note or "",
+                item_ids=[x.strip() for x in (args.items or "").split(",") if x.strip()] or None,
+                reason_code=args.reason_code,
+                reason_contains=args.reason_contains,
+                build_id=args.build_id,
+                repo=repo,
+                dry_run=False,
+            )
+            _print_json(res)
             return 0
         finally:
             repo.close()
@@ -928,13 +980,7 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
             return 0 if res["state"] == "accepted" else 2
 
         if args.pipe_cmd == "font":
-            if not args.master:
-                print("pipeline font requires --master", file=sys.stderr)
-                return 2
-            res = run_font_pipeline(
-                cfg,
-                repo,
-                master_id=args.master,
+            font_kwargs = dict(
                 style=args.script,
                 weight=args.weight,
                 charset=args.charset,
@@ -948,6 +994,59 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 yanshi_qa_apply=bool(getattr(args, "yanshi_qa_apply", True)),
                 include_skeletons=bool(getattr(args, "include_skeletons", True)),
             )
+            if getattr(args, "all_masters", False):
+                if args.master:
+                    print("pipeline font: use either --master or --all-masters, not both", file=sys.stderr)
+                    return 2
+                from mogu.stats.physics_style import discover_physics_prior_masters
+
+                masters = discover_physics_prior_masters(cfg)
+                shard_count = max(1, int(getattr(args, "shard_count", 1) or 1))
+                shard_index = int(getattr(args, "shard_index", 0) or 0)
+                if shard_count > 1:
+                    masters = masters[shard_index::shard_count]
+                if getattr(args, "master_limit", None):
+                    masters = masters[: max(0, int(args.master_limit))]
+                out_rows: list[dict] = []
+                errors: list[dict] = []
+                t_batch = time.perf_counter()
+                for mid in masters:
+                    try:
+                        res = run_font_pipeline(cfg, repo, master_id=mid, **font_kwargs)
+                        out_rows.append({
+                            "master_id": mid,
+                            "build_id": res.get("build_id"),
+                            "compiled_count": res.get("compiled_count"),
+                            "gb2312_coverage": res.get("gb2312_coverage"),
+                            "qa_status": res.get("qa_status"),
+                            "yanshi_qa_status": res.get("yanshi_qa_status"),
+                            "manifest_path": res.get("manifest_path"),
+                        })
+                    except Exception as exc:  # noqa: BLE001 - batch isolates per-master failures
+                        errors.append({"master_id": mid, "error": f"{type(exc).__name__}: {exc}"[:300]})
+                summary = {
+                    "status": "built_all_fonts",
+                    "requested": len(masters),
+                    "built": len(out_rows),
+                    "failed": len(errors),
+                    "qa_status_counts": {
+                        st: sum(1 for r in out_rows if r.get("qa_status") == st)
+                        for st in sorted({str(r.get("qa_status")) for r in out_rows})
+                    },
+                    "elapsed_sec": round(time.perf_counter() - t_batch, 2),
+                    "errors": errors[:50],
+                    "masters": out_rows,
+                }
+                if getattr(args, "out", None):
+                    out_path = Path(args.out)
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+                _print_json(summary)
+                return 0 if not errors else 2
+            if not args.master:
+                print("pipeline font requires --master or --all-masters", file=sys.stderr)
+                return 2
+            res = run_font_pipeline(cfg, repo, master_id=args.master, **font_kwargs)
             _print_json(res)
             return 0 if (
                 res["qa_status"] in ("passed", "passed_sampled", "passed_structural")
@@ -1105,6 +1204,41 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
         _print_json(summary)
         return 0 if not summary.get("errors") else 2
+
+    if args.corpus_cmd == "lake-compact":
+        from mogu.store import lakehouse as _lh
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        lake_dir = Path(args.lake_dir) if args.lake_dir else _lh.default_lake_dir(db_path)
+        requested = [x.strip() for x in (args.tables or "").split(",") if x.strip()]
+        native = set(_lh.native_table_names(lake_dir))
+        targets = requested or sorted(native)
+        unknown = [t for t in targets if t not in native]
+        if unknown:
+            print(f"not native lake tables: {unknown}", file=sys.stderr)
+            return 2
+        results = []
+        for table in targets:
+            results.append(_lh.compact_table(lake_dir, table, quiet=True))
+        compacted = [r for r in results if r.get("compacted")]
+        if compacted:
+            _lh.update_lake_manifest(lake_dir, db_path=db_path, native_tables=sorted(native))
+            try:
+                _lh.refresh_lake_duckdb(lake_dir, db_path=None)
+            except Exception:
+                pass
+        out = {
+            "lake_dir": str(lake_dir),
+            "requested": len(targets),
+            "compacted": len(compacted),
+            "tables": results,
+        }
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(out)
+        return 0
 
     if args.corpus_cmd == "lake-stats":
         from mogu.store.analytics import lake_stats
@@ -1384,7 +1518,8 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
 
         db_path = Path(args.db) if args.db else cfg.paths.db_path
         from mogu.store import lakehouse as _lh
-        _lake = _lh.resolve_stage_lake_dir(db_path, None, stage_store="auto")
+        _lake_dir = Path(args.lake_dir) if getattr(args, "lake_dir", None) else None
+        _lake = _lh.resolve_stage_lake_dir(db_path, _lake_dir, stage_store=getattr(args, "stage_store", "auto"))
         conn = sqlite3.connect(str(db_path))
         try:
             masters = [x.strip() for x in (args.masters or "").split(",") if x.strip()] or None
@@ -1523,7 +1658,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="After building style packs, run batch L2 physics_prior sampling + embedding",
     )
     p_ss.add_argument("--physics-workers", type=int, default=None, help="Workers for --with-physics-prior (default: --workers)")
-    p_ss.add_argument("--physics-exemplars", type=int, default=6, help="Exemplar glyphs fitted per master for --with-physics-prior")
+    p_ss.add_argument("--physics-exemplars", type=int, default=12, help="Max exemplar glyphs fitted per master (auto-capped by sample-size tier)")
     p_ss.add_argument("--physics-no-skip-fresh", action="store_true", help="Recompute physics_prior even when input fingerprint is unchanged")
     p_ss.add_argument("--cache-dir", default=None, help="Original-image cache dir for --with-physics-prior (default: ~/.cache/mogu_corpus_images)")
     p_ss.set_defaults(func=_cmd_stats)
@@ -1544,7 +1679,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--workers", type=int, default=1, help="Worker processes for --all-corpus/--all-masters")
     p_sp.add_argument("--db", default=None)
     p_sp.add_argument("--cache-dir", default=None, help="External original-image cache dir (default: ~/.cache/mogu_corpus_images)")
-    p_sp.add_argument("--limit", type=int, default=6, help="Number of exemplar glyphs to plate-fit per master")
+    p_sp.add_argument("--limit", type=int, default=12, help="Max exemplar glyphs to plate-fit per master (auto-capped by sample-size tier)")
     p_sp.add_argument("--write-style-pack", action="store_true", help="Embed physics_prior into L2 style_pack.json")
     p_sp.add_argument("--skip-fresh", action="store_true", help="Skip single master when embedded physics_prior input fingerprint is unchanged")
     p_sp.add_argument("--no-skip-fresh", action="store_true", help="In --all-corpus mode, recompute all masters (default: skip fresh)")
@@ -1653,6 +1788,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_rr.add_argument("--note", default="")
     p_rr.set_defaults(func=_cmd_review)
 
+    p_rs = rev_sub.add_parser("stats", help="Summarize queue counts by status/reason/build")
+    p_rs.set_defaults(func=_cmd_review)
+
+    p_rt = rev_sub.add_parser("triage", help="Mark font review items from outdated builds as superseded")
+    p_rt.add_argument("--dry-run", action="store_true")
+    p_rt.set_defaults(func=_cmd_review)
+
+    p_rb = rev_sub.add_parser("apply-batch", help="Resolve pending items selected by ids/reason/build")
+    p_rb.add_argument("--verdict", choices=["pass", "reject", "revise"], required=True)
+    p_rb.add_argument("--note", default="")
+    p_rb.add_argument("--items", default=None, help="Comma-separated item ids")
+    p_rb.add_argument("--reason-code", default=None)
+    p_rb.add_argument("--reason-contains", default=None)
+    p_rb.add_argument("--build-id", default=None)
+    p_rb.add_argument("--dry-run", action="store_true")
+    p_rb.set_defaults(func=_cmd_review)
+
     p_bm = sub.add_parser("benchmark", help="Run benchmarks")
     bm_sub = p_bm.add_subparsers(dest="bm_cmd", required=True)
     p_bmr = bm_sub.add_parser("run")
@@ -1690,7 +1842,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_pu.set_defaults(func=_cmd_pipeline)
 
     p_pf = pipe_sub.add_parser("font")
-    p_pf.add_argument("--master", required=True)
+    p_pf.add_argument("--master", default=None)
+    p_pf.add_argument("--all-masters", action="store_true", help="Build + QA every L2 master with a style_pack.json")
+    p_pf.add_argument("--master-limit", type=int, default=None, help="Optional master count cap for --all-masters")
+    p_pf.add_argument("--shard-index", type=int, default=0, help="Shard index for parallel --all-masters exports")
+    p_pf.add_argument("--shard-count", type=int, default=1, help="Number of shards for parallel --all-masters exports")
+    p_pf.add_argument("--out", default=None, help="Optional JSON summary path for --all-masters")
     p_pf.add_argument("--script", default=None, help="Optional script override (default: infer from ingested glyphs)")
     p_pf.add_argument("--weight", default="Regular")
     p_pf.add_argument("--charset", default="gb2312")
@@ -1850,7 +2007,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_is.add_argument("--min-support", type=int, default=3)
     p_is.add_argument("--purity", type=float, default=0.8)
     p_is.add_argument("--masters", default=None, help="Optional comma-separated calligrapher filter")
-    p_is.add_argument("--write", action="store_true", help="Update corpus_characters.script/script_source")
+    p_is.add_argument("--write", action="store_true", help="Update corpus_characters.script/script_source and native corpus_stage1")
+    p_is.add_argument("--lake-dir", default=None, help="Explicit lake dir (default: auto resolve from DB)")
+    p_is.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
     p_is.add_argument("--out", default=None)
     p_is.set_defaults(func=_cmd_corpus)
 
@@ -1914,6 +2073,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--check-fresh", action="store_true", help="Compare lake manifest against current SQLite size/mtime")
     p_ls.add_argument("--out", default=None)
     p_ls.set_defaults(func=_cmd_corpus)
+
+    p_lc = corpus_sub.add_parser(
+        "lake-compact",
+        help="Merge base + append-only parts of native Parquet stage tables into one compacted base",
+    )
+    p_lc.add_argument("--db", default=None)
+    p_lc.add_argument("--lake-dir", default=None, help="Lake dir (default: <db_dir>/lake)")
+    p_lc.add_argument("--tables", default=None, help="Comma-separated native tables (default: all native tables)")
+    p_lc.add_argument("--out", default=None)
+    p_lc.set_defaults(func=_cmd_corpus)
 
     p_lq = corpus_sub.add_parser("lake-query", help="Run read-only SQL against the DuckDB/Parquet analytics lake")
     p_lq.add_argument("--db", default=None)

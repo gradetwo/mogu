@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import shutil
 import sqlite3
 import sys
 import time
@@ -547,6 +548,87 @@ def _exemplar_records(db_path: Path, ids: list[str]) -> list[sqlite3.Row]:
         conn.close()
 
 
+ADAPTIVE_EXEMPLAR_LIMITS = {
+    "very_small": 6,
+    "small": 7,
+    "medium": 9,
+    "large": 12,
+}
+
+
+def _style_pack_tier(style_pack: dict[str, Any]) -> str:
+    tier = str(style_pack.get("sample_size_tier") or "").strip().lower()
+    if not tier:
+        ss = style_pack.get("sample_size")
+        if isinstance(ss, dict):
+            tier = str(ss.get("tier") or "").strip().lower()
+    return tier
+
+
+def effective_physics_exemplar_limit(style_pack: dict[str, Any], requested_limit: int) -> int:
+    """Cap the requested exemplar count by the master's sample-size tier.
+
+    Large masters get more exemplars (up to 12) for stable physics statistics,
+    while genuinely small masters stay at 6 so low-support masters do not spend
+    compute on noisy extra fits.  An explicit smaller request is always honored.
+    """
+    req = max(1, int(requested_limit))
+    tier = _style_pack_tier(style_pack)
+    cap = ADAPTIVE_EXEMPLAR_LIMITS.get(tier)
+    if cap is None:
+        return req
+    return max(1, min(req, int(cap)))
+
+
+def _fit_bin_token(fit_bin: str) -> str:
+    p = Path(str(fit_bin))
+    if not p.is_file():
+        w = shutil.which(str(fit_bin))
+        if w:
+            p = Path(w)
+    try:
+        st = p.stat()
+        return f"{p.resolve()}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return str(fit_bin)
+
+
+def _exemplar_cache_path(
+    out_root: Path,
+    *,
+    record_id: str,
+    char: str,
+    script: str,
+    bbox_norm_json: str,
+    image_path: Path,
+    work_size: int,
+    passes: int | None,
+    fit_bin: str,
+) -> tuple[Path, str]:
+    try:
+        st = image_path.stat()
+        img_sig = f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        img_sig = "missing"
+    payload = {
+        "schema": "physics-exemplar-cache/1.0",
+        "record_id": record_id,
+        "char": char,
+        "script": script,
+        "bbox_norm_json": bbox_norm_json,
+        "image_path": str(image_path),
+        "image_sig": img_sig,
+        "work_size": int(work_size),
+        "passes": None if passes is None else int(passes),
+        "fit_bin": _fit_bin_token(fit_bin),
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()[:24]
+    path = out_root / "_exemplar_cache" / f"{safe_filename(record_id)}_{digest}.json"
+    return path, digest
+
+
 def physics_prior_input_fingerprint(
     record_ids: Iterable[str],
     *,
@@ -572,7 +654,7 @@ def build_physics_prior_for_style_pack(
     master_id: str,
     db_path: str | Path,
     cache_dir: str | Path,
-    limit: int = 6,
+    limit: int = 12,
     write_style_pack: bool = False,
     fit_bin: str | None = None,
     work_size: int = 128,
@@ -583,8 +665,11 @@ def build_physics_prior_for_style_pack(
 ) -> dict[str, Any]:
     """Fit representative master exemplars and write/embed ``physics_prior``."""
     sp_path, style_pack = _load_style_pack(cfg, master_id)
+    requested_limit = max(1, int(limit))
+    eff_limit = effective_physics_exemplar_limit(style_pack, requested_limit)
+    sample_tier = _style_pack_tier(style_pack)
     exemplars = style_pack.get("exemplars") if isinstance(style_pack.get("exemplars"), list) else []
-    record_ids = [str(e.get("record_id")) for e in exemplars if isinstance(e, dict) and e.get("record_id")][: max(1, int(limit))]
+    record_ids = [str(e.get("record_id")) for e in exemplars if isinstance(e, dict) and e.get("record_id")][:eff_limit]
     # If embedded exemplars are absent, fall back to top scored glyphs in the pack dir.
     if not record_ids:
         ex_path = Path(cfg.paths.layer2_dir) / master_id / "exemplars.jsonl"
@@ -598,9 +683,9 @@ def build_physics_prior_for_style_pack(
                             record_ids.append(str(gid))
                     except Exception:
                         pass
-        record_ids = record_ids[: max(1, int(limit))]
+        record_ids = record_ids[:eff_limit]
     fingerprint = physics_prior_input_fingerprint(
-        record_ids, limit=limit, work_size=work_size, passes=passes
+        record_ids, limit=eff_limit, work_size=work_size, passes=passes
     )
     if skip_fresh and write_style_pack and record_ids:
         existing = style_pack.get("physics_prior") if isinstance(style_pack, dict) else None
@@ -667,10 +752,42 @@ def build_physics_prior_for_style_pack(
     fit_bin = fit_bin or cfg.yanshi.fit_bin
     observations: list[dict[str, Any]] = []
     run_summaries: list[dict[str, Any]] = []
+    cache_hits = 0
     for r in rows:
         rec = str(r["record_id"])
         entry: dict[str, Any] = {"record_id": rec, "char": r["char"], "script": r["script"], "status": "skipped"}
-        gray = load_gray_image(cache / r["local_relpath"])
+        img_path = cache / r["local_relpath"]
+        cache_path, _cache_key = _exemplar_cache_path(
+            out_root,
+            record_id=rec,
+            char=str(r["char"]),
+            script=str(r["script"]),
+            bbox_norm_json=str(r["bbox_norm_json"] or ""),
+            image_path=img_path,
+            work_size=work_size,
+            passes=passes,
+            fit_bin=fit_bin,
+        )
+        if cache_path.exists():
+            try:
+                cached = json.loads(cache_path.read_text(encoding="utf-8"))
+                cached_obs = cached.get("observation") if isinstance(cached, dict) else None
+                if isinstance(cached_obs, dict):
+                    obs = cached_obs
+                    observations.append(obs)
+                    cache_hits += 1
+                    entry.update({
+                        "status": "ok",
+                        "cache_hit": True,
+                        "ir_path": "",
+                        "material": {k: (v if not isinstance(v, list) else len(v)) for k, v in obs.get("material", {}).items()},
+                        "stroke_count": obs.get("stroke_count", 0),
+                    })
+                    run_summaries.append(entry)
+                    continue
+            except (json.JSONDecodeError, OSError, TypeError, ValueError):
+                pass
+        gray = load_gray_image(img_path)
         if gray is None:
             entry["error"] = "image_missing"
             run_summaries.append(entry)
@@ -707,8 +824,18 @@ def build_physics_prior_for_style_pack(
             continue
         obs = extract_physics_observation(ir_doc, char=str(r["char"]), record_id=rec)
         observations.append(obs)
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(cache_path, {
+                "schema_version": "physics-exemplar-cache/1.0",
+                "cache_key": _cache_key,
+                "observation": obs,
+            })
+        except Exception:
+            pass
         entry.update({
             "status": "ok",
+            "cache_hit": False,
             "ir_path": str(rdir / "plate_ir.json"),
             "material": {k: (v if not isinstance(v, list) else len(v)) for k, v in obs.get("material", {}).items()},
             "stroke_count": obs.get("stroke_count", 0),
@@ -721,9 +848,15 @@ def build_physics_prior_for_style_pack(
     prior["sources"]["runs"] = run_summaries
     prior["sources"]["input_fingerprint"] = fingerprint
     prior["sources"]["fit_options"] = {
-        "limit": max(1, int(limit)),
+        "limit": eff_limit,
         "work_size": int(work_size),
         "passes": None if passes is None else int(passes),
+    }
+    prior["sources"]["exemplar_selection"] = {
+        "sample_size_tier": sample_tier or None,
+        "requested_limit": requested_limit,
+        "effective_limit": eff_limit,
+        "cache_hits": cache_hits,
     }
     prior_path = out_root / "physics_prior.json"
     atomic_write_json(prior_path, prior)
@@ -743,6 +876,9 @@ def build_physics_prior_for_style_pack(
         "prior_path": str(prior_path),
         "write_style_pack": bool(write_style_pack),
         "sample_count": len(observations),
+        "cache_hits": cache_hits,
+        "effective_limit": eff_limit,
+        "sample_tier": sample_tier or None,
         "failed_runs": sum(1 for x in run_summaries if x.get("status") != "ok"),
         "material_hints": prior.get("material_hints", {}),
         "prior": prior,
@@ -810,7 +946,7 @@ def build_physics_prior_all_masters(
     db_path: str | Path,
     cache_dir: str | Path,
     master_ids: Iterable[str] | None = None,
-    limit: int = 6,
+    limit: int = 12,
     write_style_pack: bool = True,
     fit_bin: str | None = None,
     work_size: int = 128,
@@ -891,6 +1027,7 @@ def build_physics_prior_all_masters(
         "built": len(built_rows),
         "skipped_fresh": len(skipped_rows),
         "failed": len(errors),
+        "cache_hits": int(sum(int(r.get("cache_hits") or 0) for r in results if r.get("ok"))),
         "workers": n_workers,
         "skip_fresh": effective_skip,
         "elapsed_sec": elapsed,

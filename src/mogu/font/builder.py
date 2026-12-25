@@ -48,6 +48,7 @@ class FontBuildResult:
     woff_sha256: str | None = None
     warnings: list[str] = field(default_factory=list)
     duplicate_glyphs: list[dict[str, Any]] = field(default_factory=list)
+    fallback_glyphs: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _finite_float(value: Any, default: float) -> float:
@@ -600,18 +601,27 @@ def build_ttf_font(
     exemplar_taming: float = 0.45,
     synth_rhythm: float = 0.35,
     alt_glyph_irs: dict[str, dict[str, Any]] | None = None,
+    fallback_glyph_irs: dict[str, dict[str, Any]] | None = None,
 ) -> FontBuildResult:
     """Compile accepted GlyphIR records into a real TTF with vhea/vmtx and manifest.json.
 
     Strictly forbids fake _make_calt_variant or duplicated multi-weight synthesis.
     Supports charset filtering (e.g. 'gb2312', 'all', or charset file path) and
     caches unioned glyph contours by (glyph_id, ir_sha256) for fast incremental rebuilds.
+    ``fallback_glyph_irs`` supplies per-character backup IRs (typically L1 category
+    skeletons) tried when every observed duplicate fails outline validation.
     """
     glyph_irs = inject_physics_prior_tips(glyph_irs, physics_prior)
     if alt_glyph_irs:
         alt_glyph_irs = {
             ch_k: inject_physics_prior_tips([ir], physics_prior)[0]
             for ch_k, ir in alt_glyph_irs.items()
+        }
+    if fallback_glyph_irs:
+        fallback_glyph_irs = {
+            str(ch_k): inject_physics_prior_tips([ir], physics_prior)[0]
+            for ch_k, ir in fallback_glyph_irs.items()
+            if isinstance(ir, dict) and len(str(ch_k)) == 1
         }
     _style_descs = [d for d in (glyph_style_descriptor(g) for g in glyph_irs) if d is not None]
     style_centroid = _style_centroid(_style_descs)
@@ -740,6 +750,18 @@ def build_ttf_font(
                 primary_entries[pi] = entry
             else:
                 fallback_by_cp.setdefault(cp, []).append(entry)
+    # L1 category skeletons act as last-resort compile fallbacks for observed
+    # glyphs whose contour union fails validation (e.g. degenerate ink area),
+    # avoiding missing GB2312 codepoints in an otherwise healthy font.
+    for ch_k, fb_ir in (fallback_glyph_irs or {}).items():
+        cp = ord(ch_k)
+        if cp not in primary_index:
+            continue
+        if allowed_chars is not None and ch_k not in allowed_chars:
+            continue
+        fb_entry = _make_entry(fb_ir, ch_k, cp)
+        fb_entry["fallback_source"] = "l1_skeleton"
+        fallback_by_cp.setdefault(cp, []).append(fb_entry)
     for cp, lst in fallback_by_cp.items():
         lst.sort(key=lambda e: e["selection_key"], reverse=True)
 
@@ -786,8 +808,11 @@ def build_ttf_font(
     seen_codepoints: set[int] = set()
     compiled_contours: dict[str, list[list[tuple[float, float]]]] = {}
     chosen_by_cp: dict[int, str] = {}
+    fallback_glyphs: list[dict[str, Any]] = []
     for entry in primary_entries:
         candidates = [entry] + fallback_by_cp.get(entry["cp"], [])
+        candidate_failures: list[dict[str, str]] = []
+        compiled = False
         for cand_idx, cand in enumerate(candidates):
             contours = cand["contours"]
             err = cand["error"]
@@ -799,7 +824,7 @@ def build_ttf_font(
                         contours = [
                             [(float(p[0]), float(p[1])) for p in ring] for ring in cached_data.get("contours", [])
                         ]
-                        os.utime(cfile, None)
+                        os.utime(cfile, None)  # Refresh mtime for true LRU eviction
                         cache_hits += 1
                     except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
                         cfile.unlink(missing_ok=True)
@@ -807,9 +832,9 @@ def build_ttf_font(
                 if contours is None:
                     contours, err = _compile_outline(cand["ir"], cand["char"], cand["gid"], cand["ir_hash"], cfile)
             if err is not None or contours is None:
-                failed_glyphs.append(
+                candidate_failures.append(
                     {
-                        "glyph_id": cand["gid"],
+                        "glyph_id": str(cand["gid"]),
                         "char": cand["char"],
                         "status": "font_build_failed",
                         "reason": err or "outline_compile_failed",
@@ -832,9 +857,9 @@ def build_ttf_font(
                     contours = [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in hom_c]
                 ttg = _contours_to_ttglyph(contours, ascender=ascender)
             except OutlineValidationError as exc:
-                failed_glyphs.append(
+                candidate_failures.append(
                     {
-                        "glyph_id": cand["gid"],
+                        "glyph_id": str(cand["gid"]),
                         "char": cand["char"],
                         "status": "font_build_failed",
                         "reason": str(exc),
@@ -856,7 +881,20 @@ def build_ttf_font(
             hmtx[gname] = (upm, lsb)
             vmtx[gname] = (upm, tsb)
             source_ir_hashes.append(cand["ir_hash"])
+            if cand_idx > 0:
+                fallback_glyphs.append(
+                    {
+                        "char": ch,
+                        "primary_glyph_id": str(entry["gid"]),
+                        "selected_glyph_id": str(cand["gid"]),
+                        "fallback_source": str(cand.get("fallback_source") or "duplicate_variant"),
+                        "primary_errors": candidate_failures,
+                    }
+                )
+            compiled = True
             break
+        if not compiled:
+            failed_glyphs.extend(candidate_failures)
 
     duplicate_glyphs: list[dict[str, Any]] = []
     build_warnings: list[str] = []
@@ -1098,6 +1136,7 @@ def build_ttf_font(
         "compiled_glyph_count": len(seen_codepoints),
         "outline_cache_hits": cache_hits,
         "failed_glyphs": failed_glyphs,
+        "fallback_glyphs": fallback_glyphs,
         "duplicate_glyphs": duplicate_glyphs,
         "warnings": build_warnings,
         "source_ir_list_sha256": canonical_sha256(sorted(source_ir_hashes)),
@@ -1145,4 +1184,5 @@ def build_ttf_font(
         woff_sha256=woff_sha,
         warnings=build_warnings,
         duplicate_glyphs=duplicate_glyphs,
+        fallback_glyphs=fallback_glyphs,
     )

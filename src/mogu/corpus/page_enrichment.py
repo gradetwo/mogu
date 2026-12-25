@@ -154,9 +154,15 @@ def _backfill_native_stage2(
         )
         for i in range(0, len(out_rows), 2000):
             writer.append(out_rows[i:i + 2000])
-        # Append-only parts are immediately visible through DuckDB views; refresh
-        # the persistent query DB without compacting the 1.3GB Stage 2 base.
+        # Append-only parts are immediately visible through DuckDB views.  Only
+        # compact once enough parts accumulate, to avoid rewriting the large
+        # Stage 2 base after every small enrichment batch.
+        try:
+            _lh.maybe_compact_table(lake, "corpus_stage2", min_parts=8)
+        except Exception:
+            pass
         _lh.refresh_lake_duckdb(lake, db_path=None)
+        _lh.update_lake_manifest(lake, db_path=db_path, native_tables=_lh.native_table_names(lake))
     return updated
 
 

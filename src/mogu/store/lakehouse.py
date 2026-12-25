@@ -398,6 +398,30 @@ def compact_table(lake_dir: str | Path, table: str, *, quiet: bool = True) -> di
     return {"table": table, "compacted": True, "rows": rows, "removed_parts": removed}
 
 
+def maybe_compact_table(
+    lake_dir: str | Path,
+    table: str,
+    *,
+    min_parts: int = 8,
+    quiet: bool = True,
+) -> dict[str, Any]:
+    """Compact a native table only when append-only part count crosses a threshold.
+
+    Small incremental upserts stay cheap as parts; unbounded part growth slows
+    DuckDB scans and bloats view planning, so callers invoke this after writes.
+    """
+    lake = Path(lake_dir).resolve()
+    meta = read_table_meta(lake, table)
+    if not meta:
+        return {"table": table, "compacted": False, "parts": 0, "rows": 0}
+    parts = len(meta.get("parts") or [])
+    if parts < max(1, int(min_parts)):
+        return {"table": table, "compacted": False, "parts": parts, "rows": int(meta.get("rows") or 0)}
+    out = compact_table(lake, table, quiet=quiet)
+    out["skipped"] = False
+    return out
+
+
 class ParquetStageWriter:
     """Batch writer for a native Parquet stage table.
 
@@ -1046,6 +1070,13 @@ def update_lake_manifest(
     native_tables: Iterable[str] | None = None,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Refresh the lake manifest after native Parquet tables are created/updated.
+
+    Migration moves legacy ``tables/<table>.parquet`` files into the native
+    ``tables/<table>/base.parquet`` layout.  Updating only ``native_stage_tables``
+    leaves stale legacy paths and totals in ``manifest["tables"]``; keep both
+    views in sync so tooling that reads either representation sees valid paths.
+    """
     lake = Path(lake_dir).resolve()
     m = read_lake_manifest(lake)
     if db_path is not None:
@@ -1056,6 +1087,34 @@ def update_lake_manifest(
     tables = sorted(set(native_tables if native_tables is not None else native_table_names(lake)))
     m["native_stage_tables"] = tables
     m["native_manifest_version"] = SCHEMA_VERSION
+
+    # Reconcile legacy per-table entries with the native layout.  Control-plane
+    # tables remain in the legacy flat layout; stage tables point at base.parquet.
+    legacy_tables = dict(m.get("tables") or {})
+    native_stats = native_lake_stats(lake).get("tables") or {}
+    for name in sorted(set(tables) | set(native_stats)):
+        nm = dict(native_stats.get(name) or {})
+        if not nm and name in legacy_tables:
+            continue
+        prev = dict(legacy_tables.get(name) or {})
+        prev.update(nm)
+        if nm:
+            prev["parquet"] = str(table_dir(lake, name) / "base.parquet")
+            prev["storage"] = nm.get("storage") or "parquet-native"
+            prev["kind"] = nm.get("kind") or "stage"
+            prev["engine"] = "parquet-native"
+            prev["native"] = True
+            # A legacy source signature no longer describes the native base.
+            prev.pop("source_signature", None)
+        legacy_tables[name] = prev
+    m["tables"] = legacy_tables
+    m["table_count"] = len(legacy_tables)
+    m["total_rows"] = sum(int(v.get("rows") or 0) for v in legacy_tables.values())
+    m["total_bytes"] = sum(int(v.get("bytes") or 0) for v in legacy_tables.values())
+    m["generated_utc"] = utc_now()
+    if tables and set(tables) >= set(native_stats):
+        non_native = set(legacy_tables) - set(tables)
+        m["engine"] = "mixed:parquet-native+legacy" if non_native else "parquet-native"
     m["updated_utc"] = utc_now()
     if extra:
         m.update(extra)

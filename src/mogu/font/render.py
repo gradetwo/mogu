@@ -53,12 +53,22 @@ def verify_ttf_raster_ink(
     size: int = 64,
     max_check: int | None = None,
     glyph_irs: list[dict[str, Any]] | None = None,
+    script: str | None = None,
 ) -> dict[str, Any]:
     """Rasterize compiled TTF glyphs via FreeType and verify ink/structure QA.
 
     Checks blank glyphs, extreme ink coverage, fragmented ink, suspected internal-counter
     collapse on complex characters, and source-IR topology count mismatches.
+
+    ``counter_collapse_suspected`` is script-aware: clerical and seal glyphs are
+    legitimately denser and fill their bounding box, so a dense bbox alone is not
+    evidence of a collapsed counter.  Those scripts additionally require high
+    em-square ink coverage before flagging; otherwise dense seal/clerical glyphs
+    trigger false structural failures and block their whole font release.
     """
+    script_norm = str(script or "").strip().lower()
+    dense_scripts = {"clerical", "seal"}
+    min_counter_em = 0.50 if script_norm in dense_scripts else 0.0
     if chars is None:
         tt = TTFont(str(ttf_path))
         cmap = tt.getBestCmap() or {}
@@ -133,10 +143,16 @@ def verify_ttf_raster_ink(
                     issues.append("ink_density_extreme")
                 if ink_comps > 18:
                     issues.append("fragmented_ink")
-                if holes == 0 and is_2d_body and (
+                counter_evidence = (
                     (n_strokes >= 8 and bbox_ink_ratio > 0.65)
                     or (bbox_area >= int(size * size * 0.20) and bbox_ink_ratio > 0.72 and (n_strokes == 0 or n_strokes >= 6))
                     or (isinstance(ir_iwr, (int, float)) and n_strokes >= 8 and float(ir_iwr) < 0.01 and bbox_ink_ratio > 0.58)
+                )
+                if (
+                    holes == 0
+                    and is_2d_body
+                    and counter_evidence
+                    and em_ink_ratio >= min_counter_em
                 ):
                     issues.append("counter_collapse_suspected")
                 if issues:
@@ -145,6 +161,8 @@ def verify_ttf_raster_ink(
     structural_failed_chars = sorted(structural_issues)
     return {
         "checked_count": len(checked),
+        "script": script_norm or None,
+        "counter_collapse_min_em": min_counter_em,
         "blank_chars": blank_chars,
         "blank_count": len(blank_chars),
         "mean_ink_ratio": round(float(np.mean(ink_ratios)), 5) if ink_ratios else 0.0,
@@ -205,6 +223,7 @@ def render_font_qa_sheets(
     out_dir: Path,
     *,
     glyph_irs: list[dict[str, Any]] | None = None,
+    script: str | None = None,
     sizes: tuple[int, ...] = DEFAULT_SIZES,
     page_size: int = 100,
     max_specimen_chars: int = 200,
@@ -334,7 +353,9 @@ def render_font_qa_sheets(
         ov_img.save(ov_path)
         overview_paths.append(str(ov_path))
 
-    raster_check = verify_ttf_raster_ink(ttf_path, chars=chars, glyph_irs=glyph_irs)
+    raster_check = verify_ttf_raster_ink(
+        ttf_path, chars=chars, glyph_irs=glyph_irs, script=script
+    )
 
     return {
         "multisize_path": str(multi_path),

@@ -72,9 +72,10 @@ def infer_and_apply_scripts(
 ) -> dict[str, Any]:
     """Find unlabeled rows whose master has a dominant script; optionally UPDATE DB.
 
-    In native Parquet-lake mode ``corpus_stage1`` lives in Parquet, so the read-only
-    counters come from the lake view and ``--write`` updates ``corpus_characters``
-    only; native Stage 1 rows pick up the inferred script on the next Stage 1 run.
+    In native Parquet-lake mode ``corpus_stage1`` lives in Parquet; ``--write``
+    updates ``corpus_characters`` and upserts affected native Stage 1 rows in
+    place through :class:`ParquetStageWriter`, preserving all other Stage 1
+    columns.  A full Stage 1 rerun is no longer required for label propagation.
     """
     from mogu.store import lakehouse as _lh
 
@@ -130,6 +131,7 @@ def infer_and_apply_scripts(
             stage1_rows += n1
         total_rows += n
         details.append(cand)
+    native_backfilled = 0
     if write and details:
         char_updates = [
             (d["script"], f"inferred_calligrapher_majority({d['support']}/{d['total']})", d["calligrapher"])
@@ -147,10 +149,18 @@ def infer_and_apply_scripts(
                 "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
                 s1_updates,
             )
+        elif native_stage1:
+            assert lake is not None
+            native_backfilled = _write_back_native_stage1(
+                conn, lake, details,
+                source_label="inferred_calligrapher_majority",
+            )
         conn.commit()
     remaining = int(conn.execute(
         "SELECT COUNT(*) FROM corpus_characters WHERE script IS NULL OR script = ''"
     ).fetchone()[0] or 0)
+    stage1_backfilled = native_backfilled if (write and native_stage1) else (stage1_rows if (write and has_stage1) else 0)
+    stage1_unresolved = max(0, stage1_rows - stage1_backfilled)
     return {
         "schema_version": "script-inference/1.0",
         "write": bool(write),
@@ -159,11 +169,97 @@ def infer_and_apply_scripts(
         "masters_evaluated": len(candidates),
         "masters_with_unlabeled": len(details),
         "rows_inferred": total_rows,
-        "stage1_rows_backfilled": (stage1_rows if (write and not native_stage1) else 0),
+        "stage1_rows_backfilled": int(stage1_backfilled),
         "stage1_rows_to_backfill": stage1_rows,
         "stage1_storage": "parquet-native" if native_stage1 else "sqlite",
-        "stage1_rerun_required": bool(native_stage1 and write and stage1_rows > 0),
+        "stage1_rerun_required": bool(write and stage1_unresolved > 0),
         "stage2_requires_rerun": bool(total_rows > 0),
         "unlabeled_remaining": remaining,
         "details": details[:100],
     }
+
+
+def _write_back_native_stage1(
+    conn: sqlite3.Connection,
+    lake: Path,
+    details: list[dict[str, Any]],
+    *,
+    source_label: str,
+) -> int:
+    """Upsert inferred script labels into native Parquet ``corpus_stage1``.
+
+    Reads only affected calligraphers through DuckDB, preserves every existing
+    Stage 1 column, and writes complete rows as upsert parts so the PK dedupe
+    view never loses JSON fields.  Returns the number of actual rows updated.
+    """
+    from mogu.store import lakehouse as _lh
+
+    db_row = conn.execute("PRAGMA database_list").fetchone()
+    db_path = Path(db_row[2]).resolve() if db_row and db_row[2] else None
+    if db_path is None:
+        return 0
+    label_map = {
+        str(d["calligrapher"]): (
+            str(d["script"]),
+            f"{source_label}({d['support']}/{d['total']})",
+        )
+        for d in details
+    }
+    if not label_map:
+        return 0
+    meta = _lh.read_table_meta(lake, "corpus_stage1")
+    if not meta:
+        return 0
+    writer = _lh.ParquetStageWriter(
+        lake, db_path, "corpus_stage1", mode="upsert", primary_key=("record_id",),
+    )
+    updated_rows = 0
+    names = sorted(label_map)
+    con = _lh.open_query_connection(None, lake, include_sqlite=False)
+    try:
+        for i in range(0, len(names), 200):
+            chunk = names[i:i + 200]
+            ph = ",".join("?" for _ in chunk)
+            cur = con.execute(
+                f"SELECT * FROM corpus_stage1 WHERE calligrapher IN ({ph}) "
+                "AND (script IS NULL OR script = '')",
+                chunk,
+            )
+            cols = [str(x[0]) for x in cur.description]
+            has_source = "script_source" in cols
+            while True:
+                batch = cur.fetchmany(5000)
+                if not batch:
+                    break
+                rows: list[dict[str, Any]] = []
+                for raw in batch:
+                    row = dict(zip(cols, raw))
+                    script, source = label_map[str(row.get("calligrapher") or "")]
+                    row["script"] = script
+                    if has_source:
+                        row["script_source"] = source
+                    rows.append(row)
+                updated_rows += writer.append(rows)
+    finally:
+        try:
+            con.close()
+        except Exception:
+            pass
+    if updated_rows:
+        try:
+            _lh.maybe_compact_table(lake, "corpus_stage1", min_parts=8)
+        except Exception:
+            pass
+        try:
+            _lh.refresh_typed_projections(lake, db_path=db_path, tables=("corpus_stage1_features",))
+        except Exception:
+            pass
+        try:
+            _lh.refresh_lake_duckdb(lake, db_path=None)
+        except Exception:
+            pass
+        try:
+            _lh.update_lake_manifest(lake, db_path=db_path, native_tables=_lh.native_table_names(lake))
+        except Exception:
+            pass
+    return int(updated_rows)

@@ -255,11 +255,16 @@ def select_low_confidence_rows(
                 raise RuntimeError("select_low_confidence_rows native mode needs db_path or a file-backed SQLite connection")
             qcon = _lh.open_query_connection(dbp, lake, include_sqlite=True)
             try:
+                # Scan only Stage 1 scoring columns with no SQLite control-table
+                # joins; controls (bbox/image path) and full Stage 1 rows are
+                # hydrated for the few returned candidates only.  Joining
+                # corpus_characters/images before ORDER BY + LIMIT forced DuckDB
+                # to materialize the controls for every scanned row.
                 sql_native = (
-                    "SELECT s1.*, c.bbox_norm_json, im.local_relpath "
+                    "SELECT s1.record_id, s1.source_id, s1.dataset_id, s1.char, s1.script, "
+                    "s1.calligrapher, s1.stroke_count, s1.structural_json, s1.style_json, "
+                    "s1.stroke_keypoints_z "
                     "FROM corpus_stage1 s1 "
-                    "JOIN corpus_characters c ON c.record_id = s1.record_id "
-                    "JOIN corpus_images im ON im.source_id = s1.source_id "
                     "WHERE " + " AND ".join(where) + " ORDER BY s1.record_id LIMIT ?"
                 )
                 cur = qcon.execute(sql_native, params + [int(scan_limit)])
@@ -307,6 +312,7 @@ def select_low_confidence_rows(
         if not isinstance(conf, dict) or "score" not in conf:
             conf = score_stage1_geometry(strokes, structural)
         score = float(conf.get("score", 0.0))
+        row_keys = set(row.keys())
         if score < float(threshold):
             candidates.append({
                 "record_id": row["record_id"],
@@ -319,16 +325,44 @@ def select_low_confidence_rows(
                 "strokes": strokes,
                 "structural": structural,
                 "style_json": row["style_json"],
-                "bbox_norm": json.loads(row["bbox_norm_json"]) if row["bbox_norm_json"] else None,
-                "local_relpath": row["local_relpath"],
+                "bbox_norm": json.loads(row["bbox_norm_json"]) if ("bbox_norm_json" in row_keys and row["bbox_norm_json"]) else None,
+                "local_relpath": row["local_relpath"] if ("local_relpath" in row_keys) else None,
                 "confidence": conf,
             })
-            if stage1_cols and isinstance(row, dict):
-                candidates[-1]["_stage1_row"] = {c: row.get(c) for c in stage1_cols}
-        # Keep memory bounded: sorting all 20k candidates is still cheap, but we only
-        # decode until scan_limit and then return the worst `limit`.
     candidates.sort(key=lambda c: (float(c["confidence"].get("score", 0.0)), c["record_id"]))
-    return candidates[: max(1, int(limit))]
+    selected = candidates[: max(1, int(limit))]
+    if lake_dir is not None and stage1_cols and selected:
+        from mogu.store import lakehouse as _lh_hydrate
+        lake_h = Path(lake_dir).resolve()
+        if _lh_hydrate.table_exists_native(lake_h, "corpus_stage1"):
+            dbp_h = str(db_path or _sqlite_main_path(conn))
+            if dbp_h:
+                qcon_h = _lh_hydrate.open_query_connection(dbp_h, lake_h, include_sqlite=True)
+                try:
+                    rids = [str(c["record_id"]) for c in selected]
+                    ph = ",".join("?" for _ in rids)
+                    cur = qcon_h.execute(
+                        "SELECT s1.*, c.bbox_norm_json AS _ctrl_bbox, im.local_relpath AS _ctrl_relpath "
+                        "FROM corpus_stage1 s1 "
+                        "JOIN corpus_characters c ON c.record_id = s1.record_id "
+                        "JOIN corpus_images im ON im.source_id = s1.source_id "
+                        f"WHERE s1.record_id IN ({ph})",
+                        rids,
+                    )
+                    cols = [str(d[0]) for d in (cur.description or [])]
+                    full_rows = {str(r[0]): dict(zip(cols, r)) for r in cur.fetchall()}
+                    for c in selected:
+                        full = full_rows.get(str(c["record_id"]))
+                        if not full:
+                            continue
+                        c["_stage1_row"] = {k: full.get(k) for k in stage1_cols}
+                        if full.get("_ctrl_bbox"):
+                            c["bbox_norm"] = json.loads(full["_ctrl_bbox"])
+                        if full.get("_ctrl_relpath") is not None:
+                            c["local_relpath"] = full["_ctrl_relpath"]
+                finally:
+                    qcon_h.close()
+    return selected
 
 
 def run_refine_low_confidence(
@@ -519,10 +553,15 @@ def run_refine_low_confidence(
                     for i in range(0, len(native_updates), 500):
                         writer.append(native_updates[i:i + 500])
                     written_rows = len(native_updates)
-                    # Append-only parts keep small refinements cheap; rebuild the
-                    # derived Stage 1 feature projection so summaries see new rows.
+                    # Append-only parts keep small refinements cheap; compact once
+                    # part count crosses the threshold and refresh derived views.
+                    try:
+                        _lh.maybe_compact_table(lake, "corpus_stage1", min_parts=8)
+                    except Exception:
+                        pass
                     _lh.refresh_typed_projections(lake, db_path=db, tables=("corpus_stage1_features",))
                     _lh.refresh_lake_duckdb(lake, db_path=None)
+                    _lh.update_lake_manifest(lake, db_path=db, native_tables=_lh.native_table_names(lake))
                 for e in results:
                     e.pop("_new_row", None)
             else:

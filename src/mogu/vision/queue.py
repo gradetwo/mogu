@@ -236,9 +236,17 @@ class HumanReviewQueue:
                 }
                 repo.set_verdict(verdict_doc)
                 if verdict == "pass":
-                    repo.mark_accepted(target["glyph_id"], True, agent_review=verdict_doc)
+                    try:
+                        repo.mark_accepted(target["glyph_id"], True, agent_review=verdict_doc)
+                    except KeyError:
+                        # Font-review glyph ids (font_struct:/font_build:/...) are
+                        # manifest-level pseudo ids, not rows in the glyphs table.
+                        pass
                 elif verdict == "reject":
-                    repo.mark_accepted(target["glyph_id"], False, agent_review=verdict_doc)
+                    try:
+                        repo.mark_accepted(target["glyph_id"], False, agent_review=verdict_doc)
+                    except KeyError:
+                        pass
 
             target["status"] = "resolved"
             target["human_verdict"] = verdict
@@ -249,3 +257,174 @@ class HumanReviewQueue:
             self._write_all(items)
 
         return target
+
+    def apply_batch(
+        self,
+        *,
+        verdict: str,
+        note: str = "",
+        item_ids: list[str] | None = None,
+        reason_code: str | None = None,
+        reason_contains: str | None = None,
+        build_id: str | None = None,
+        repo: Repository | None = None,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Batch-resolve pending items selected by explicit ids/reason/build filters.
+
+        Requires at least one selector so a caller cannot accidentally resolve the
+        whole queue.  Font-review pseudo glyph ids are resolved at manifest/queue
+        level without touching the glyphs table (see ``apply_human_verdict``).
+        """
+        if verdict not in ("pass", "reject", "revise"):
+            raise ValueError(f"Invalid human verdict: {verdict!r}")
+        if not (item_ids or reason_code or reason_contains or build_id):
+            raise ValueError("apply_batch requires item_ids or a reason/build selector")
+        id_set = set(str(x) for x in (item_ids or []))
+        with self._locked():
+            items = self._read_all()
+            selected: list[dict[str, Any]] = []
+            for item in items:
+                if item.get("status") != "pending":
+                    continue
+                if id_set and item.get("item_id") not in id_set:
+                    continue
+                if reason_code and self._reason_code(str(item.get("reason") or ""), item.get("metadata")) != reason_code:
+                    continue
+                if reason_contains and reason_contains not in str(item.get("reason") or ""):
+                    continue
+                if build_id and str((item.get("metadata") or {}).get("build_id") or "") != str(build_id):
+                    continue
+                selected.append(item)
+            if dry_run:
+                return {
+                    "dry_run": True,
+                    "verdict": verdict,
+                    "matched": len(selected),
+                    "item_ids": [x.get("item_id") for x in selected[:100]],
+                }
+            resolved_at = datetime.now(timezone.utc).isoformat()
+            for target in selected:
+                verdict_doc = None
+                if repo is not None:
+                    verdict_doc = {
+                        "schema_version": "agent-verdict/1.0",
+                        "verdict_id": f"vh_{uuid.uuid4().hex[:12]}",
+                        "role": "human",
+                        "task": {"glyph_id": target["glyph_id"], "round": 1, "review_item_id": target.get("item_id")},
+                        "inputs": {"panel_sha256": "human_review_batch", "evidence_paths": target.get("evidence_paths", []), "model": "human", "prompt_version": "human_batch_1.0"},
+                        "checklist": {},
+                        "hard_veto": [] if verdict == "pass" else ["human_rejected"],
+                        "verdict": verdict,
+                        "scores": {"overall": 100.0 if verdict == "pass" else 0.0},
+                        "defects": [],
+                        "needs_human": False,
+                        "confidence": 1.0,
+                        "rationale": note or f"Human batch review decision: {verdict}",
+                    }
+                    repo.set_verdict(verdict_doc)
+                    meta_type = str((target.get("metadata") or {}).get("item_type") or "")
+                    if not meta_type.startswith("font_"):
+                        try:
+                            if verdict == "pass":
+                                repo.mark_accepted(target["glyph_id"], True, agent_review=verdict_doc)
+                            elif verdict == "reject":
+                                repo.mark_accepted(target["glyph_id"], False, agent_review=verdict_doc)
+                        except KeyError:
+                            pass
+                target["status"] = "resolved"
+                target["human_verdict"] = verdict
+                target["human_note"] = note
+                target["resolved_at"] = resolved_at
+                if verdict_doc is not None:
+                    target["verdict_id"] = verdict_doc["verdict_id"]
+            if selected:
+                self._write_all(items)
+        return {"dry_run": False, "verdict": verdict, "resolved": len(selected), "item_ids": [x.get("item_id") for x in selected[:100]]}
+
+    def triage_stale_builds(self, fonts_dir: Path, *, dry_run: bool = False) -> dict[str, Any]:
+        """Supersede pending font-review items that belong to outdated builds.
+
+        Finds the latest manifest per master under ``fonts_dir`` and marks older
+        build items (or items whose build artifact vanished) as
+        ``status='superseded'``.  Non-font items and current-build items remain
+        pending for actual review.
+        """
+        fonts_dir = Path(fonts_dir)
+        build_to_master: dict[str, str] = {}
+        latest_by_master: dict[str, tuple[str, str]] = {}
+        if fonts_dir.exists():
+            for mf in fonts_dir.glob("*/manifest.json"):
+                try:
+                    m = json.loads(mf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                bid = str(m.get("build_id") or mf.parent.name)
+                mid = str(m.get("master_id") or "")
+                if not mid:
+                    continue
+                ts = str(m.get("built_at") or m.get("qa_updated_at") or "")
+                build_to_master[bid] = mid
+                prev = latest_by_master.get(mid)
+                if prev is None or (ts, bid) > prev:
+                    latest_by_master[mid] = (ts, bid)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._locked():
+            items = self._read_all()
+            superseded: list[dict[str, Any]] = []
+            for item in items:
+                if item.get("status") != "pending":
+                    continue
+                meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+                bid = str(meta.get("build_id") or "")
+                if not bid:
+                    continue
+                mid = build_to_master.get(bid) or str(meta.get("master_id") or "")
+                if not mid:
+                    continue
+                latest = latest_by_master.get(mid)
+                reason = ""
+                if latest and bid != latest[1]:
+                    reason = f"superseded_by_newer_build:{latest[1]}"
+                elif not latest and not (fonts_dir / bid).exists():
+                    reason = "build_artifact_missing"
+                if not reason:
+                    continue
+                item["status"] = "superseded"
+                item["resolved_at"] = now_iso
+                item["superseded_reason"] = reason
+                item["superseded_by_build"] = latest[1] if latest else None
+                superseded.append(item)
+            if superseded and not dry_run:
+                self._write_all(items)
+        return {
+            "dry_run": bool(dry_run),
+            "superseded": len(superseded),
+            "by_reason": {
+                r: sum(1 for x in superseded if x.get("superseded_reason") == r)
+                for r in sorted({str(x.get("superseded_reason")) for x in superseded})
+            },
+            "item_ids": [x.get("item_id") for x in superseded[:100]],
+        }
+
+    def stats(self) -> dict[str, Any]:
+        with self._locked():
+            items = self._read_all()
+        by_status: dict[str, int] = {}
+        by_code: dict[str, int] = {}
+        pending_by_build: dict[str, int] = {}
+        for item in items:
+            st = str(item.get("status") or "unknown")
+            by_status[st] = by_status.get(st, 0) + 1
+            if st == "pending":
+                code = self._reason_code(str(item.get("reason") or ""), item.get("metadata"))
+                by_code[code] = by_code.get(code, 0) + 1
+                meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+                bid = str(meta.get("build_id") or "unknown")
+                pending_by_build[bid] = pending_by_build.get(bid, 0) + 1
+        return {
+            "total": len(items),
+            "by_status": by_status,
+            "pending_by_reason_code": dict(sorted(by_code.items(), key=lambda kv: (-kv[1], kv[0]))),
+            "pending_by_build": dict(sorted(pending_by_build.items(), key=lambda kv: (-kv[1], kv[0]))),
+        }

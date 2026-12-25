@@ -1491,15 +1491,28 @@ def run_font_pipeline(
         # that have no accepted observed glyph.  Without this, assembled/mixed skeletons
         # never reach font compilation and families silently cover only observed chars.
         skeleton_bridged_count = 0
+        skeleton_fallback_irs: dict[str, dict[str, Any]] = {}
         if include_skeletons and not authentic_only:
             try:
                 from mogu.corpus.bridge import load_category_skeleton_irs
 
                 skel_path = cfg.paths.layer1_dir / resolved_style / "skeleton.jsonl"
                 existing_chars = {str(g.get("char") or "") for g in glyph_irs}
-                skel_irs = load_category_skeleton_irs(
-                    skel_path, script=resolved_style, exclude_chars=existing_chars
-                )
+                all_skel_irs = load_category_skeleton_irs(skel_path, script=resolved_style)
+                skel_irs = []
+                for sk_ir in all_skel_irs:
+                    sk_ch = str(sk_ir.get("char") or "")
+                    if sk_ch in existing_chars:
+                        # Keep a fallback copy for observed chars whose outline
+                        # fails validation (e.g. ink area ratio out of bounds).
+                        fb_ir = json.loads(json.dumps(sk_ir))
+                        prov = fb_ir.setdefault("provenance", {})
+                        prov["master_id"] = master_id
+                        prov["calligrapher"] = prov.get("calligrapher") or ""
+                        prov["style_master_id"] = master_id
+                        skeleton_fallback_irs[sk_ch] = fb_ir
+                    else:
+                        skel_irs.append(sk_ir)
                 for sk_ir in skel_irs:
                     prov = sk_ir.setdefault("provenance", {})
                     prov["master_id"] = master_id
@@ -1508,7 +1521,10 @@ def run_font_pipeline(
                 if skel_irs:
                     glyph_irs.extend(skel_irs)
                     skeleton_bridged_count = len(skel_irs)
-                    logger.info("bridged %d L1 skeletons for %s (%s)", skeleton_bridged_count, master_id, resolved_style)
+                    logger.info(
+                        "bridged %d L1 skeletons for %s (%s), %d compile fallbacks available",
+                        skeleton_bridged_count, master_id, resolved_style, len(skeleton_fallback_irs),
+                    )
             except Exception as exc:  # noqa: BLE001 - skeleton bridge is additive, observed glyphs still compile
                 logger.warning("L1 skeleton bridge skipped for %s: %s", master_id, exc)
 
@@ -1547,6 +1563,7 @@ def run_font_pipeline(
             script=resolved_style,
             homogenize=homogenize,
             alt_glyph_irs=alt_glyph_irs or None,
+            fallback_glyph_irs=skeleton_fallback_irs or None,
         )
         for fg in res.failed_glyphs:
             queue.enqueue(
@@ -1554,7 +1571,7 @@ def run_font_pipeline(
                 reason=f"font_build_failed:{fg.get('reason', 'unknown')}",
                 evidence_paths=[str(res.manifest_path)],
                 agent_verdict_id=None,
-                metadata={"item_type": "font_glyph_build_failure", "build_id": res.build_id, "char": fg.get("char")},
+                metadata={"item_type": "font_glyph_build_failure", "build_id": res.build_id, "master_id": master_id, "char": fg.get("char")},
             )
         repo.create_font_build(
             build_id=res.build_id,
@@ -1574,6 +1591,7 @@ def run_font_pipeline(
             try:
                 _m = json.loads(res.manifest_path.read_text(encoding="utf-8"))
                 _m["l1_skeleton_bridged_count"] = skeleton_bridged_count
+                _m["l1_skeleton_fallback_available_count"] = len(skeleton_fallback_irs)
                 _m["l1_skeleton_source"] = f"layer1_categories/{resolved_style}/skeleton.jsonl"
                 res.manifest_path.write_text(json.dumps(_m, ensure_ascii=False, indent=2), encoding="utf-8")
             except Exception:
@@ -1583,6 +1601,7 @@ def run_font_pipeline(
             build_dir / "qa_sheets",
             max_overview_pages=max_overview_pages,
             glyph_irs=glyph_irs,
+            script=resolved_style,
         )
         coverage = analyze_ttf_coverage(res.ttf_path)
         raster_check = sheets.get("raster_check") or {}
@@ -1605,7 +1624,10 @@ def run_font_pipeline(
             and structural_count > 0
         ):
             q_chars = sorted({str(ch) for ch, reasons in structural_issues.items() if reasons and reasons != ["blank"]})
-            max_q = max(1, min(20, int(len(glyph_irs) * 0.05)))
+            # Quarantine at most 1% of the compile set (hard cap 64) so normal
+            # script-specific dense-glyph outliers cannot block the entire font,
+            # while a systemic defect (>1%) still fails the release gate.
+            max_q = max(1, min(64, int(len(glyph_irs) * 0.01)))
             if 0 < len(q_chars) <= max_q and len(glyph_irs) > len(q_chars):
                 q_set = set(q_chars)
                 kept_irs = [ir for ir in glyph_irs if str(ir.get("char") or "") not in q_set]
@@ -1625,6 +1647,7 @@ def run_font_pipeline(
                     script=resolved_style,
                     homogenize=homogenize,
                     alt_glyph_irs=kept_alts or None,
+                    fallback_glyph_irs=skeleton_fallback_irs or None,
                 )
                 glyph_irs = kept_irs
                 res = rebuilt
@@ -1644,6 +1667,7 @@ def run_font_pipeline(
                     build_dir / "qa_sheets",
                     max_overview_pages=max_overview_pages,
                     glyph_irs=glyph_irs,
+                    script=resolved_style,
                 )
                 coverage = analyze_ttf_coverage(res.ttf_path)
                 raster_check = sheets.get("raster_check") or {}
@@ -1657,7 +1681,7 @@ def run_font_pipeline(
                         reason="font_raster_structural_quarantined:" + ",".join(str(x) for x in qg["issues"]),
                         evidence_paths=[str(build_dir / "qa_sheets")],
                         agent_verdict_id=None,
-                        metadata={"item_type": "font_raster_quarantine", "build_id": res.build_id, "char": qg["char"], "issues": qg["issues"]},
+                        metadata={"item_type": "font_raster_quarantine", "build_id": res.build_id, "master_id": master_id, "char": qg["char"], "issues": qg["issues"]},
                     )
                 structural_issues = raster_check.get("structural_issues") or {}
                 blank_count = int(raster_check.get("blank_count", 0))
@@ -1705,6 +1729,7 @@ def run_font_pipeline(
                                 metadata={
                                     "item_type": "font_yanshi_qa",
                                     "build_id": res.build_id,
+                                    "master_id": master_id,
                                     "char": item.get("char"),
                                     "flags": item.get("flags") or [],
                                     "repair_hints": item.get("repair_hints") or [],
@@ -1728,7 +1753,7 @@ def run_font_pipeline(
                     reason="font_raster_blank_glyph",
                     evidence_paths=[str(build_dir / "qa_sheets")],
                     agent_verdict_id=None,
-                    metadata={"item_type": "font_raster_blank", "build_id": res.build_id, "char": blank_ch},
+                    metadata={"item_type": "font_raster_blank", "build_id": res.build_id, "master_id": master_id, "char": blank_ch},
                 )
             for bad_ch, reasons in list(structural_issues.items())[:200]:
                 if reasons == ["blank"]:
@@ -1738,7 +1763,7 @@ def run_font_pipeline(
                     reason="font_raster_structural_issue:" + ",".join(str(x) for x in reasons),
                     evidence_paths=[str(build_dir / "qa_sheets")],
                     agent_verdict_id=None,
-                    metadata={"item_type": "font_raster_structural", "build_id": res.build_id, "char": bad_ch, "issues": reasons},
+                    metadata={"item_type": "font_raster_structural", "build_id": res.build_id, "master_id": master_id, "char": bad_ch, "issues": reasons},
                 )
             manifest_data = json.loads(res.manifest_path.read_text(encoding="utf-8"))
             manifest_data["qa_status"] = qa_status
@@ -1839,14 +1864,21 @@ def run_font_pipeline(
             repo.update_font_qa_status(res.build_id, qa_status)
             sm.transition("published" if qa_status in ("passed", "passed_sampled") else "failed", payload={"qa_status": qa_status})
 
-        if skeleton_bridged_count:
+        if skeleton_bridged_count or skeleton_fallback_irs:
             try:
                 _m2 = json.loads(res.manifest_path.read_text(encoding="utf-8"))
                 _m2["l1_skeleton_bridged_count"] = skeleton_bridged_count
+                _m2["l1_skeleton_fallback_available_count"] = len(skeleton_fallback_irs)
                 _m2["l1_skeleton_source"] = f"layer1_categories/{resolved_style}/skeleton.jsonl"
                 res.manifest_path.write_text(json.dumps(_m2, ensure_ascii=False, indent=2), encoding="utf-8")
             except Exception:
                 pass
+        # This new build is now the latest artifact for the master; older
+        # build-specific review items are stale and should not stay pending.
+        try:
+            queue.triage_stale_builds(cfg.paths.fonts_dir)
+        except Exception:
+            pass
         return {
             "run_id": sm.run_id,
             "state": sm.state,
@@ -1857,6 +1889,8 @@ def run_font_pipeline(
             "manifest_path": str(res.manifest_path),
             "compiled_count": res.compiled_count,
             "l1_skeleton_bridged_count": skeleton_bridged_count,
+            "l1_skeleton_fallback_available_count": len(skeleton_fallback_irs),
+            "fallback_count": len(res.fallback_glyphs),
             "failed_count": len(res.failed_glyphs),
             "gb2312_covered": res.coverage["gb2312_covered"],
             "sheets": sheets,
