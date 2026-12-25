@@ -25,10 +25,11 @@ from mogu.compose.candidates import (
 from mogu.compose.constraints import build_agent_constraints
 from mogu.compose.request_builder import _load_style_pack, build_style_fit_request, load_skeleton_index
 from mogu.config import MoguConfig
-from mogu.font.builder import build_ttf_font
+from mogu.font.builder import build_ttf_font, glyph_ir_is_better
 from mogu.font.coverage import analyze_ttf_coverage
 from mogu.font.outlines import glyph_ir_to_stroke_polygons
-from mogu.font.render import render_font_qa_sheets
+from mogu.font.recording import glyph_ir_to_ink_recording, save_ink_recording
+from mogu.font.render import export_bare_transparent_png, render_font_qa_sheets
 from mogu.ingest.curator import consume_crop_manifest
 from mogu.ingest.fit_ingest import ingest_fit_run
 from mogu.ir.canonical import atomic_write_json, canonical_script, canonical_sha256, make_glyph_id, sha256_file
@@ -53,6 +54,96 @@ from mogu.vision.roles.style_critic import (
 
 
 logger = logging.getLogger(__name__)
+
+
+def _export_ink_artifacts(
+    build_dir: Path,
+    manifest_path: Path,
+    glyph_irs: list[dict[str, Any]],
+    sheets: dict[str, Any],
+    *,
+    sample_limit: int = 24,
+    export_recordings: bool = True,
+    export_bare_ink: bool = True,
+) -> dict[str, Any]:
+    """Wire Hanmo-compatible ink recordings and bare transparent QA ink exports into font releases."""
+    out: dict[str, Any] = {"ink_recordings": None, "bare_transparent_exports": []}
+    if export_recordings:
+        best: dict[str, dict[str, Any]] = {}
+        for ir in glyph_irs:
+            ch = str(ir.get("char") or "")
+            if len(ch) != 1:
+                continue
+            cur = best.get(ch)
+            if cur is None or glyph_ir_is_better(ir, cur):
+                best[ch] = ir
+        all_chars = sorted(best)
+        if all_chars:
+            n = max(1, min(int(sample_limit), len(all_chars)))
+            if len(all_chars) <= n:
+                sampled = all_chars
+            else:
+                idxs = sorted({int(round(i * (len(all_chars) - 1) / max(1, n - 1))) for i in range(n)})
+                sampled = [all_chars[i] for i in idxs]
+            rec_dir = build_dir / "ink_recordings"
+            rec_dir.mkdir(parents=True, exist_ok=True)
+            index_rows: list[dict[str, Any]] = []
+            for ch in sampled:
+                try:
+                    rec = glyph_ir_to_ink_recording(best[ch], canvas_size=512.0, jitter_seed=ord(ch))
+                    rec_path = rec_dir / f"u{ord(ch):04x}.recording.json"
+                    save_ink_recording(rec_path, rec)
+                    strokes = rec.get("strokes") or []
+                    index_rows.append({
+                        "char": ch,
+                        "path": str(rec_path.relative_to(build_dir)),
+                        "stroke_count": len(strokes),
+                        "sample_count": int(sum(int(s.get("count") or 0) for s in strokes)),
+                        "brush_size": rec.get("brushSize"),
+                    })
+                except Exception as exc:  # noqa: BLE001 - export is additive
+                    index_rows.append({"char": ch, "error": f"{type(exc).__name__}: {exc}"[:160]})
+            idx_path = rec_dir / "index.json"
+            atomic_write_json(idx_path, {
+                "schema_version": "mogu-ink-recording-index/1.0",
+                "canvas_size": 512.0,
+                "count": len(index_rows),
+                "items": index_rows,
+            })
+            out["ink_recordings"] = {
+                "dir": str(rec_dir.relative_to(build_dir)),
+                "index": str(idx_path.relative_to(build_dir)),
+                "count": len(index_rows),
+            }
+    if export_bare_ink:
+        bare_dir = build_dir / "qa_sheets" / "bare_transparent"
+        src_paths: list[str] = []
+        for key in ("multisize_path", "vertical_path"):
+            if sheets.get(key):
+                src_paths.append(str(sheets[key]))
+        src_paths.extend(str(p) for p in (sheets.get("overview_paths") or [])[:2])
+        seen: set[str] = set()
+        for src in src_paths:
+            if src in seen or not Path(src).exists():
+                continue
+            seen.add(src)
+            try:
+                dst = bare_dir / f"{Path(src).stem}.bare.png"
+                export_bare_transparent_png(src, dst)
+                out["bare_transparent_exports"].append(str(dst.relative_to(build_dir)))
+            except Exception:  # noqa: BLE001 - additive export
+                continue
+    if out["ink_recordings"] is not None or out["bare_transparent_exports"]:
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if out["ink_recordings"] is not None:
+                manifest["ink_recordings"] = out["ink_recordings"]
+            if out["bare_transparent_exports"]:
+                manifest["bare_transparent_exports"] = out["bare_transparent_exports"]
+            atomic_write_json(manifest_path, manifest)
+        except Exception:  # noqa: BLE001
+            pass
+    return out
 
 
 def _render_ir_preview(ir_doc: dict[str, Any], out_path: Path, size: int = 512) -> Path:
@@ -1468,6 +1559,9 @@ def run_font_pipeline(
     yanshi_qa_workers: int | None = None,
     yanshi_qa_apply: bool = True,
     include_skeletons: bool = True,
+    corner_dwell_gain: float = 0.2,
+    export_ink_recordings: bool = True,
+    export_bare_ink: bool = True,
 ) -> dict[str, Any]:
     """Full font release pipeline: Collect -> Build TTF -> DB register -> Specimens -> Raster Veto -> Batched FontQA."""
     cfg.ensure_dirs()
@@ -1564,6 +1658,7 @@ def run_font_pipeline(
             homogenize=homogenize,
             alt_glyph_irs=alt_glyph_irs or None,
             fallback_glyph_irs=skeleton_fallback_irs or None,
+            corner_dwell_gain=float(corner_dwell_gain or 0.0),
         )
         for fg in res.failed_glyphs:
             queue.enqueue(
@@ -1648,6 +1743,7 @@ def run_font_pipeline(
                     homogenize=homogenize,
                     alt_glyph_irs=kept_alts or None,
                     fallback_glyph_irs=skeleton_fallback_irs or None,
+                    corner_dwell_gain=float(corner_dwell_gain or 0.0),
                 )
                 glyph_irs = kept_irs
                 res = rebuilt
@@ -1686,6 +1782,15 @@ def run_font_pipeline(
                 structural_issues = raster_check.get("structural_issues") or {}
                 blank_count = int(raster_check.get("blank_count", 0))
                 structural_count = int(raster_check.get("structural_failed_count", 0))
+
+        ink_artifacts = _export_ink_artifacts(
+            build_dir,
+            res.manifest_path,
+            glyph_irs,
+            sheets,
+            export_recordings=export_ink_recordings,
+            export_bare_ink=export_bare_ink,
+        )
 
         # Unified structural/energy QA on the *compiled* TTF: automatically chain
         # yanshi-fit scoring when a fit binary is available (formerly only reachable via
@@ -1916,6 +2021,9 @@ def run_font_pipeline(
             "qa_verdict": qa_verdict,
             "quarantined_glyphs": quarantined_glyphs,
             "quarantined_count": len(quarantined_glyphs),
+            "corner_dwell_gain": float(corner_dwell_gain or 0.0),
+            "ink_recordings": ink_artifacts.get("ink_recordings"),
+            "bare_transparent_exports": ink_artifacts.get("bare_transparent_exports") or [],
         }
     except Exception as exc:  # noqa: BLE001
         if sm.state not in ("published", "failed"):

@@ -7,6 +7,7 @@ from typing import Any
 
 import numpy as np
 from mogu._native import fit_quad_bezier_ring_native, stroke_ribbon_sweep_native
+from mogu.font.recording import compute_corner_dwell_gauss
 
 
 def _densify_polyline(
@@ -300,7 +301,12 @@ def _apply_corner_pivots_to_edges(
     return le, re
 
 
-def stroke_ir_to_polygon(stroke: dict[str, Any], *, max_chord_em: float = 8.0) -> list[tuple[float, float]]:
+def stroke_ir_to_polygon(
+    stroke: dict[str, Any],
+    *,
+    max_chord_em: float = 8.0,
+    corner_dwell_gain: float = 0.0,
+) -> list[tuple[float, float]]:
     """Convert a single StrokeIR dictionary to a closed polygon in em-square coordinates.
 
     Honors asymmetric brushwork fields `width_left_em` / `width_right_em` (falling back
@@ -328,6 +334,18 @@ def stroke_ir_to_polygon(stroke: dict[str, Any], *, max_chord_em: float = 8.0) -
     else:
         in_pts, in_wl, in_wr = raw_pts, w_left_raw, w_right_raw
         do_densify = True
+
+    gain = max(0.0, float(corner_dwell_gain or 0.0))
+    if gain > 0.0 and len(in_pts) >= 3:
+        # Consume Hanmo corner-dwell weights from recording.py: pause-and-press pressure
+        # at 折/钩 turns pools ink locally, so widen the ribbon around those corners.
+        # Use the same default corner/sigma parameters as ink-recording synthesis so
+        # glyph outlines and exported recordings agree on where dwell pressure peaks.
+        g = compute_corner_dwell_gauss(in_pts[:, :2])
+        if np.any(g > 0.0):
+            factor = 1.0 + gain * g
+            in_wl = np.asarray(in_wl, dtype=np.float64) * factor
+            in_wr = np.asarray(in_wr, dtype=np.float64) * factor
 
     swept = stroke_ribbon_sweep_native(
         in_pts, in_wl, in_wr, max_chord_em,
@@ -403,11 +421,68 @@ def stroke_ir_to_polygon(stroke: dict[str, Any], *, max_chord_em: float = 8.0) -
     return list(zip(poly_all[:, 0].tolist(), poly_all[:, 1].tolist()))
 
 
-def glyph_ir_to_stroke_polygons(ir_doc: dict[str, Any], *, max_chord_em: float = 8.0) -> list[list[tuple[float, float]]]:
+def estimate_glyph_ink_coverage(ir_doc: dict[str, Any]) -> float:
+    """Estimate raw stroke ink coverage (sum of centerline length x mean width / em^2).
+
+    This is a cheap, ordering-independent proxy for how close a glyph already is to the
+    raster QA ink-density limits. Overlapping strokes make it an upper-ish estimate; it
+    is only used to dampen corner-dwell widening on already dense glyphs.
+    """
+    total = 0.0
+    max_abs = 0.0
+    for stroke in ir_doc.get("strokes") or []:
+        pts = np.asarray(stroke.get("centerline_em") or stroke.get("centerline") or [], dtype=np.float64)
+        if len(pts) < 2:
+            continue
+        xy = pts[:, :2]
+        max_abs = max(max_abs, float(np.max(np.abs(xy))))
+        widths = stroke.get("widths_em") or stroke.get("widths")
+        if widths:
+            mean_w = float(np.mean(np.asarray(widths, dtype=np.float64)))
+        else:
+            wl = stroke.get("width_left_em") or stroke.get("width_left")
+            wr = stroke.get("width_right_em") or stroke.get("width_right")
+            if not wl or not wr:
+                continue
+            mean_w = float(np.mean(np.asarray(wl, dtype=np.float64)) + np.mean(np.asarray(wr, dtype=np.float64)))
+        seg = np.diff(xy, axis=0)
+        length = float(np.hypot(seg[:, 0], seg[:, 1]).sum())
+        total += length * mean_w
+    scale = 1000.0 if max_abs > 2.5 else 1.0
+    return float(total / max(scale * scale, 1e-9))
+
+
+def effective_corner_dwell_gain(ir_doc: dict[str, Any], corner_dwell_gain: float) -> float:
+    """Return per-glyph corner-dwell gain with a density guard for already-dense glyphs.
+
+    Raster QA flags glyphs whose em ink ratio exceeds 0.72 (or 2-D bodies above ~0.85 bbox
+    fill). Unconditional corner widening can push a borderline glyph such as 粗 over that
+    hard gate, so fade the gain out between 55% and 75% estimated coverage: normal glyphs
+    keep 100% of the impression, dense glyphs receive progressively less until zero.
+    """
+    gain = max(0.0, float(corner_dwell_gain or 0.0))
+    if gain <= 0.0:
+        return 0.0
+    coverage = estimate_glyph_ink_coverage(ir_doc)
+    guard = float(np.clip((0.75 - coverage) / 0.20, 0.0, 1.0))
+    return gain * guard
+
+
+def glyph_ir_to_stroke_polygons(
+    ir_doc: dict[str, Any],
+    *,
+    max_chord_em: float = 8.0,
+    corner_dwell_gain: float = 0.0,
+) -> list[list[tuple[float, float]]]:
     """Convert all strokes in a GlyphIR to closed ribbon polygons."""
+    gain = effective_corner_dwell_gain(ir_doc, corner_dwell_gain)
     polys: list[list[tuple[float, float]]] = []
     for stroke in ir_doc.get("strokes", []):
-        poly = stroke_ir_to_polygon(stroke, max_chord_em=max_chord_em)
+        poly = stroke_ir_to_polygon(
+            stroke,
+            max_chord_em=max_chord_em,
+            corner_dwell_gain=gain,
+        )
         if len(poly) >= 3:
             polys.append(poly)
     return polys

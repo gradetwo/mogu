@@ -204,6 +204,47 @@ def _extract_stroke_centerline(stroke: dict[str, Any]) -> np.ndarray:
     return arr if len(arr) >= 2 else np.empty((0, 2), dtype=np.float64)
 
 
+def compute_corner_dwell_gauss(
+    pts: np.ndarray,
+    *,
+    min_sigma: float = 6.0,
+    sigma_ratio: float = 0.04,
+    turn_threshold_deg: float = 55.0,
+    hook_threshold_deg: float = 85.0,
+) -> np.ndarray:
+    """Return normalized corner-dwell weights (0..1) for each point of a polyline.
+
+    Mirrors Hanmo's turning-corner Gaussian pressure dwell: turns above 55 deg get a
+    proportional weight, turns above 85 deg (hooks) get full weight, with Gaussian decay
+    by arc length around the corner. Shared by ink-recording synthesis and outline width
+    conditioning so both consume the exact same corner geometry.
+    """
+    arr = np.asarray(pts, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 3:
+        return np.zeros(0, dtype=np.float64)
+    seg_vecs = np.diff(arr[:, :2], axis=0)
+    seg_lens = np.hypot(seg_vecs[:, 0], seg_vecs[:, 1])
+    arc = np.concatenate([[0.0], np.cumsum(seg_lens)])
+    total_arc = max(float(arc[-1]), 1e-3)
+    corner_gauss = np.zeros(arr.shape[0], dtype=np.float64)
+    sigma = max(total_arc * float(sigma_ratio), float(min_sigma))
+    for i in range(1, arr.shape[0] - 1):
+        v0 = seg_vecs[i - 1]
+        v1 = seg_vecs[i]
+        l0 = seg_lens[i - 1]
+        l1 = seg_lens[i]
+        if l0 < 1e-4 or l1 < 1e-4:
+            continue
+        cos_th = float(np.clip(np.dot(v0, v1) / (l0 * l1), -1.0, 1.0))
+        turn_deg = math.degrees(math.acos(cos_th))
+        if turn_deg > turn_threshold_deg:
+            weight = 1.0 if turn_deg > hook_threshold_deg else (turn_deg - turn_threshold_deg) / max(1e-6, hook_threshold_deg - turn_threshold_deg)
+            dist_from_corner = arc - arc[i]
+            g = weight * np.exp(-0.5 * (dist_from_corner / sigma) ** 2)
+            corner_gauss = np.maximum(corner_gauss, g)
+    return corner_gauss
+
+
 def glyph_ir_to_ink_recording(
     ir_doc: dict[str, Any],
     *,
@@ -283,25 +324,7 @@ def glyph_ir_to_ink_recording(
         # Compute cumulative arc length & turning angles for corner dwell coupling
         seg_vecs = np.diff(np.column_stack([cx, cy]), axis=0)
         seg_lens = np.hypot(seg_vecs[:, 0], seg_vecs[:, 1])
-        arc = np.concatenate([[0.0], np.cumsum(seg_lens)])
-        total_arc = max(float(arc[-1]), 1e-3)
-
-        corner_gauss = np.zeros(n, dtype=np.float64)
-        sigma = max(total_arc * 0.04, 6.0)
-        for i in range(1, n - 1):
-            v0 = seg_vecs[i - 1]
-            v1 = seg_vecs[i]
-            l0 = seg_lens[i - 1]
-            l1 = seg_lens[i]
-            if l0 < 1e-4 or l1 < 1e-4:
-                continue
-            cos_th = float(np.clip(np.dot(v0, v1) / (l0 * l1), -1.0, 1.0))
-            turn_deg = math.degrees(math.acos(cos_th))
-            if turn_deg > 55.0:
-                weight = 1.0 if turn_deg > 85.0 else (turn_deg - 55.0) / 30.0
-                dist_from_corner = arc - arc[i]
-                g = weight * np.exp(-0.5 * (dist_from_corner / sigma) ** 2)
-                corner_gauss = np.maximum(corner_gauss, g)
+        corner_gauss = compute_corner_dwell_gauss(np.column_stack([cx, cy]))
 
         samples = np.zeros((n, STROKE_STRIDE), dtype=np.float32)
         for i in range(n):

@@ -448,12 +448,12 @@ def _build_vertical_gsub_features(
 
 
 def _compile_alt_glyph_worker(
-    args: tuple[str, str, dict[str, Any], float, float, int, bool, int],
+    args: tuple[str, str, dict[str, Any], float, float, int, bool, int, float],
 ) -> tuple[str, str, list[list[tuple[float, float]]]] | None:
     """Compile one alternate glyph (ss01/calt) outline in a worker process."""
-    alt_ch, base_gname, alt_ir, min_area_ratio, max_area_ratio, upm, homogenize, _asc = args
+    alt_ch, base_gname, alt_ir, min_area_ratio, max_area_ratio, upm, homogenize, _asc, corner_dwell_gain = args
     try:
-        alt_polys = glyph_ir_to_stroke_polygons(alt_ir)
+        alt_polys = glyph_ir_to_stroke_polygons(alt_ir, corner_dwell_gain=corner_dwell_gain)
         alt_contours, _ = union_and_validate_polygons(
             alt_polys,
             min_area_ratio=min_area_ratio,
@@ -478,13 +478,13 @@ def _compile_alt_glyph_worker(
 
 
 def _compile_outline_worker(
-    args: tuple[dict[str, Any], str, str, str, float, float],
+    args: tuple[dict[str, Any], str, str, str, float, float, float],
 ) -> tuple[list[list[tuple[float, float]]] | None, str | None]:
     """Top-level picklable worker for multi-process cold glyph outline compilation."""
-    ir_doc, gid_val, ir_hash_val, cfile_str, eff_min_area, max_area = args
+    ir_doc, gid_val, ir_hash_val, cfile_str, eff_min_area, max_area, corner_dwell_gain = args
     cfile = Path(cfile_str)
     try:
-        polys = glyph_ir_to_stroke_polygons(ir_doc)
+        polys = glyph_ir_to_stroke_polygons(ir_doc, corner_dwell_gain=corner_dwell_gain)
         ctrs, _stats = union_and_validate_polygons(
             polys,
             min_area_ratio=eff_min_area,
@@ -603,6 +603,7 @@ def build_ttf_font(
     synth_rhythm: float = 0.35,
     alt_glyph_irs: dict[str, dict[str, Any]] | None = None,
     fallback_glyph_irs: dict[str, dict[str, Any]] | None = None,
+    corner_dwell_gain: float = 0.0,
 ) -> FontBuildResult:
     """Compile accepted GlyphIR records into a real TTF with vhea/vmtx and manifest.json.
 
@@ -666,7 +667,7 @@ def build_ttf_font(
         ir_doc: dict[str, Any], ch_val: str, gid_val: str, ir_hash_val: str, cfile: Path
     ) -> tuple[list[list[tuple[float, float]]] | None, str | None]:
         try:
-            polys = glyph_ir_to_stroke_polygons(ir_doc)
+            polys = glyph_ir_to_stroke_polygons(ir_doc, corner_dwell_gain=corner_dwell_gain)
             ctrs, _stats = union_and_validate_polygons(
                 polys,
                 min_area_ratio=_effective_min_area(ch_val),
@@ -692,9 +693,13 @@ def build_ttf_font(
         gname_val = f"uni{cp_val:04X}"
         ir_hash_val = canonical_sha256(ir_doc)
         gid_val = str(ir_doc.get("glyph_id", gname_val))
-        cache_key_val = hashlib.sha256(
-            f"v2:{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}".encode("utf-8")
-        ).hexdigest()[:24]
+        _cd_gain = float(corner_dwell_gain or 0.0)
+        _ck_prefix = (
+            f"v4:{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}:cd{_cd_gain:.4f}"
+            if _cd_gain > 0.0
+            else f"v2:{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}"
+        )
+        cache_key_val = hashlib.sha256(_ck_prefix.encode("utf-8")).hexdigest()[:24]
         desc = glyph_style_descriptor(ir_doc)
         rank = glyph_quality_rank(ir_doc)
         sdist = style_distance_to_centroid(desc, style_centroid)
@@ -785,7 +790,7 @@ def build_ttf_font(
     if len(cold_entries) >= 32:
         workers = min(4, os.cpu_count() or 2, max(1, len(cold_entries) // 16))
         worker_args = [
-            (e["ir"], e["gid"], e["ir_hash"], str(e["cache_file"]), _effective_min_area(e["char"]), max_area_ratio)
+            (e["ir"], e["gid"], e["ir_hash"], str(e["cache_file"]), _effective_min_area(e["char"]), max_area_ratio, float(corner_dwell_gain))
             for e in cold_entries
         ]
         try:
@@ -978,7 +983,7 @@ def build_ttf_font(
                 continue
             alt_tasks.append((
                 alt_ch, base_gname, alt_ir,
-                min_area_ratio, max_area_ratio, upm, homogenize, ascender,
+                min_area_ratio, max_area_ratio, upm, homogenize, ascender, float(corner_dwell_gain),
             ))
         alt_compiled: list[tuple[str, str, list[list[tuple[float, float]]]] | None] = []
         alt_workers = min(4, os.cpu_count() or 1)
@@ -1135,6 +1140,7 @@ def build_ttf_font(
         "ascender": ascender,
         "descender": descender,
         "compiled_glyph_count": len(seen_codepoints),
+        "corner_dwell_gain": float(corner_dwell_gain or 0.0),
         "outline_cache_hits": cache_hits,
         "failed_glyphs": failed_glyphs,
         "fallback_glyphs": fallback_glyphs,

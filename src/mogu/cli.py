@@ -994,6 +994,9 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 yanshi_qa_workers=getattr(args, "yanshi_qa_workers", None),
                 yanshi_qa_apply=bool(getattr(args, "yanshi_qa_apply", True)),
                 include_skeletons=bool(getattr(args, "include_skeletons", True)),
+                corner_dwell_gain=float(getattr(args, "corner_dwell_gain", 0.0) or 0.0),
+                export_ink_recordings=bool(getattr(args, "export_ink_recordings", True)),
+                export_bare_ink=bool(getattr(args, "export_bare_ink", True)),
             )
             if getattr(args, "all_masters", False):
                 if args.master:
@@ -1867,6 +1870,12 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Do not enqueue flagged glyphs")
     p_pf.add_argument("--skeletons", dest="include_skeletons", action=argparse.BooleanOptionalAction, default=True,
                       help="Bridge L1 category skeletons for uncovered chars (default: on)")
+    p_pf.add_argument("--corner-dwell-gain", type=float, default=0.2,
+                      help="Corner-dwell pressure width gain at 折/钩 turns (default: 0.2; 0 disables)")
+    p_pf.add_argument("--export-ink-recordings", action=argparse.BooleanOptionalAction, default=True,
+                      help="Export sampled Hanmo-compatible stroke recordings into the build dir")
+    p_pf.add_argument("--export-bare-ink", action=argparse.BooleanOptionalAction, default=True,
+                      help="Export bare transparent-background ink PNGs for QA specimen sheets")
     p_pf.set_defaults(func=_cmd_pipeline)
 
     p_corpus = sub.add_parser("corpus", help="External calligraphy corpus harvest, SQLite registry, stats & queries")
