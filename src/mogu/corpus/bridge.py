@@ -32,12 +32,35 @@ def safe_filename(raw: str, max_len: int = 96) -> str:
     return cleaned
 
 
-def _write_ir_file(item: tuple[dict[str, Any], Path]) -> tuple[dict[str, Any], Path, str]:
+def _write_ir_file(item: tuple[Any, ...]) -> tuple[dict[str, Any], Path, str]:
     """Serialize + write one GlyphIR file and return its sha256 (thread-safe)."""
-    ir, ir_path = item
+    ir, ir_path = item[0], item[1]
     data = json.dumps(ir, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ir_path.write_bytes(data)
     return ir, ir_path, hashlib.sha256(data).hexdigest()
+
+
+def _stage2_source_sha256(row: dict[str, Any]) -> str:
+    """Content hash of every Stage 2/Stage 0 input that influences the GlyphIR.
+
+    Used by incremental re-ingest: unchanged records are skipped without
+    re-running IR conversion or rewriting small JSON files.
+    """
+    h = hashlib.sha256()
+    for key in (
+        "record_id", "source_id", "dataset_id", "char", "script", "calligrapher",
+        "quality_grade", "structural_json", "prior_log_json", "strokes_z",
+        "provenance_class", "stage0_quality_grade", "clarity_score",
+    ):
+        h.update(key.encode("utf-8"))
+        h.update(b"\x00")
+        v = row.get(key)
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            h.update(memoryview(v))
+        elif v is not None:
+            h.update(str(v).encode("utf-8"))
+        h.update(b"\x1f")
+    return h.hexdigest()
 import json
 import math
 import time
@@ -51,6 +74,7 @@ from typing import Any, Iterable
 
 from mogu.config import MoguConfig
 from mogu.ir.validate import ValidationError, validate_ir
+from mogu.store.db import ensure_glyph_columns
 from mogu.store.repository import Repository
 
 SCHEMA_VERSION = "mogu-corpus-glyph-bridge/1.0"
@@ -538,15 +562,29 @@ def load_category_skeleton_irs(
     return out
 
 
-def _resolve_master_filter(repo: Repository, master: str) -> tuple[str | None, str | None]:
+def _resolve_master_filter(
+    repo: Repository,
+    master: str,
+    lake: Path | None = None,
+) -> tuple[str | None, str | None]:
     """Resolve a Stage 3 master_key (or raw calligrapher name) to SQL filter values."""
     m = str(master or "").strip()
     if not m:
         return None, None
-    row = repo.conn.execute(
-        "SELECT calligrapher, script_category FROM corpus_stage3_master_assets WHERE master_key = ? LIMIT 1",
-        (m,),
-    ).fetchone()
+    row = None
+    if lake is not None:
+        from mogu.store import lakehouse as _lh
+        rows = _lh.query_lake_rows(
+            repo.db_path, lake,
+            "SELECT calligrapher, script_category FROM corpus_stage3_master_assets WHERE master_key = ? LIMIT 1",
+            [m],
+        )
+        row = rows[0] if rows else None
+    else:
+        row = repo.conn.execute(
+            "SELECT calligrapher, script_category FROM corpus_stage3_master_assets WHERE master_key = ? LIMIT 1",
+            (m,),
+        ).fetchone()
     if row is not None:
         return str(row["calligrapher"] or ""), str(row["script_category"] or "")
     if m.startswith("unattributed_"):
@@ -574,6 +612,8 @@ def ingest_stage2_glyphs(
     """
     t0 = time.time()
     cfg.ensure_dirs()
+    from mogu.store import lakehouse as _lh
+    lake = _lh.resolve_stage_lake_dir(cfg.paths.db_path, None, stage_store="auto")
     script_list = [str(s).strip().lower() for s in (scripts or []) if str(s).strip()]
     for s in script_list:
         if s not in CANONICAL_SCRIPTS:
@@ -588,7 +628,7 @@ def ingest_stage2_glyphs(
     if script_list:
         clauses.append("s2.effective_script IN (" + ",".join("?" for _ in script_list) + ")")
         params.extend(script_list)
-    master_callig, master_script = _resolve_master_filter(repo, master or "")
+    master_callig, master_script = _resolve_master_filter(repo, master or "", lake=lake)
     if master_script:
         clauses.append("s2.effective_script = ?")
         params.append(master_script)
@@ -603,7 +643,11 @@ def ingest_stage2_glyphs(
         "FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id "
         f"WHERE {where}"
     )
-    total_candidates = int(repo.conn.execute(f"SELECT COUNT(*) {from_sql}", params).fetchone()[0] or 0)
+    if lake is not None:
+        _row = _lh.query_lake_one(cfg.paths.db_path, lake, f"SELECT COUNT(*) AS n {from_sql}", params)
+        total_candidates = int(_row[0] or 0) if _row is not None else 0
+    else:
+        total_candidates = int(repo.conn.execute(f"SELECT COUNT(*) {from_sql}", params).fetchone()[0] or 0)
     # Deliberately no ORDER BY: sorting large compressed stroke blobs on a 9GB corpus DB
     # forces a full temp B-tree scan; deterministic glyph_id makes ingestion idempotent
     # regardless of scan order.
@@ -618,9 +662,13 @@ def ingest_stage2_glyphs(
     if limit is not None and int(limit) > 0:
         sql += " LIMIT ?"
         query_params.append(int(limit))
-    existing_ids: set[str] = set()
+    existing_hashes: dict[str, str] = {}
     if not force:
-        existing_ids = {str(r[0]) for r in repo.conn.execute("SELECT glyph_id FROM glyphs").fetchall()}
+        ensure_glyph_columns(repo.conn)
+        existing_hashes = {
+            str(r[0]): str(r[1] or "")
+            for r in repo.conn.execute("SELECT glyph_id, source_sha256 FROM glyphs").fetchall()
+        }
 
     counts: Counter[str] = Counter()
     by_script: Counter[str] = Counter()
@@ -630,14 +678,26 @@ def ingest_stage2_glyphs(
     seen = 0
     persisted = 0
 
-    cursor = repo.conn.execute(sql, query_params)
     fetch_n = max(1, int(batch_size))
+    cursor = None if lake is not None else repo.conn.execute(sql, query_params)
+    lake_iter = (
+        _lh.iter_lake_rows(cfg.paths.db_path, lake, sql, query_params, batch_size=fetch_n)
+        if lake is not None else None
+    )
     try:
         while True:
-            raw_rows = cursor.fetchmany(fetch_n)
+            if lake_iter is not None:
+                raw_rows = []
+                for _ in range(fetch_n):
+                    try:
+                        raw_rows.append(next(lake_iter))
+                    except StopIteration:
+                        break
+            else:
+                raw_rows = cursor.fetchmany(fetch_n)
             if not raw_rows:
                 break
-            pending: list[tuple[dict[str, Any], Path]] = []
+            pending: list[tuple[dict[str, Any], Path, str]] = []
             for raw in raw_rows:
                 if limit is not None and seen >= int(limit):
                     break
@@ -649,12 +709,16 @@ def ingest_stage2_glyphs(
                 script = str(row.get("script") or "").strip().lower()
                 callig = str(row.get("calligrapher") or "").strip()
                 master_id = master_key_for(callig, script) if callig else f"unattributed_{script}"
+                source_sha = _stage2_source_sha256(row)
                 if len(ch) == 1:
                     _rk = hashlib.sha1(str(row.get('record_id') or '').encode('utf-8')).hexdigest()[:16]
                     gid = f"{master_id}/{str(row.get('source_id') or 'unknown_source')}/{ch}/{_rk}"
-                    if not force and gid in existing_ids:
-                        counts["skipped_existing"] += 1
-                        continue
+                    if not force and gid in existing_hashes:
+                        if existing_hashes[gid] == source_sha:
+                            counts["skipped_existing"] += 1
+                            counts["skipped_unchanged"] += 1
+                            continue
+                        counts["source_hash_changed"] += 1
                 # Full JSON-Schema validation is CPU-heavy on 58k records; validate the
                 # first rows plus a deterministic 1/500 sample, while inline structural
                 # invariants (non-empty strokes, matching point/width lengths) are enforced
@@ -667,7 +731,7 @@ def ingest_stage2_glyphs(
                     continue
                 script = str(ir["script"])
                 ir_path = cfg.paths.glyphs_dir / "corpus" / script / f"{safe_filename(str(row['record_id']))}.json"
-                pending.append((ir, ir_path))
+                pending.append((ir, ir_path, source_sha))
 
             if pending:
                 # Bulk path: write compact IR files directly (parallelized: JSON
@@ -677,7 +741,7 @@ def ingest_stage2_glyphs(
                 db_rows: list[tuple[Any, ...]] = []
                 written_paths: list[Path] = []
                 ensured_dirs: set[Path] = set()
-                for _ir, ir_path in pending:
+                for _ir, ir_path, _sha in pending:
                     if ir_path.parent not in ensured_dirs:
                         ir_path.parent.mkdir(parents=True, exist_ok=True)
                         ensured_dirs.add(ir_path.parent)
@@ -687,6 +751,7 @@ def ingest_stage2_glyphs(
                         written = list(ex.map(_write_ir_file, pending))
                 else:
                     written = [_write_ir_file(item) for item in pending]
+                pending_hash = {str(item[0]["glyph_id"]): str(item[2]) for item in pending}
                 for ir, ir_path, ir_sha in written:
                     written_paths.append(ir_path)
                     prov = ir["provenance"]
@@ -709,6 +774,7 @@ def ingest_stage2_glyphs(
                             str(src.get("plate_id", "")),
                             BRIDGE_RUN_ID,
                             created,
+                            pending_hash.get(str(ir["glyph_id"]), ""),
                         )
                     )
                 try:
@@ -717,15 +783,15 @@ def ingest_stage2_glyphs(
                             """INSERT OR REPLACE INTO glyphs
                                (glyph_id, master_id, work_id, char, script, variant, provenance_grade,
                                 ir_path, ir_sha256, crop_sha256, confidence, accepted, source_plate_id,
-                                fit_run_id, created_at)
-                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                fit_run_id, created_at, source_sha256)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                             db_rows,
                         )
                 except Exception:
                     for wp in written_paths:
                         wp.unlink(missing_ok=True)
                     raise
-                for ir, ir_path in pending:
+                for ir, ir_path, _sha in pending:
                     persisted += 1
                     script = str(ir["script"])
                     master_id = str(ir["provenance"]["master_id"])
@@ -752,7 +818,13 @@ def ingest_stage2_glyphs(
             if limit is not None and seen >= int(limit):
                 break
     finally:
-        cursor.close()
+        if cursor is not None:
+            cursor.close()
+        if lake_iter is not None:
+            try:
+                lake_iter.close()
+            except Exception:
+                pass
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -763,6 +835,8 @@ def ingest_stage2_glyphs(
         "scanned": seen,
         "persisted": persisted,
         "skipped_existing": int(counts["skipped_existing"]),
+        "skipped_unchanged": int(counts["skipped_unchanged"]),
+        "source_hash_changed": int(counts["source_hash_changed"]),
         "failed": int(counts["failed"]),
         "failed_reasons": dict(failed_reasons.most_common(20)),
         "by_script": dict(sorted(by_script.items())),

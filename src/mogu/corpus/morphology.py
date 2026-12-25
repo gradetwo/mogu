@@ -992,7 +992,7 @@ def flatten_morphology_metrics(morph: dict[str, Any] | None) -> dict[str, float]
 _WORKER: dict[str, Any] = {}
 
 
-def _worker_init(db_path: str, cache_dir: str) -> None:
+def _worker_init(db_path: str, cache_dir: str, lake_dir: str | None = None) -> None:
     # Keep OpenCV single-threaded inside forked workers: importing the full CLI can
     # initialise external thread pools, which otherwise make forked workers crawl.
     try:
@@ -1005,6 +1005,14 @@ def _worker_init(db_path: str, cache_dir: str) -> None:
     _WORKER["db_path"] = str(db_path)
     _WORKER["cache_dir"] = Path(cache_dir)
     _WORKER["conn"] = conn
+    _WORKER["lake_dir"] = lake_dir
+    _WORKER["lake_conn"] = None
+    if lake_dir:
+        from mogu.store import lakehouse as _lh
+        # One read-only DuckDB connection per worker: sqlite_scan exposes the
+        # control tables (characters/images) and native lake views expose the
+        # Parquet-backed Stage 2 rows in a single SQL join.
+        _WORKER["lake_conn"] = _lh.open_query_connection(db_path, lake_dir, include_sqlite=True)
 
 
 def _process_source(source_id: str) -> dict[str, Any]:
@@ -1012,14 +1020,19 @@ def _process_source(source_id: str) -> dict[str, Any]:
     conn: sqlite3.Connection = st["conn"]
     cache_dir: Path = st["cache_dir"]
     now = _utc_now()
-    chars = conn.execute(
-        """SELECT c.record_id, c.source_id, c.dataset_id, c.char, c.bbox_norm_json, c.line_index, c.char_index,
+    query_sql = """SELECT c.record_id, c.source_id, c.dataset_id, c.char, c.bbox_norm_json, c.line_index, c.char_index,
                   s2.status AS s2_status, s2.effective_script, s2.strokes_z, s2.structural_json, s2.style_json
            FROM corpus_characters c
            LEFT JOIN corpus_stage2 s2 ON s2.record_id = c.record_id
-           WHERE c.source_id = ? ORDER BY COALESCE(c.char_index, 0), c.record_id""",
-        (source_id,),
-    ).fetchall()
+           WHERE c.source_id = ? ORDER BY COALESCE(c.char_index, 0), c.record_id"""
+    lake_conn = st.get("lake_conn")
+    if lake_conn is not None:
+        from mogu.store import lakehouse as _lh
+        cur = lake_conn.execute(query_sql, [source_id])
+        cols = [str(d[0]) for d in (cur.description or [])]
+        chars = [_lh.LakeRow(cols, tuple(r)) for r in cur.fetchall()]
+    else:
+        chars = conn.execute(query_sql, (source_id,)).fetchall()
     if not chars:
         return {"source_id": source_id, "rows": [], "processed": 0, "errors": 0, "ink_ok": 0}
 
@@ -1153,6 +1166,8 @@ def run_morphology(
     limit_sources: int | None = None,
     skip_existing: bool = False,
     progress: bool = True,
+    lake_dir: str | Path | None = None,
+    stage_store: str = "auto",
 ) -> dict[str, Any]:
     t0 = time.time()
     db_path = Path(db_path)
@@ -1160,20 +1175,50 @@ def run_morphology(
         workers = max(1, min(4, os.cpu_count() or 1))
     cache_dir = Path(cache_dir) if cache_dir else (Path.home() / ".cache" / "mogu_corpus_images")
     conn = init_db(db_path)
+    from mogu.store import lakehouse as _lh
+    lake = _lh.resolve_stage_lake_dir(db_path, lake_dir, stage_store=stage_store)
+    pwriter = None
     try:
-        source_ids = _select_sources(conn, datasets=datasets, limit=limit_sources)
-        if skip_existing and source_ids:
-            done = {
-                str(r[0])
-                for r in conn.execute(
-                    """SELECT s2.source_id FROM corpus_stage2 s2
-                       LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id
-                       WHERE s2.status='ok'
-                       GROUP BY s2.source_id
-                       HAVING COUNT(m.record_id) >= COUNT(*)"""
-                )
-            }
-            source_ids = [s for s in source_ids if s not in done]
+        if lake is not None:
+            qcon = _lh.open_query_connection(db_path, lake, include_sqlite=True)
+            try:
+                where = ["s2.status = 'ok'"]
+                params: list[Any] = []
+                if datasets:
+                    ph = ",".join("?" for _ in datasets)
+                    where.append(f"s2.dataset_id IN ({ph})")
+                    params.extend(datasets)
+                sql = f"SELECT DISTINCT s2.source_id FROM corpus_stage2 s2 WHERE {' AND '.join(where)} ORDER BY s2.source_id"
+                source_ids = [str(r[0]) for r in qcon.execute(sql, params).fetchall()]
+                if limit_sources:
+                    source_ids = source_ids[:int(limit_sources)]
+                if skip_existing and source_ids:
+                    done_rows = qcon.execute(
+                        """SELECT s2.source_id FROM corpus_stage2 s2
+                           LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id
+                           WHERE s2.status='ok'
+                           GROUP BY s2.source_id
+                           HAVING COUNT(m.record_id) >= COUNT(*)"""
+                    ).fetchall()
+                    done = {str(r[0]) for r in done_rows}
+                    source_ids = [s for s in source_ids if s not in done]
+            finally:
+                qcon.close()
+            pwriter = _lh.ParquetStageWriter(lake, db_path, "corpus_morphology", _MORPH_COLS, mode="upsert")
+        else:
+            source_ids = _select_sources(conn, datasets=datasets, limit=limit_sources)
+            if skip_existing and source_ids:
+                done = {
+                    str(r[0])
+                    for r in conn.execute(
+                        """SELECT s2.source_id FROM corpus_stage2 s2
+                           LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id
+                           WHERE s2.status='ok'
+                           GROUP BY s2.source_id
+                           HAVING COUNT(m.record_id) >= COUNT(*)"""
+                    )
+                }
+                source_ids = [s for s in source_ids if s not in done]
         if progress:
             print(f"[Morphology] sources={len(source_ids)}, workers={workers}", flush=True)
 
@@ -1195,7 +1240,11 @@ def run_morphology(
             except Exception:
                 pass
 
-            with ProcessPoolExecutor(max_workers=workers, initializer=_worker_init, initargs=(str(db_path), str(cache_dir))) as ex:
+            with ProcessPoolExecutor(
+                max_workers=workers,
+                initializer=_worker_init,
+                initargs=(str(db_path), str(cache_dir), str(lake) if lake is not None else None),
+            ) as ex:
                 for res in ex.map(_process_source, source_ids, chunksize=8):
                     rows = res.get("rows") or []
                     for row in rows:
@@ -1219,25 +1268,58 @@ def run_morphology(
                     errors += int(res.get("errors", 0))
                     buffer.extend(rows)
                     if len(buffer) >= 2000:
-                        _upsert_rows(conn, "corpus_morphology", _MORPH_COLS, buffer, ("record_id",))
-                        conn.commit()
+                        if lake is not None:
+                            assert pwriter is not None
+                            pwriter.append(buffer)
+                        else:
+                            _upsert_rows(conn, "corpus_morphology", _MORPH_COLS, buffer, ("record_id",))
+                            conn.commit()
                         buffer.clear()
                     if progress and processed and processed % 50000 < 100:
                         print(f"[Morphology] {processed} rows ({time.time()-t0:.1f}s)", flush=True)
             if buffer:
-                _upsert_rows(conn, "corpus_morphology", _MORPH_COLS, buffer, ("record_id",))
-                conn.commit()
+                if lake is not None:
+                    assert pwriter is not None
+                    pwriter.append(buffer)
+                else:
+                    _upsert_rows(conn, "corpus_morphology", _MORPH_COLS, buffer, ("record_id",))
+                    conn.commit()
+                buffer.clear()
             total_seconds = time.time() - t0
-        total_rows = int(conn.execute("SELECT COUNT(*) FROM corpus_morphology").fetchone()[0])
-        coverage = {
-            "stage2_ok_rows": int(conn.execute("SELECT COUNT(*) FROM corpus_stage2 WHERE status='ok'").fetchone()[0]),
-            "morphology_rows_total": total_rows,
-            "morphology_ok_rows": int(conn.execute("SELECT COUNT(*) FROM corpus_morphology WHERE status='ok'").fetchone()[0]),
-            "ink_ok_rows": int(conn.execute("SELECT COUNT(*) FROM corpus_morphology WHERE ink_status='ok'").fetchone()[0]),
-        }
+        if lake is not None:
+            assert pwriter is not None
+            pwriter.compact()
+            _lh.refresh_typed_projections(lake, db_path=db_path, tables=("corpus_morphology_metrics",))
+            _lh.refresh_lake_duckdb(lake, db_path=None)
+            tables = sorted(
+                set(_lh.read_lake_manifest(lake).get("native_stage_tables") or [])
+                | set(_lh.native_table_names(lake))
+            )
+            _lh.update_lake_manifest(lake, db_path=db_path, native_tables=tables)
+
+            def _count(sql: str) -> int:
+                row = _lh.query_lake_one(db_path, lake, sql)
+                return int(row[0]) if row is not None and row[0] is not None else 0
+
+            total_rows = _count("SELECT COUNT(*) FROM corpus_morphology")
+            coverage = {
+                "stage2_ok_rows": _count("SELECT COUNT(*) FROM corpus_stage2 WHERE status='ok'"),
+                "morphology_rows_total": total_rows,
+                "morphology_ok_rows": _count("SELECT COUNT(*) FROM corpus_morphology WHERE status='ok'"),
+                "ink_ok_rows": _count("SELECT COUNT(*) FROM corpus_morphology WHERE ink_status='ok'"),
+            }
+        else:
+            total_rows = int(conn.execute("SELECT COUNT(*) FROM corpus_morphology").fetchone()[0])
+            coverage = {
+                "stage2_ok_rows": int(conn.execute("SELECT COUNT(*) FROM corpus_stage2 WHERE status='ok'").fetchone()[0]),
+                "morphology_rows_total": total_rows,
+                "morphology_ok_rows": int(conn.execute("SELECT COUNT(*) FROM corpus_morphology WHERE status='ok'").fetchone()[0]),
+                "ink_ok_rows": int(conn.execute("SELECT COUNT(*) FROM corpus_morphology WHERE ink_status='ok'").fetchone()[0]),
+            }
         summary = {
             "schema_version": SCHEMA_VERSION,
             "db_path": str(db_path),
+            "storage": "parquet-native" if lake is not None else "sqlite",
             "cache_dir": str(cache_dir),
             "coverage": coverage,
             "run": {
@@ -1268,7 +1350,43 @@ def run_morphology(
         conn.close()
 
 
-def summarize_morphology(db_path: str | Path) -> dict[str, Any]:
+def summarize_morphology(
+    db_path: str | Path,
+    *,
+    lake_dir: str | Path | None = None,
+    stage_store: str = "auto",
+) -> dict[str, Any]:
+    db = Path(db_path)
+    from mogu.store import lakehouse as _lh
+    lake = _lh.resolve_stage_lake_dir(db, lake_dir, stage_store=stage_store)
+    if lake is not None:
+        def rows(sql: str) -> list[tuple[Any, ...]]:
+            _cols, vals = _lh.query_lake_tuples(db, lake, sql)
+            return vals
+
+        def one(sql: str) -> int:
+            r = _lh.query_lake_one(db, lake, sql)
+            return int(r[0]) if r is not None and r[0] is not None else 0
+
+        by_status = {str(r[0]): int(r[1]) for r in rows("SELECT status, COUNT(*) AS n FROM corpus_morphology GROUP BY 1 ORDER BY n DESC")}
+        by_ink = {str(r[0]): int(r[1]) for r in rows("SELECT ink_status, COUNT(*) AS n FROM corpus_morphology GROUP BY 1 ORDER BY n DESC")}
+        by_script = {str(r[0]): int(r[1]) for r in rows("SELECT COALESCE(effective_script,'unknown') AS s, COUNT(*) AS n FROM corpus_morphology WHERE status='ok' GROUP BY 1 ORDER BY n DESC")}
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "storage": "parquet-native",
+            "coverage": {
+                "stage2_ok_rows": one("SELECT COUNT(*) FROM corpus_stage2 WHERE status='ok'"),
+                "morphology_rows_total": one("SELECT COUNT(*) FROM corpus_morphology"),
+                "morphology_ok_rows": one("SELECT COUNT(*) FROM corpus_morphology WHERE status='ok'"),
+                "ink_ok_rows": one("SELECT COUNT(*) FROM corpus_morphology WHERE ink_status='ok'"),
+            },
+            "by_status": by_status,
+            "by_ink_status": by_ink,
+            "ok_by_effective_script": by_script,
+            "metric_count": len(MORPHOLOGY_KEYS),
+            "metrics": list(MORPHOLOGY_KEYS),
+            "metric_definitions": MORPHOLOGY_KEY_DESCRIPTIONS,
+        }
     conn = connect(Path(db_path))
     try:
         by_status = {str(r[0]): int(r[1]) for r in conn.execute("SELECT status, COUNT(*) FROM corpus_morphology GROUP BY 1 ORDER BY 2 DESC")}

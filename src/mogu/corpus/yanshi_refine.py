@@ -299,6 +299,13 @@ def run_refine_low_confidence(
 ) -> dict[str, Any]:
     """Run yanshi-fit on low-confidence Stage 1 rows; optionally update ``corpus_stage1``."""
     db = Path(db_path)
+    from mogu.store import lakehouse as _lh
+    if _lh.resolve_stage_lake_dir(db, None, stage_store="auto") is not None:
+        raise RuntimeError(
+            "yanshi-refine reads/writes Stage 1 directly in SQLite; this database uses the "
+            "Parquet-native stage lake. Run against a SQLite-backed copy, or rerun Stage 1 "
+            "after applying refinements through the native pipeline."
+        )
     cache = Path(cache_dir)
     fit_bin = fit_bin or cfg.yanshi.fit_bin
     out_root = Path(run_dir) if run_dir else (cfg.paths.runs / "stage1_yanshi_refine")

@@ -34,6 +34,15 @@ def main() -> int:
     args = ap.parse_args()
 
     dataset_ids = args.dataset or ["gtang666/CalliTrain", "gtang666/CalliBench"]
+    from mogu.store import lakehouse as _lh
+    if _lh.resolve_stage_lake_dir(args.db, None, stage_store="auto") is not None:
+        print(
+            "ERROR: page enrichment joins corpus_stage2 in SQLite, but this database has been "
+            "migrated to the Parquet-native stage lake. Run it before the cutover, or extend "
+            "collect_page_rows to query DuckDB lake views.",
+            file=sys.stderr,
+        )
+        return 2
     conn = sqlite3.connect(args.db)
     conn.row_factory = sqlite3.Row
     lexicon = build_lexicon(conn)

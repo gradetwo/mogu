@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS glyphs (
   accepted INTEGER,
   source_plate_id TEXT,
   fit_run_id TEXT,
-  created_at TEXT
+  created_at TEXT,
+  source_sha256 TEXT
 );
 
 CREATE TABLE IF NOT EXISTS verdicts (
@@ -386,8 +387,17 @@ def connect(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def ensure_glyph_columns(conn: sqlite3.Connection) -> None:
+    """Additive migrations for the ``glyphs`` table (idempotent)."""
+    cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(glyphs)").fetchall()}
+    if cols and "source_sha256" not in cols:
+        conn.execute("ALTER TABLE glyphs ADD COLUMN source_sha256 TEXT")
+        conn.commit()
+
+
 def init_db(db_path: Path) -> sqlite3.Connection:
     conn = connect(db_path)
     conn.executescript(SCHEMA_SQL)
+    ensure_glyph_columns(conn)
     conn.commit()
     return conn

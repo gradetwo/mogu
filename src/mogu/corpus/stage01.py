@@ -1086,7 +1086,14 @@ def _load_chassis(path: str | None) -> dict[str, dict[str, Any]]:
     return out
 
 
-def _worker_init(db_path: str, cache_dir: str, mode: str, chassis_path: str | None, skip_existing: bool) -> None:
+def _worker_init(
+    db_path: str,
+    cache_dir: str,
+    mode: str,
+    chassis_path: str | None,
+    skip_existing: bool,
+    lake_mode: bool = False,
+) -> None:
     cv2.setNumThreads(1)
     dbp = Path(db_path).resolve()
     conn = sqlite3.connect(f"{dbp.as_uri()}?mode=ro", uri=True, timeout=30.0)
@@ -1099,9 +1106,15 @@ def _worker_init(db_path: str, cache_dir: str, mode: str, chassis_path: str | No
             "cache_dir": Path(cache_dir),
             "mode": mode,
             "skip_existing": bool(skip_existing),
+            "lake_mode": bool(lake_mode),
             "chassis": _load_chassis(chassis_path),
         }
     )
+
+
+def _process_source_task(args: tuple[Any, ...]) -> dict[str, Any]:
+    """Pool worker entry: ``(source_id[, skip0_ids, skip1_ids])``."""
+    return _process_source(*args)
 
 
 def _parse_json_obj(raw: Any) -> dict[str, Any]:
@@ -1128,7 +1141,11 @@ def _parse_bbox(raw: Any) -> list[float] | None:
     return None
 
 
-def _process_source(source_id: str) -> dict[str, Any]:
+def _process_source(
+    source_id: str,
+    skip0_ids: Iterable[str] | None = None,
+    skip1_ids: Iterable[str] | None = None,
+) -> dict[str, Any]:
     st = _WORKER
     conn: sqlite3.Connection = st["conn"]
     cache_dir: Path = st["cache_dir"]
@@ -1152,16 +1169,25 @@ def _process_source(source_id: str) -> dict[str, Any]:
     if skip_existing:
         existing0: set[str] = set()
         existing1: set[str] = set()
-        if mode in ("stage0", "stage01"):
-            existing0 = {
-                r[0]
-                for r in conn.execute("SELECT record_id FROM corpus_stage0 WHERE source_id = ?", (source_id,))
-            }
-        if mode in ("stage1", "stage01"):
-            existing1 = {
-                r[0]
-                for r in conn.execute("SELECT record_id FROM corpus_stage1 WHERE source_id = ?", (source_id,))
-            }
+        if bool(st.get("lake_mode")):
+            # Native Parquet lake mode: stage tables are not in SQLite.  The
+            # parent precomputes already-present record ids and passes only the
+            # (usually tiny) partial lists needed for this source.
+            if mode in ("stage0", "stage01"):
+                existing0 = set(skip0_ids or ())
+            if mode in ("stage1", "stage01"):
+                existing1 = set(skip1_ids or ())
+        else:
+            if mode in ("stage0", "stage01"):
+                existing0 = {
+                    r[0]
+                    for r in conn.execute("SELECT record_id FROM corpus_stage0 WHERE source_id = ?", (source_id,))
+                }
+            if mode in ("stage1", "stage01"):
+                existing1 = {
+                    r[0]
+                    for r in conn.execute("SELECT record_id FROM corpus_stage1 WHERE source_id = ?", (source_id,))
+                }
         filtered = []
         for c in chars:
             rid = c["record_id"]
@@ -1338,7 +1364,7 @@ def _select_sources(
 
 
 def _build_summary(
-    conn: sqlite3.Connection,
+    conn: sqlite3.Connection | None,
     *,
     db_path: Path,
     cache_dir: Path,
@@ -1347,11 +1373,32 @@ def _build_summary(
     processed_chars: int,
     error_chars: int,
     sources_processed: int,
+    lake_dir: Path | None = None,
 ) -> dict[str, Any]:
     now = _utc_now()
-    total_chars = int(conn.execute("SELECT COUNT(*) FROM corpus_characters").fetchone()[0])
-    s0_total = int(conn.execute("SELECT COUNT(*) FROM corpus_stage0").fetchone()[0])
-    s1_total = int(conn.execute("SELECT COUNT(*) FROM corpus_stage1").fetchone()[0])
+    from mogu.store import lakehouse as _lh
+    if lake_dir is not None:
+        total_chars = int(_lh.query_lake_one(db_path, lake_dir, "SELECT COUNT(*) AS n FROM corpus_characters")["n"])
+        s0_total = int(_lh.query_lake_one(db_path, lake_dir, "SELECT COUNT(*) AS n FROM corpus_stage0")["n"])
+        s1_total = int(_lh.query_lake_one(db_path, lake_dir, "SELECT COUNT(*) AS n FROM corpus_stage1")["n"])
+        s0_rows = _lh.iter_lake_rows(
+            db_path, lake_dir,
+            "SELECT dataset_id, provenance_class, quality_grade, visual_gate_status, production_eligible, reference_only, defect_tags_json FROM corpus_stage0",
+        )
+        s1_rows = _lh.iter_lake_rows(
+            db_path, lake_dir,
+            "SELECT dataset_id, script, status, quality_grade, stroke_count, "
+            "zhonggong_ratio, ink_density, thick_thin_ratio, ligature_rate, "
+            "has_horizontal_stroke, kangjian_deg, arch_ratio, stroke_count_delta "
+            "FROM corpus_stage1_features",
+        )
+    else:
+        assert conn is not None
+        total_chars = int(conn.execute("SELECT COUNT(*) FROM corpus_characters").fetchone()[0])
+        s0_total = int(conn.execute("SELECT COUNT(*) FROM corpus_stage0").fetchone()[0])
+        s1_total = int(conn.execute("SELECT COUNT(*) FROM corpus_stage1").fetchone()[0])
+        s0_rows = None
+        s1_rows = None
     summary: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
@@ -1386,9 +1433,10 @@ def _build_summary(
         "reference_only": 0,
         "defect_counts": {},
     }
-    for row in conn.execute(
+    stage0_iter = s0_rows if s0_rows is not None else conn.execute(
         "SELECT dataset_id, provenance_class, quality_grade, visual_gate_status, production_eligible, reference_only, defect_tags_json FROM corpus_stage0"
-    ):
+    )
+    for row in stage0_iter:
         ds = row["dataset_id"] or "unknown"
         grade = row["quality_grade"] or "unknown"
         gate = row["visual_gate_status"] or "unknown"
@@ -1429,9 +1477,10 @@ def _build_summary(
     n_arch = 0
     sum_arch = 0.0
     deltas: list[int] = []
-    for row in conn.execute(
+    stage1_iter = s1_rows if s1_rows is not None else conn.execute(
         "SELECT dataset_id, script, status, quality_grade, stroke_count, structural_json, style_json FROM corpus_stage1"
-    ):
+    )
+    for row in stage1_iter:
         ds = row["dataset_id"] or "unknown"
         script = row["script"] or "unknown"
         status = row["status"] or "unknown"
@@ -1444,25 +1493,41 @@ def _build_summary(
             continue
         n_ok += 1
         sum_stroke += float(row["stroke_count"] or 0)
-        try:
-            sk = json.loads(row["structural_json"] or "{}")
-            sz = json.loads(row["style_json"] or "{}")
-        except Exception:
-            continue
-        sum_ink += float(sz.get("ink_density") or 0.0)
-        sum_core += float(sk.get("zhonggong_ratio") or 0.0)
-        sum_thick += float(sz.get("thick_thin_ratio") or 0.0)
-        sum_lig += float(sz.get("ligature_rate") or 0.0)
-        if sz.get("has_horizontal_stroke") and sz.get("kangjian_deg") is not None:
-            kval = float(sz.get("kangjian_deg") or 0.0)
-            kangs.append(kval)
-            sum_kang += kval
-        if sz.get("arch_ratio") is not None:
-            sum_arch += float(sz.get("arch_ratio") or 0.0)
-            n_arch += 1
-        d = sk.get("stroke_count_delta")
-        if d is not None:
-            deltas.append(int(d))
+        if lake_dir is not None:
+            # Typed numeric projection columns (no JSON parsing per row).
+            sum_ink += float(row["ink_density"] or 0.0)
+            sum_core += float(row["zhonggong_ratio"] or 0.0)
+            sum_thick += float(row["thick_thin_ratio"] or 0.0)
+            sum_lig += float(row["ligature_rate"] or 0.0)
+            if row["has_horizontal_stroke"] and row["kangjian_deg"] is not None:
+                kval = float(row["kangjian_deg"] or 0.0)
+                kangs.append(kval)
+                sum_kang += kval
+            if row["arch_ratio"] is not None:
+                sum_arch += float(row["arch_ratio"] or 0.0)
+                n_arch += 1
+            if row["stroke_count_delta"] is not None:
+                deltas.append(int(row["stroke_count_delta"]))
+        else:
+            try:
+                sk = json.loads(row["structural_json"] or "{}")
+                sz = json.loads(row["style_json"] or "{}")
+            except Exception:
+                continue
+            sum_ink += float(sz.get("ink_density") or 0.0)
+            sum_core += float(sk.get("zhonggong_ratio") or 0.0)
+            sum_thick += float(sz.get("thick_thin_ratio") or 0.0)
+            sum_lig += float(sz.get("ligature_rate") or 0.0)
+            if sz.get("has_horizontal_stroke") and sz.get("kangjian_deg") is not None:
+                kval = float(sz.get("kangjian_deg") or 0.0)
+                kangs.append(kval)
+                sum_kang += kval
+            if sz.get("arch_ratio") is not None:
+                sum_arch += float(sz.get("arch_ratio") or 0.0)
+                n_arch += 1
+            d = sk.get("stroke_count_delta")
+            if d is not None:
+                deltas.append(int(d))
     if n_ok:
         s1["mean_stroke_count"] = round(sum_stroke / n_ok, 3)
         s1["mean_ink_density"] = round(sum_ink / n_ok, 4)
@@ -1504,6 +1569,8 @@ def run_stage01(
     progress: bool = True,
     flush_batch: int = 2000,
     chunksize: int | None = None,
+    lake_dir: str | Path | None = None,
+    stage_store: str = "auto",
 ) -> dict[str, Any]:
     """Run Stage 0 / Stage 1 processing over all harvested characters.
 
@@ -1545,6 +1612,31 @@ def run_stage01(
     finally:
         conn.close()
 
+    from mogu.store import lakehouse as _lh
+    lake = _lh.resolve_stage_lake_dir(db, lake_dir, stage_store=stage_store)
+    tasks: list[tuple[Any, ...]] = [(sid,) for sid in source_ids]
+    if lake is not None and skip_existing and source_ids:
+        existing0: dict[str, set[str]] = {}
+        existing1: dict[str, set[str]] = {}
+        if mode in ("stage0", "stage01"):
+            for r in _lh.iter_lake_rows(db, lake, "SELECT source_id, record_id FROM corpus_stage0"):
+                existing0.setdefault(str(r[0]), set()).add(str(r[1]))
+        if mode in ("stage1", "stage01"):
+            for r in _lh.iter_lake_rows(db, lake, "SELECT source_id, record_id FROM corpus_stage1"):
+                existing1.setdefault(str(r[0]), set()).add(str(r[1]))
+        filtered_tasks: list[tuple[Any, ...]] = []
+        for sid in source_ids:
+            n_chars = int(source_char_counts.get(sid, 0) or 0)
+            need0 = mode in ("stage0", "stage01") and len(existing0.get(sid, ())) < n_chars
+            need1 = mode in ("stage1", "stage01") and len(existing1.get(sid, ())) < n_chars
+            if not (need0 or need1):
+                continue
+            skip0 = sorted(existing0.get(sid, ())) if existing0.get(sid) else None
+            skip1 = sorted(existing1.get(sid, ())) if existing1.get(sid) else None
+            filtered_tasks.append((sid, skip0, skip1))
+        tasks = filtered_tasks
+        source_ids = [str(t[0]) for t in tasks]
+
     processed_chars = 0
     error_chars = 0
     sources_processed = 0
@@ -1559,9 +1651,25 @@ def run_stage01(
         pass
     last_log = time.perf_counter()
     pool: concurrent.futures.ProcessPoolExecutor | None = None
+    lake_mode = lake is not None
+    pwriter0 = pwriter1 = None
+    if lake_mode:
+        assert lake is not None
+        if mode in ("stage0", "stage01"):
+            pwriter0 = _lh.ParquetStageWriter(lake, db, "corpus_stage0", _STAGE0_COLS, mode="upsert")
+        if mode in ("stage1", "stage01"):
+            pwriter1 = _lh.ParquetStageWriter(lake, db, "corpus_stage1", _STAGE1_COLS, mode="upsert")
 
     def flush() -> None:
         nonlocal pending0, pending1
+        if lake_mode:
+            if mode in ("stage0", "stage01") and pending0 and pwriter0 is not None:
+                pwriter0.append(pending0)
+                pending0 = []
+            if mode in ("stage1", "stage01") and pending1 and pwriter1 is not None:
+                pwriter1.append(pending1)
+                pending1 = []
+            return
         if mode in ("stage0", "stage01") and pending0:
             _upsert_rows(writer, "corpus_stage0", _STAGE0_COLS, pending0)
             pending0 = []
@@ -1572,19 +1680,25 @@ def run_stage01(
 
     try:
         if workers <= 1:
-            _worker_init(str(db), str(cache), mode, str(chassis_path) if chassis_path else None, skip_existing)
-            iterator = map(_process_source, source_ids)
+            _worker_init(
+                str(db), str(cache), mode, str(chassis_path) if chassis_path else None,
+                skip_existing, lake_mode=lake_mode,
+            )
+            iterator = map(_process_source_task, tasks)
             pool = None
         else:
             pool = concurrent.futures.ProcessPoolExecutor(
                 max_workers=workers,
                 initializer=_worker_init,
-                initargs=(str(db), str(cache), mode, str(chassis_path) if chassis_path else None, skip_existing),
+                initargs=(
+                    str(db), str(cache), mode, str(chassis_path) if chassis_path else None,
+                    skip_existing, lake_mode,
+                ),
             )
             map_chunksize = int(chunksize) if chunksize and int(chunksize) > 0 else max(
-                1, min(8, len(source_ids) // max(1, workers * 16) or 1)
+                1, min(8, len(tasks) // max(1, workers * 16) or 1)
             )
-            iterator = pool.map(_process_source, source_ids, chunksize=map_chunksize)
+            iterator = pool.map(_process_source_task, tasks, chunksize=map_chunksize)
         for res in iterator:
             sources_processed += 1
             processed_chars += int(res.get("processed", 0))
@@ -1613,7 +1727,30 @@ def run_stage01(
                 pass
         if workers <= 1 and _WORKER.get("conn") is not None:
             _WORKER["conn"].close()
-        writer.commit()
+        if lake_mode:
+            try:
+                flush()
+            except Exception:
+                pass
+            for tw in (pwriter0, pwriter1):
+                if tw is not None:
+                    try:
+                        tw.compact()
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"[stage01] WARN compact failed: {exc}", file=sys.stderr, flush=True)
+            assert lake is not None
+            try:
+                _lh.refresh_typed_projections(lake, db_path=db, tables=("corpus_stage1_features",))
+                _lh.refresh_lake_duckdb(lake, db_path=None)
+                native_tables = sorted(
+                    set(_lh.read_lake_manifest(lake).get("native_stage_tables") or [])
+                    | set(lh_native_names(lake))
+                )
+                _lh.update_lake_manifest(lake, db_path=db, native_tables=native_tables)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[stage01] WARN lake refresh failed: {exc}", file=sys.stderr, flush=True)
+        else:
+            writer.commit()
         elapsed = time.perf_counter() - t0
         summary = _build_summary(
             writer,
@@ -1624,13 +1761,27 @@ def run_stage01(
             processed_chars=processed_chars,
             error_chars=error_chars,
             sources_processed=sources_processed,
+            lake_dir=lake,
         )
         writer.close()
     return summary
 
 
-def summarize_stage01(db_path: str | Path, cache_dir: str | Path | None = None) -> dict[str, Any]:
+def lh_native_names(lake_dir: Path):
+    from mogu.store import lakehouse as _lh
+    return _lh.native_table_names(lake_dir)
+
+
+def summarize_stage01(
+    db_path: str | Path,
+    cache_dir: str | Path | None = None,
+    *,
+    lake_dir: str | Path | None = None,
+    stage_store: str = "auto",
+) -> dict[str, Any]:
     db = Path(db_path)
+    from mogu.store import lakehouse as _lh
+    lake = _lh.resolve_stage_lake_dir(db, lake_dir, stage_store=stage_store)
     conn = connect(db)
     try:
         return _build_summary(
@@ -1642,6 +1793,7 @@ def summarize_stage01(db_path: str | Path, cache_dir: str | Path | None = None) 
             processed_chars=0,
             error_chars=0,
             sources_processed=0,
+            lake_dir=lake,
         )
     finally:
         conn.close()

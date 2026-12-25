@@ -210,6 +210,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                         script=sc,
                         full_charset=args.full_charset,
                         version=args.out_version or "2.0.0",
+                        skip_fresh=bool(getattr(args, "skip_fresh", True)),
                     )
                     results[sc]["elapsed_sec"] = round(time.perf_counter() - t_sc, 2)
                     print(
@@ -232,6 +233,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 script=args.script,
                 full_charset=args.full_charset,
                 version=args.out_version or "2.0.0",
+                skip_fresh=bool(getattr(args, "skip_fresh", True)),
             )
             _print_json(res)
             return 0
@@ -243,11 +245,21 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         t_style_all = time.perf_counter()
         try:
             if getattr(args, "all_corpus", False):
-                rows = repo.conn.execute(
-                    """SELECT master_key, calligrapher, script_category, glyph_count
-                       FROM corpus_stage3_master_assets
-                       ORDER BY glyph_count DESC, master_key"""
-                ).fetchall()
+                from mogu.store import lakehouse as _lh
+                _lake = _lh.resolve_stage_lake_dir(cfg.paths.db_path, None, stage_store="auto")
+                if _lake is not None:
+                    rows = _lh.query_lake_rows(
+                        cfg.paths.db_path, _lake,
+                        """SELECT master_key, calligrapher, script_category, glyph_count
+                           FROM corpus_stage3_master_assets
+                           ORDER BY glyph_count DESC, master_key""",
+                    )
+                else:
+                    rows = repo.conn.execute(
+                        """SELECT master_key, calligrapher, script_category, glyph_count
+                           FROM corpus_stage3_master_assets
+                           ORDER BY glyph_count DESC, master_key"""
+                    ).fetchall()
                 limit = getattr(args, "limit", None)
                 if limit is not None and int(limit) > 0:
                     rows = rows[: int(limit)]
@@ -275,6 +287,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                             version,
                             True,
                             int(row["glyph_count"] or 0),
+                            bool(getattr(args, "skip_fresh", True)),
                         )
                         for row in rows
                     ]
@@ -299,6 +312,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                                 display_name=str(row["calligrapher"] or mid),
                                 version=version,
                                 _cache=prior_cache,
+                                skip_fresh=bool(getattr(args, "skip_fresh", True)),
                             )
                             out_rows.append(
                                 {
@@ -357,10 +371,19 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 print("stats build-style requires --master <id> or --all-corpus", file=sys.stderr)
                 return 2
             display_name = None
-            hit = repo.conn.execute(
-                "SELECT calligrapher FROM corpus_stage3_master_assets WHERE master_key = ? LIMIT 1",
-                (args.master,),
-            ).fetchone()
+            from mogu.store import lakehouse as _lh
+            _lake = _lh.resolve_stage_lake_dir(cfg.paths.db_path, None, stage_store="auto")
+            if _lake is not None:
+                hit = _lh.query_lake_one(
+                    cfg.paths.db_path, _lake,
+                    "SELECT calligrapher FROM corpus_stage3_master_assets WHERE master_key = ? LIMIT 1",
+                    [args.master],
+                )
+            else:
+                hit = repo.conn.execute(
+                    "SELECT calligrapher FROM corpus_stage3_master_assets WHERE master_key = ? LIMIT 1",
+                    (args.master,),
+                ).fetchone()
             if hit is not None and hit["calligrapher"]:
                 display_name = str(hit["calligrapher"])
             res = build_master_style_pack(
@@ -368,6 +391,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 repo,
                 master_id=args.master,
                 display_name=display_name,
+                skip_fresh=bool(getattr(args, "skip_fresh", True)),
                 version=args.out_version or "2.0.0",
             )
             rc = 0
@@ -1032,6 +1056,34 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
         _print_json(summary)
         return 0
 
+    if args.corpus_cmd == "migrate-stage-tables":
+        from mogu.store import lakehouse as _lh
+        from mogu.store.migrate_stage_tables import migrate_stage_tables, verify_migration
+
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        lake_dir = Path(args.lake_dir) if getattr(args, "lake_dir", None) else _lh.default_lake_dir(db_path)
+        if getattr(args, "verify_only", False):
+            report = verify_migration(db_path, lake_dir)
+            ok = bool(report.get("ok"))
+        else:
+            report = migrate_stage_tables(
+                db_path,
+                lake_dir,
+                tables=[x.strip() for x in args.tables.split(",") if x.strip()] if getattr(args, "tables", None) else None,
+                drop_sqlite=not bool(getattr(args, "keep_sqlite", False)),
+                vacuum=not bool(getattr(args, "no_vacuum", False)),
+                reuse_legacy_parquet=not bool(getattr(args, "no_reuse_legacy", False)),
+                verify=not bool(getattr(args, "no_verify", False)),
+                batch_size=int(getattr(args, "batch_size", 5000) or 5000),
+            )
+            ok = report.get("status") == "migrated"
+        if args.out:
+            out_path = Path(args.out)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(report)
+        return 0 if ok else 2
+
     if args.corpus_cmd in ("lake-export", "lake-sync"):
         from mogu.store.analytics import export_sqlite_to_parquet
 
@@ -1170,8 +1222,10 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
         db_path = Path(args.db) if args.db else cfg.paths.db_path
         cache_dir = Path(args.cache_dir) if args.cache_dir else (Path.home() / ".cache" / "mogu_corpus_images")
         out_path = Path(args.out) if args.out else None
+        stage_lake_dir = Path(args.lake_dir) if getattr(args, "lake_dir", None) else None
+        stage_store = str(getattr(args, "stage_store", "auto") or "auto")
         if args.corpus_cmd == "stage-summary":
-            summary = summarize_stage01(db_path, cache_dir)
+            summary = summarize_stage01(db_path, cache_dir, lake_dir=stage_lake_dir, stage_store=stage_store)
         else:
             datasets = [x.strip() for x in args.datasets.split(",") if x.strip()] if args.datasets else None
             summary = run_stage01(
@@ -1184,6 +1238,8 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                 skip_existing=bool(args.resume),
                 chassis_path=Path(args.chassis) if args.chassis else None,
                 progress=not bool(args.quiet),
+                lake_dir=stage_lake_dir,
+                stage_store=stage_store,
             )
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1197,10 +1253,14 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
 
         db_path = Path(args.db) if args.db else cfg.paths.db_path
         out_path = Path(args.out) if args.out else None
+        stage_lake_dir = Path(args.lake_dir) if getattr(args, "lake_dir", None) else None
+        stage_store = str(getattr(args, "stage_store", "auto") or "auto")
+        if bool(getattr(args, "no_lake", False)):
+            stage_store = "sqlite"
         if args.corpus_cmd == "stage2-summary":
-            summary = summarize_stage2(db_path)
+            summary = summarize_stage2(db_path, lake_dir=stage_lake_dir, stage_store=stage_store)
         elif args.corpus_cmd == "stage3-summary":
-            summary = summarize_stage3(db_path)
+            summary = summarize_stage3(db_path, lake_dir=stage_lake_dir, stage_store=stage_store)
         else:
             datasets = [x.strip() for x in args.datasets.split(",") if x.strip()] if getattr(args, "datasets", None) else None
             chassis = Path(args.chassis) if getattr(args, "chassis", None) else None
@@ -1217,6 +1277,8 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                     limit=int(args.limit) if getattr(args, "limit", None) is not None else None,
                     skip_existing=bool(getattr(args, "resume", False)),
                     progress=not bool(args.quiet),
+                    lake_dir=stage_lake_dir,
+                    stage_store=stage_store,
                 )
             if args.corpus_cmd == "stage23":
                 from mogu.corpus.morphology import run_morphology
@@ -1228,6 +1290,8 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                     limit_sources=int(args.limit) if getattr(args, "limit", None) is not None else None,
                     skip_existing=bool(getattr(args, "resume", False)),
                     progress=not bool(args.quiet),
+                    lake_dir=stage_lake_dir,
+                    stage_store=stage_store,
                 )
             if args.corpus_cmd in ("stage3", "stage23"):
                 from mogu.store.analytics import export_sqlite_to_parquet, lake_is_fresh
@@ -1247,11 +1311,15 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                     include_reference=include_reference,
                     progress=not bool(args.quiet),
                     lake_dir=lake_dir,
+                    stage_store=stage_store,
                 )
-                # Stage 3 rewrites three small tables through SQLite.  Refresh only
-                # those Parquet files incrementally so the lake stays fresh without
-                # re-exporting the ~2GB multi-hundred-thousand-row tables.
-                if lake_dir is not None and s3 and s3.get("lake"):
+                # Legacy lake mode rewrites three small tables through SQLite and
+                # needs an incremental re-export.  Native Parquet stages already
+                # commit their Parquet bases atomically, so skip the legacy sync.
+                if (
+                    lake_dir is not None and s3 and s3.get("lake")
+                    and s3["lake"].get("reader") != "duckdb_parquet_native"
+                ):
                     try:
                         sync = export_sqlite_to_parquet(
                             db_path,
@@ -1288,8 +1356,10 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
         db_path = Path(args.db) if args.db else cfg.paths.db_path
         cache_dir = Path(args.cache_dir) if getattr(args, "cache_dir", None) else (Path.home() / ".cache" / "mogu_corpus_images")
         out_path = Path(args.out) if getattr(args, "out", None) else None
+        stage_lake_dir = Path(args.lake_dir) if getattr(args, "lake_dir", None) else None
+        stage_store = str(getattr(args, "stage_store", "auto") or "auto")
         if args.corpus_cmd == "morphology-summary":
-            summary = summarize_morphology(db_path)
+            summary = summarize_morphology(db_path, lake_dir=stage_lake_dir, stage_store=stage_store)
         else:
             datasets = [x.strip() for x in args.datasets.split(",") if x.strip()] if getattr(args, "datasets", None) else None
             summary = run_morphology(
@@ -1300,6 +1370,8 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                 limit_sources=int(args.limit) if getattr(args, "limit", None) is not None else None,
                 skip_existing=bool(getattr(args, "resume", False)),
                 progress=not bool(args.quiet),
+                lake_dir=stage_lake_dir,
+                stage_store=stage_store,
             )
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1311,6 +1383,8 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
         from mogu.corpus.script_infer import infer_and_apply_scripts
 
         db_path = Path(args.db) if args.db else cfg.paths.db_path
+        from mogu.store import lakehouse as _lh
+        _lake = _lh.resolve_stage_lake_dir(db_path, None, stage_store="auto")
         conn = sqlite3.connect(str(db_path))
         try:
             masters = [x.strip() for x in (args.masters or "").split(",") if x.strip()] or None
@@ -1320,6 +1394,7 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                 purity=float(args.purity),
                 masters=masters,
                 write=bool(args.write),
+                lake_dir=_lake,
             )
         finally:
             conn.close()
@@ -1421,6 +1496,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sb.add_argument("--all-scripts", action="store_true", help="Build all five canonical script skeletons")
     p_sb.add_argument("--full-charset", action="store_true")
     p_sb.add_argument("--out-version", default=None)
+    p_sb.add_argument(
+        "--skip-fresh", action=argparse.BooleanOptionalAction, default=True,
+        help="Skip rebuild when the L1 input fingerprint (glyphs + IR hashes + config) is unchanged (default: on)",
+    )
     p_sb.set_defaults(func=_cmd_stats)
 
     p_ss = stats_sub.add_parser("build-style")
@@ -1432,6 +1511,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ss.add_argument("--shard-count", type=int, default=1, help="Number of shards for parallel --all-corpus builds")
     p_ss.add_argument("--out-version", default=None)
     p_ss.add_argument("--workers", type=int, default=1, help="Process workers for --all-corpus style pack builds")
+    p_ss.add_argument(
+        "--skip-fresh", action=argparse.BooleanOptionalAction, default=True,
+        help="Skip masters whose style_pack input fingerprint is unchanged (default: on)",
+    )
     p_ss.add_argument(
         "--with-physics-prior",
         action="store_true",
@@ -1706,6 +1789,8 @@ def build_parser() -> argparse.ArgumentParser:
         p_st.add_argument("--quiet", action="store_true")
         p_st.add_argument("--out", default=None)
         p_st.add_argument("--db", default=None)
+        p_st.add_argument("--lake-dir", default=None, help="Parquet-native lake dir (default: <db_dir>/lake)")
+        p_st.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
         p_st.set_defaults(func=_cmd_corpus)
 
     p_cig = corpus_sub.add_parser(
@@ -1730,6 +1815,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_s2.add_argument("--quiet", action="store_true")
     p_s2.add_argument("--out", default=None)
     p_s2.add_argument("--db", default=None)
+    p_s2.add_argument("--lake-dir", default=None, help="Parquet-native lake dir (default: <db_dir>/lake)")
+    p_s2.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
     p_s2.set_defaults(func=_cmd_corpus)
 
     for stage_name, stage_help in (
@@ -1747,7 +1834,8 @@ def build_parser() -> argparse.ArgumentParser:
         p_s3.add_argument("--resume", action="store_true", help="Skip Stage 2 rows already present (stage23 only)")
         p_s3.add_argument("--quiet", action="store_true")
         p_s3.add_argument("--lake-dir", default=None, help="Parquet+DuckDB lake dir (default: auto if fresh lake exists next to DB)")
-        p_s3.add_argument("--no-lake", action="store_true", help="Force SQLite reader even if a fresh Parquet lake exists")
+        p_s3.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto", help="Stage table storage mode (auto uses native lake when migrated)")
+        p_s3.add_argument("--no-lake", action="store_true", help="Force SQLite reader/writer even if a fresh Parquet lake exists")
         p_s3.add_argument("--out", default=None)
         p_s3.add_argument("--db", default=None)
         p_s3.set_defaults(func=_cmd_corpus)
@@ -1785,6 +1873,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_yr.add_argument("--out", default=None)
     p_yr.set_defaults(func=_cmd_corpus)
 
+    p_mig = corpus_sub.add_parser(
+        "migrate-stage-tables",
+        help="Migrate bulk SQLite stage tables (Stage0/1/2, morphology, Stage3 banks) to Parquet-native lake storage",
+    )
+    p_mig.add_argument("--db", default=None)
+    p_mig.add_argument("--lake-dir", default=None, help="Lake output dir (default: <db_dir>/lake)")
+    p_mig.add_argument("--tables", default=None, help="Comma-separated table subset (default: all stage tables)")
+    p_mig.add_argument("--keep-sqlite", action="store_true", help="Keep migrated tables in SQLite (rollback copy; no drop/VACUUM)")
+    p_mig.add_argument("--no-vacuum", action="store_true", help="Skip SQLite VACUUM after dropping tables")
+    p_mig.add_argument("--no-reuse-legacy", action="store_true", help="Always re-export from SQLite instead of reusing fresh legacy Parquet")
+    p_mig.add_argument("--no-verify", action="store_true", help="Skip row-count verification before dropping SQLite tables")
+    p_mig.add_argument("--batch-size", type=int, default=5000)
+    p_mig.add_argument("--verify-only", action="store_true", help="Only verify an existing migration")
+    p_mig.add_argument("--out", default=None)
+    p_mig.set_defaults(func=_cmd_corpus)
+
     p_lake = corpus_sub.add_parser(
         "lake-export",
         aliases=["lake-sync"],
@@ -1815,13 +1919,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_lq.add_argument("--out", default=None)
     p_lq.set_defaults(func=_cmd_corpus)
 
-    p_s2s = corpus_sub.add_parser("stage2-summary", help="Print Stage 2 coverage and statistics summary from SQLite")
+    p_s2s = corpus_sub.add_parser("stage2-summary", help="Print Stage 2 coverage and statistics summary")
     p_s2s.add_argument("--db", default=None)
+    p_s2s.add_argument("--lake-dir", default=None)
+    p_s2s.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
     p_s2s.add_argument("--out", default=None)
     p_s2s.set_defaults(func=_cmd_corpus)
 
-    p_s3s = corpus_sub.add_parser("stage3-summary", help="Print Stage 3 coverage and statistics summary from SQLite")
+    p_s3s = corpus_sub.add_parser("stage3-summary", help="Print Stage 3 coverage and statistics summary")
     p_s3s.add_argument("--db", default=None)
+    p_s3s.add_argument("--lake-dir", default=None)
+    p_s3s.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
     p_s3s.add_argument("--out", default=None)
     p_s3s.set_defaults(func=_cmd_corpus)
 
@@ -1834,10 +1942,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_mo.add_argument("--quiet", action="store_true")
     p_mo.add_argument("--out", default=None)
     p_mo.add_argument("--db", default=None)
+    p_mo.add_argument("--lake-dir", default=None)
+    p_mo.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
     p_mo.set_defaults(func=_cmd_corpus)
 
-    p_ms = corpus_sub.add_parser("morphology-summary", help="Print morphology coverage/status summary from SQLite")
+    p_ms = corpus_sub.add_parser("morphology-summary", help="Print morphology coverage/status summary")
     p_ms.add_argument("--db", default=None)
+    p_ms.add_argument("--lake-dir", default=None)
+    p_ms.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
     p_ms.add_argument("--out", default=None)
     p_ms.set_defaults(func=_cmd_corpus)
 

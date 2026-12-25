@@ -10,6 +10,7 @@ unlabeled and continue to be counted as ``unlabeled_skipped`` downstream.
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 from collections import defaultdict
 from typing import Any
 
@@ -67,11 +68,21 @@ def infer_and_apply_scripts(
     purity: float = 0.8,
     masters: list[str] | None = None,
     write: bool = False,
+    lake_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Find unlabeled rows whose master has a dominant script; optionally UPDATE DB."""
+    """Find unlabeled rows whose master has a dominant script; optionally UPDATE DB.
+
+    In native Parquet-lake mode ``corpus_stage1`` lives in Parquet, so the read-only
+    counters come from the lake view and ``--write`` updates ``corpus_characters``
+    only; native Stage 1 rows pick up the inferred script on the next Stage 1 run.
+    """
+    from mogu.store import lakehouse as _lh
+
     candidates = infer_script_candidates(conn, min_support=min_support, purity=purity, masters=masters)
     conn.row_factory = sqlite3.Row
-    has_stage1 = bool(conn.execute(
+    lake = Path(lake_dir).resolve() if lake_dir else None
+    native_stage1 = bool(lake is not None and _lh.table_exists_native(lake, "corpus_stage1"))
+    has_stage1 = native_stage1 or bool(conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='corpus_stage1'"
     ).fetchone())
     unlabeled_char_counts = {
@@ -82,8 +93,20 @@ def infer_and_apply_scripts(
         )
         if r[0] is not None
     }
-    unlabeled_s1_counts = (
-        {
+    if native_stage1:
+        assert lake is not None
+        unlabeled_s1_counts = {
+            str(r[0]): int(r[1] or 0)
+            for r in _lh.query_lake_rows(
+                None, lake,
+                "SELECT calligrapher, COUNT(*) FROM corpus_stage1 "
+                "WHERE script IS NULL OR script = '' GROUP BY calligrapher",
+                include_sqlite=False,
+            )
+            if r[0] is not None
+        }
+    elif has_stage1:
+        unlabeled_s1_counts = {
             str(r[0]): int(r[1] or 0)
             for r in conn.execute(
                 "SELECT calligrapher, COUNT(*) FROM corpus_stage1 "
@@ -91,9 +114,8 @@ def infer_and_apply_scripts(
             )
             if r[0] is not None
         }
-        if has_stage1
-        else {}
-    )
+    else:
+        unlabeled_s1_counts = {}
     details: list[dict[str, Any]] = []
     total_rows = 0
     stage1_rows = 0
@@ -118,7 +140,7 @@ def infer_and_apply_scripts(
             "WHERE calligrapher = ? AND (script IS NULL OR script = '')",
             char_updates,
         )
-        if has_stage1:
+        if has_stage1 and not native_stage1:
             s1_updates = [(d["script"], d["calligrapher"]) for d in details]
             conn.executemany(
                 "UPDATE corpus_stage1 SET script = ? "
@@ -137,8 +159,10 @@ def infer_and_apply_scripts(
         "masters_evaluated": len(candidates),
         "masters_with_unlabeled": len(details),
         "rows_inferred": total_rows,
-        "stage1_rows_backfilled": stage1_rows if write else 0,
+        "stage1_rows_backfilled": (stage1_rows if (write and not native_stage1) else 0),
         "stage1_rows_to_backfill": stage1_rows,
+        "stage1_storage": "parquet-native" if native_stage1 else "sqlite",
+        "stage1_rerun_required": bool(native_stage1 and write and stage1_rows > 0),
         "stage2_requires_rerun": bool(total_rows > 0),
         "unlabeled_remaining": remaining,
         "details": details[:100],

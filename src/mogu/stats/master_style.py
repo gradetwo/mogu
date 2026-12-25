@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -171,6 +172,7 @@ def build_master_style_pack(
     version: str = "2.0.0",
     _cache: dict[str, Any] | None = None,
     workers: int | None = None,
+    skip_fresh: bool = False,
 ) -> dict[str, Any]:
     """Build schema-validated L2 style_pack.json + outliers.jsonl + exemplars.jsonl for a master."""
     out_dir = cfg.paths.layer2_dir / master_id
@@ -187,6 +189,50 @@ def build_master_style_pack(
             continue
         filtered_rows.append((r, w))
     lake_dir_cand = cfg.paths.db_path.parent / "lake"
+
+    # Input fingerprint over eligible glyph identities + IR hashes + L1 priors
+    # consumed below.  ``skip_fresh`` reuses an existing validated style_pack
+    # when nothing that feeds the build changed.
+    fp = hashlib.sha256()
+    fp.update(json.dumps({
+        "master_id": master_id,
+        "version": version,
+        "include_tracing_copy": bool(include_tracing_copy),
+        "scripts": sorted({canonical_script(r["script"]) for r, _ in filtered_rows}),
+        "cfg_gates": {
+            "outlier_robust_z": float(cfg.gates.outlier_robust_z),
+            "shrinkage_prior_strength": float(cfg.gates.shrinkage_prior_strength),
+        },
+        "provenance_weights": {str(k): float(v) for k, v in sorted(dict(cfg.provenance_weights).items())},
+    }, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    for r, w in sorted(filtered_rows, key=lambda x: str(x[0]["glyph_id"])):
+        fp.update(
+            f"{r['glyph_id']}\x1f{r.get('ir_sha256') or ''}\x1f{r.get('provenance_grade') or ''}\x1f{float(w):.6f}\n".encode("utf-8")
+        )
+    for dep in (
+        Path(cfg.paths.layer0_dir) / "chassis_10k.jsonl",
+        cfg.paths.layer1_dir / "kai" / "meta.json",
+        cfg.paths.layer1_dir / "running" / "meta.json",
+        cfg.paths.layer1_dir / "cursive" / "meta.json",
+        cfg.paths.layer1_dir / "clerical" / "meta.json",
+        cfg.paths.layer1_dir / "seal" / "meta.json",
+    ):
+        try:
+            st = dep.stat()
+            fp.update(f"\ndep:{dep}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+        except OSError:
+            pass
+    input_fingerprint = fp.hexdigest()
+    pack_p = out_dir / "style_pack.json"
+    if skip_fresh and pack_p.exists() and (out_dir / "outliers.jsonl").exists() and (out_dir / "exemplars.jsonl").exists():
+        try:
+            old_pack = json.loads(pack_p.read_text(encoding="utf-8"))
+            if old_pack.get("input_fingerprint") == input_fingerprint:
+                validate_style_pack(old_pack)
+                old_pack["skipped_fresh"] = True
+                return old_pack
+        except Exception:
+            pass
     loaded_irs = repo.load_irs_bulk(
         [r for r, _ in filtered_rows],
         workers=4,
@@ -719,6 +765,8 @@ def build_master_style_pack(
 
     style_pack = {
         "schema_version": "1.0",
+        "input_fingerprint": input_fingerprint,
+        "skipped_fresh": False,
         "master_id": master_id,
         "display_name": display_name or master_id,
         "scripts": scripts,
@@ -805,12 +853,16 @@ _WORKER_STYLE_CACHE: dict[str, Any] = {}
 def build_master_style_pack_job(payload: tuple[Any, ...]) -> dict[str, Any]:
     """Top-level picklable job for ``stats build-style --all-corpus --workers N``.
 
-    payload = (cfg, master_id, calligrapher, script, version, include_tracing_copy, source_glyph_count)
+    payload = (cfg, master_id, calligrapher, script, version, include_tracing_copy, source_glyph_count[, skip_fresh])
     Each worker owns a read-only-ish Repository connection and reuses chassis/L1 caches.
     """
     from mogu.store.repository import Repository
 
-    cfg, mid, callig, script, version, include_tracing, source_count = payload
+    if len(payload) >= 8:
+        cfg, mid, callig, script, version, include_tracing, source_count, skip_fresh = payload[:8]
+    else:
+        cfg, mid, callig, script, version, include_tracing, source_count = payload[:7]
+        skip_fresh = False
     repo = None
     try:
         repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
@@ -822,9 +874,11 @@ def build_master_style_pack_job(payload: tuple[Any, ...]) -> dict[str, Any]:
             include_tracing_copy=bool(include_tracing),
             version=str(version),
             _cache=_WORKER_STYLE_CACHE,
+            skip_fresh=bool(skip_fresh),
         )
         return {
             "ok": True,
+            "skipped_fresh": bool(pack.get("skipped_fresh")),
             "master_id": str(mid),
             "calligrapher": str(callig or ""),
             "script": str(script or ""),

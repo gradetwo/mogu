@@ -257,6 +257,19 @@ def _register_duckdb_views(
     import duckdb
 
     db_file.parent.mkdir(parents=True, exist_ok=True)
+    from mogu.store import lakehouse as _lakehouse
+    if _lakehouse.is_native_lake(lake_dir) or _lakehouse.native_table_names(lake_dir):
+        # Native lakehouse: views are built from table directories (base+parts
+        # with PK dedup) plus legacy single-file Parquet tables and typed
+        # projections.  ``exported`` is intentionally ignored here.
+        con = duckdb.connect(str(db_file))
+        try:
+            _apply_duckdb_safe_limits(con)
+            views = _lakehouse.register_lake_views(con, lake_dir, db_path=None, include_sqlite=False)
+            con.execute("CHECKPOINT")
+        finally:
+            con.close()
+        return views
     con = duckdb.connect(str(db_file))
     _apply_duckdb_safe_limits(con)
     views: list[str] = []
@@ -417,10 +430,18 @@ def export_sqlite_to_parquet(
     tables_dir.mkdir(parents=True, exist_ok=True)
 
     existing = _sqlite_tables(db)
+    from mogu.store import lakehouse as _lakehouse
+    native_tables = set(_lakehouse.native_table_names(lake))
     if tables is None:
-        selected = [t for t in DEFAULT_TABLES if t in set(existing)]
+        selected = [t for t in DEFAULT_TABLES if t in set(existing) and t not in native_tables]
     else:
         requested = [str(t) for t in tables]
+        native_requested = [t for t in requested if t in native_tables]
+        if native_requested:
+            raise ValueError(
+                "Table(s) are stored in the Parquet-native lake, not SQLite: "
+                f"{native_requested}. Use stage writers or migrate-stage-tables."
+            )
         missing = [t for t in requested if t not in existing]
         if missing:
             raise ValueError(f"Unknown SQLite table(s): {missing}")
@@ -545,6 +566,12 @@ def export_sqlite_to_parquet(
     except Exception as exc:  # noqa: BLE001
         view_error = f"{type(exc).__name__}: {exc}"
 
+    # Preserve Parquet-native stage tables (and their manifest markers) when a
+    # legacy lake-export/lake-sync runs for control/incremental tables.
+    native_manifest = (old_manifest.get("stage_storage") == "parquet")
+    if native_manifest or native_tables:
+        for t, nm in (_lakehouse.native_lake_stats(lake).get("tables") or {}).items():
+            table_meta[t] = dict(nm, native=True)
     total_rows = sum(int(m.get("rows") or 0) for m in table_meta.values())
     total_bytes = sum(int(m.get("bytes") or 0) for m in table_meta.values())
     summary: dict[str, Any] = {
@@ -572,6 +599,12 @@ def export_sqlite_to_parquet(
         "duckdb_views": views,
         "errors": errors,
     }
+    if native_manifest or native_tables:
+        summary["stage_storage"] = "parquet"
+        summary["native_stage_tables"] = sorted(
+            set(old_manifest.get("native_stage_tables") or []) | set(native_tables)
+        )
+        summary["native_manifest_version"] = old_manifest.get("native_manifest_version") or "mogu-lakehouse/1.0"
     if view_error:
         summary["view_error"] = view_error
     _atomic_write_json(manifest_path(lake), summary)
@@ -591,6 +624,11 @@ def read_manifest(lake_dir: str | Path) -> dict[str, Any]:
 def lake_is_fresh(lake_dir: str | Path, db_path: str | Path | None = None) -> bool:
     """True when the lake manifest exists, has tables, and matches the SQLite fingerprint."""
     m = read_manifest(lake_dir)
+    from mogu.store import lakehouse as _lakehouse
+    if m.get("stage_storage") == "parquet":
+        # Native lakehouse freshness is based on table directory base/parts,
+        # not on the SQLite fingerprint (stage tables no longer live in SQLite).
+        return _lakehouse.native_lake_valid(lake_dir)
     if not m or not m.get("tables"):
         return False
     if db_path is None:
@@ -639,15 +677,29 @@ def lake_stats(lake_dir: str | Path, db_path: str | Path | None = None) -> dict[
         }
         total_rows += rows
         total_bytes += size
+    from mogu.store import lakehouse as _lakehouse
+    native = _lakehouse.native_lake_stats(lake)
+    for table, meta in (native.get("tables") or {}).items():
+        if table in tables:
+            # Native table shadows an old legacy file of the same name.
+            total_rows -= int(tables[table].get("rows") or 0)
+            total_bytes -= int(tables[table].get("bytes") or 0)
+        tables[table] = meta
+        total_rows += int(meta.get("rows") or 0)
+        total_bytes += int(meta.get("bytes") or 0)
     db_for_freshness = db_path if db_path is not None else m.get("db_path")
-    fresh = lake_is_fresh(lake, db_for_freshness) if db_for_freshness else False
+    if m.get("stage_storage") == "parquet":
+        fresh = lake_is_fresh(lake)
+    else:
+        fresh = lake_is_fresh(lake, db_for_freshness) if db_for_freshness else False
     return {
         "schema_version": SCHEMA_VERSION,
         "lake_dir": str(lake),
         "duckdb_path": str(duckdb_path(lake)),
         "exists": bool(tables) and (lake / "lake.duckdb").exists(),
         "manifest_utc": m.get("generated_utc"),
-        "engine": m.get("engine"),
+        "engine": m.get("engine") or ("parquet-native" if native.get("tables") else None),
+        "storage": "parquet-native" if m.get("stage_storage") == "parquet" else "legacy-export",
         "source_fingerprint": m.get("source_fingerprint"),
         "fresh": fresh,
         "table_count": len(tables),
@@ -686,13 +738,19 @@ def connect_duckdb(lake_dir: str | Path, *, read_only: bool = True):
     """Open the persistent DuckDB analytics database for ad-hoc SQL queries."""
     import duckdb
 
+    from mogu.store import lakehouse as _lakehouse
+    lake = Path(lake_dir)
+    if _lakehouse.is_native_lake(lake) or _lakehouse.native_table_names(lake):
+        # Native lake: open an ephemeral connection over table dirs so newly
+        # appended parts / compacted bases are always visible without relying
+        # on lake.duckdb having been refreshed.
+        return _lakehouse.open_query_connection(None, lake, include_sqlite=False)
     p = duckdb_path(lake_dir)
     if p.exists():
         con = duckdb.connect(str(p), read_only=read_only)
         _apply_duckdb_safe_limits(con)
         return con
     # Rebuild an ephemeral connection from Parquet files if lake.duckdb is missing.
-    lake = Path(lake_dir)
     con = duckdb.connect()
     for parquet in sorted((lake / "tables").glob("*.parquet")):
         con.execute(
@@ -754,7 +812,7 @@ def export_glyph_irs_parquet(
     con.row_factory = sqlite3.Row
     try:
         rows = con.execute(
-            "SELECT glyph_id, master_id, script, char, provenance_grade, accepted, ir_path "
+            "SELECT glyph_id, master_id, script, char, provenance_grade, accepted, ir_path, ir_sha256 "
             "FROM glyphs ORDER BY script, master_id, glyph_id"
         ).fetchall()
     finally:
@@ -767,6 +825,7 @@ def export_glyph_irs_parquet(
         ("char", pa.string()),
         ("provenance_grade", pa.string()),
         ("accepted", pa.int8()),
+        ("ir_sha256", pa.string()),
         ("ir_json", pa.large_string()),
     ])
 
@@ -790,6 +849,7 @@ def export_glyph_irs_parquet(
                         "char": [str(r["char"] or "") for r in chunk],
                         "provenance_grade": [str(r["provenance_grade"] or "") for r in chunk],
                         "accepted": [int(r["accepted"]) if r["accepted"] is not None else -1 for r in chunk],
+                        "ir_sha256": [str(r["ir_sha256"] or "") for r in chunk],
                         "ir_json": jsons,
                     },
                     schema=schema,
@@ -809,8 +869,15 @@ def export_glyph_irs_parquet(
 def load_glyph_irs_from_parquet(
     lake_dir: str | Path,
     glyph_ids: list[str] | set[str],
+    *,
+    expected_sha256: dict[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Bulk-load parsed GlyphIR dicts for the requested glyph_ids from ``glyph_irs.parquet``."""
+    """Bulk-load parsed GlyphIR dicts for requested ids from ``glyph_irs.parquet``.
+
+    When ``expected_sha256`` is supplied, cached rows whose ``ir_sha256`` differs
+    from the current ``glyphs`` row are ignored so callers fall back to reading
+    the fresh on-disk IR.  Legacy caches without the hash column yield ``{}``.
+    """
     import pyarrow.parquet as pq
     from mogu.ir import fast_json
 
@@ -819,13 +886,19 @@ def load_glyph_irs_from_parquet(
         return {}
     id_set = set(glyph_ids)
     try:
-        tbl = pq.ParquetFile(str(pq_path)).read(columns=["glyph_id", "ir_json"])
+        tbl = pq.ParquetFile(str(pq_path)).read(columns=["glyph_id", "ir_json", "ir_sha256"])
     except Exception:
         return {}
     gids = tbl.column("glyph_id").to_pylist()
     jsons = tbl.column("ir_json").to_pylist()
+    hashes = tbl.column("ir_sha256").to_pylist()
     out: dict[str, dict[str, Any]] = {}
-    for gid, raw in zip(gids, jsons):
-        if gid in id_set and raw:
-            out[gid] = fast_json.loads(raw)
+    for gid, raw, sha in zip(gids, jsons, hashes):
+        if gid not in id_set or not raw:
+            continue
+        if expected_sha256 is not None:
+            exp = expected_sha256.get(str(gid))
+            if exp and str(sha or "") != str(exp):
+                continue
+        out[str(gid)] = fast_json.loads(raw)
     return out

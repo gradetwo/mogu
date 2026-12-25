@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -553,6 +554,7 @@ def build_category_skeleton(
     full_charset: bool = True,
     version: str = "2.0.0",
     workers: int | None = None,
+    skip_fresh: bool = False,
 ) -> dict[str, Any]:
     """Build L1 category skeleton (.jsonl, .npz, stroke_stats.json, component_stats.json)."""
     cat = canonical_script(script)
@@ -597,6 +599,48 @@ def build_category_skeleton(
     ]
     del all_rows
     n_eligible = len(eligible_rows)
+
+    # Input fingerprint: deterministic over every glyph that feeds L1 (identity +
+    # IR content hash + provenance) plus the config/chassis knobs that affect the
+    # statistics.  Unchanged inputs let callers skip the expensive rebuild.
+    fp = hashlib.sha256()
+    fp.update(json.dumps({
+        "version": version,
+        "full_charset": bool(full_charset),
+        "min_confidence": float(cfg.gates.skeleton_min_confidence),
+        "provenance_weights": {str(k): float(v) for k, v in sorted(dict(cfg.provenance_weights).items())},
+        "advanced_feature_keys": list(ADVANCED_FEATURE_KEYS),
+        "script": cat,
+    }, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    chassis_file = Path(cfg.paths.layer0_dir) / "chassis_10k.jsonl"
+    try:
+        st = chassis_file.stat()
+        fp.update(f"\nchassis:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+    except OSError:
+        fp.update(b"\nchassis:missing")
+    for r in sorted(eligible_rows, key=lambda x: str(x["glyph_id"])):
+        fp.update(
+            f"{r['glyph_id']}\x1f{r.get('ir_sha256') or ''}\x1f"
+            f"{r.get('provenance_grade') or ''}\x1f{r.get('script') or ''}\n".encode("utf-8")
+        )
+    input_fingerprint = fp.hexdigest()
+
+    meta_p = out_dir / "meta.json"
+    required_files = (
+        out_dir / "skeleton.jsonl",
+        out_dir / "stroke_stats.json",
+        out_dir / "component_stats.json",
+        out_dir / "advanced_stats.json",
+    )
+    if skip_fresh and meta_p.exists() and all(p.exists() for p in required_files):
+        try:
+            old_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        except Exception:
+            old_meta = {}
+        if old_meta.get("input_fingerprint") == input_fingerprint:
+            old_meta["skipped_fresh"] = True
+            return old_meta
+
     adv_mat = np.full((n_eligible, len(ADVANCED_FEATURE_KEYS)), np.nan, dtype=np.float64)
     adv_wts = array("d")
     def _accumulate_extracted(row_idx: int, item: tuple[Any, ...]) -> None:
@@ -945,6 +989,9 @@ def build_category_skeleton(
         "support_stats": support_stats,
         "warnings": support_warnings,
         "content_hash": sha256_json({"counts": counts, "stroke_kinds": sorted(stroke_stats.keys()), "version": version}),
+        "input_fingerprint": input_fingerprint,
+        "n_eligible_inputs": n_eligible,
+        "skipped_fresh": False,
     }
     atomic_write_json(out_dir / "meta.json", meta)
     return meta

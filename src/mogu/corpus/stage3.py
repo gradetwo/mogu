@@ -438,12 +438,17 @@ def _duckdb_rows_dicts(lake_dir: Path, sql: str) -> list[dict[str, Any]]:
         con.close()
 
 
-def _duckdb_rows_iter(lake_dir: Path, sql: str, *, batch_size: int = 2000):
+def _duckdb_rows_iter(lake_dir: Path, sql: str, *, batch_size: int = 2000, deterministic_stream: bool = False):
     """Stream dict rows from DuckDB in bounded batches instead of fetchall()."""
     from mogu.store.analytics import connect_duckdb
 
     con = connect_duckdb(lake_dir, read_only=True)
     try:
+        if deterministic_stream:
+            # Single-thread scan with insertion-order preservation gives a stable
+            # row order across runs without an in-memory wide-row ORDER BY.
+            con.execute("SET threads=1")
+            con.execute("SET preserve_insertion_order=true")
         cur = con.execute(sql)
         cols = [d[0] for d in (cur.description or [])]
         while True:
@@ -456,29 +461,52 @@ def _duckdb_rows_iter(lake_dir: Path, sql: str, *, batch_size: int = 2000):
         con.close()
 
 
-def _stage3_rows_sql(*, include_reference: bool) -> str:
+def _stage3_rows_sql(*, include_reference: bool, typed_morphology: bool = False, native_stream: bool = False) -> str:
     script_filter = "s2.effective_script IN ('kai','running','cursive','clerical','seal')"
     if include_reference:
         where = f"s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A') AND {script_filter}"
     else:
         where = f"s2.status='ok' AND s0.production_eligible=1 AND {script_filter}"
+    if typed_morphology:
+        # Typed numeric projection: serialize the already-extracted float columns
+        # instead of parsing the large morphology_json per row.
+        morph_select = "to_json(m) AS morphology_metrics_json"
+        morph_join = "LEFT JOIN corpus_morphology_metrics m ON m.record_id = s2.record_id"
+    else:
+        morph_select = "json_extract_string(m.morphology_json, '$.metrics') AS morphology_metrics_json"
+        morph_join = "LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id"
+    # Native Parquet streaming avoids DuckDB's in-memory wide-row ORDER BY, which
+    # exceeds the 2.7GB DuckDB limit on 390k rows with strokes_z blobs.  Rows are
+    # sorted deterministically in Python after canonical extraction instead.
+    order = "" if native_stream else " ORDER BY s2.effective_script, s2.char, s2.record_id"
     return f"""SELECT s2.record_id, s2.source_id, s2.dataset_id, s2.char, s2.effective_script,
                    s2.calligrapher, s2.quality_grade, s2.stroke_count, s2.structural_json,
                    s2.style_json, s2.strokes_z,
-                   json_extract_string(m.morphology_json, '$.metrics') AS morphology_metrics_json
+                   {morph_select}
             FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id
-            LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id
-            WHERE {where}
-            ORDER BY s2.effective_script, s2.char, s2.record_id"""
+            {morph_join}
+            WHERE {where}{order}"""
 
 
-def _select_stage3_rows_lake(lake_dir: Path, *, include_reference: bool = False) -> list[dict[str, Any]]:
-    return _duckdb_rows_dicts(lake_dir, _stage3_rows_sql(include_reference=include_reference))
+def _select_stage3_rows_lake(lake_dir: Path, *, include_reference: bool = False, typed_morphology: bool = False) -> list[dict[str, Any]]:
+    return _duckdb_rows_dicts(
+        lake_dir,
+        _stage3_rows_sql(include_reference=include_reference, typed_morphology=typed_morphology),
+    )
 
 
-def _iter_stage3_rows_lake(lake_dir: Path, *, include_reference: bool = False, batch_size: int = 2000):
+def _iter_stage3_rows_lake(
+    lake_dir: Path,
+    *,
+    include_reference: bool = False,
+    batch_size: int = 2000,
+    typed_morphology: bool = False,
+):
     return _duckdb_rows_iter(
-        lake_dir, _stage3_rows_sql(include_reference=include_reference), batch_size=batch_size
+        lake_dir,
+        _stage3_rows_sql(include_reference=include_reference, typed_morphology=typed_morphology, native_stream=True),
+        batch_size=batch_size,
+        deterministic_stream=True,
     )
 
 
@@ -910,7 +938,7 @@ def _observed_char_record(
     confidence = round(min(0.98, cat_conf * (0.35 + 0.65 * alpha)), 3)
     top_masters = [
         {"calligrapher": str(a), "count": int(c)}
-        for a, c in group["masters"].most_common(5)
+        for a, c in sorted(group["masters"].items(), key=lambda kv: (-int(kv[1]), str(kv[0])))[:5]
     ]
     best = group.get("best") or {}
     return {
@@ -1339,24 +1367,35 @@ def run_stage3(
     progress: bool = True,
     lake_dir: str | Path | None = None,
     workers: int | None = None,
+    stage_store: str = "auto",
 ) -> dict[str, Any]:
     t0 = time.time()
     db_path = Path(db_path)
+    from mogu.store import lakehouse as _lh
     # Resolve lake freshness BEFORE opening/initialising SQLite for write: init_db
     # may touch -wal / mtime and would otherwise make a fresh lake look stale.
     lake_used: dict[str, Any] | None = None
     lake_path: Path | None = None
-    if lake_dir is not None:
+    native_lake = _lh.resolve_stage_lake_dir(db_path, lake_dir, stage_store=stage_store)
+    if native_lake is not None:
+        lake_path = native_lake
+        lake_used = {"lake_dir": str(native_lake), "reader": "duckdb_parquet_native"}
+        if progress:
+            print(f"[Stage 3] using native Parquet lake: {native_lake}", flush=True)
+    elif lake_dir is not None:
         from mogu.store.analytics import lake_is_fresh
 
         candidate = Path(lake_dir).resolve()
-        if lake_is_fresh(candidate, db_path):
+        if stage_store == "parquet" or lake_is_fresh(candidate, db_path):
             lake_path = candidate
             lake_used = {"lake_dir": str(candidate), "reader": "duckdb_parquet"}
             if progress:
                 print(f"[Stage 3] using fresh Parquet+DuckDB lake: {candidate}", flush=True)
         elif progress:
             print(f"[Stage 3] lake stale/missing at {candidate}; falling back to SQLite reader", flush=True)
+    elif stage_store == "parquet":
+        raise FileNotFoundError(f"stage_store=parquet requested but no native lake at {lake_dir or _lh.default_lake_dir(db_path)}")
+    native_stage = bool(lake_used and lake_used.get("reader") == "duckdb_parquet_native")
     conn = init_db(db_path)
     try:
         if chassis_path is None:
@@ -1374,9 +1413,13 @@ def run_stage3(
             if include_reference else "s2.status='ok' AND s0.production_eligible=1"
         )
 
+        native_mode = bool(lake_used and lake_used.get("reader") == "duckdb_parquet_native")
         if lake_path is not None:
             weights = _build_input_weights_lake(lake_path, include_reference=include_reference)
-            rows_iter = _iter_stage3_rows_lake(lake_path, include_reference=include_reference)
+            typed_morph = native_mode and _lh.table_exists_native(lake_path, "corpus_morphology_metrics")
+            rows_iter = _iter_stage3_rows_lake(
+                lake_path, include_reference=include_reference, typed_morphology=typed_morph,
+            )
             unlabeled_skipped = _count_unlabeled_skipped_lake(lake_path, include_reference=include_reference)
         else:
             weights = _build_input_weights(conn, include_reference=include_reference)
@@ -1469,51 +1512,94 @@ def run_stage3(
                 if _mg_atoms is not None:
                     _mg_atoms[cls].add(ang, arc, length, radius, pressure, w)
 
-        def _extract_canonical_tuples() -> list[tuple[Any, ...]]:
-            out_tuples: list[tuple[Any, ...]] = []
-            for r in rows_iter:
-                input_counts["rows"] += 1
-                cat = str(r["effective_script"] or "unknown")
-                if cat not in cat_aggs:
-                    if cat != "unknown":
-                        input_counts["non_canonical_skipped"] += 1
-                    continue
-                out_tuples.append((
-                    r["record_id"],
-                    cat,
-                    str(r["source_id"] or ""),
-                    str(r["calligrapher"] or ""),
-                    str(r["char"] or ""),
-                    r["stroke_count"],
-                    r["structural_json"],
-                    r["style_json"],
-                    r["strokes_z"],
-                    r["morphology_metrics_json"],
-                ))
-            return out_tuples
+        def _canonical_tuple(r: dict[str, Any]) -> tuple[Any, ...] | None:
+            input_counts["rows"] += 1
+            cat = str(r["effective_script"] or "unknown")
+            if cat not in cat_aggs:
+                if cat != "unknown":
+                    input_counts["non_canonical_skipped"] += 1
+                return None
+            return (
+                r["record_id"],
+                cat,
+                str(r["source_id"] or ""),
+                str(r["calligrapher"] or ""),
+                str(r["char"] or ""),
+                r["stroke_count"],
+                r["structural_json"],
+                r["style_json"],
+                r["strokes_z"],
+                r["morphology_metrics_json"],
+            )
 
         n_workers = max(1, min(8, os.cpu_count() or 1)) if workers is None else max(1, int(workers))
-        min_parallel_rows = 256 if workers is None else 2
-        row_tuples = _extract_canonical_tuples()
-        if n_workers > 1 and len(row_tuples) >= min_parallel_rows:
-            n_workers = min(n_workers, len(row_tuples))
-            chunk_size = max(1, min(256, (len(row_tuples) + n_workers * 4 - 1) // (n_workers * 4)))
-            chunks = [row_tuples[i:i + chunk_size] for i in range(0, len(row_tuples), chunk_size)]
+        # Stream the DuckDB cursor directly into bounded windows.  The previous
+        # implementation collected all ~357k wide rows (strokes_z blobs + JSON)
+        # in a Python list (5.5 GB peak RSS) and then forked workers, which
+        # OOM-killed the 8GB host.  Now only one window of decoded rows lives in
+        # memory at a time; the DuckDB stream supplies the next one.
+        window = 2048
+        chunk_size = max(1, min(256, max(1, window // max(1, n_workers))))
+        use_pool = n_workers > 1
+        pool = None
+        if use_pool:
             try:
-                with ProcessPoolExecutor(
+                import gc
+                gc.collect()
+                try:
+                    import ctypes
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
+                pool = ProcessPoolExecutor(
                     max_workers=n_workers,
                     initializer=_stage3_worker_init,
                     initargs=(chassis_map,),
-                ) as pool:
-                    for decoded_chunk in pool.map(_stage3_decode_chunk, chunks):
-                        for decoded in decoded_chunk:
-                            _merge_decoded_row(decoded)
+                )
             except Exception:
-                for rt in row_tuples:
-                    _merge_decoded_row(_stage3_decode_row_tuple(rt, chassis_map))
-        else:
-            for rt in row_tuples:
-                _merge_decoded_row(_stage3_decode_row_tuple(rt, chassis_map))
+                pool = None
+        decoded_rows = 0
+        try:
+            buf: list[tuple[Any, ...]] = []
+            stream_exhausted = False
+            while not stream_exhausted:
+                while len(buf) < window:
+                    try:
+                        r = next(rows_iter)
+                    except StopIteration:
+                        stream_exhausted = True
+                        break
+                    rt = _canonical_tuple(r)
+                    if rt is not None:
+                        buf.append(rt)
+                if not buf:
+                    break
+                done_window = False
+                if pool is not None and len(buf) >= 2:
+                    sub_chunks = [buf[i:i + chunk_size] for i in range(0, len(buf), chunk_size)]
+                    try:
+                        for decoded_chunk in pool.map(_stage3_decode_chunk, sub_chunks):
+                            for decoded in decoded_chunk:
+                                _merge_decoded_row(decoded)
+                                decoded_rows += 1
+                        done_window = True
+                    except Exception:
+                        try:
+                            pool.shutdown(wait=False)
+                        except Exception:
+                            pass
+                        pool = None
+                    del sub_chunks
+                if not done_window:
+                    for rt in buf:
+                        _merge_decoded_row(_stage3_decode_row_tuple(rt, chassis_map))
+                        decoded_rows += 1
+                buf = []
+                if progress and decoded_rows and decoded_rows % (window * 10) < window:
+                    print(f"[Stage 3] decoded {decoded_rows} rows...", flush=True)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
 
         if progress:
             print(f"[Stage 3] aggregated {input_counts['rows']} eligible rows in {time.time() - t0:.1f}s", flush=True)
@@ -1531,10 +1617,34 @@ def run_stage3(
         export_l2.mkdir(parents=True, exist_ok=True)
 
         now = _utc_now()
-        conn.execute("DELETE FROM corpus_stage3")
-        conn.execute("DELETE FROM corpus_stage3_category_masters")
-        conn.execute("DELETE FROM corpus_stage3_master_assets")
-        conn.commit()
+        native_writers: dict[str, Any] | None = None
+        if native_stage:
+            assert lake_path is not None
+            # Stage 3 rebuilds its banks wholesale: stage into .replace/ parts and
+            # atomically swap bases on commit, so a failed run never exposes a
+            # half-overwritten skeleton bank.
+            native_writers = {
+                "corpus_stage3_category_masters": _lh.ParquetStageWriter(
+                    lake_path, db_path, "corpus_stage3_category_masters", _CAT_MASTER_COLS, mode="replace",
+                ),
+                "corpus_stage3": _lh.ParquetStageWriter(
+                    lake_path, db_path, "corpus_stage3", _STAGE3_COLS, mode="replace",
+                ),
+                "corpus_stage3_master_assets": _lh.ParquetStageWriter(
+                    lake_path, db_path, "corpus_stage3_master_assets", _MASTER_ASSET_COLS, mode="replace",
+                ),
+            }
+        else:
+            conn.execute("DELETE FROM corpus_stage3")
+            conn.execute("DELETE FROM corpus_stage3_category_masters")
+            conn.execute("DELETE FROM corpus_stage3_master_assets")
+            conn.commit()
+
+        def _write_stage_rows(table: str, cols: list[str], rows: list[dict[str, Any]], conflict: tuple[str, ...]) -> None:
+            if native_writers is not None:
+                native_writers[table].append(rows)
+            else:
+                _upsert_rows(conn, table, cols, rows, conflict)
 
         cat_master_rows: list[dict[str, Any]] = []
         cat_payloads: dict[str, dict[str, Any]] = {}
@@ -1557,7 +1667,7 @@ def run_stage3(
                 for k, v in (payload.get("morphology_macro") or {}).items()
                 if v.get("availability")
             }
-        _upsert_rows(conn, "corpus_stage3_category_masters", _CAT_MASTER_COLS, cat_master_rows, ("script_category",))
+        _write_stage_rows("corpus_stage3_category_masters", _CAT_MASTER_COLS, cat_master_rows, ("script_category",))
         conn.commit()
 
         # Build the 5 x 10,200 full-charset statistical banks.
@@ -1663,10 +1773,10 @@ def run_stage3(
                         }
                     )
                     if len(bank_rows) >= 5000:
-                        _upsert_rows(conn, "corpus_stage3", _STAGE3_COLS, bank_rows, ("script_category", "char"))
+                        _write_stage_rows("corpus_stage3", _STAGE3_COLS, bank_rows, ("script_category", "char"))
                         bank_rows.clear()
             if bank_rows:
-                _upsert_rows(conn, "corpus_stage3", _STAGE3_COLS, bank_rows, ("script_category", "char"))
+                _write_stage_rows("corpus_stage3", _STAGE3_COLS, bank_rows, ("script_category", "char"))
             conn.commit()
             total_bank_rows += len(chassis_rows)
             bank_summary[cat] = {
@@ -1782,12 +1892,26 @@ def run_stage3(
                 }
             )
             if len(master_rows) >= 500:
-                _upsert_rows(conn, "corpus_stage3_master_assets", _MASTER_ASSET_COLS, master_rows, ("master_key",))
+                _write_stage_rows("corpus_stage3_master_assets", _MASTER_ASSET_COLS, master_rows, ("master_key",))
                 master_rows.clear()
             _write_json(master_dir / cat / f"{master_key}.json", asset)
         if master_rows:
-            _upsert_rows(conn, "corpus_stage3_master_assets", _MASTER_ASSET_COLS, master_rows, ("master_key",))
+            _write_stage_rows("corpus_stage3_master_assets", _MASTER_ASSET_COLS, master_rows, ("master_key",))
         conn.commit()
+
+        if native_writers is not None:
+            assert lake_path is not None
+            for table_name in ("corpus_stage3_category_masters", "corpus_stage3", "corpus_stage3_master_assets"):
+                native_writers[table_name].commit_replace()
+            _lh.refresh_lake_duckdb(lake_path, db_path=None)
+            tables = sorted(
+                set(_lh.read_lake_manifest(lake_path).get("native_stage_tables") or [])
+                | set(_lh.native_table_names(lake_path))
+            )
+            _lh.update_lake_manifest(lake_path, db_path=db_path, native_tables=tables)
+            if progress:
+                print("[Stage 3] committed native Parquet banks: corpus_stage3, "
+                      "corpus_stage3_category_masters, corpus_stage3_master_assets", flush=True)
 
         # Export indexes.
         index_summary = {
@@ -1814,6 +1938,7 @@ def run_stage3(
             input_counts=input_counts, bank_summary=bank_summary, total_bank_rows=total_bank_rows,
             total_by_source=total_by_source, master_summaries=master_summaries, cat_macro=cat_macro,
             elapsed_sec=elapsed, include_reference=include_reference, lake_used=lake_used,
+            native_lake=lake_path if native_stage else None,
         )
         return summary
     finally:
@@ -1836,10 +1961,30 @@ def _build_stage3_summary(
     elapsed_sec: float,
     include_reference: bool,
     lake_used: dict[str, Any] | None = None,
+    native_lake: Path | None = None,
 ) -> dict[str, Any]:
-    def scalar(sql: str) -> int:
-        row = conn.execute(sql).fetchone()
-        return int(row[0]) if row and row[0] is not None else 0
+    from mogu.store import lakehouse as _lh
+
+    if native_lake is not None:
+        def scalar(sql: str) -> int:
+            row = _lh.query_lake_one(db_path, native_lake, sql)
+            return int(row[0]) if row is not None and row[0] is not None else 0
+
+        _cols, by_cat_rows = _lh.query_lake_tuples(
+            db_path, native_lake,
+            """SELECT script_category, COUNT(*), SUM(CASE WHEN source!='chassis_prior' THEN 1 ELSE 0 END),
+                      SUM(CASE WHEN source='chassis_prior' THEN 1 ELSE 0 END), AVG(confidence)
+               FROM corpus_stage3 GROUP BY script_category ORDER BY script_category""",
+        )
+    else:
+        def scalar(sql: str) -> int:
+            row = conn.execute(sql).fetchone()
+            return int(row[0]) if row and row[0] is not None else 0
+
+        by_cat_rows = conn.execute(
+            """SELECT script_category, COUNT(*), SUM(source!='chassis_prior'), SUM(source='chassis_prior'), AVG(confidence)
+               FROM corpus_stage3 GROUP BY script_category ORDER BY script_category"""
+        ).fetchall()
 
     stage3_rows = scalar("SELECT COUNT(*) FROM corpus_stage3")
     cat_rows = scalar("SELECT COUNT(*) FROM corpus_stage3_category_masters")
@@ -1851,10 +1996,7 @@ def _build_stage3_summary(
             "total": int(r[1]), "observed_or_mixed": int(r[2] or 0),
             "chassis_prior": int(r[3] or 0), "mean_confidence": round(float(r[4] or 0.0), 4),
         }
-        for r in conn.execute(
-            """SELECT script_category, COUNT(*), SUM(source!='chassis_prior'), SUM(source='chassis_prior'), AVG(confidence)
-               FROM corpus_stage3 GROUP BY script_category ORDER BY script_category"""
-        )
+        for r in by_cat_rows
     }
     masters_by_cat = Counter(m["script_category"] for m in master_summaries)
     cats = {}
@@ -1876,6 +2018,7 @@ def _build_stage3_summary(
         "weighting_mode": "page_balanced_mean_var",
         "elapsed_sec": elapsed_sec,
         "reader": (lake_used or {}).get("reader", "sqlite"),
+        "storage": "parquet-native" if native_lake is not None else "sqlite",
         "lake": lake_used,
         "input": {
             "stage2_rows": stage2_rows,
@@ -1902,7 +2045,60 @@ def _build_stage3_summary(
     }
 
 
-def summarize_stage3(db_path: str | Path) -> dict[str, Any]:
+def summarize_stage3(
+    db_path: str | Path,
+    *,
+    lake_dir: str | Path | None = None,
+    stage_store: str = "auto",
+) -> dict[str, Any]:
+    db = Path(db_path)
+    from mogu.store import lakehouse as _lh
+    lake = _lh.resolve_stage_lake_dir(db, lake_dir, stage_store=stage_store)
+    if lake is not None:
+        def scalar(sql: str) -> int:
+            row = _lh.query_lake_one(db, lake, sql)
+            return int(row[0]) if row is not None and row[0] is not None else 0
+
+        def rows(sql: str) -> list[tuple[Any, ...]]:
+            _cols, vals = _lh.query_lake_tuples(db, lake, sql)
+            return vals
+
+        cats = {}
+        for r in rows(
+            """SELECT script_category, glyph_count, work_count, master_count, observed_chars,
+                      confidence, macro_metrics_json
+               FROM corpus_stage3_category_masters ORDER BY script_category"""
+        ):
+            cats[str(r[0])] = {
+                "glyph_count": int(r[1] or 0),
+                "work_count": int(r[2] or 0),
+                "master_count": int(r[3] or 0),
+                "observed_chars": int(r[4] or 0),
+                "confidence": round(float(r[5] or 0.0), 4),
+                "macro_metrics": json.loads(r[6]) if r[6] else {},
+            }
+        b: dict[str, Counter] = defaultdict(Counter)
+        for r in rows("SELECT script_category, source, COUNT(*) AS n FROM corpus_stage3 GROUP BY 1,2"):
+            b[str(r[0])][str(r[1])] = int(r[2])
+        bank = {cat: {"total": sum(c.values()), "by_source": dict(c)} for cat, c in b.items()}
+        masters = {
+            str(r[0]): int(r[1])
+            for r in rows("SELECT script_category, COUNT(*) AS n FROM corpus_stage3_master_assets GROUP BY 1")
+        }
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "db_path": str(db_path),
+            "storage": "parquet-native",
+            "coverage": {
+                "stage2_rows": scalar("SELECT COUNT(*) FROM corpus_stage2"),
+                "stage3_bank_rows": scalar("SELECT COUNT(*) FROM corpus_stage3"),
+                "category_masters": scalar("SELECT COUNT(*) FROM corpus_stage3_category_masters"),
+                "master_assets": scalar("SELECT COUNT(*) FROM corpus_stage3_master_assets"),
+            },
+            "categories": cats,
+            "bank": bank,
+            "master_assets_by_category": masters,
+        }
     conn = connect(Path(db_path))
     try:
         def scalar(sql: str) -> int:

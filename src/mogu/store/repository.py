@@ -291,7 +291,15 @@ class Repository:
                 # glyph_irs.parquet is a materialized snapshot of mutable IR files;
                 # never serve it when the lake manifest no longer matches SQLite.
                 if lake_is_fresh(lake_dir, self.db_path):
-                    cached = load_glyph_irs_from_parquet(lake_dir, [str(r["glyph_id"]) for r in glyph_rows])
+                    expected_hashes = {
+                        str(r["glyph_id"]): str(r.get("ir_sha256") or "")
+                        for r in glyph_rows if r.get("ir_sha256")
+                    }
+                    cached = load_glyph_irs_from_parquet(
+                        lake_dir,
+                        [str(r["glyph_id"]) for r in glyph_rows],
+                        expected_sha256=expected_hashes,
+                    )
             except Exception:
                 cached = {}
         if len(cached) == len(glyph_rows):
