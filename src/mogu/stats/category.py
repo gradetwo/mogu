@@ -6,7 +6,7 @@ import json
 import math
 import os
 from array import array
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -15,6 +15,7 @@ import numpy as np
 
 from mogu.config import MoguConfig
 from mogu.ingest.provenance import is_allowed_in_category_skeleton, provenance_weight
+from mogu.ir import fast_json
 from mogu.ir.canonical import atomic_write_json, canonical_script, sha256_json
 from mogu.stats.alignment import (
     compute_pca_modes,
@@ -122,6 +123,85 @@ def _median_bbox(items: list[dict[str, Any]]) -> list[float] | None:
     return [round(float(v), 2) for v in med]
 
 
+
+_CAT_WORKER_CHASSIS: dict[str, Any] = {}
+_CAT_WORKER_PROV_WEIGHTS: dict[str, float] = {}
+
+
+def _category_worker_init(
+    chassis_map: dict[str, Any],
+    prov_weights: dict[str, float],
+) -> None:
+    global _CAT_WORKER_CHASSIS, _CAT_WORKER_PROV_WEIGHTS
+    _CAT_WORKER_CHASSIS = chassis_map
+    _CAT_WORKER_PROV_WEIGHTS = prov_weights
+
+
+def _category_extract_one(
+    glyph_id: str,
+    ir_path: str,
+    prov_grade: str,
+    ir: dict[str, Any],
+    chassis_map: dict[str, Any],
+    prov_weights: dict[str, float],
+) -> tuple[Any, ...]:
+    w = provenance_weight(prov_grade, prov_weights)
+    char = str(ir.get("char") or "")
+    chassis_entry = chassis_map.get(char)
+    ir = normalize_ir_for_components(ir, chassis_entry)
+    ir["_weight"] = w
+    prov = ir.get("provenance") if isinstance(ir.get("provenance"), dict) else {}
+    src = ir.get("source") if isinstance(ir.get("source"), dict) else {}
+    group_key = (
+        f"{src.get('master_id') or prov.get('master_id', '')}:"
+        f"{src.get('work_id') or prov.get('work_id', '')}"
+    )
+    policy = observation_policy_for_ir(ir)
+    geom_scale = max(1.0, float(policy.get("geometry_scale", 1.0)))
+    width_scale = max(1.0, float(policy.get("width_scale", 1.0)))
+    adv_doc = extract_glyph_advanced_features(ir)
+
+    # Compact per-stroke geometry tokens + component bboxes
+    stroke_tok_rows: list[tuple[str, tuple[float | None, ...]]] = []
+    comp_pts: dict[tuple[str, str], list[list[float]]] = defaultdict(list)
+    for st in ir["strokes"]:
+        kind = st["kind"]
+        tok = stroke_geometry_tokens(st)
+        vals_t = tuple(
+            float(tok[fn]) if (fn in tok and tok[fn] is not None) else None
+            for fn in _STROKE_FIELDS
+        )
+        stroke_tok_rows.append((kind, vals_t))
+        cid = st.get("component_radical") or st.get("component_id")
+        cslot = str(st.get("component_slot_name") or st.get("component_slot", "single"))
+        if cid:
+            comp_pts[(str(cid), cslot)].extend(st.get("centerline_em") or [])
+    comp_boxes: list[tuple[str, str, tuple[float, float, float, float]]] = []
+    for (cid, cslot), pts in comp_pts.items():
+        if not pts:
+            continue
+        xs = [float(pt[0]) for pt in pts]
+        ys = [float(pt[1]) for pt in pts]
+        comp_boxes.append((cid, cslot, (min(xs), min(ys), max(xs), max(ys))))
+
+    conf_g = float(ir.get("quality", {}).get("confidence", 0.75))
+    templates = list(extract_component_templates(ir, chassis_entry, weight=w, confidence=conf_g))
+    return (
+        glyph_id, ir_path, str(ir["char"]), float(w), group_key,
+        geom_scale, width_scale, adv_doc, stroke_tok_rows, comp_boxes, templates,
+    )
+
+
+def _category_process_chunk(chunk: list[tuple[str, str, str]]) -> list[tuple[Any, ...]]:
+    cmap = _CAT_WORKER_CHASSIS
+    pw = _CAT_WORKER_PROV_WEIGHTS
+    out: list[tuple[Any, ...]] = []
+    for glyph_id, ir_path, prov_grade in chunk:
+        ir = fast_json.loads_file(ir_path)
+        out.append(_category_extract_one(glyph_id, ir_path, prov_grade, ir, cmap, pw))
+    return out
+
+
 def build_category_skeleton(
     cfg: MoguConfig,
     repo: Repository,
@@ -129,6 +209,7 @@ def build_category_skeleton(
     *,
     full_charset: bool = True,
     version: str = "2.0.0",
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """Build L1 category skeleton (.jsonl, .npz, stroke_stats.json, component_stats.json)."""
     cat = canonical_script(script)
@@ -175,40 +256,15 @@ def build_category_skeleton(
     n_eligible = len(eligible_rows)
     adv_mat = np.full((n_eligible, len(ADVANCED_FEATURE_KEYS)), np.nan, dtype=np.float64)
     adv_wts = array("d")
-    n_ir_workers = max(1, min(4, os.cpu_count() or 1))
-    n_ir_workers = max(1, min(n_ir_workers, len(eligible_rows) or 1))
-
-    def _iter_rows_with_ir(rows, chunk_size: int = 256):
-        if n_ir_workers <= 1 or len(rows) < 16:
-            for row in rows:
-                yield row, repo.load_ir(row)
-            return
-        with ThreadPoolExecutor(max_workers=n_ir_workers) as pool:
-            for i in range(0, len(rows), chunk_size):
-                chunk = rows[i:i + chunk_size]
-                loaded = list(pool.map(repo.load_ir, chunk))
-                for row, ir_doc in zip(chunk, loaded):
-                    yield row, ir_doc
-
-    for row_idx, (r, ir) in enumerate(_iter_rows_with_ir(eligible_rows)):
-        w = provenance_weight(r["provenance_grade"], cfg.provenance_weights)
-        # Repair degenerate stroke kinds / slot 255 and map strokes to real L0 component
-        # radicals+slots before any L1 statistic sees them.
-        ir = normalize_ir_for_components(ir, chassis_map.get(str(ir.get("char") or "")))
-        ir["_weight"] = w
-        prov = ir.get("provenance") if isinstance(ir.get("provenance"), dict) else {}
-        src = ir.get("source") if isinstance(ir.get("source"), dict) else {}
-        group_key = (
-            f"{src.get('master_id') or prov.get('master_id', '')}:"
-            f"{src.get('work_id') or prov.get('work_id', '')}"
-        )
-        policy = observation_policy_for_ir(ir)
-        geom_scale = max(1.0, float(policy.get("geometry_scale", 1.0)))
-        width_scale = max(1.0, float(policy.get("width_scale", 1.0)))
-        adv_doc = extract_glyph_advanced_features(ir)
+    def _accumulate_extracted(row_idx: int, item: tuple[Any, ...]) -> None:
+        (
+            glyph_id, ir_path, char_str, w, group_key,
+            geom_scale, width_scale, adv_doc, stroke_tok_rows, comp_boxes, templates,
+        ) = item
         adv_row = adv_mat[row_idx]
+        scalars = adv_doc.get("scalars") or {}
         for j, key in enumerate(ADVANCED_FEATURE_KEYS):
-            v = (adv_doc.get("scalars") or {}).get(key)
+            v = scalars.get(key)
             if v is None or not math.isfinite(float(v)):
                 continue
             fv = float(v)
@@ -222,8 +278,6 @@ def build_category_skeleton(
                     continue
                 is_width_dim = entry_key.startswith("log_width") or entry_key.startswith("asymmetry")
                 eff_w = max(1e-6, w / (width_scale if is_width_dim else geom_scale))
-                # Materialize the 5 coefficient slots even when all values are missing so
-                # by_stroke_kind keeps the same key set as aggregate_advanced_features().
                 val_slots = adv_kind_vals[kind_key][entry_key]
                 wt_slots = adv_kind_wts[kind_key][entry_key]
                 for ci, val in enumerate(arr[:5]):
@@ -232,38 +286,23 @@ def build_category_skeleton(
                         wt_slots[ci].append(eff_w)
         adv_wts.append(w)
 
-        # Group strokes per component to compute observed component bboxes
-        comp_pts: dict[tuple[str, str], list[list[float]]] = defaultdict(list)
-        for st in ir["strokes"]:
-            kind = st["kind"]
-            tok = stroke_geometry_tokens(st)
+        for kind, vals_t in stroke_tok_rows:
             if kind not in stroke_vals:
                 stroke_vals[kind] = {f: array("d") for f in _STROKE_FIELDS}
                 stroke_wts[kind] = array("d")
             stroke_wts[kind].append(w)
-            for field_name in _STROKE_FIELDS:
-                if field_name in tok and tok[field_name] is not None:
-                    fv = float(tok[field_name])
-                    stroke_vals[kind][field_name].append(fv)
-                    stroke_groups[kind][field_name][group_key].append(fv)
-            cid = st.get("component_radical") or st.get("component_id")
-            cslot = str(st.get("component_slot_name") or st.get("component_slot", "single"))
-            if cid:
-                comp_pts[(str(cid), cslot)].extend(st.get("centerline_em") or [])
-            tok["_weight"] = w
-        for (cid, cslot), pts in comp_pts.items():
-            if not pts:
-                continue
-            xs = [float(p[0]) for p in pts]
-            ys = [float(p[1]) for p in pts]
-            box = (min(xs), min(ys), max(xs), max(ys))
+            s_vals = stroke_vals[kind]
+            s_grps = stroke_groups[kind]
+            for field_name, fv in zip(_STROKE_FIELDS, vals_t):
+                if fv is not None:
+                    s_vals[field_name].append(fv)
+                    s_grps[field_name][group_key].append(fv)
+
+        for cid, cslot, box in comp_boxes:
             comp_flat[(cid, cslot)].extend(box)
             comp_any_flat[cid].extend(box)
-        # Build reusable normalized component templates from real strokes (one per glyph).
-        conf_g = float(ir.get("quality", {}).get("confidence", 0.75))
-        for tpl in extract_component_templates(
-            ir, chassis_map.get(str(ir.get("char") or "")), weight=w, confidence=conf_g
-        ):
+
+        for tpl in templates:
             tkey = (
                 str(tpl.get("radical") or ""),
                 str(tpl.get("component_slot_name") or "single"),
@@ -276,11 +315,49 @@ def build_category_skeleton(
             prev_tpl = template_best.get(tkey)
             if prev_tpl is None or tscore > prev_tpl[0]:
                 template_best[tkey] = (tscore, tpl)
-        # Remember only the lightweight locator for the per-char second pass; full IRs
-        # are re-read sequentially per chassis char so peak memory stays O(one char).
-        by_char_rows[str(ir["char"])].append(
-            (str(r["glyph_id"]), str(r["ir_path"]), float(w))
-        )
+
+        by_char_rows[char_str].append((glyph_id, ir_path, w))
+
+    n_proc_workers = max(1, min(8, os.cpu_count() or 1)) if workers is None else max(1, int(workers))
+    min_parallel = 64 if workers is None else 2
+    can_use_proc = (
+        n_proc_workers > 1
+        and n_eligible >= min_parallel
+        and type(repo).load_ir is Repository.load_ir
+    )
+    used_proc = False
+    if can_use_proc:
+        n_proc_workers = min(n_proc_workers, n_eligible)
+        chunk_size = max(1, min(128, (n_eligible + n_proc_workers * 4 - 1) // (n_proc_workers * 4)))
+        row_specs = [
+            (str(r["glyph_id"]), str(r["ir_path"]), str(r["provenance_grade"]))
+            for r in eligible_rows
+        ]
+        chunks = [row_specs[i:i + chunk_size] for i in range(0, n_eligible, chunk_size)]
+        try:
+            row_idx = 0
+            with ProcessPoolExecutor(
+                max_workers=n_proc_workers,
+                initializer=_category_worker_init,
+                initargs=(chassis_map, dict(cfg.provenance_weights)),
+            ) as pool:
+                for extracted_chunk in pool.map(_category_process_chunk, chunks):
+                    for item in extracted_chunk:
+                        _accumulate_extracted(row_idx, item)
+                        row_idx += 1
+            used_proc = True
+        except Exception:
+            used_proc = False
+
+    if not used_proc:
+        prov_w = dict(cfg.provenance_weights)
+        for row_idx, r in enumerate(eligible_rows):
+            ir = repo.load_ir(r)
+            item = _category_extract_one(
+                str(r["glyph_id"]), str(r["ir_path"]), str(r["provenance_grade"]),
+                ir, chassis_map, prov_w,
+            )
+            _accumulate_extracted(row_idx, item)
     del eligible_rows
 
     # One best template per (radical, slot, structure_op) is sufficient: select_component_template()

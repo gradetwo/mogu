@@ -26,7 +26,9 @@ import hashlib
 import json
 from mogu.ir import fast_json
 import math
+import os
 import sqlite3
+from concurrent.futures import ProcessPoolExecutor
 import time
 import zlib
 from collections import Counter, defaultdict
@@ -1229,6 +1231,105 @@ def _build_category_master(
     return row, payload, stroke_atoms, cat_prior, conf
 
 
+
+_STAGE3_WORKER_CHASSIS: dict[str, dict[str, Any]] = {}
+
+
+def _stage3_worker_init(chassis_map: dict[str, dict[str, Any]]) -> None:
+    global _STAGE3_WORKER_CHASSIS
+    _STAGE3_WORKER_CHASSIS = chassis_map
+
+
+def _stage3_decode_row_tuple(
+    row_t: tuple[Any, ...],
+    chassis_map: dict[str, dict[str, Any]],
+) -> tuple[Any, ...]:
+    """Decode & compute per-row geometry/morphology/slots for a single Stage 3 row."""
+    (
+        record_id, cat, src, callig, ch, stroke_count,
+        structural_json, style_json, strokes_z, morphology_metrics_json,
+    ) = row_t
+    try:
+        structural = json.loads(structural_json) if structural_json else {}
+        style = json.loads(style_json) if style_json else {}
+        strokes = json.loads(zlib.decompress(strokes_z).decode("utf-8")) if strokes_z else []
+    except Exception:
+        strokes = []
+        structural = {}
+        style = {}
+    if not isinstance(strokes, list):
+        strokes = []
+    morph_metrics = None
+    try:
+        if morphology_metrics_json:
+            morph_metrics = json.loads(morphology_metrics_json)
+    except Exception:
+        morph_metrics = None
+    mvals = flatten_morphology_metrics({"metrics": morph_metrics} if isinstance(morph_metrics, dict) else None)
+    arc_r = _f(structural.get("aspect_ratio"))
+    zg = _f(structural.get("zhonggong_ratio"))
+    has_heng = bool(style.get("has_horizontal_stroke"))
+    kj = _f(style.get("kangjian_deg")) if has_heng else None
+    sc = float(stroke_count or 0)
+    radii, lens = [], []
+    stroke_atoms_rows: list[tuple[str, float, float, float, float, list[float]]] = []
+    for st in strokes:
+        if not isinstance(st, dict):
+            continue
+        ang, arc, length, radius, pressure = _stroke_geom(st)
+        radii.append(radius)
+        lens.append(length)
+        cls = str(st.get("stroke_class") or "")
+        if cls in STROKE_CLASSES:
+            stroke_atoms_rows.append((cls, ang, arc, length, radius, pressure))
+    avg_radius = (sum(radii) / len(radii)) if radii else None
+    avg_len = (sum(lens) / len(lens)) if lens else None
+    vals = {
+        "aspect": arc_r,
+        "zhonggong": zg,
+        "kangjian": kj,
+        "stroke_count": sc if sc > 0 else None,
+        "thick_thin": _f(style.get("thick_thin_ratio")),
+        "ink_density": _f(style.get("ink_density")),
+        "arch": _f(style.get("arch_ratio")),
+        "ligature": _f(style.get("ligature_rate")),
+        "wobble": _f(style.get("wobble_rms_px")),
+        "stroke_radius": avg_radius,
+        "stroke_len": avg_len,
+    }
+    chassis_row = chassis_map.get(ch) or {
+        "char": ch, "ids": ch, "ids_operator": "single", "components": [ch],
+        "stroke_count": max(1, int(sc or 1)), "stroke_order_priors": [], "in_gb2312": _in_gb2312(ch),
+    }
+    score = _exemplar_score(chassis_row["stroke_count"], int(sc or 0), style, structural)
+    comps_row = list(chassis_row.get("components") or [])
+    op_row = str(chassis_row.get("ids_operator") or "single")
+    slot_boxes = _semantic_slot_boxes(op_row, comps_row)
+    slot_names_all = SLOT_NAMES.get(op_row, ("single",))
+    slots_row = [
+        slot_names_all[min(i, len(slot_names_all) - 1)] if len(comps_row) > 1 else "single"
+        for i in range(len(comps_row))
+    ]
+    assigned_strokes = _assign_strokes_to_semantic_slots(strokes, slot_boxes, operator=op_row)
+    comp_geoms = [
+        _stage3_radical_geometry(
+            assigned_strokes[i], structural, slot=slots_row[i], slot_box=slot_boxes[i]
+        )
+        for i in range(len(comps_row))
+    ]
+    all_geom = _stage3_radical_geometry(strokes, structural)
+    exemplar_strokes = list((all_geom or {}).get("strokes") or [])
+    return (
+        record_id, cat, src, callig, ch, int(sc or 0),
+        mvals, vals, score, comps_row, slots_row, comp_geoms, exemplar_strokes, stroke_atoms_rows,
+    )
+
+
+def _stage3_decode_chunk(chunk: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
+    cmap = _STAGE3_WORKER_CHASSIS
+    return [_stage3_decode_row_tuple(rt, cmap) for rt in chunk]
+
+
 def run_stage3(
     db_path: str | Path,
     *,
@@ -1237,6 +1338,7 @@ def run_stage3(
     include_reference: bool = False,
     progress: bool = True,
     lake_dir: str | Path | None = None,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     t0 = time.time()
     db_path = Path(db_path)
@@ -1288,71 +1390,21 @@ def run_stage3(
         master_aggs: dict[tuple[str, str], dict[str, Any]] = {}
         input_counts = {"rows": 0, "by_script": Counter(), "unlabeled_skipped": unlabeled_skipped, "non_canonical_skipped": 0, "rows_with_morphology": 0}
 
-        for r in rows_iter:
-            input_counts["rows"] += 1
-            cat = str(r["effective_script"] or "unknown")
-            if cat not in cat_aggs:
-                if cat != "unknown":
-                    input_counts["non_canonical_skipped"] += 1
-                continue
+        def _merge_decoded_row(decoded: tuple[Any, ...]) -> None:
+            (
+                record_id, cat, src, callig, ch, sc_int,
+                mvals, vals, score, comps_row, slots_row, comp_geoms, exemplar_strokes, stroke_atoms_rows,
+            ) = decoded
             input_counts["by_script"][cat] += 1
             agg = cat_aggs[cat]
             agg["glyph_count"] += 1
-            src = str(r["source_id"] or "")
-            callig = str(r["calligrapher"] or "")
-            ch = str(r["char"] or "")
             agg["works"].add(src)
             if callig:
                 agg["masters"].add(callig)
             w = float(weights.get(src, 1.0))
-            try:
-                structural = json.loads(r["structural_json"]) if r["structural_json"] else {}
-                style = json.loads(r["style_json"]) if r["style_json"] else {}
-                strokes = json.loads(zlib.decompress(r["strokes_z"]).decode("utf-8")) if r["strokes_z"] else []
-            except Exception:
-                strokes = []
-                structural = {}
-                style = {}
-            if not isinstance(strokes, list):
-                strokes = []
-            morph_metrics = None
-            try:
-                if r["morphology_metrics_json"]:
-                    morph_metrics = json.loads(r["morphology_metrics_json"])
-            except Exception:
-                morph_metrics = None
-            mvals = flatten_morphology_metrics({"metrics": morph_metrics} if isinstance(morph_metrics, dict) else None)
             if mvals:
                 input_counts["rows_with_morphology"] += 1
                 _update_metrics(agg["morphology"], mvals, w)
-            arc_r = _f(structural.get("aspect_ratio"))
-            zg = _f(structural.get("zhonggong_ratio"))
-            has_heng = bool(style.get("has_horizontal_stroke"))
-            kj = _f(style.get("kangjian_deg")) if has_heng else None
-            sc = float(r["stroke_count"] or 0)
-            # stroke-level geometry for mean radius / length
-            radii, lens = [], []
-            for st in strokes:
-                if not isinstance(st, dict):
-                    continue
-                _ang, _arc, length, radius, _p = _stroke_geom(st)
-                radii.append(radius)
-                lens.append(length)
-            avg_radius = (sum(radii) / len(radii)) if radii else None
-            avg_len = (sum(lens) / len(lens)) if lens else None
-            vals = {
-                "aspect": arc_r,
-                "zhonggong": zg,
-                "kangjian": kj,
-                "stroke_count": sc if sc > 0 else None,
-                "thick_thin": _f(style.get("thick_thin_ratio")),
-                "ink_density": _f(style.get("ink_density")),
-                "arch": _f(style.get("arch_ratio")),
-                "ligature": _f(style.get("ligature_rate")),
-                "wobble": _f(style.get("wobble_rms_px")),
-                "stroke_radius": avg_radius,
-                "stroke_len": avg_len,
-            }
             _update_metrics(agg["metrics"], vals, w)
 
             cg = agg["by_char"].get(ch)
@@ -1367,37 +1419,16 @@ def run_stage3(
             _update_metrics(cg["metrics"], vals, w)
             if mvals:
                 _update_metrics(cg["morphology"], mvals, w)
-            chassis_row = chassis_map.get(ch) or {
-                "char": ch, "ids": ch, "ids_operator": "single", "components": [ch],
-                "stroke_count": max(1, int(sc or 1)), "stroke_order_priors": [], "in_gb2312": _in_gb2312(ch),
-            }
-            score = _exemplar_score(chassis_row["stroke_count"], int(sc or 0), style, structural)
-            comps_row = list(chassis_row.get("components") or [])
-            op_row = str(chassis_row.get("ids_operator") or "single")
-            slot_boxes = _semantic_slot_boxes(op_row, comps_row)
-            slot_names_all = SLOT_NAMES.get(op_row, ("single",))
-            slots_row = [
-                slot_names_all[min(i, len(slot_names_all) - 1)] if len(comps_row) > 1 else "single"
-                for i in range(len(comps_row))
-            ]
-            assigned_strokes = _assign_strokes_to_semantic_slots(strokes, slot_boxes, operator=op_row)
-            comp_geoms = [
-                _stage3_radical_geometry(
-                    assigned_strokes[i], structural, slot=slots_row[i], slot_box=slot_boxes[i]
-                )
-                for i in range(len(comps_row))
-            ]
-            all_geom = _stage3_radical_geometry(strokes, structural)
             if cg["best"] is None or score > float(cg["best"].get("score", 0.0)):
                 cg["best"] = {
-                    "record_id": r["record_id"], "source_id": src, "calligrapher": callig or None,
-                    "char": ch, "stroke_count": int(sc or 0), "score": score,
-                    "exemplar_strokes": list((all_geom or {}).get("strokes") or []),
+                    "record_id": record_id, "source_id": src, "calligrapher": callig or None,
+                    "char": ch, "stroke_count": sc_int, "score": score,
+                    "exemplar_strokes": exemplar_strokes,
                 }
             geom_info = {
-                "record_id": str(r["record_id"] or ""),
+                "record_id": str(record_id or ""),
                 "calligrapher": callig or None,
-                "stroke_count": int(sc or 0),
+                "stroke_count": sc_int,
             }
             _radical_inc(
                 agg["radicals"], comps_row, ch, w,
@@ -1424,8 +1455,8 @@ def run_stage3(
                 _push_exemplar(
                     mg["exemplars"],
                     {
-                        "record_id": r["record_id"], "source_id": src, "calligrapher": callig or None,
-                        "char": ch, "stroke_count": int(sc or 0), "score": score,
+                        "record_id": record_id, "source_id": src, "calligrapher": callig or None,
+                        "char": ch, "stroke_count": sc_int, "score": score,
                     },
                     8,
                 )
@@ -1433,16 +1464,56 @@ def run_stage3(
             else:
                 _mg_atoms = None
             _agg_atoms = agg["stroke_atoms"]
-            for st in strokes:
-                if not isinstance(st, dict):
-                    continue
-                cls = str(st.get("stroke_class") or "")
-                if cls not in STROKE_CLASSES:
-                    continue
-                ang, arc, length, radius, pressure = _stroke_geom(st)
+            for cls, ang, arc, length, radius, pressure in stroke_atoms_rows:
                 _agg_atoms[cls].add(ang, arc, length, radius, pressure, w)
                 if _mg_atoms is not None:
                     _mg_atoms[cls].add(ang, arc, length, radius, pressure, w)
+
+        def _extract_canonical_tuples() -> list[tuple[Any, ...]]:
+            out_tuples: list[tuple[Any, ...]] = []
+            for r in rows_iter:
+                input_counts["rows"] += 1
+                cat = str(r["effective_script"] or "unknown")
+                if cat not in cat_aggs:
+                    if cat != "unknown":
+                        input_counts["non_canonical_skipped"] += 1
+                    continue
+                out_tuples.append((
+                    r["record_id"],
+                    cat,
+                    str(r["source_id"] or ""),
+                    str(r["calligrapher"] or ""),
+                    str(r["char"] or ""),
+                    r["stroke_count"],
+                    r["structural_json"],
+                    r["style_json"],
+                    r["strokes_z"],
+                    r["morphology_metrics_json"],
+                ))
+            return out_tuples
+
+        n_workers = max(1, min(8, os.cpu_count() or 1)) if workers is None else max(1, int(workers))
+        min_parallel_rows = 256 if workers is None else 2
+        row_tuples = _extract_canonical_tuples()
+        if n_workers > 1 and len(row_tuples) >= min_parallel_rows:
+            n_workers = min(n_workers, len(row_tuples))
+            chunk_size = max(1, min(256, (len(row_tuples) + n_workers * 4 - 1) // (n_workers * 4)))
+            chunks = [row_tuples[i:i + chunk_size] for i in range(0, len(row_tuples), chunk_size)]
+            try:
+                with ProcessPoolExecutor(
+                    max_workers=n_workers,
+                    initializer=_stage3_worker_init,
+                    initargs=(chassis_map,),
+                ) as pool:
+                    for decoded_chunk in pool.map(_stage3_decode_chunk, chunks):
+                        for decoded in decoded_chunk:
+                            _merge_decoded_row(decoded)
+            except Exception:
+                for rt in row_tuples:
+                    _merge_decoded_row(_stage3_decode_row_tuple(rt, chassis_map))
+        else:
+            for rt in row_tuples:
+                _merge_decoded_row(_stage3_decode_row_tuple(rt, chassis_map))
 
         if progress:
             print(f"[Stage 3] aggregated {input_counts['rows']} eligible rows in {time.time() - t0:.1f}s", flush=True)

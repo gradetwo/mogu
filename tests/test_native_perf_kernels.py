@@ -131,3 +131,85 @@ def test_clean_simple_polygon_native_fast_path_and_fallbacks():
     # Tiny degenerate triangle below min_area -> fast skip (0, [])
     tiny = [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5)]
     assert nat.clean_simple_polygon_native(tiny, cleanup_radius=0.6, min_area=1.0, force_ccw=True) == (0, [])
+
+
+def test_stage3_parallel_decode_exact_parity():
+    import json
+    import zlib
+    from concurrent.futures import ProcessPoolExecutor
+    from mogu.corpus.stage3 import (
+        _stage3_decode_chunk,
+        _stage3_decode_row_tuple,
+        _stage3_worker_init,
+    )
+
+    chassis_map = {
+        ch: {
+            "char": ch, "ids": f"⿰木{ch}", "ids_operator": "⿰",
+            "components": ["木", ch], "stroke_count": 4,
+            "stroke_order_priors": [], "in_gb2312": True,
+        }
+        for ch in ("永", "木", "大", "中")
+    }
+    sample_strokes = [
+        {
+            "stroke_idx": s,
+            "stroke_class": "heng" if s % 2 == 0 else "shu",
+            "entry_pt": [150.0, 200.0 + s * 120.0],
+            "body_pts": [[450.0, 210.0 + s * 120.0], [700.0, 205.0 + s * 120.0]],
+            "exit_pt": [850.0, 200.0 + s * 120.0],
+            "polyline": [[150.0, 200.0 + s * 120.0], [450.0, 210.0 + s * 120.0], [850.0, 200.0 + s * 120.0]],
+            "pressure_envelope": [10.0, 14.0, 12.0],
+            "chord_angle_deg": 2.0,
+        }
+        for s in range(4)
+    ]
+    strokes_z = zlib.compress(json.dumps(sample_strokes).encode("utf-8"))
+    structural_j = json.dumps({"aspect_ratio": 0.9, "zhonggong_ratio": 0.55})
+    style_j = json.dumps({"has_horizontal_stroke": True, "kangjian_deg": 3.5, "thick_thin_ratio": 1.8})
+    morph_j = json.dumps({"entry_sharpness": 0.5})
+    chars = list(chassis_map.keys())
+    rows = [
+        (f"r{i}", "kai", f"s{i % 3}", f"m{i % 2}", chars[i % len(chars)], 4, structural_j, style_j, strokes_z, morph_j)
+        for i in range(48)
+    ]
+
+    seq = [_stage3_decode_row_tuple(rt, chassis_map) for rt in rows]
+    chunks = [rows[i:i + 12] for i in range(0, len(rows), 12)]
+    par = []
+    with ProcessPoolExecutor(max_workers=2, initializer=_stage3_worker_init, initargs=(chassis_map,)) as pool:
+        for ch_out in pool.map(_stage3_decode_chunk, chunks):
+            par.extend(ch_out)
+    assert par == seq
+
+
+def test_category_skeleton_parallel_exact_parity(tmp_cfg, tmp_repo):
+    import json
+    from mogu.stats.category import build_category_skeleton
+    from tests.conftest import make_sample_ir, save_ir_to_repo
+
+    chars = ["永", "木", "大", "中", "国", "人"]
+    for i in range(18):
+        ch = chars[i % len(chars)]
+        ir = make_sample_ir(char=ch, glyph_id=f"m_a/w_1/{ch}/g{i:03d}")
+        save_ir_to_repo(tmp_cfg, tmp_repo, ir, accepted=True)
+
+    def _snapshot():
+        out = {}
+        d = tmp_cfg.paths.layer1_dir / "kai"
+        for p in sorted(d.glob("*.json*")):
+            txt = p.read_text(encoding="utf-8")
+            if p.suffix == ".json":
+                obj = json.loads(txt)
+                obj.pop("built_at", None)
+                obj.pop("generated_at", None)
+                out[p.name] = obj
+            else:
+                out[p.name] = txt
+        return out
+
+    build_category_skeleton(tmp_cfg, tmp_repo, script="kai", full_charset=False, workers=1)
+    snap_seq = _snapshot()
+    build_category_skeleton(tmp_cfg, tmp_repo, script="kai", full_charset=False, workers=2)
+    snap_par = _snapshot()
+    assert snap_par == snap_seq
