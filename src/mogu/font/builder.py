@@ -443,6 +443,38 @@ def _build_vertical_gsub_features(
 
 
 
+
+
+def _compile_alt_glyph_worker(
+    args: tuple[str, str, dict[str, Any], float, float, int, bool, int],
+) -> tuple[str, str, list[list[tuple[float, float]]]] | None:
+    """Compile one alternate glyph (ss01/calt) outline in a worker process."""
+    alt_ch, base_gname, alt_ir, min_area_ratio, max_area_ratio, upm, homogenize, _asc = args
+    try:
+        alt_polys = glyph_ir_to_stroke_polygons(alt_ir)
+        alt_contours, _ = union_and_validate_polygons(
+            alt_polys,
+            min_area_ratio=min_area_ratio,
+            max_area_ratio=max_area_ratio,
+            upm=float(upm),
+        )
+        if homogenize and alt_contours:
+            alt_prov = alt_ir.get("provenance") or {}
+            alt_auth = str(alt_prov.get("provenance_grade") or "authentic") in ("authentic", "tracing_copy")
+            alt_contours_h = homogenize_glyph_contours(
+                [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in alt_contours],
+                char=str(alt_ch),
+                stroke_count=len(alt_ir.get("strokes") or []) or 8,
+                is_authentic=alt_auth,
+                target_centroid=(float(upm) * 0.5, float(upm) * 0.5),
+                upm=float(upm),
+            )
+            alt_contours = [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in alt_contours_h]
+        return (alt_ch, base_gname, alt_contours)
+    except Exception:
+        return None
+
+
 def _compile_outline_worker(
     args: tuple[dict[str, Any], str, str, str, float, float],
 ) -> tuple[list[list[tuple[float, float]]] | None, str | None]:
@@ -898,33 +930,34 @@ def build_ttf_font(
     fb = FontBuilder(upm, isTTF=True)
     calt_pairs: list[tuple[str, str]] = []
     if alt_glyph_irs:
+        alt_tasks = []
         for alt_ch, alt_ir in alt_glyph_irs.items():
             if not alt_ch or len(alt_ch) != 1:
                 continue
-            base_cp = ord(alt_ch)
-            base_gname = cmap.get(base_cp)
+            base_gname = cmap.get(ord(alt_ch))
             if not base_gname:
                 continue
+            alt_tasks.append((
+                alt_ch, base_gname, alt_ir,
+                min_area_ratio, max_area_ratio, upm, homogenize, ascender,
+            ))
+        alt_compiled: list[tuple[str, str, list[list[tuple[float, float]]]] | None] = []
+        alt_workers = min(4, os.cpu_count() or 1)
+        if alt_workers > 1 and len(alt_tasks) >= 16:
             try:
-                alt_polys = glyph_ir_to_stroke_polygons(alt_ir)
-                alt_contours, _ = union_and_validate_polygons(
-                    alt_polys,
-                    min_area_ratio=min_area_ratio,
-                    max_area_ratio=max_area_ratio,
-                    upm=float(upm),
-                )
-                if homogenize and alt_contours:
-                    alt_prov = alt_ir.get("provenance") or {}
-                    alt_auth = str(alt_prov.get("provenance_grade") or "authentic") in ("authentic", "tracing_copy")
-                    alt_contours_h = homogenize_glyph_contours(
-                        [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in alt_contours],
-                        char=str(alt_ch),
-                        stroke_count=len(alt_ir.get("strokes") or []) or 8,
-                        is_authentic=alt_auth,
-                        target_centroid=(float(upm) * 0.5, float(upm) * 0.5),
-                        upm=float(upm),
-                    )
-                    alt_contours = [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in alt_contours_h]
+                mp_ctx = multiprocessing.get_context("spawn")
+                with ProcessPoolExecutor(max_workers=min(alt_workers, len(alt_tasks)), mp_context=mp_ctx) as pool:
+                    alt_compiled = list(pool.map(_compile_alt_glyph_worker, alt_tasks, chunksize=8))
+            except (BrokenProcessPool, OSError, RuntimeError):
+                alt_compiled = [_compile_alt_glyph_worker(t) for t in alt_tasks]
+        else:
+            alt_compiled = [_compile_alt_glyph_worker(t) for t in alt_tasks]
+
+        for item in alt_compiled:
+            if item is None:
+                continue
+            _alt_ch, base_gname, alt_contours = item
+            try:
                 alt_tt = _contours_to_ttglyph(alt_contours, ascender=ascender)
                 if getattr(alt_tt, "numberOfContours", 0) > 0:
                     alt_gname = f"{base_gname}.alt1"

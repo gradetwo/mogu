@@ -30,6 +30,13 @@ def _simplify_contour(pts: list[tuple[float, float]], tol: float = 0.4) -> list[
     if len(pts) < 4:
         return pts
     try:
+        from mogu._native import simplify_closed_contour_native
+        nat = simplify_closed_contour_native(pts, tol=tol)
+        if nat is not None and len(nat) >= 3:
+            return nat
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         poly = Polygon(pts)
         if poly.is_empty:
             return pts
@@ -194,41 +201,66 @@ def union_and_validate_polygons(
             raise OutlineValidationError("All union contours were below minimum ring area")
         contours = [list(reversed(c0)) if a0 < 0 else c0]
     else:
-        kept: list[tuple[list[tuple[float, float]], Polygon]] = []
-        for c in contours:
-            if abs(_polygon_area(c)) < ring_min:
-                continue
-            try:
-                pg = Polygon(c)
-                if pg.is_empty or pg.area < ring_min:
-                    continue
-                kept.append((c, pg))
-            except Exception:  # noqa: BLE001
-                continue
-        if not kept:
+        filtered = [c for c in contours if abs(_polygon_area(c)) >= ring_min]
+        if not filtered:
             raise OutlineValidationError("All union contours were below minimum ring area")
-        normalised: list[list[tuple[float, float]]] = []
-        for i, (ring, pg) in enumerate(kept):
+        nat_depths = None
+        if _clean_simple_poly_native is not None:
             try:
-                probe = pg.representative_point()
+                from mogu._native import contour_nesting_depths_native
+                # Use C99 ray-casting nesting depths when every contour is strictly simple
+                all_simple = all(
+                    (chk := _clean_simple_poly_native(c, cleanup_radius=0.0, min_area=ring_min, force_ccw=False)) is not None
+                    and chk[0] >= 3
+                    for c in filtered
+                )
+                if all_simple:
+                    nat_depths = contour_nesting_depths_native(filtered)
             except Exception:  # noqa: BLE001
-                probe = None
-            depth = 0
-            if probe is not None:
-                for j, (_other_ring, other_pg) in enumerate(kept):
-                    if i == j:
+                nat_depths = None
+        if nat_depths is not None and len(nat_depths) == len(filtered):
+            normalised: list[list[tuple[float, float]]] = []
+            for ring, depth in zip(filtered, nat_depths):
+                want_positive = (depth % 2 == 0)
+                area = _polygon_area(ring)
+                if (area >= 0) != want_positive:
+                    ring = list(reversed(ring))
+                normalised.append(ring)
+            contours = normalised
+        else:
+            kept: list[tuple[list[tuple[float, float]], Polygon]] = []
+            for c in filtered:
+                try:
+                    pg = Polygon(c)
+                    if pg.is_empty or pg.area < ring_min:
                         continue
-                    try:
-                        if other_pg.contains(probe):
-                            depth += 1
-                    except Exception:  # noqa: BLE001
-                        continue
-            want_positive = (depth % 2 == 0)
-            area = _polygon_area(ring)
-            if (area >= 0) != want_positive:
-                ring = list(reversed(ring))
-            normalised.append(ring)
-        contours = normalised
+                    kept.append((c, pg))
+                except Exception:  # noqa: BLE001
+                    continue
+            if not kept:
+                raise OutlineValidationError("All union contours were below minimum ring area")
+            normalised = []
+            for i, (ring, pg) in enumerate(kept):
+                try:
+                    probe = pg.representative_point()
+                except Exception:  # noqa: BLE001
+                    probe = None
+                depth = 0
+                if probe is not None:
+                    for j, (_other_ring, other_pg) in enumerate(kept):
+                        if i == j:
+                            continue
+                        try:
+                            if other_pg.contains(probe):
+                                depth += 1
+                        except Exception:  # noqa: BLE001
+                            continue
+                want_positive = (depth % 2 == 0)
+                area = _polygon_area(ring)
+                if (area >= 0) != want_positive:
+                    ring = list(reversed(ring))
+                normalised.append(ring)
+            contours = normalised
     lo, hi = -margin_em, upm_val + margin_em
     for contour in contours:
         for x, y in contour:

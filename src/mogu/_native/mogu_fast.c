@@ -1901,3 +1901,215 @@ int skeletonize_zhang_suen_c(
     free(pad); free(active); free(del_buf);
     return 0;
 }
+
+
+/* =========================================================================
+ * 18. Closed-ring Douglas-Peucker simplification & multi-contour nesting
+ *     depth for font/union.py
+ * ========================================================================= */
+static void _rdp_mark(
+    const double *pts,
+    int i0,
+    int i1,
+    double tol2,
+    unsigned char *keep
+) {
+    /* Iterative stack-based RDP to avoid recursion depth issues */
+    int sp = 0;
+    int st_a[512], st_b[512];
+    st_a[sp] = i0; st_b[sp] = i1; ++sp;
+    while (sp > 0) {
+        --sp;
+        int a = st_a[sp], b = st_b[sp];
+        if (b <= a + 1) continue;
+        double ax = pts[2 * a], ay = pts[2 * a + 1];
+        double bx = pts[2 * b], by = pts[2 * b + 1];
+        double vx = bx - ax, vy = by - ay;
+        double l2 = vx * vx + vy * vy;
+        double max_d2 = -1.0;
+        int best = -1;
+        for (int k = a + 1; k < b; ++k) {
+            double px = pts[2 * k], py = pts[2 * k + 1];
+            double d2;
+            if (l2 <= 1e-18) {
+                double dx = px - ax, dy = py - ay;
+                d2 = dx * dx + dy * dy;
+            } else {
+                double t = ((px - ax) * vx + (py - ay) * vy) / l2;
+                if (t < 0.0) t = 0.0;
+                else if (t > 1.0) t = 1.0;
+                double qx = ax + t * vx - px;
+                double qy = ay + t * vy - py;
+                d2 = qx * qx + qy * qy;
+            }
+            if (d2 > max_d2) {
+                max_d2 = d2;
+                best = k;
+            }
+        }
+        if (best >= 0 && max_d2 > tol2) {
+            keep[best] = 1;
+            if (sp + 2 <= 512) {
+                st_a[sp] = a; st_b[sp] = best; ++sp;
+                st_a[sp] = best; st_b[sp] = b; ++sp;
+            }
+        }
+    }
+}
+
+/* Simplify a closed polygon ring with tolerance tol, verifying via
+ * clean_simple_polygon_c that simplification preserved simplicity.
+ * Returns simplified vertex count (>= 3) or -1 to fall back to Shapely. */
+int simplify_closed_contour_c(
+    const double *pts_in,
+    int n_in,
+    double tol,
+    double *out_pts
+) {
+    if (n_in < 4 || n_in > 512 || tol <= 0.0) return -1;
+
+    /* Find vertex farthest from vertex 0 to split the closed ring into 2 chains */
+    double x0 = pts_in[0], y0 = pts_in[1];
+    int far_idx = n_in / 2;
+    double best_d2 = -1.0;
+    for (int i = 1; i < n_in; ++i) {
+        double dx = pts_in[2 * i] - x0;
+        double dy = pts_in[2 * i + 1] - y0;
+        double d2 = dx * dx + dy * dy;
+        if (d2 > best_d2) {
+            best_d2 = d2;
+            far_idx = i;
+        }
+    }
+    if (far_idx <= 0 || far_idx >= n_in) return -1;
+
+    unsigned char keep[512];
+    memset(keep, 0, (size_t)n_in);
+    keep[0] = 1;
+    keep[far_idx] = 1;
+
+    double tol2 = tol * tol;
+    /* Chain 1: 0 .. far_idx */
+    _rdp_mark(pts_in, 0, far_idx, tol2, keep);
+
+    /* Chain 2: far_idx .. n_in-1 .. 0 (copy into contiguous buffer) */
+    double chain2[1026];
+    int c2_len = (n_in - far_idx) + 1;
+    for (int k = 0; k < n_in - far_idx; ++k) {
+        chain2[2 * k]     = pts_in[2 * (far_idx + k)];
+        chain2[2 * k + 1] = pts_in[2 * (far_idx + k) + 1];
+    }
+    chain2[2 * (c2_len - 1)]     = pts_in[0];
+    chain2[2 * (c2_len - 1) + 1] = pts_in[1];
+
+    unsigned char keep2[513];
+    memset(keep2, 0, (size_t)c2_len);
+    keep2[0] = 1;
+    keep2[c2_len - 1] = 1;
+    _rdp_mark(chain2, 0, c2_len - 1, tol2, keep2);
+    for (int k = 1; k < n_in - far_idx; ++k) {
+        if (keep2[k]) keep[far_idx + k] = 1;
+    }
+
+    double tmp[1024];
+    int m = 0;
+    for (int i = 0; i < n_in; ++i) {
+        if (keep[i]) {
+            tmp[2 * m]     = floor(pts_in[2 * i] * 100.0 + 0.5) * 0.01;
+            tmp[2 * m + 1] = floor(pts_in[2 * i + 1] * 100.0 + 0.5) * 0.01;
+            ++m;
+        }
+    }
+    if (m < 3) return -1;
+
+    /* Verify topology preservation (no self-intersections introduced) */
+    int chk = clean_simple_polygon_c(tmp, m, 0.0, 1.0, 0, out_pts);
+    if (chk < 3) return -1;
+    return chk;
+}
+
+static inline int _point_in_ring(double px, double py, const double *pts, int n) {
+    int inside = 0;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        double xi = pts[2 * i], yi = pts[2 * i + 1];
+        double xj = pts[2 * j], yj = pts[2 * j + 1];
+        if (((yi > py) != (yj > py)) &&
+            (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) {
+            inside = !inside;
+        }
+    }
+    return inside;
+}
+
+/* Compute nesting depth for K simple contours packed into flat_pts with offsets[0..K].
+ * Uses AABB pre-filter + ray-casting on each contour's first vertex (since unioned
+ * pathops contours are strictly disjoint, any vertex of an inner ring lies strictly
+ * inside its enclosing ring). */
+int contour_nesting_depths_c(
+    const double *flat_pts,
+    const int *offsets,
+    int n_contours,
+    int *out_depths
+) {
+    if (n_contours <= 0) return 0;
+    double *xmin = (double *)malloc((size_t)n_contours * sizeof(double));
+    double *xmax = (double *)malloc((size_t)n_contours * sizeof(double));
+    double *ymin = (double *)malloc((size_t)n_contours * sizeof(double));
+    double *ymax = (double *)malloc((size_t)n_contours * sizeof(double));
+    double *areas = (double *)malloc((size_t)n_contours * sizeof(double));
+    if (!xmin || !xmax || !ymin || !ymax || !areas) {
+        free(xmin); free(xmax); free(ymin); free(ymax); free(areas);
+        return -1;
+    }
+
+    for (int c = 0; c < n_contours; ++c) {
+        int s = offsets[c], e = offsets[c + 1];
+        int n = e - s;
+        if (n < 3) {
+            xmin[c] = xmax[c] = ymin[c] = ymax[c] = 0.0;
+            areas[c] = 0.0;
+            continue;
+        }
+        const double *p = flat_pts + 2 * s;
+        double lx = p[0], hx = p[0], ly = p[1], hy = p[1];
+        double a2 = 0.0;
+        for (int i = 0; i < n; ++i) {
+            double x = p[2 * i], y = p[2 * i + 1];
+            if (x < lx) lx = x;
+            if (x > hx) hx = x;
+            if (y < ly) ly = y;
+            if (y > hy) hy = y;
+            int ni = (i + 1 == n) ? 0 : i + 1;
+            a2 += x * p[2 * ni + 1] - p[2 * ni] * y;
+        }
+        xmin[c] = lx; xmax[c] = hx; ymin[c] = ly; ymax[c] = hy;
+        areas[c] = fabs(0.5 * a2);
+    }
+
+    for (int i = 0; i < n_contours; ++i) {
+        int si = offsets[i], ei = offsets[i + 1];
+        if (ei - si < 3) {
+            out_depths[i] = 0;
+            continue;
+        }
+        /* Probe midpoint of first edge shifted slightly or vertex 0 (disjoint rings) */
+        double px = flat_pts[2 * si];
+        double py = flat_pts[2 * si + 1];
+        int depth = 0;
+        for (int j = 0; j < n_contours; ++j) {
+            if (i == j) continue;
+            /* Enclosing ring must have strictly larger area and enclosing AABB */
+            if (areas[j] <= areas[i]) continue;
+            if (px < xmin[j] || px > xmax[j] || py < ymin[j] || py > ymax[j]) continue;
+            int sj = offsets[j], ej = offsets[j + 1];
+            if (ej - sj < 3) continue;
+            if (_point_in_ring(px, py, flat_pts + 2 * sj, ej - sj)) {
+                ++depth;
+            }
+        }
+        out_depths[i] = depth;
+    }
+
+    free(xmin); free(xmax); free(ymin); free(ymax); free(areas);
+    return 0;
+}

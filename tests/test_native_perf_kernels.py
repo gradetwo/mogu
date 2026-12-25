@@ -257,3 +257,19 @@ def test_stroke_geometry_tokens_exact_parity():
         "width_mean_em": round(mean_w, 3),
     }
     assert tok == expected
+
+
+def test_simplify_closed_contour_and_nesting_depths_native():
+    # Ring with collinear intermediate points should simplify cleanly while staying simple
+    outer = [(0.0, 0.0), (50.0, 0.05), (100.0, 0.0), (100.0, 50.02), (100.0, 100.0), (0.0, 100.0)]
+    simp = nat.simplify_closed_contour_native(outer, tol=0.4)
+    assert simp is not None
+    assert 4 <= len(simp) < len(outer)
+
+    # 3-level nested rings: outer (depth 0), hole (depth 1), island (depth 2)
+    r0 = [(0.0, 0.0), (500.0, 0.0), (500.0, 500.0), (0.0, 500.0)]
+    r1 = [(50.0, 50.0), (450.0, 50.0), (450.0, 450.0), (50.0, 450.0)]
+    r2 = [(150.0, 150.0), (350.0, 150.0), (350.0, 350.0), (150.0, 350.0)]
+    r_aside = [(600.0, 0.0), (800.0, 0.0), (800.0, 200.0), (600.0, 200.0)]
+    depths = nat.contour_nesting_depths_native([r0, r1, r2, r_aside])
+    assert depths == [0, 1, 2, 0]

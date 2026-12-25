@@ -175,6 +175,16 @@ def _load_native_lib() -> ctypes.CDLL | None:
         ]
         lib.skeletonize_zhang_suen_c.restype = ctypes.c_int
 
+        lib.simplify_closed_contour_c.argtypes = [
+            c_dbl_p, ctypes.c_int, ctypes.c_double, c_dbl_p,
+        ]
+        lib.simplify_closed_contour_c.restype = ctypes.c_int
+
+        lib.contour_nesting_depths_c.argtypes = [
+            c_dbl_p, c_int_p, ctypes.c_int, c_int_p,
+        ]
+        lib.contour_nesting_depths_c.restype = ctypes.c_int
+
         _LIB = lib
     except Exception:
         _LIB = None
@@ -806,3 +816,50 @@ def skeletonize_zhang_suen_native(mask: np.ndarray) -> np.ndarray | None:
     if rc != 0:
         return None
     return out > 0
+
+
+def simplify_closed_contour_native(
+    pts: list[tuple[float, float]],
+    tol: float = 0.4,
+) -> list[tuple[float, float]] | None:
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    n = len(pts)
+    if n < 4 or n > 512:
+        return None
+    arr = np.ascontiguousarray(pts, dtype=np.float64)
+    out = np.empty((n, 2), dtype=np.float64)
+    m = int(lib.simplify_closed_contour_c(arr.ctypes.data, n, float(tol), out.ctypes.data))
+    if m < 3:
+        return None
+    return list(zip(out[:m, 0].tolist(), out[:m, 1].tolist()))
+
+
+def contour_nesting_depths_native(
+    contours: list[list[tuple[float, float]]],
+) -> list[int] | None:
+    lib = _load_native_lib()
+    if lib is None or not contours:
+        return None
+    n_c = len(contours)
+    offsets = np.empty(n_c + 1, dtype=np.int32)
+    total = 0
+    for i, c in enumerate(contours):
+        offsets[i] = total
+        total += len(c)
+    offsets[n_c] = total
+    if total == 0:
+        return [0] * n_c
+    flat = np.empty((total, 2), dtype=np.float64)
+    pos = 0
+    for c in contours:
+        ln = len(c)
+        if ln > 0:
+            flat[pos:pos + ln] = c
+            pos += ln
+    depths = np.empty(n_c, dtype=np.int32)
+    rc = int(lib.contour_nesting_depths_c(flat.ctypes.data, offsets.ctypes.data, n_c, depths.ctypes.data))
+    if rc != 0:
+        return None
+    return depths.tolist()
