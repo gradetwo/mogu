@@ -203,6 +203,16 @@ def refine_stage1_with_yanshi(
     }
 
 
+def _sqlite_main_path(conn: sqlite3.Connection) -> str:
+    try:
+        for _seq, name, fname in conn.execute("PRAGMA database_list").fetchall():
+            if str(name) == "main" and fname:
+                return str(fname)
+    except Exception:
+        pass
+    return ""
+
+
 def select_low_confidence_rows(
     conn: sqlite3.Connection,
     *,
@@ -212,9 +222,16 @@ def select_low_confidence_rows(
     datasets: Iterable[str] | None = None,
     calligrapher: str | None = None,
     scan_limit: int = 20000,
+    lake_dir: str | Path | None = None,
+    db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Scan Stage 1 rows, score geometry confidence, return worst ``limit`` below threshold."""
-    conn.row_factory = sqlite3.Row
+    """Scan Stage 1 rows, score geometry confidence, return worst ``limit`` below threshold.
+
+    When ``lake_dir`` points at a native Parquet lake with ``corpus_stage1``, the
+    join runs in DuckDB (native Stage 1 + SQLite control tables) and each
+    candidate carries its full ``_stage1_row`` so ``--write`` can upsert the
+    complete row back into Parquet.
+    """
     where = ["s1.status = 'ok'", "s1.stroke_keypoints_z IS NOT NULL"]
     params: list[Any] = []
     chars = [str(c) for c in (chars or []) if str(c)]
@@ -228,18 +245,46 @@ def select_low_confidence_rows(
     if calligrapher:
         where.append("s1.calligrapher = ?")
         params.append(str(calligrapher))
-    sql = (
-        "SELECT s1.record_id, s1.source_id, s1.dataset_id, s1.char, s1.script, s1.calligrapher, "
-        "s1.stroke_count, s1.structural_json, s1.style_json, s1.stroke_keypoints_z, "
-        "c.bbox_norm_json, im.local_relpath "
-        "FROM corpus_stage1 s1 "
-        "JOIN corpus_characters c ON c.record_id = s1.record_id "
-        "JOIN corpus_images im ON im.source_id = s1.source_id "
-        "WHERE " + " AND ".join(where) + " LIMIT ?"
-    )
-    params.append(int(scan_limit))
+    native_rows = None
+    if lake_dir is not None:
+        from mogu.store import lakehouse as _lh
+        lake = Path(lake_dir).resolve()
+        if _lh.table_exists_native(lake, "corpus_stage1"):
+            dbp = str(db_path or _sqlite_main_path(conn))
+            if not dbp:
+                raise RuntimeError("select_low_confidence_rows native mode needs db_path or a file-backed SQLite connection")
+            qcon = _lh.open_query_connection(dbp, lake, include_sqlite=True)
+            try:
+                sql_native = (
+                    "SELECT s1.*, c.bbox_norm_json, im.local_relpath "
+                    "FROM corpus_stage1 s1 "
+                    "JOIN corpus_characters c ON c.record_id = s1.record_id "
+                    "JOIN corpus_images im ON im.source_id = s1.source_id "
+                    "WHERE " + " AND ".join(where) + " ORDER BY s1.record_id LIMIT ?"
+                )
+                cur = qcon.execute(sql_native, params + [int(scan_limit)])
+                cols = [str(d[0]) for d in (cur.description or [])]
+                native_rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            finally:
+                qcon.close()
+    if native_rows is None:
+        conn.row_factory = sqlite3.Row
+        sql = (
+            "SELECT s1.record_id, s1.source_id, s1.dataset_id, s1.char, s1.script, s1.calligrapher, "
+            "s1.stroke_count, s1.structural_json, s1.style_json, s1.stroke_keypoints_z, "
+            "c.bbox_norm_json, im.local_relpath "
+            "FROM corpus_stage1 s1 "
+            "JOIN corpus_characters c ON c.record_id = s1.record_id "
+            "JOIN corpus_images im ON im.source_id = s1.source_id "
+            "WHERE " + " AND ".join(where) + " LIMIT ?"
+        )
+        native_rows = conn.execute(sql, params + [int(scan_limit)])
+    stage1_cols: list[str] = []
+    if lake_dir is not None:
+        from mogu.store import lakehouse as _lh_cols
+        stage1_cols = list(_lh_cols.read_table_meta(Path(lake_dir).resolve(), "corpus_stage1").get("columns") or [])
     candidates: list[dict[str, Any]] = []
-    for row in conn.execute(sql, params):
+    for row in native_rows:
         try:
             structural = json.loads(row["structural_json"]) if row["structural_json"] else {}
         except Exception:
@@ -249,7 +294,12 @@ def select_low_confidence_rows(
             if float(conf.get("score", 0.0)) >= float(threshold):
                 continue
         try:
-            strokes = json.loads(zlib.decompress(row["stroke_keypoints_z"]).decode("utf-8"))
+            raw_z = row["stroke_keypoints_z"]
+            if isinstance(raw_z, memoryview):
+                raw_z = raw_z.tobytes()
+            elif isinstance(raw_z, str):
+                raw_z = raw_z.encode("latin1")
+            strokes = json.loads(zlib.decompress(raw_z).decode("utf-8"))
         except Exception:
             continue
         if not isinstance(strokes, list) or not strokes:
@@ -273,6 +323,8 @@ def select_low_confidence_rows(
                 "local_relpath": row["local_relpath"],
                 "confidence": conf,
             })
+            if stage1_cols and isinstance(row, dict):
+                candidates[-1]["_stage1_row"] = {c: row.get(c) for c in stage1_cols}
         # Keep memory bounded: sorting all 20k candidates is still cheap, but we only
         # decode until scan_limit and then return the worst `limit`.
     candidates.sort(key=lambda c: (float(c["confidence"].get("score", 0.0)), c["record_id"]))
@@ -296,16 +348,27 @@ def run_refine_low_confidence(
     passes: int | None = 4,
     run_dir: str | Path | None = None,
     progress: bool = True,
+    lake_dir: str | Path | None = None,
+    stage_store: str = "auto",
 ) -> dict[str, Any]:
-    """Run yanshi-fit on low-confidence Stage 1 rows; optionally update ``corpus_stage1``."""
+    """Run yanshi-fit on low-confidence Stage 1 rows; optionally update ``corpus_stage1``.
+
+    In native Parquet-lake mode, Stage 1 is read through DuckDB (joined with
+    SQLite control tables) and accepted refinements are upserted as complete
+    Stage 1 rows into the native table, followed by a typed-projection refresh.
+    """
     db = Path(db_path)
     from mogu.store import lakehouse as _lh
-    if _lh.resolve_stage_lake_dir(db, None, stage_store="auto") is not None:
-        raise RuntimeError(
-            "yanshi-refine reads/writes Stage 1 directly in SQLite; this database uses the "
-            "Parquet-native stage lake. Run against a SQLite-backed copy, or rerun Stage 1 "
-            "after applying refinements through the native pipeline."
-        )
+    lake = _lh.resolve_stage_lake_dir(db, lake_dir, stage_store=stage_store)
+    native_mode = False
+    if lake is not None:
+        lake = Path(lake).resolve()
+        if _lh.table_exists_native(lake, "corpus_stage1"):
+            native_mode = True
+        else:
+            raise FileNotFoundError(
+                f"stage_store requested native lake at {lake} but native corpus_stage1 is missing"
+            )
     cache = Path(cache_dir)
     fit_bin = fit_bin or cfg.yanshi.fit_bin
     out_root = Path(run_dir) if run_dir else (cfg.paths.runs / "stage1_yanshi_refine")
@@ -320,8 +383,11 @@ def run_refine_low_confidence(
             datasets=datasets,
             calligrapher=calligrapher,
             scan_limit=scan_limit,
+            lake_dir=lake if native_mode else None,
+            db_path=db,
         )
         results: list[dict[str, Any]] = []
+        native_updates: list[dict[str, Any]] = []
         for row in rows:
             rec = row["record_id"]
             entry: dict[str, Any] = {
@@ -423,25 +489,53 @@ def run_refine_low_confidence(
             if rejected_reason:
                 entry["rejected_reason"] = rejected_reason
             if accept:
+                compressed_strokes = zlib.compress(
+                    json.dumps(new_strokes, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 6
+                )
+                structural_text = json.dumps(structural_new, ensure_ascii=False, separators=(",", ":"))
                 entry["_new_row"] = {
                     "record_id": rec,
                     "stroke_count": len(new_strokes),
-                    "stroke_keypoints_z": zlib.compress(
-                        json.dumps(new_strokes, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), 6
-                    ),
-                    "structural_json": json.dumps(structural_new, ensure_ascii=False, separators=(",", ":")),
+                    "stroke_keypoints_z": compressed_strokes,
+                    "structural_json": structural_text,
                 }
+                if native_mode and write:
+                    base = dict(row.get("_stage1_row") or {})
+                    base.update({
+                        "record_id": rec,
+                        "stroke_count": len(new_strokes),
+                        "stroke_keypoints_z": compressed_strokes,
+                        "structural_json": structural_text,
+                    })
+                    native_updates.append(base)
             results.append(entry)
+        written_rows = 0
         if write:
-            for e in results:
-                nr = e.pop("_new_row", None)
-                if not nr:
-                    continue
-                conn.execute(
-                    "UPDATE corpus_stage1 SET stroke_count=?, stroke_keypoints_z=?, structural_json=? WHERE record_id=?",
-                    (nr["stroke_count"], nr["stroke_keypoints_z"], nr["structural_json"], nr["record_id"]),
-                )
-            conn.commit()
+            if native_mode:
+                if native_updates and lake is not None:
+                    writer = _lh.ParquetStageWriter(
+                        lake, db, "corpus_stage1", mode="upsert", primary_key=("record_id",),
+                    )
+                    for i in range(0, len(native_updates), 500):
+                        writer.append(native_updates[i:i + 500])
+                    written_rows = len(native_updates)
+                    # Append-only parts keep small refinements cheap; rebuild the
+                    # derived Stage 1 feature projection so summaries see new rows.
+                    _lh.refresh_typed_projections(lake, db_path=db, tables=("corpus_stage1_features",))
+                    _lh.refresh_lake_duckdb(lake, db_path=None)
+                for e in results:
+                    e.pop("_new_row", None)
+            else:
+                for e in results:
+                    nr = e.pop("_new_row", None)
+                    if not nr:
+                        continue
+                    conn.execute(
+                        "UPDATE corpus_stage1 SET stroke_count=?, stroke_keypoints_z=?, structural_json=? WHERE record_id=?",
+                        (nr["stroke_count"], nr["stroke_keypoints_z"], nr["structural_json"], nr["record_id"]),
+                    )
+                    written_rows += 1
+                conn.commit()
         else:
             for e in results:
                 e.pop("_new_row", None)
@@ -452,6 +546,8 @@ def run_refine_low_confidence(
         "limit": limit,
         "scanned_scope": "corpus_stage1",
         "write": bool(write),
+        "written_rows": written_rows,
+        "stage1_storage": "parquet-native" if native_mode else "sqlite",
         "candidates": len(rows),
         "refined": sum(1 for r in results if r.get("status") == "refined"),
         "rejected": sum(1 for r in results if r.get("status") == "rejected_no_gain"),

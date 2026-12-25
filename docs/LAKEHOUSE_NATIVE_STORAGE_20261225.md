@@ -78,7 +78,7 @@ os/v2/
 `--stage-store auto|sqlite|parquet` and `--lake-dir` are available on:
 `corpus stage01`, `corpus stage2`, `corpus stage23`, `corpus stage3`, `corpus morphology`,
 `corpus stage-summary`, `corpus stage2-summary`, `corpus stage3-summary`,
-`corpus morphology-summary`.
+`corpus morphology-summary`, `corpus yanshi-refine`, and `scripts/enrich_page_metadata.py`.
 
 Without migration, all existing SQLite workflows and tests behave exactly as before.
 
@@ -89,6 +89,8 @@ Without migration, all existing SQLite workflows and tests behave exactly as bef
 | Stage 0/1 (`stage01.py`) | In native mode, parent preloads existing `source_id -> record_id` sets from lake, skips fully-processed sources without spawning work, and passes only per-source remaining IDs to workers. Workers keep using read-only SQLite for control tables (`corpus_sources/characters/images`). Writes go through `ParquetStageWriter`. |
 | Stage 2 (`stage2.py`) | Native mode streams `corpus_stage1 LEFT JOIN corpus_stage2` through DuckDB in bounded chunks; `skip_existing` anti-join is evaluated by DuckDB, not empty SQLite. Writes through `ParquetStageWriter`. |
 | Morphology (`morphology.py`) | Workers open one read-only DuckDB connection joining SQLite control tables (`sqlite_scan`) with native Stage 2. Source selection and resume detection run in DuckDB. Writes through `ParquetStageWriter`; typed projection refresh is limited to `corpus_morphology_metrics`. |
+| Stage 1 refine (`yanshi_refine.py`, `corpus yanshi-refine`) | In native mode candidate selection joins DuckDB `corpus_stage1` with SQLite `corpus_characters`/`corpus_images`; accepted refinements upsert complete Stage 1 rows through `ParquetStageWriter` (append-only part), then refresh `corpus_stage1_features` and `lake.duckdb`. SQLite mode is unchanged. |
+| Page enrichment (`page_enrichment.py`, `scripts/enrich_page_metadata.py`) | Lexicon statistics and unknown-script page aggregation run in DuckDB joining SQLite source/character control tables with native Stage 2 (`GROUP BY ALL` in DuckDB). High-confidence author backfills upsert complete Stage 2 rows (blank `calligrapher` only) through `ParquetStageWriter` (append-only part) and refresh `lake.duckdb`; enrichment control tables stay in SQLite. |
 | Stage 3 (`stage3.py`) | Native DuckDB reader; prefers typed `corpus_morphology_metrics` (`to_json` of numeric row); replace-mode writers + atomic commit. |
 | GlyphIR bridge (`bridge.py`) | `glyphs.source_sha256` stores SHA256 of the Stage 2/Stage 0 inputs that produced the IR. Re-ingest skips unchanged glyphs (`skipped_unchanged`), records `source_hash_changed`, and regenerates changed rows. Old DBs get the column via idempotent `ALTER TABLE`. `glyph_irs.parquet` exports `ir_sha256`; the Parquet IR cache validates expected hashes and falls back to files on mismatch. |
 | L1 category skeleton (`stats/category.py`) | Optional `skip_fresh` (CLI default on) computes an input fingerprint (version, charset, gates, provenance weights, feature keys, chassis stat, per-glyph `glyph_id/ir_sha256/provenance/script`). Unchanged builds return the existing meta with `skipped_fresh=true`. |
@@ -177,26 +179,29 @@ The copy remained fully readable after migration; control-plane counts were unch
 
 ## 6. Validation
 
-* Full pytest suite: `236` passed, 2 skipped (existing skips).
+* Full pytest suite: `238` passed, 2 skipped (240 collected; existing skips).
 * New tests in `tests/test_lakehouse_native.py`:
   * native Stage 0/1 run + resume + migration verification + native summary;
   * native Stage 0/1 → Stage 2 → Morphology chain;
   * SQLite → Parquet cutover followed by native Stage 2 (including `skip_existing`), native Stage 3
     (replace idempotency), native GlyphIR bridge (incremental skip), L1/L2 `skip_fresh` reuse and
     fingerprint invalidation on changed IR hash;
-  * CLI `corpus migrate-stage-tables --verify-only`.
+  * CLI `corpus migrate-stage-tables --verify-only`;
+  * native `yanshi-refine`: DuckDB candidate selection, full-row Parquet Stage 1 upsert preserving untouched fields, typed projection refresh;
+  * native page enrichment: DuckDB lexicon/page aggregation and blank-author Stage 2 Parquet backfill while SQLite control tables remain authoritative.
 
 ## 7. Known boundaries / follow-ups
 
-* `corpus yanshi-refine` still reads/writes `corpus_stage1` directly in SQLite; in native mode it now
-  fails fast with a clear error instead of reading an empty placeholder table. Run it against a
-  SQLite-backed copy, or extend it to read/write the native Parquet table.
+* `corpus yanshi-refine` now supports native Parquet Stage 1. Accepted refinements are appended as a
+  small upsert part without rewriting/compacting the full base table, so repeated refinement runs
+  should be followed by a periodic lake compaction/rebuild to bound part count.
 * `corpus infer-scripts` reads native `corpus_stage1` via DuckDB for counts; with `--write` it
   updates `corpus_characters` only and reports `stage1_rerun_required=true` in native mode (Stage 1
   rows pick up the inferred script on the next Stage 1 run).
-* `scripts/enrich_page_metadata.py` (`page_enrichment.py`) joins `corpus_stage2` directly in SQLite;
-  in native mode it now fails fast with a clear message rather than producing an empty page list.
-  It must be run before cutover or extended to DuckDB views.
+* `scripts/enrich_page_metadata.py` (`page_enrichment.py`) now reads native Stage 2 through DuckDB,
+  keeps enrichment metadata/source/character updates in SQLite control tables, and backfills missing
+  Stage 2 calligrapher values via an append-only Parquet upsert part. `--stage-store sqlite` still
+  forces the legacy SQLite Stage 2 path (requires the SQLite `corpus_stage2` table).
 * Migration is one-way for SQLite rows unless `--keep-sqlite` was used; keep a copy of `index.sqlite`
   if you want a SQLite rollback after a full cutover. Native Parquet tables can always be read via
   the DuckDB views to reconstruct SQLite if needed.

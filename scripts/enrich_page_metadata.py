@@ -31,22 +31,26 @@ def main() -> int:
     ap.add_argument("--apply", action="store_true", help="write enrichment table and backfill high-confidence source fields")
     ap.add_argument("--visual-labels", default=None, help="JSON map source_id -> script from visual review (fills only missing scripts)")
     ap.add_argument("--no-export", action="store_true")
+    ap.add_argument("--lake-dir", default=None, help="Parquet-native lake dir (default: <db_dir>/lake)")
+    ap.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto",
+                    help="Read/write Stage 2 from native Parquet lake when available (auto), or force sqlite/parquet")
     args = ap.parse_args()
 
     dataset_ids = args.dataset or ["gtang666/CalliTrain", "gtang666/CalliBench"]
-    from mogu.store import lakehouse as _lh
-    if _lh.resolve_stage_lake_dir(args.db, None, stage_store="auto") is not None:
-        print(
-            "ERROR: page enrichment joins corpus_stage2 in SQLite, but this database has been "
-            "migrated to the Parquet-native stage lake. Run it before the cutover, or extend "
-            "collect_page_rows to query DuckDB lake views.",
-            file=sys.stderr,
-        )
-        return 2
+    stage_kwargs = {"lake_dir": args.lake_dir, "stage_store": args.stage_store}
     conn = sqlite3.connect(args.db)
     conn.row_factory = sqlite3.Row
-    lexicon = build_lexicon(conn)
-    raw_rows = collect_page_rows(conn, dataset_ids)
+    try:
+        lexicon = build_lexicon(conn, **stage_kwargs)
+        raw_rows = collect_page_rows(conn, dataset_ids, **stage_kwargs)
+    except Exception as exc:
+        print(f"ERROR: page enrichment failed to read Stage 2: {type(exc).__name__}: {exc}", file=sys.stderr)
+        conn.close()
+        return 2
+    from mogu.store import lakehouse as _lh
+    native_lake = _lh.resolve_stage_lake_dir(args.db, args.lake_dir, stage_store=args.stage_store)
+    if args.stage_store == "sqlite":
+        native_lake = None
     visual_applied = 0
     if args.visual_labels:
         visual_applied = apply_visual_labels(raw_rows, load_visual_script_labels(args.visual_labels))
@@ -64,9 +68,10 @@ def main() -> int:
         "script_visual_review": sum(r.get("script_source") == "visual_review" for r in rows),
         "visual_labels_applied": visual_applied,
         "layout_filled": sum(bool(r.get("layout")) for r in rows),
+        "stage2_storage": "parquet-native" if native_lake is not None else "sqlite",
     }
     if args.apply:
-        summary.update(write_enrichment(conn, rows, apply=True))
+        summary.update(write_enrichment(conn, rows, apply=True, **stage_kwargs))
         conn.commit()
     if not args.no_export:
         summary["exports"] = export_enrichment(rows, Path(args.out_dir))

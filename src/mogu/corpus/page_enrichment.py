@@ -58,8 +58,121 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def build_lexicon(conn: sqlite3.Connection) -> dict[str, Any]:
-    """Build author/dynasty/script statistics from existing corpus rows."""
+def _sqlite_db_path(conn: sqlite3.Connection) -> str:
+    try:
+        for _seq, name, fname in conn.execute("PRAGMA database_list").fetchall():
+            if str(name) == "main" and fname:
+                return str(fname)
+    except Exception:
+        pass
+    return ""
+
+
+def _resolve_enrich_lake(
+    conn: sqlite3.Connection,
+    lake_dir: str | Path | None = None,
+    stage_store: str = "auto",
+) -> Path | None:
+    """Return the native lake dir when page enrichment should read/write Stage 2 there."""
+    if str(stage_store or "auto").lower() == "sqlite":
+        return None
+    dbp = _sqlite_db_path(conn)
+    if not dbp:
+        if str(stage_store or "auto").lower() == "parquet":
+            raise RuntimeError("native page enrichment needs a file-backed SQLite connection for the control tables")
+        return None
+    from mogu.store import lakehouse as _lh
+    lake = _lh.resolve_stage_lake_dir(dbp, lake_dir, stage_store=stage_store)
+    if lake is None:
+        return None
+    lake = Path(lake).resolve()
+    if _lh.table_exists_native(lake, "corpus_stage2"):
+        return lake
+    if str(stage_store or "auto").lower() == "parquet":
+        raise FileNotFoundError(f"native corpus_stage2 is missing under {lake}")
+    return None
+
+
+def _query_dicts(
+    conn: sqlite3.Connection,
+    lake: Path | None,
+    sql: str,
+    params: Iterable[Any] = (),
+) -> list[dict[str, Any]]:
+    params = list(params)
+    if lake is not None:
+        from mogu.store import lakehouse as _lh
+        dbp = _sqlite_db_path(conn)
+        qcon = _lh.open_query_connection(dbp, lake, include_sqlite=True)
+        try:
+            cur = qcon.execute(sql, params)
+            cols = [str(d[0]) for d in (cur.description or [])]
+            return [dict(zip(cols, r)) for r in cur.fetchall()]
+        finally:
+            qcon.close()
+    cur = conn.execute(sql, params)
+    cols = [str(d[0]) for d in (cur.description or [])]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def _backfill_native_stage2(
+    lake: Path,
+    db_path: str,
+    author_by_source: dict[str, str],
+) -> int:
+    """Upsert calligrapher backfills into the Parquet-native Stage 2 table."""
+    if not author_by_source:
+        return 0
+    from mogu.store import lakehouse as _lh
+
+    src_ids = sorted(author_by_source)
+    qcon = _lh.open_query_connection(db_path, lake, include_sqlite=False)
+    try:
+        placeholders = ",".join("?" for _ in src_ids)
+        cur = qcon.execute(
+            f"SELECT * FROM corpus_stage2 WHERE source_id IN ({placeholders}) "
+            "AND (calligrapher IS NULL OR TRIM(calligrapher) = '')",
+            src_ids,
+        )
+        cols = [str(d[0]) for d in (cur.description or [])]
+        rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    finally:
+        qcon.close()
+    updated = 0
+    out_rows: list[dict[str, Any]] = []
+    for r in rows:
+        author = author_by_source.get(str(r.get("source_id") or ""))
+        if not author:
+            continue
+        r = dict(r)
+        r["calligrapher"] = author
+        out_rows.append(r)
+        updated += 1
+    if out_rows:
+        writer = _lh.ParquetStageWriter(
+            lake, db_path, "corpus_stage2", mode="upsert", primary_key=("record_id",),
+        )
+        for i in range(0, len(out_rows), 2000):
+            writer.append(out_rows[i:i + 2000])
+        # Append-only parts are immediately visible through DuckDB views; refresh
+        # the persistent query DB without compacting the 1.3GB Stage 2 base.
+        _lh.refresh_lake_duckdb(lake, db_path=None)
+    return updated
+
+
+def build_lexicon(
+    conn: sqlite3.Connection,
+    *,
+    lake_dir: str | Path | None = None,
+    stage_store: str = "auto",
+) -> dict[str, Any]:
+    """Build author/dynasty/script statistics from existing corpus rows.
+
+    When the database uses the Parquet-native lake, Stage 2 is read through
+    DuckDB (joined with the SQLite control tables) instead of an empty SQLite
+    placeholder table.
+    """
+    lake = _resolve_enrich_lake(conn, lake_dir, stage_store)
     author_counts: Counter[str] = Counter()
     dynasty_counts: dict[str, Counter[str]] = defaultdict(Counter)
     script_counts: dict[str, Counter[str]] = defaultdict(Counter)
@@ -76,14 +189,16 @@ def build_lexicon(conn: sqlite3.Connection) -> dict[str, Any]:
     else:
         author_expr = "c.calligrapher"
         join = ""
-    rows = conn.execute(
-        f"""SELECT {author_expr} AS author, c.dynasty, s2.effective_script, COUNT(*)
+    rows = _query_dicts(
+        conn, lake,
+        f"""SELECT {author_expr} AS author, c.dynasty, s2.effective_script, COUNT(*) AS n
            FROM corpus_characters c JOIN corpus_stage2 s2 ON s2.record_id = c.record_id
            {join}
            WHERE {author_expr} IS NOT NULL AND TRIM({author_expr}) <> ''
-           GROUP BY 1, 2, 3"""
-    ).fetchall()
-    for author, dynasty, script, n in rows:
+           GROUP BY 1, 2, 3""",
+    )
+    for r in rows:
+        author, dynasty, script, n = r["author"], r["dynasty"], r["effective_script"], r["n"]
         author = str(author).strip()
         author_counts[author] += int(n)
         if dynasty:
@@ -92,14 +207,16 @@ def build_lexicon(conn: sqlite3.Connection) -> dict[str, Any]:
             script_counts[author][str(script)] += int(n)
 
     if has_enrichment:
-        source_rows = conn.execute(
-            """SELECT CASE WHEN e.source_id IS NOT NULL THEN e.original_calligrapher ELSE s.calligrapher END,
-                      CASE WHEN e.source_id IS NOT NULL THEN e.original_dynasty ELSE s.dynasty END
-               FROM corpus_sources s LEFT JOIN corpus_source_enrichment e ON e.source_id = s.source_id"""
+        source_rows = _query_dicts(
+            conn, lake,
+            """SELECT CASE WHEN e.source_id IS NOT NULL THEN e.original_calligrapher ELSE s.calligrapher END AS author,
+                      CASE WHEN e.source_id IS NOT NULL THEN e.original_dynasty ELSE s.dynasty END AS dynasty
+               FROM corpus_sources s LEFT JOIN corpus_source_enrichment e ON e.source_id = s.source_id""",
         )
     else:
-        source_rows = conn.execute("SELECT calligrapher, dynasty FROM corpus_sources")
-    for author, dynasty in source_rows:
+        source_rows = _query_dicts(conn, lake, "SELECT calligrapher AS author, dynasty FROM corpus_sources")
+    for r in source_rows:
+        author, dynasty = r["author"], r["dynasty"]
         if author and dynasty:
             dynasty_counts[str(author).strip()][str(dynasty).strip()] += 100
 
@@ -331,8 +448,15 @@ def apply_visual_labels(rows: list[dict[str, Any]], labels: dict[str, str]) -> i
     return n
 
 
-def collect_page_rows(conn: sqlite3.Connection, dataset_ids: list[str]) -> list[dict[str, Any]]:
+def collect_page_rows(
+    conn: sqlite3.Connection,
+    dataset_ids: list[str],
+    *,
+    lake_dir: str | Path | None = None,
+    stage_store: str = "auto",
+) -> list[dict[str, Any]]:
     """Aggregate one row per source page with unknown effective script."""
+    lake = _resolve_enrich_lake(conn, lake_dir, stage_store)
     placeholders = ",".join("?" for _ in dataset_ids)
     has_enrichment = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='corpus_source_enrichment'"
@@ -351,7 +475,12 @@ def collect_page_rows(conn: sqlite3.Connection, dataset_ids: list[str]) -> list[
         source_cols = """s.calligrapher, s.dynasty, s.script, s.script_label,
                    s.work_title, s.layout"""
         join = ""
-    rows = conn.execute(
+    # DuckDB requires every selected non-aggregate column in GROUP BY; its
+    # ``GROUP BY ALL`` expresses the original SQLite ``GROUP BY s.source_id``
+    # functional-dependency grouping.  SQLite keeps its original clause.
+    group_clause = "GROUP BY ALL" if lake is not None else "GROUP BY s.source_id"
+    rows = _query_dicts(
+        conn, lake,
         f"""SELECT s.source_id, s.dataset_id, s.image_filename, s.image_url, s.source_path,
                    s.image_width, s.image_height, s.license, s.commercial_use_allowed,
                    s.char_count_actual, {source_cols},
@@ -366,14 +495,13 @@ def collect_page_rows(conn: sqlite3.Connection, dataset_ids: list[str]) -> list[
             JOIN corpus_stage2 s2 ON s2.record_id = c.record_id
             {join}
             WHERE s.dataset_id IN ({placeholders})
-            GROUP BY s.source_id
+            {group_clause}
             HAVING SUM(CASE WHEN s2.effective_script = 'unknown' THEN 1 ELSE 0 END) = COUNT(c.record_id)
             ORDER BY s.dataset_id, s.source_id""",
         dataset_ids,
-    ).fetchall()
+    )
     out: list[dict[str, Any]] = []
-    for row in rows:
-        d = dict(row)
+    for d in rows:
         d["line_text"] = d.pop("line_texts") or ""
         out.append(d)
     return out
@@ -544,8 +672,17 @@ def ensure_table(conn: sqlite3.Connection) -> None:
     )
 
 
-def write_enrichment(conn: sqlite3.Connection, rows: list[dict[str, Any]], *, apply: bool = True) -> dict[str, Any]:
+def write_enrichment(
+    conn: sqlite3.Connection,
+    rows: list[dict[str, Any]],
+    *,
+    apply: bool = True,
+    lake_dir: str | Path | None = None,
+    stage_store: str = "auto",
+) -> dict[str, Any]:
     ensure_table(conn)
+    lake = _resolve_enrich_lake(conn, lake_dir, stage_store)
+    native_author_by_source: dict[str, str] = {}
     placeholders = ",".join("?" for _ in ENRICH_COLUMNS)
     sql = f"INSERT OR REPLACE INTO corpus_source_enrichment ({','.join(ENRICH_COLUMNS)}) VALUES ({placeholders})"
     conn.executemany(sql, [tuple(r.get(c) for c in ENRICH_COLUMNS) for r in rows])
@@ -602,15 +739,21 @@ def write_enrichment(conn: sqlite3.Connection, rows: list[dict[str, Any]], *, ap
                 if new_script:
                     updated_script_chars += cur.rowcount
             if new_author:
-                cur = conn.execute(
-                    """UPDATE corpus_stage2 SET calligrapher = COALESCE(calligrapher, ?)
-                       WHERE source_id = ?""",
-                    (new_author, r["source_id"]),
-                )
-                updated_stage2 += cur.rowcount
+                if lake is not None:
+                    native_author_by_source[str(r["source_id"])] = str(new_author)
+                else:
+                    cur = conn.execute(
+                        """UPDATE corpus_stage2 SET calligrapher = COALESCE(calligrapher, ?)
+                           WHERE source_id = ?""",
+                        (new_author, r["source_id"]),
+                    )
+                    updated_stage2 += cur.rowcount
+    if apply and lake is not None and native_author_by_source:
+        updated_stage2 = _backfill_native_stage2(lake, _sqlite_db_path(conn), native_author_by_source)
     return {"rows": len(rows), "updated_sources": updated_sources, "updated_chars": updated_chars,
             "updated_stage2": updated_stage2, "updated_script_sources": updated_script_sources,
-            "updated_script_chars": updated_script_chars}
+            "updated_script_chars": updated_script_chars,
+            "stage2_storage": "parquet-native" if lake is not None else "sqlite"}
 
 
 def export_enrichment(rows: list[dict[str, Any]], out_dir: Path) -> dict[str, str]:

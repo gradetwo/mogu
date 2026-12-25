@@ -1428,6 +1428,8 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             passes=int(args.passes),
             run_dir=args.run_dir,
             progress=not bool(args.quiet),
+            lake_dir=getattr(args, "lake_dir", None),
+            stage_store=str(getattr(args, "stage_store", "auto") or "auto"),
         )
         if args.out:
             out_path = Path(args.out)
@@ -1869,6 +1871,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_yr.add_argument("--work-size", type=int, default=128)
     p_yr.add_argument("--passes", type=int, default=4)
     p_yr.add_argument("--run-dir", default=None)
+    p_yr.add_argument("--lake-dir", default=None, help="Parquet-native lake dir (default: <db_dir>/lake)")
+    p_yr.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
     p_yr.add_argument("--quiet", action="store_true")
     p_yr.add_argument("--out", default=None)
     p_yr.set_defaults(func=_cmd_corpus)

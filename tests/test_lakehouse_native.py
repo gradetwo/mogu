@@ -290,3 +290,170 @@ def test_native_stage01_stage2_morphology_pipeline(tmp_path: Path):
     con.close()
     summary = summarize_morphology(db, stage_store="auto")
     assert summary["coverage"]["morphology_rows_total"] == 1
+
+
+def test_native_yanshi_refine_reads_and_upserts_parquet_stage1(tmp_path: Path, tmp_cfg, monkeypatch):
+    from mogu.corpus import yanshi_refine
+
+    cache = tmp_path / "cache"
+    (cache / "images" / "test" / "ds").mkdir(parents=True)
+    _draw_glyph(cache / "images" / "test" / "ds" / "row_00000.jpg")
+    db = tmp_path / "index.sqlite"
+    conn = init_db(db)
+    sid, ds = "refine-s", "test/ds"
+    _insert_source(conn, sid, dataset_id=ds)
+    _insert_char(conn, "r1", sid, "十", dataset_id=ds, calligrapher="测试书家", bbox=[0.1, 0.05, 0.9, 0.95])
+    _insert_image(conn, sid, ds, "images/test/ds/row_00000.jpg")
+    _insert_stage0(conn, "r1", sid, "十", dataset_id=ds)
+    old_strokes = [{"stroke_class": "dian", "centerline_simplified": [[0, 0], [1, 0]]} for _ in range(8)]
+    _insert_stage1(conn, "r1", sid, "十", "kai", old_strokes)
+    conn.commit()
+    conn.close()
+
+    lake = db.parent / "lake"
+    migrate_stage_tables(db, lake, vacuum=False, progress=False)
+    assert lh.table_exists_native(lake, "corpus_stage1")
+
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    cands = yanshi_refine.select_low_confidence_rows(
+        conn, threshold=0.6, limit=5, scan_limit=100, lake_dir=lake, db_path=db,
+    )
+    conn.close()
+    assert [c["record_id"] for c in cands] == ["r1"]
+    assert cands[0]["_stage1_row"]["source_id"] == sid
+    assert cands[0]["_stage1_row"]["calligrapher"] == "测试书家"
+
+    monkeypatch.setattr(yanshi_refine, "load_gray_image", lambda p: np.zeros((64, 64), dtype=np.uint8))
+    monkeypatch.setattr(yanshi_refine, "crop_with_bbox", lambda gray, bbox: (np.zeros((64, 64), dtype=np.uint8), (0, 0, 64, 64), {}))
+    new_strokes = [
+        {
+            "stroke_class": "heng",
+            "centerline_simplified": [[0, 0], [10, 0], [20, 0]],
+            "centerline_fit": {"max_error_em": 3.0, "bezier_error_em": 16.0},
+        }
+        for _ in range(4)
+    ]
+    monkeypatch.setattr(
+        yanshi_refine,
+        "refine_stage1_with_yanshi",
+        lambda old, **kwargs: {
+            "strokes": new_strokes,
+            "ir_doc": {"glyphs": []},
+            "quality": {"metrics": {"topology_ok": True, "actual_strokes": 4}},
+            "ir_path": str(Path(kwargs["out_dir"]) / "ir.json"),
+        },
+    )
+    summary = yanshi_refine.run_refine_low_confidence(
+        tmp_cfg, db_path=db, cache_dir=cache, threshold=0.6, limit=2, write=True,
+        run_dir=tmp_path / "refine", progress=False, lake_dir=lake,
+    )
+    assert summary["refined"] == 1 and summary["errors"] == 0
+    assert summary["stage1_storage"] == "parquet-native"
+    assert summary["written_rows"] == 1
+
+    conn = sqlite3.connect(db)
+    assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='corpus_stage1'").fetchone()[0] == 0
+    conn.close()
+    row = lh.query_lake_one(
+        db, lake,
+        "SELECT stroke_count, stroke_keypoints_z, structural_json, calligrapher, quality_grade, ink_bbox_json "
+        "FROM corpus_stage1 WHERE record_id='r1'",
+    )
+    assert row is not None
+    assert row["stroke_count"] == 4
+    raw = row["stroke_keypoints_z"]
+    raw = raw.tobytes() if isinstance(raw, memoryview) else raw
+    strokes = json.loads(zlib.decompress(raw).decode("utf-8"))
+    assert len(strokes) == 4 and strokes[0]["yanshi_refined"] is True
+    structural = json.loads(row["structural_json"])
+    assert structural["yanshi_refine"]["source"] == "yanshi-fit fit-single"
+    assert structural["geometry_confidence"]["score"] > 0.6
+    # Full-row upsert preserved untouched Stage 1 fields.
+    assert row["calligrapher"] == "测试书家" and row["quality_grade"] == "A" and row["ink_bbox_json"] == "[100,100,900,900]"
+    feat = lh.query_lake_one(db, lake, "SELECT COUNT(*) AS n FROM corpus_stage1_features WHERE record_id='r1'")
+    assert feat is not None and feat["n"] == 1
+
+
+def test_native_page_enrichment_reads_and_backfills_parquet_stage2(tmp_path: Path):
+    from mogu.corpus import page_enrichment
+
+    db = tmp_path / "index.sqlite"
+    conn = init_db(db)
+    ds = "gtang666/CalliTrain"
+    # Known author page: provides the author/dynasty prior lexicon.
+    conn.execute(
+        """INSERT INTO corpus_sources(source_id, dataset_id, source_kind, calligrapher, dynasty, script,
+           script_label, image_filename, image_width, image_height, char_count_actual, metadata_json, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("s-known", ds, "test", "于右任", "民国", "running", "行书", "known.jpg", 100, 100, 1, "{}", "2026-01-01T00:00:00+00:00"),
+    )
+    _insert_char(conn, "r-known", "s-known", "右", script="running", dataset_id=ds, calligrapher="于右任")
+    conn.execute("UPDATE corpus_characters SET dynasty='民国' WHERE record_id='r-known'")
+    # Unknown-script page to enrich (author missing, s2 effective_script unknown).
+    conn.execute(
+        """INSERT INTO corpus_sources(source_id, dataset_id, source_kind, calligrapher, dynasty, script,
+           script_label, image_filename, image_width, image_height, char_count_actual, metadata_json, created_at)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("s-unk", ds, "test", None, None, None, None, "unk.jpg", 100, 100, 1, "{}", "2026-01-01T00:00:00+00:00"),
+    )
+    _insert_char(conn, "r-unk", "s-unk", "不", script="unknown", dataset_id=ds, calligrapher=None)
+    conn.execute(
+        "UPDATE corpus_characters SET dynasty=NULL, line_text='不', ground_truth_text='右任' WHERE record_id='r-unk'"
+    )
+    strokes_blob = zlib.compress(json.dumps([{"stroke_class": "heng"}], ensure_ascii=False).encode("utf-8"), 6)
+    conn.execute(
+        """INSERT INTO corpus_stage2(record_id, source_id, dataset_id, char, script, effective_script,
+           calligrapher, status, quality_grade, rule_mode, stroke_count, structural_json, style_json,
+           strokes_z, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("r-known", "s-known", ds, "右", "running", "running", "于右任", "ok", "A", "strict", 1, "{}", "{}",
+         strokes_blob, "2026-01-01T00:00:00+00:00"),
+    )
+    conn.execute(
+        """INSERT INTO corpus_stage2(record_id, source_id, dataset_id, char, script, effective_script,
+           calligrapher, status, quality_grade, rule_mode, stroke_count, structural_json, style_json,
+           strokes_z, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        ("r-unk", "s-unk", ds, "不", None, "unknown", None, "ok", "B", "fallback", 1, "{}", "{}",
+         strokes_blob, "2026-01-01T00:00:00+00:00"),
+    )
+    conn.commit()
+    conn.close()
+
+    lake = db.parent / "lake"
+    migrate_stage_tables(db, lake, vacuum=False, progress=False)
+    assert lh.table_exists_native(lake, "corpus_stage2")
+
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    lexicon = page_enrichment.build_lexicon(conn, lake_dir=lake)
+    assert lexicon["authors"]["于右任"] >= 1
+    raw_rows = page_enrichment.collect_page_rows(conn, [ds], lake_dir=lake)
+    assert [r["source_id"] for r in raw_rows] == ["s-unk"]
+    rows = [page_enrichment.enrich_row(r, lexicon) for r in raw_rows]
+    assert rows[0]["author"] == "于右任"
+    assert rows[0]["author_source"] == "text_tail_alias"
+    assert rows[0]["author_confidence"] >= 0.75
+
+    summary = page_enrichment.write_enrichment(conn, rows, apply=True, lake_dir=lake)
+    conn.commit()
+    assert summary["stage2_storage"] == "parquet-native"
+    assert summary["updated_stage2"] == 1
+    assert summary["updated_sources"] == 1
+    assert conn.execute("SELECT calligrapher FROM corpus_sources WHERE source_id='s-unk'").fetchone()[0] == "于右任"
+    assert conn.execute("SELECT calligrapher FROM corpus_characters WHERE record_id='r-unk'").fetchone()[0] == "于右任"
+    assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='corpus_stage2'").fetchone()[0] == 0
+    conn.close()
+
+    row = lh.query_lake_one(
+        db, lake,
+        "SELECT calligrapher, status, quality_grade, stroke_count, strokes_z FROM corpus_stage2 WHERE record_id='r-unk'",
+    )
+    assert row is not None
+    assert row["calligrapher"] == "于右任"
+    assert row["status"] == "ok" and row["quality_grade"] == "B" and row["stroke_count"] == 1
+    raw = row["strokes_z"]
+    raw = raw.tobytes() if isinstance(raw, memoryview) else raw
+    assert json.loads(zlib.decompress(raw).decode("utf-8")) == [{"stroke_class": "heng"}]
+    # Known row untouched; only the backfilled row got a new part.
+    known = lh.query_lake_one(db, lake, "SELECT calligrapher FROM corpus_stage2 WHERE record_id='r-known'")
+    assert known is not None and known["calligrapher"] == "于右任"
