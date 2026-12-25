@@ -1571,7 +1571,22 @@ def run_font_pipeline(
         glyph_rows = repo.query_glyphs(master_id=master_id, accepted=True)
         if authentic_only:
             glyph_rows = [r for r in glyph_rows if r.get("provenance_grade") in ("authentic", "tracing_copy")]
-        glyph_irs = [repo.load_ir(r) for r in glyph_rows]
+        from mogu.ir.geometry_quality import is_geometry_acceptable_for_font
+
+        geometry_filtered_observed_count = 0
+        min_geometry_score = float(cfg.gates.font_min_geometry_score)
+        kept_rows: list[dict[str, Any]] = []
+        glyph_irs: list[dict[str, Any]] = []
+        for _row in glyph_rows:
+            _ir = repo.load_ir(_row)
+            if not is_geometry_acceptable_for_font(
+                _ir, script=str(style or _row.get("script") or ""), min_score=min_geometry_score
+            ):
+                geometry_filtered_observed_count += 1
+                continue
+            kept_rows.append(_row)
+            glyph_irs.append(_ir)
+        glyph_rows = kept_rows
         if not glyph_irs:
             raise ValueError(f"No accepted glyphs found for master '{master_id}'")
         # Infer script from the master's own glyphs when not explicitly supplied; the old
@@ -1682,12 +1697,16 @@ def run_font_pipeline(
         sm.transition("compiled", payload={"build_id": res.build_id, "compiled_count": res.compiled_count})
 
         build_dir = res.manifest_path.parent
-        if skeleton_bridged_count:
+        if skeleton_bridged_count or geometry_filtered_observed_count:
             try:
                 _m = json.loads(res.manifest_path.read_text(encoding="utf-8"))
-                _m["l1_skeleton_bridged_count"] = skeleton_bridged_count
-                _m["l1_skeleton_fallback_available_count"] = len(skeleton_fallback_irs)
-                _m["l1_skeleton_source"] = f"layer1_categories/{resolved_style}/skeleton.jsonl"
+                if skeleton_bridged_count:
+                    _m["l1_skeleton_bridged_count"] = skeleton_bridged_count
+                    _m["l1_skeleton_fallback_available_count"] = len(skeleton_fallback_irs)
+                    _m["l1_skeleton_source"] = f"layer1_categories/{resolved_style}/skeleton.jsonl"
+                if geometry_filtered_observed_count:
+                    _m["geometry_filtered_observed_count"] = geometry_filtered_observed_count
+                    _m["geometry_filter_min_score"] = min_geometry_score
                 atomic_write_json(res.manifest_path, _m)
             except Exception:
                 pass
@@ -1718,12 +1737,27 @@ def run_font_pipeline(
             and blank_count == 0
             and structural_count > 0
         ):
-            q_chars = sorted({str(ch) for ch, reasons in structural_issues.items() if reasons and reasons != ["blank"]})
             # Quarantine at most 1% of the compile set (hard cap 64) so normal
             # script-specific dense-glyph outliers cannot block the entire font,
             # while a systemic defect (>1%) still fails the release gate.
             max_q = max(1, min(64, int(len(glyph_irs) * 0.01)))
-            if 0 < len(q_chars) <= max_q and len(glyph_irs) > len(q_chars):
+            quarantined_set: set[str] = set()
+            # Raster density thresholds are relative to the run's mean ink ratio;
+            # excluding the first batch lowers the mean slightly and can expose a
+            # second small outlier batch. Iterate (bounded) until the rebuilt font
+            # is clean or the cap/systemic-defect condition is reached.
+            for _qpass in range(4):
+                q_chars = sorted(
+                    {
+                        str(ch)
+                        for ch, reasons in (structural_issues or {}).items()
+                        if reasons and reasons != ["blank"] and str(ch) not in quarantined_set
+                    }
+                )
+                if not q_chars or len(quarantined_set) + len(q_chars) > max_q:
+                    break
+                if len(glyph_irs) <= len(q_chars):
+                    break
                 q_set = set(q_chars)
                 kept_irs = [ir for ir in glyph_irs if str(ir.get("char") or "") not in q_set]
                 kept_by_char: dict[str, list[dict[str, Any]]] = {}
@@ -1767,21 +1801,26 @@ def run_font_pipeline(
                 )
                 coverage = analyze_ttf_coverage(res.ttf_path)
                 raster_check = sheets.get("raster_check") or {}
-                quarantined_glyphs = [
-                    {"char": ch, "issues": list(structural_issues.get(ch) or []), "reason": "raster_structural_quarantine"}
-                    for ch in q_chars
-                ]
-                for qg in quarantined_glyphs:
+                for ch in q_chars:
+                    qg = {
+                        "char": ch,
+                        "issues": list(structural_issues.get(ch) or []),
+                        "reason": "raster_structural_quarantine",
+                    }
+                    quarantined_glyphs.append(qg)
                     queue.enqueue(
-                        glyph_id=f"font_quarantine:{master_id}:{qg['char']}",
+                        glyph_id=f"font_quarantine:{master_id}:{ch}",
                         reason="font_raster_structural_quarantined:" + ",".join(str(x) for x in qg["issues"]),
                         evidence_paths=[str(build_dir / "qa_sheets")],
                         agent_verdict_id=None,
-                        metadata={"item_type": "font_raster_quarantine", "build_id": res.build_id, "master_id": master_id, "char": qg["char"], "issues": qg["issues"]},
+                        metadata={"item_type": "font_raster_quarantine", "build_id": res.build_id, "master_id": master_id, "char": ch, "issues": qg["issues"]},
                     )
+                    quarantined_set.add(ch)
                 structural_issues = raster_check.get("structural_issues") or {}
                 blank_count = int(raster_check.get("blank_count", 0))
                 structural_count = int(raster_check.get("structural_failed_count", 0))
+                if blank_count > 0 or structural_count == 0:
+                    break
 
         ink_artifacts = _export_ink_artifacts(
             build_dir,

@@ -536,10 +536,28 @@ def compact_table(lake_dir: str | Path, table: str, *, quiet: bool = True) -> di
             from mogu.store.analytics import _apply_duckdb_safe_limits
             _apply_duckdb_safe_limits(con)
             select_sql = _dedupe_select_sql(lake, table, meta)
-            con.execute(
+            copy_sql = (
                 f"COPY ({select_sql}) TO {_sql_literal(str(tmp))} "
                 f"(FORMAT PARQUET, COMPRESSION ZSTD)"
             )
+            try:
+                con.execute(copy_sql)
+            except Exception as exc:  # retry OOM with single-threaded higher memory ceiling
+                if "OutOfMemory" not in type(exc).__name__ and "Out of Memory" not in str(exc):
+                    raise
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+                con.close()
+                con = duckdb.connect()
+                try:
+                    con.execute("SET memory_limit='5GB'")
+                    con.execute("SET threads=1")
+                    con.execute("SET preserve_insertion_order=false")
+                except Exception:
+                    pass
+                con.execute(copy_sql)
             rows = _parquet_rows(tmp)
             os.replace(tmp, base)
         except Exception:

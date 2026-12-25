@@ -19,6 +19,7 @@ from mogu.config import MoguConfig
 from mogu.ingest.provenance import is_allowed_in_category_skeleton, provenance_weight
 from mogu.ir import fast_json
 from mogu.ir.canonical import atomic_write_json, canonical_script, sha256_json
+from mogu.ir.geometry_quality import ir_geometry_metrics, is_low_geometry
 from mogu.stats.alignment import (
     compute_pca_modes,
     match_strokes_hungarian,
@@ -248,14 +249,28 @@ def _category_build_char_record(
     priors = list(row.get("stroke_order_priors") or ["heng"] * max(1, int(row.get("stroke_count", 1))))
     obs_irs: list[dict[str, Any]] = []
     chassis_entry = chassis_map.get(ch)
+    strict_count = cat in ("kai", "clerical", "seal")
+    expected_count = 0
+    try:
+        expected_count = int(row.get("stroke_count") or 0)
+    except (TypeError, ValueError):
+        expected_count = 0
     for _gid, _ir_path, _w in obs_locators:
         ir0 = normalize_ir_for_components(load_ir_fn(_ir_path), chassis_entry)
+        gm0 = ir_geometry_metrics(ir0)
+        if gm0:
+            try:
+                score0 = float(gm0.get("geometry_score"))
+            except (TypeError, ValueError):
+                score0 = None
+            if is_low_geometry(ir0) or (score0 is not None and score0 < 0.58):
+                continue
         prov0 = ir0.get("provenance") if isinstance(ir0.get("provenance"), dict) else {}
         conf0 = float(ir0.get("quality", {}).get("confidence", 0.75))
         obs_irs.append({
             "char": ch,
             "provenance": {"master_id": prov0.get("master_id", "")},
-            "quality": {"confidence": conf0},
+            "quality": {"confidence": conf0, "metrics": dict(gm0) if gm0 else {}},
             "_weight": float(_w),
             "strokes": [
                 {
@@ -267,6 +282,11 @@ def _category_build_char_record(
                 for st in (ir0.get("strokes") or [])
             ],
         })
+    if strict_count and expected_count > 0:
+        # For kai/clerical/seal the chassis stroke count is a hard topological prior;
+        # an observation whose skeleton count disagrees (extra fleck/chain or merged
+        # stroke) must not become the L1 reference or a mixed single-source skeleton.
+        obs_irs = [ir for ir in obs_irs if len(ir.get("strokes") or []) == expected_count]
     n_obs = len(obs_irs)
     n_masters = len({ir["provenance"]["master_id"] for ir in obs_irs})
 
@@ -278,7 +298,26 @@ def _category_build_char_record(
     if n_obs >= 2:
         source = "observed"
         backoff_levels = [0] * len(comps)
-        ref_ir = obs_irs[0]
+
+        def _ref_rank(ir: dict[str, Any]) -> tuple[Any, ...]:
+            gm = ((ir.get("quality") or {}).get("metrics") or {}) if isinstance(ir.get("quality"), dict) else {}
+            try:
+                gscore = float(gm.get("geometry_score")) if gm.get("geometry_score") is not None else 0.5
+            except (TypeError, ValueError):
+                gscore = 0.5
+            geom_ok = 0 if str(gm.get("geometry_level") or "").lower() == "low" else 1
+            count_match = 1 if (expected_count > 0 and len(ir.get("strokes") or []) == expected_count) else 0
+            count_delta = abs(len(ir.get("strokes") or []) - expected_count) if expected_count > 0 else 0
+            conf = float((ir.get("quality") or {}).get("confidence", 0.75))
+            weight = float(ir.get("_weight", 1.0))
+            if strict_count:
+                return (count_match, geom_ok, round(gscore, 4), round(conf, 4), weight, -count_delta)
+            # Running/cursive ligatures legitimately change stroke counts; geometry
+            # confidence is the primary reference-quality signal there.
+            return (geom_ok, round(gscore, 4), count_match, round(conf, 4), weight, -count_delta)
+
+        ref_ir = max(obs_irs, key=_ref_rank)
+        others = [ir for ir in obs_irs if ir is not ref_ir]
         ref_strokes = ref_ir["strokes"]
         ref_resampled = [
             resample_centerline(st["centerline_em"], st["widths_em"], k=16) for st in ref_strokes
@@ -289,9 +328,9 @@ def _category_build_char_record(
         aligned_curves: list[list[np.ndarray]] = [[c] for c, _ in ref_resampled]
         aligned_widths: list[list[float]] = [[float(np.mean(w))] for _, w in ref_resampled]
         aligned_weights: list[list[float]] = [
-            [float(obs_irs[0].get("_weight", 1.0))] for _ in ref_strokes
+            [float(ref_ir.get("_weight", 1.0))] for _ in ref_strokes
         ]
-        for ir in obs_irs[1:]:
+        for ir in others:
             cand_strokes = ir["strokes"]
             if not cand_strokes:
                 continue

@@ -73,6 +73,12 @@ import numpy as np
 from typing import Any, Iterable
 
 from mogu.config import MoguConfig
+from mogu.ir.geometry_quality import (
+    DEFAULT_MIN_GEOMETRY_SCORE,
+    effective_confidence,
+    geometry_metrics_from_structural,
+    is_geometry_acceptable,
+)
 from mogu.ir.validate import ValidationError, validate_ir
 from mogu.store.db import ensure_glyph_columns
 from mogu.store.repository import Repository
@@ -309,7 +315,12 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
 
 
 def stage2_row_to_glyph_ir(
-    row: dict[str, Any], *, confidence: float | None = None, validate: bool = True
+    row: dict[str, Any],
+    *,
+    confidence: float | None = None,
+    validate: bool = True,
+    min_confidence: float = 0.65,
+    min_geometry_score: float = DEFAULT_MIN_GEOMETRY_SCORE,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Convert one joined Stage 0+Stage 2 row into a validated canonical GlyphIR.
 
@@ -355,7 +366,7 @@ def stage2_row_to_glyph_ir(
     prov_class = str(row.get("provenance_class") or "authentic")
     prov_grade = _PROV_GRADE_MAP.get(prov_class, "later_copy")
     q_grade = str(row.get("quality_grade") or row.get("stage0_quality_grade") or "A")
-    conf = float(confidence) if confidence is not None else _CONF_BY_GRADE.get(q_grade.upper(), 0.80)
+    grade_conf = float(confidence) if confidence is not None else _CONF_BY_GRADE.get(q_grade.upper(), 0.80)
 
     structural: dict[str, Any] = {}
     prior_log: dict[str, Any] = {}
@@ -366,6 +377,26 @@ def stage2_row_to_glyph_ir(
             prior_log = json.loads(row["prior_log_json"]) or {}
     except Exception:
         structural, prior_log = {}, {}
+
+    # Stage-1 geometry confidence gates and ranks the bridged glyph.  Legacy rows
+    # without that block keep the previous grade-only confidence and accepted=True.
+    geom_metrics = geometry_metrics_from_structural(structural)
+    conf = grade_conf
+    accepted = True
+    quality_metrics: dict[str, Any] = {}
+    if geom_metrics:
+        if confidence is None:
+            conf = effective_confidence(grade_conf, geom_metrics)
+        quality_metrics.update(geom_metrics)
+        quality_metrics["grade_confidence"] = round(max(0.0, min(1.0, grade_conf)), 4)
+        quality_metrics["geometry_gate_min_score"] = round(float(min_geometry_score), 4)
+        accepted = bool(
+            is_geometry_acceptable(
+                {"quality": {"metrics": geom_metrics}},
+                min_score=float(min_geometry_score),
+            )
+            and conf >= float(min_confidence)
+        )
 
     rec_key = hashlib.sha1(record_id.encode("utf-8")).hexdigest()[:16]
     glyph_id = f"{master_id}/{source_id}/{ch}/{rec_key}"
@@ -406,8 +437,9 @@ def stage2_row_to_glyph_ir(
             "ink_bbox": structural.get("ink_bbox"),
         },
         "quality": {
-            "accepted": True,
+            "accepted": bool(accepted),
             "confidence": round(max(0.0, min(1.0, conf)), 4),
+            **({"metrics": quality_metrics} if quality_metrics else {}),
         },
     }
     if validate:
@@ -728,7 +760,12 @@ def ingest_stage2_glyphs(
                 # invariants (non-empty strokes, matching point/width lengths) are enforced
                 # for every row by the converter itself.
                 check_schema = seen <= 20 or seen % 500 == 0
-                ir, reason = stage2_row_to_glyph_ir(row, validate=check_schema)
+                ir, reason = stage2_row_to_glyph_ir(
+                    row,
+                    validate=check_schema,
+                    min_confidence=float(cfg.gates.skeleton_min_confidence),
+                    min_geometry_score=float(cfg.gates.font_min_geometry_score),
+                )
                 if ir is None:
                     counts["failed"] += 1
                     failed_reasons[str(reason or "unknown")] += 1
@@ -774,7 +811,7 @@ def ingest_stage2_glyphs(
                             ir_sha,
                             str(src.get("crop_sha256", "")),
                             float(qual.get("confidence", 0.0)),
-                            1,
+                            1 if bool(qual.get("accepted", True)) else 0,
                             str(src.get("plate_id", "")),
                             BRIDGE_RUN_ID,
                             created,

@@ -138,8 +138,76 @@ def crop_with_bbox(
 # ---------------------------------------------------------------------------
 # Stage 0 visual screening
 # ---------------------------------------------------------------------------
-def _select_ink_mask(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float, str]:
-    """Downscale for metrics, choose dark-ink vs light-ink polarity, return mask."""
+def _mask_component_stats(mask: np.ndarray) -> tuple[int, int, float, int]:
+    """Return ``(total_components, significant_components, largest_ratio, ink_px)``."""
+    total_px = int(mask.sum())
+    if total_px <= 0:
+        return 0, 0, 0.0, 0
+    n, _labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
+    if n <= 1:
+        return 0, 0, 0.0, total_px
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    significant = int(np.count_nonzero(areas >= max(3, int(total_px * 0.005))))
+    largest_ratio = float(areas.max()) / max(1, total_px)
+    return int(len(areas)), significant, largest_ratio, total_px
+
+
+def _background_normalized_ink_mask(mg: np.ndarray, polarity: str) -> np.ndarray:
+    """Estimate paper/stone background and threshold ink relative to it.
+
+    Global Otsu over the whole crop captures halftone/paper grain as hundreds of
+    isolated ink specks when the crop is small or the paper texture is rough (classic
+    ``CalliTrain`` row 949 style scans).  A large morphological background estimate
+    (dilate for dark ink, erode for light ink) followed by delta-Otsu keeps solid ink
+    interiors while removing textured background, then a 3x3 open/close and relative
+    component filter removes residual flecks without harming real dots (typically
+    >0.5% of ink area).
+    """
+    h, w = mg.shape[:2]
+    if min(h, w) < 6 or mg.size < 64:
+        return np.zeros(mg.shape, dtype=bool)
+    k = int(max(9, min(h, w) * 0.22)) | 1
+    k = max(3, min(k, (min(h, w) // 2) * 2 - 1))
+    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    if polarity == "light_ink":
+        bg = cv2.erode(mg, ker)
+    else:
+        bg = cv2.dilate(mg, ker)
+    bg = cv2.GaussianBlur(bg, (0, 0), max(1.0, k / 3.0))
+    if polarity == "light_ink":
+        diff = mg.astype(np.float32) - bg.astype(np.float32)
+    else:
+        diff = bg.astype(np.float32) - mg.astype(np.float32)
+    diff8 = np.clip(diff, 0.0, 255.0).astype(np.uint8)
+    if int(diff8.max()) < 6:
+        return np.zeros(mg.shape, dtype=bool)
+    thr, _ = cv2.threshold(diff8, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    cut = max(float(thr), 5.0)
+    m = diff8 > cut
+    u = m.astype(np.uint8) * 255
+    ker3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    u = cv2.morphologyEx(u, cv2.MORPH_OPEN, ker3)
+    u = cv2.morphologyEx(u, cv2.MORPH_CLOSE, ker3)
+    m = u > 0
+    total = int(m.sum())
+    if total <= 0:
+        return m
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), 8)
+    if n <= 1:
+        return m
+    min_area = max(5, int(total * 0.0025))
+    keep_idx = [i for i in range(1, n) if int(stats[i, cv2.CC_STAT_AREA]) >= min_area]
+    if not keep_idx:
+        return m
+    lut = np.zeros(n, dtype=bool)
+    lut[keep_idx] = True
+    return lut[labels]
+
+
+def _select_ink_mask_details(
+    gray: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float, float, str, dict[str, Any]]:
+    """Like :func:`_select_ink_mask` but also report binarisation diagnostics."""
     h, w = gray.shape[:2]
     if max(h, w) > 192:
         sc = 192.0 / max(h, w)
@@ -150,7 +218,7 @@ def _select_ink_mask(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, f
     blur = float(cv2.Laplacian(mg, cv2.CV_64F).var())
     contrast = float(mg.std())
     if float(mg.max()) - float(mg.min()) < 8.0:
-        return mg, np.zeros(mg.shape, dtype=bool), blur, contrast, "flat"
+        return mg, np.zeros(mg.shape, dtype=bool), blur, contrast, "flat", {"binarization": "flat"}
     thr_val, _ = cv2.threshold(mg, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     dark = mg <= thr_val
     light = mg > thr_val
@@ -169,28 +237,66 @@ def _select_ink_mask(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, f
         m, pol = light, "light_ink"
     if score(m) >= 99.0 and min(sd, sl) < 99.0:
         m, pol = (dark, "dark_ink") if sd <= sl else (light, "light_ink")
+
+    n0, sig0, lr0, ink0 = _mask_component_stats(m)
+    mode = "otsu"
+    n1 = n0
+    # Switch to background-normalized binarisation only when global Otsu looks
+    # fragmented/noisy, and accept the candidate only when it preserves the main ink
+    # mass.  Clean crops keep byte-identical masks to previous pipeline revisions.
+    noisy = (n0 > 12) or (sig0 > 6) or (lr0 < 0.55) or (ink0 > 0.50 * mg.size)
+    if noisy and pol != "flat":
+        cand = _background_normalized_ink_mask(mg, pol)
+        n1, sig1, lr1, ink1 = _mask_component_stats(cand)
+        if (
+            ink1 > 0
+            and 0.004 <= (ink1 / max(1, mg.size)) <= 0.60
+            and (ink0 <= 0 or float(lr1) >= 0.55 * max(float(lr0), 1e-6))
+            and ink1 >= 0.25 * max(1, ink0)
+            and (n1 < n0 or sig1 < sig0)
+            and lr1 >= 0.55
+        ):
+            m = cand
+            mode = "background_normalized"
+    return mg, m, blur, contrast, pol, {
+        "binarization": mode,
+        "raw_components": n0,
+        "raw_significant_components": sig0,
+        "raw_largest_component_ratio": round(float(lr0), 4),
+        "selected_components": n1 if mode == "background_normalized" else n0,
+    }
+
+
+def _select_ink_mask(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float, str]:
+    """Downscale for metrics, choose dark-ink vs light-ink polarity, return mask."""
+    mg, m, blur, contrast, pol, _meta = _select_ink_mask_details(gray)
     return mg, m, blur, contrast, pol
 
 
 def _cleanup_mask(mask: np.ndarray) -> tuple[np.ndarray, int, int, float]:
-    """Remove sub-pixel speckles; return cleaned mask, total components, significant, largest ratio."""
+    """Remove specks and boundary fragments; return mask, total, significant, largest ratio."""
     u = mask.astype(np.uint8) * 255
     n, labels, stats, _ = cv2.connectedComponentsWithStats(u, 8)
     total_px = int(mask.sum())
     if n <= 1 or total_px <= 0:
         return mask, 0, 0, 0.0
     areas = stats[1:, cv2.CC_STAT_AREA]
-    min_area = max(2, int(total_px * 0.0004))
-    keep_idx = np.nonzero(areas >= min_area)[0] + 1
     significant = int(np.count_nonzero(areas >= max(3, int(total_px * 0.005))))
     largest_ratio = float(areas.max()) / max(1, total_px)
-    if len(keep_idx) == 0:
-        return mask, int(len(areas)), significant, largest_ratio
+    # Suppress paper-grain specks (<0.15% ink area).  Keep every larger component
+    # (including detached dots and strokes touching the crop edge): a real short stroke
+    # can be <1% of the glyph's ink mass, and the background-normalised path already
+    # removes neighbour/paper fragments before this conservative pass.
+    min_area = max(3, int(total_px * 0.0015))
+    keep_idx = [idx for idx in range(1, n) if int(stats[idx, cv2.CC_STAT_AREA]) >= min_area]
+    if not keep_idx:
+        keep_idx = [int(np.argmax(areas)) + 1]
     if len(keep_idx) == len(areas):
         return mask, int(len(areas)), significant, largest_ratio
     lut = np.zeros(n, dtype=np.uint8)
     lut[keep_idx] = 1
-    return lut[labels].astype(bool), int(len(areas)), significant, largest_ratio
+    cleaned = lut[labels].astype(bool)
+    return cleaned, int(len(areas)), significant, largest_ratio
 
 
 def _quality_from_source_meta(source_meta: dict[str, Any]) -> str | None:
@@ -272,8 +378,12 @@ def compute_stage0_from_crop(
     The mask is reused by Stage 1 to avoid a second threshold pass.
     """
     h, w = crop.shape[:2]
-    metrics_gray, mask_raw, blur, contrast, polarity = _select_ink_mask(crop)
-    mask, total_comps, sig_comps, largest_ratio = _cleanup_mask(mask_raw)
+    metrics_gray, mask_sel, blur, contrast, polarity, mask_meta = _select_ink_mask_details(crop)
+    mask, total_comps, sig_comps, largest_ratio = _cleanup_mask(mask_sel)
+    final_comps, final_sig, final_lr, _final_px = _mask_component_stats(mask)
+    if final_comps > 0:
+        sig_comps = final_sig
+        largest_ratio = final_lr
     ink_px = int(mask.sum())
     ink_ratio = float(ink_px) / max(1, mask.size)
     if ink_px > 0:
@@ -375,6 +485,10 @@ def compute_stage0_from_crop(
             {
                 "thresholds_version": "stage0-v1",
                 "polarity": polarity,
+                "binarization": mask_meta.get("binarization", "otsu"),
+                "raw_ink_components": int(mask_meta.get("raw_components", 0)),
+                "raw_ink_components_significant": int(mask_meta.get("raw_significant_components", 0)),
+                "raw_largest_component_ratio": float(mask_meta.get("raw_largest_component_ratio", 0.0)),
                 "min_side": int(min_side),
                 "blur_score": round(blur, 3),
                 "contrast": round(contrast, 3),
@@ -389,7 +503,7 @@ def compute_stage0_from_crop(
             }
         ),
     }
-    return fields, metrics_gray, (mask_raw if polarity != "flat" else np.zeros_like(mask_raw))
+    return fields, metrics_gray, (mask if polarity != "flat" else np.zeros_like(mask))
 
 
 # ---------------------------------------------------------------------------

@@ -74,9 +74,19 @@ def glyph_quality_rank(ir_doc: dict[str, Any]) -> tuple[Any, ...]:
     topo_ok = 1 if metrics.get("topology_ok") else 0
     count_ok = 1 if metrics.get("topology_count_ok", True) else 0
     iou = round(_finite_float(metrics.get("soft_iou"), 0.0), 6)
+    # Corpus bridge stores Stage-1 geometry confidence under custom geometry_* keys
+    # (keeping yanshi's topology_count_ok contract untouched).  Prefer clean geometry
+    # and chassis-compatible stroke counts over noisier duplicates of the same char.
+    geometry_level = str(metrics.get("geometry_level") or "").strip().lower()
+    geom_ok = 1 if geometry_level != "low" else 0
+    geom_count_ok = 1 if metrics.get("geometry_stroke_count_ok", True) else 0
+    geom_score = round(_finite_float(metrics.get("geometry_score"), -1.0), 6)
     confidence = round(_finite_float(quality.get("confidence"), 0.0), 6)
     loss = round(_finite_float(metrics.get("total_loss"), 1e9), 6)
-    return (approved, count_ok, topo_ok, iou, confidence, not_rejected, -loss)
+    return (
+        approved, count_ok, topo_ok, iou, geom_ok, geom_count_ok,
+        geom_score, confidence, not_rejected, -loss,
+    )
 
 
 def glyph_ir_is_better(cand: dict[str, Any], cur: dict[str, Any]) -> bool:

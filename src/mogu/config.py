@@ -91,6 +91,7 @@ class VisionConfig:
 class GatesConfig:
     ingest_min_confidence: float = 0.50
     skeleton_min_confidence: float = 0.65
+    font_min_geometry_score: float = 0.62
     fit_pass_overall: float = 88.0
     fit_pass_structure: float = 85.0
     fit_pass_min_dimension: float = 82.0
@@ -224,6 +225,7 @@ def load_config(config_path: str | Path | None = None, root_override: str | Path
     gates = GatesConfig(
         ingest_min_confidence=float(g_sec.get("ingest_min_confidence", 0.50)),
         skeleton_min_confidence=float(g_sec.get("skeleton_min_confidence", 0.65)),
+        font_min_geometry_score=float(g_sec.get("font_min_geometry_score", 0.62)),
         fit_pass_overall=float(g_sec.get("fit_pass_overall", 88.0)),
         fit_pass_structure=float(g_sec.get("fit_pass_structure", 85.0)),
         fit_pass_min_dimension=float(g_sec.get("fit_pass_min_dimension", 82.0)),
