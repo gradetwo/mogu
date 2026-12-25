@@ -875,6 +875,7 @@ def build_master_style_pack_job(payload: tuple[Any, ...]) -> dict[str, Any]:
             version=str(version),
             _cache=_WORKER_STYLE_CACHE,
             skip_fresh=bool(skip_fresh),
+            workers=1,  # outer --all-corpus pool already parallelizes across masters
         )
         return {
             "ok": True,
