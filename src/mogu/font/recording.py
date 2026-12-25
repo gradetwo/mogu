@@ -152,6 +152,58 @@ def _extract_stroke_widths(stroke: dict[str, Any], n_pts: int) -> np.ndarray:
     return np.full(n_pts, max(base_w, 1e-4), dtype=np.float64)
 
 
+def _extract_stroke_centerline(stroke: dict[str, Any]) -> np.ndarray:
+    """Return an (N, 2) float64 centerline from polyline or cubic Bézier segments."""
+    raw = stroke.get("centerline_em") or stroke.get("centerline")
+    if raw:
+        pts = np.asarray(raw, dtype=np.float64)
+        if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
+            return pts[:, :2]
+
+    bez = stroke.get("centerline_bezier")
+    if not isinstance(bez, list) or not bez:
+        return np.empty((0, 2), dtype=np.float64)
+
+    chunks: list[np.ndarray] = []
+    for seg in bez:
+        if not isinstance(seg, dict):
+            return np.empty((0, 2), dtype=np.float64)
+        try:
+            p0 = np.asarray(seg["p0"][:2], dtype=np.float64)
+            c1 = np.asarray(seg["c1"][:2], dtype=np.float64)
+            c2 = np.asarray(seg["c2"][:2], dtype=np.float64)
+            p1 = np.asarray(seg["p1"][:2], dtype=np.float64)
+        except Exception:
+            return np.empty((0, 2), dtype=np.float64)
+        if min(len(p0), len(c1), len(c2), len(p1)) < 2:
+            return np.empty((0, 2), dtype=np.float64)
+        approx_len = (
+            math.hypot(float(c1[0] - p0[0]), float(c1[1] - p0[1]))
+            + math.hypot(float(c2[0] - c1[0]), float(c2[1] - c1[1]))
+            + math.hypot(float(p1[0] - c2[0]), float(p1[1] - c2[1]))
+        )
+        chord_step = 18.0 if approx_len > 2.5 else 0.025
+        steps = max(4, min(64, int(math.ceil(approx_len / chord_step))))
+        t = np.linspace(0.0, 1.0, steps + 1, dtype=np.float64)[:, None]
+        mt = 1.0 - t
+        q = (mt**3) * p0 + 3.0 * (mt**2) * t * c1 + 3.0 * mt * (t**2) * c2 + (t**3) * p1
+        if chunks and math.hypot(float(q[0, 0] - chunks[-1][-1, 0]), float(q[0, 1] - chunks[-1][-1, 1])) < 1e-4:
+            q = q[1:]
+        if len(q) > 0:
+            chunks.append(q)
+
+    if not chunks:
+        return np.empty((0, 2), dtype=np.float64)
+    arr = np.concatenate(chunks, axis=0)
+    if len(arr) >= 2:
+        step_d = np.hypot(np.diff(arr[:, 0]), np.diff(arr[:, 1]))
+        keep = np.empty(len(arr), dtype=bool)
+        keep[0] = True
+        keep[1:] = step_d >= 1e-4
+        arr = arr[keep]
+    return arr if len(arr) >= 2 else np.empty((0, 2), dtype=np.float64)
+
+
 def glyph_ir_to_ink_recording(
     ir_doc: dict[str, Any],
     *,
@@ -181,10 +233,12 @@ def glyph_ir_to_ink_recording(
 
     # Detect whether coordinates are normalized [0, 1] or UPM [0, 1000]
     all_coords = []
+    extracted_centerlines: list[np.ndarray] = []
     for st in raw_strokes:
-        pts = np.asarray(st.get("centerline_em") or st.get("centerline") or [], dtype=np.float64)
-        if pts.ndim == 2 and pts.shape[0] > 0 and pts.shape[1] >= 2:
-            all_coords.append(pts[:, :2])
+        pts = _extract_stroke_centerline(st)
+        extracted_centerlines.append(pts)
+        if pts.shape[0] > 0:
+            all_coords.append(pts)
     coord_scale = 1.0
     if all_coords:
         stacked = np.vstack(all_coords)
@@ -208,11 +262,10 @@ def glyph_ir_to_ink_recording(
     recorded_strokes: list[np.ndarray] = []
     max_width_px = canvas_size * 0.06
 
-    for st in raw_strokes:
-        pts = np.asarray(st.get("centerline_em") or st.get("centerline") or [], dtype=np.float64)
-        if pts.ndim != 2 or pts.shape[0] < 2 or pts.shape[1] < 2:
+    for st, raw_pts in zip(raw_strokes, extracted_centerlines):
+        if raw_pts.shape[0] < 2:
             continue
-        pts = pts[:, :2] / coord_scale
+        pts = raw_pts / coord_scale
         n = pts.shape[0]
         widths = _extract_stroke_widths(st, n) / coord_scale
         w_max = max(float(np.max(widths)), 1e-4)

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -417,7 +419,18 @@ def export_bare_transparent_png(
     rgba = extract_bare_transparent_ink(np.asarray(pil_img), premultiplied=premultiplied)
     out_path = Path(output_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = out_path.with_name(f".{out_path.name}.tmp")
-    Image.fromarray(rgba, mode="RGBA").save(tmp_path, format="PNG")
-    tmp_path.replace(out_path)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=out_path.parent, prefix=f".{out_path.name}.", suffix=".tmp"
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        Image.fromarray(rgba, mode="RGBA").save(tmp_path, format="PNG")
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return out_path

@@ -137,3 +137,54 @@ def test_bare_transparent_ink_extraction_and_png_export(tmp_path: Path) -> None:
     reloaded = np.asarray(Image.open(out_png))
     assert reloaded.shape == (2, 2, 4)
     np.testing.assert_array_equal(reloaded, rgba)
+
+
+def test_glyph_ir_to_ink_recording_supports_bezier_only_strokes() -> None:
+    """GlyphIR strokes with only centerline_bezier (UPM 1000 scale) must synthesize cleanly."""
+    ir_doc = {
+        "char": "乙",
+        "glyph_id": "test_bezier_only",
+        "script": "kai",
+        "strokes": [
+            {
+                "centerline_bezier": [
+                    {"p0": [150.0, 750.0], "c1": [350.0, 750.0], "c2": [550.0, 750.0], "p1": [750.0, 750.0]},
+                    {"p0": [750.0, 750.0], "c1": [750.0, 550.0], "c2": [750.0, 350.0], "p1": [750.0, 150.0]},
+                ],
+                "width_em": 60.0,
+            }
+        ],
+    }
+    rec = glyph_ir_to_ink_recording(ir_doc, canvas_size=512.0)
+    dec = decode_recording(rec)
+    assert len(dec["strokes"]) == 1
+    arr = dec["strokes"][0]
+    assert arr.shape[0] >= 10
+    # Coordinates must stay inside the 512x512 canvas (UPM 1000 auto-detected)
+    assert float(np.min(arr[:, 1:3])) >= 0.0
+    assert float(np.max(arr[:, 1:3])) <= 512.0
+    # Sharp 90-deg junction must still trigger corner pressure boost
+    assert float(np.max(arr[:, 3])) > float(np.min(arr[:, 3])) + 0.10
+
+
+def test_export_bare_transparent_png_concurrent_safe(tmp_path: Path) -> None:
+    """Concurrent writes to the same bare PNG path must not collide on temp filenames."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    img = Image.fromarray(
+        np.full((16, 16, 3), 255, dtype=np.uint8),
+        mode="RGB",
+    )
+    out_png = tmp_path / "shared_bare.png"
+
+    def _write(_: int) -> Path:
+        return export_bare_transparent_png(img, out_png)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_write, range(24)))
+
+    assert all(p == out_png for p in results)
+    assert out_png.exists()
+    # No leftover temp files in directory
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+    assert leftovers == []
