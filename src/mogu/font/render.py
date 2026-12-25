@@ -394,3 +394,30 @@ def render_font_qa_sheets(
         "rendered_glyph_count": len(chars),
         "raster_check": raster_check,
     }
+
+
+def export_bare_transparent_png(
+    image: Image.Image | Path | str,
+    output_path: Path | str,
+    *,
+    premultiplied: bool = False,
+) -> Path:
+    """Export a white-paper specimen or glyph image as a bare transparent-background PNG.
+
+    Uses Beer-Lambert minimum-alpha extraction so paper becomes alpha=0 while ink and
+    vermilion seals preserve crisp edges and true color.
+    """
+    from .recording import extract_bare_transparent_ink
+
+    if isinstance(image, (str, Path)):
+        pil_img = Image.open(image).convert("RGB")
+    else:
+        pil_img = image.convert("RGB")
+
+    rgba = extract_bare_transparent_ink(np.asarray(pil_img), premultiplied=premultiplied)
+    out_path = Path(output_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_name(f".{out_path.name}.tmp")
+    Image.fromarray(rgba, mode="RGBA").save(tmp_path, format="PNG")
+    tmp_path.replace(out_path)
+    return out_path
