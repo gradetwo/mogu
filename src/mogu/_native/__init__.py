@@ -135,6 +135,33 @@ def _load_native_lib() -> ctypes.CDLL | None:
         ]
         lib.simplify_and_fit_em_c.restype = ctypes.c_int
 
+        c_flt_p = ctypes.c_void_p
+        lib.normal_radii_px_c.argtypes = [
+            c_u8_p, ctypes.c_int, ctypes.c_int,
+            c_flt_p,
+            c_dbl_p, ctypes.c_int,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            c_dbl_p, c_dbl_p,
+        ]
+        lib.normal_radii_px_c.restype = ctypes.c_int
+
+        lib.trace_skeleton_branches_c.argtypes = [
+            c_u8_p, ctypes.c_int, ctypes.c_int,
+            c_dbl_p, c_dbl_p, c_int_p,
+            ctypes.c_int, c_int_p,
+            c_int_p, c_int_p, c_int_p, c_int_p, c_dbl_p,
+            ctypes.c_int, c_int_p,
+            c_dbl_p, ctypes.c_int, c_int_p,
+        ]
+        lib.trace_skeleton_branches_c.restype = ctypes.c_int
+
+        lib.stroke_morphology_metrics_c.argtypes = [
+            c_dbl_p, ctypes.c_int,
+            c_dbl_p, ctypes.c_int,
+            c_dbl_p,
+        ]
+        lib.stroke_morphology_metrics_c.restype = ctypes.c_int
+
         _LIB = lib
     except Exception:
         _LIB = None
@@ -557,3 +584,151 @@ def simplify_and_fit_em_native(
             "max_error_em": round(float(max_err.value), 3),
         },
     }
+
+
+def normal_radii_px_native(
+    canvas: np.ndarray,
+    pts_px: list[tuple[float, float]] | np.ndarray,
+    *,
+    step: float = 0.5,
+    max_r: float = 26.0,
+    dist: np.ndarray | None = None,
+    max_dist_factor: float = 1.5,
+) -> tuple[list[float], list[float]] | None:
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    if len(pts_px) == 0:
+        return [], []
+    c_u8 = np.ascontiguousarray(canvas, dtype=np.uint8)
+    if c_u8.ndim != 2:
+        return None
+    h, w = int(c_u8.shape[0]), int(c_u8.shape[1])
+    pts_arr = np.ascontiguousarray(pts_px, dtype=np.float64)
+    if pts_arr.ndim != 2 or pts_arr.shape[1] < 2:
+        return None
+    if pts_arr.shape[1] > 2:
+        pts_arr = np.ascontiguousarray(pts_arr[:, :2], dtype=np.float64)
+    n = int(pts_arr.shape[0])
+    dist_ptr = 0
+    dist_f32 = None
+    if dist is not None:
+        dist_f32 = np.ascontiguousarray(dist, dtype=np.float32)
+        if dist_f32.shape != (h, w):
+            return None
+        dist_ptr = dist_f32.ctypes.data
+    out_l = np.empty(n, dtype=np.float64)
+    out_r = np.empty(n, dtype=np.float64)
+    rc = lib.normal_radii_px_c(
+        c_u8.ctypes.data, h, w,
+        dist_ptr,
+        pts_arr.ctypes.data, n,
+        float(step), float(max_r), float(max_dist_factor),
+        out_l.ctypes.data, out_r.ctypes.data,
+    )
+    if rc < 0:
+        return None
+    return out_l.tolist(), out_r.tolist()
+
+
+def trace_skeleton_branches_native(
+    skeleton: np.ndarray,
+) -> tuple[list[tuple[float, float, bool]], list[tuple[int | None, int | None, list[tuple[float, float]], float]]] | None:
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    sk = np.ascontiguousarray(skeleton > 0, dtype=np.uint8)
+    if sk.ndim != 2 or sk.size == 0:
+        return [], []
+    h, w = int(sk.shape[0]), int(sk.shape[1])
+    n_on = int(np.count_nonzero(sk))
+    if n_on == 0:
+        return [], []
+    max_nodes = max(64, n_on + 16)
+    max_branches = max(128, n_on * 2 + 32)
+    max_pts = max(256, n_on * 4 + 64)
+    node_cx = np.empty(max_nodes, dtype=np.float64)
+    node_cy = np.empty(max_nodes, dtype=np.float64)
+    node_junc = np.empty(max_nodes, dtype=np.int32)
+    n_nodes = ctypes.c_int(0)
+    br_a = np.empty(max_branches, dtype=np.int32)
+    br_b = np.empty(max_branches, dtype=np.int32)
+    br_off = np.empty(max_branches, dtype=np.int32)
+    br_cnt = np.empty(max_branches, dtype=np.int32)
+    br_len = np.empty(max_branches, dtype=np.float64)
+    n_br = ctypes.c_int(0)
+    pts_xy = np.empty((max_pts, 2), dtype=np.float64)
+    n_pts = ctypes.c_int(0)
+    rc = lib.trace_skeleton_branches_c(
+        sk.ctypes.data, h, w,
+        node_cx.ctypes.data, node_cy.ctypes.data, node_junc.ctypes.data,
+        max_nodes, ctypes.byref(n_nodes),
+        br_a.ctypes.data, br_b.ctypes.data, br_off.ctypes.data, br_cnt.ctypes.data, br_len.ctypes.data,
+        max_branches, ctypes.byref(n_br),
+        pts_xy.ctypes.data, max_pts, ctypes.byref(n_pts),
+    )
+    if rc < 0:
+        return None
+    nn = int(n_nodes.value)
+    nb = int(n_br.value)
+    np_tot = int(n_pts.value)
+    nodes_out = [
+        (float(node_cx[i]), float(node_cy[i]), bool(node_junc[i]))
+        for i in range(nn)
+    ]
+    pts_list = [tuple(p) for p in pts_xy[:np_tot].tolist()]
+    branches_out = []
+    for i in range(nb):
+        a = int(br_a[i])
+        b = int(br_b[i])
+        off = int(br_off[i])
+        cnt = int(br_cnt[i])
+        branches_out.append((
+            a if a >= 0 else None,
+            b if b >= 0 else None,
+            pts_list[off:off + cnt],
+            float(br_len[i]),
+        ))
+    return nodes_out, branches_out
+
+
+def stroke_morphology_metrics_native(
+    pts: list[list[float]] | np.ndarray,
+    env: list[float] | np.ndarray | None,
+) -> tuple[float, int, int, float, float, float, float | None, float | None, float | None, int, float | None, float | None] | None:
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    if len(pts) > 0:
+        pts_arr = np.ascontiguousarray(pts, dtype=np.float64)
+        if pts_arr.ndim != 2 or pts_arr.shape[1] < 2:
+            return None
+        if pts_arr.shape[1] > 2:
+            pts_arr = np.ascontiguousarray(pts_arr[:, :2], dtype=np.float64)
+        pts_ptr = pts_arr.ctypes.data
+        n_pts = int(pts_arr.shape[0])
+    else:
+        pts_arr = None
+        pts_ptr = 0
+        n_pts = 0
+    if env is not None and len(env) > 0:
+        env_arr = np.ascontiguousarray(env, dtype=np.float64)
+        env_ptr = env_arr.ctypes.data
+        n_env = int(env_arr.shape[0])
+    else:
+        env_arr = None
+        env_ptr = 0
+        n_env = 0
+    out = np.empty(12, dtype=np.float64)
+    rc = lib.stroke_morphology_metrics_c(pts_ptr, n_pts, env_ptr, n_env, out.ctypes.data)
+    if rc < 0:
+        return None
+    if n_env > 0:
+        return (
+            float(out[0]), int(out[1]), int(out[2]), float(out[3]), float(out[4]), float(out[5]),
+            float(out[6]), float(out[7]), float(out[8]), int(out[9]), float(out[10]), float(out[11]),
+        )
+    return (
+        float(out[0]), int(out[1]), int(out[2]), float(out[3]), float(out[4]), float(out[5]),
+        None, None, None, 0, None, None,
+    )

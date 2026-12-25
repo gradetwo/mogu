@@ -1,0 +1,106 @@
+"""Parity and regression tests for C99 native performance kernels."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+import mogu._native as nat
+from mogu.corpus import morphology as morph
+from mogu.corpus.stage01 import _normal_radii_px
+from mogu.corpus.stroke_geometry import _build_pixel_graph, _cluster_nodes, _trace_branches
+
+
+pytestmark = pytest.mark.skipif(
+    not nat.native_available(),
+    reason="Native _mogu_fast.so library not available",
+)
+
+
+def test_normal_radii_px_native_exact_parity():
+    rng = np.random.default_rng(123)
+    h, w = 128, 128
+    binary = np.zeros((h, w), dtype=np.uint8)
+    yy, xx = np.ogrid[:h, :w]
+    binary[((xx - 64) ** 2 + (yy - 64) ** 2) <= 45**2] = 1
+    binary[30:98, 20:108] = 1
+    dist = rng.uniform(2.0, 20.0, size=(h, w)).astype(np.float32)
+
+    t = np.linspace(0, 1, 80)
+    pts = [(float(22 + 82 * ti), float(64 + 18 * np.sin(4 * ti))) for ti in t]
+
+    rl_nat, rr_nat = _normal_radii_px(binary, pts, dist=dist)
+    orig = nat.normal_radii_px_native
+    nat.normal_radii_px_native = lambda *a, **kw: None
+    try:
+        rl_py, rr_py = _normal_radii_px(binary, pts, dist=dist)
+    finally:
+        nat.normal_radii_px_native = orig
+
+    assert len(rl_nat) == len(rl_py) == len(pts)
+    assert len(rr_nat) == len(rr_py) == len(pts)
+    assert max(abs(a - b) for a, b in zip(rl_nat, rl_py)) == 0.0
+    assert max(abs(a - b) for a, b in zip(rr_nat, rr_py)) == 0.0
+
+
+def test_trace_skeleton_branches_native_exact_parity():
+    skel = np.zeros((160, 160), dtype=np.uint8)
+    for y in range(20, 145, 25):
+        skel[y, 20:140] = 1
+    for x in range(20, 145, 30):
+        skel[20:140, x] = 1
+    for i in range(100):
+        skel[25 + i, 25 + i] = 1
+
+    pts_py, adj_py = _build_pixel_graph(skel > 0)
+    nodes_py, pix_to_node_py = _cluster_nodes(pts_py, adj_py)
+    branches_py = _trace_branches(nodes_py, adj_py, pix_to_node_py)
+
+    raw_nodes_c, raw_branches_c = nat.trace_skeleton_branches_native(skel)
+    assert len(raw_nodes_c) == len(nodes_py)
+
+    def _norm_py(brs):
+        out = []
+        for b in brs:
+            t = tuple((round(x, 4), round(y, 4)) for x, y in b.points)
+            out.append((round(b.length, 4), min(t, tuple(reversed(t)))))
+        return sorted(out)
+
+    def _norm_c(brs):
+        out = []
+        for _a, _b, pts_b, blen in brs:
+            t = tuple((round(x, 4), round(y, 4)) for x, y in pts_b)
+            out.append((round(blen, 4), min(t, tuple(reversed(t)))))
+        return sorted(out)
+
+    assert _norm_c(raw_branches_c) == _norm_py(branches_py)
+
+
+def test_stroke_morphology_metrics_native_exact_parity():
+    strokes = []
+    for s in range(6):
+        t = np.linspace(0, 1, 40)
+        x = 80 + 750 * t + 50 * np.sin(5 * t + s)
+        y = 120 + 700 * (t**1.15) + 40 * np.cos(4 * t - s)
+        pts = [[float(xi), float(yi)] for xi, yi in zip(x, y)]
+        env = [float(10.0 + 7.0 * np.sin(np.pi * ti) + 2.0 * np.cos(5 * ti + s)) for ti in t]
+        strokes.append(
+            {
+                "stroke_idx": s,
+                "stroke_class": "heng" if s % 2 == 0 else "shu",
+                "entry_pt": pts[0],
+                "body_pts": pts[1:-1],
+                "exit_pt": pts[-1],
+                "pressure_envelope": env,
+            }
+        )
+
+    res_nat = morph.extract_stroke_morphology(strokes)
+    orig = nat.stroke_morphology_metrics_native
+    nat.stroke_morphology_metrics_native = lambda *a, **kw: None
+    try:
+        res_py = morph.extract_stroke_morphology(strokes)
+    finally:
+        nat.stroke_morphology_metrics_native = orig
+
+    assert res_nat == res_py

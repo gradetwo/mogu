@@ -1023,11 +1023,30 @@ def extract_merged_strokes(
     min_spur_len: float = 2.5,
 ) -> tuple[list[list[Point]], dict[str, Any]]:
     """Trace and merge a pixel skeleton into ordered stroke centrelines in pixel coords."""
-    pts, adj = _build_pixel_graph(skeleton > 0)
-    if not pts:
-        return [], {"branches": 0, "nodes": 0, "chains_before_normalize": 0, "chains_after_normalize": 0}
-    nodes, pix_to_node = _cluster_nodes(pts, adj)
-    branches = _trace_branches(nodes, adj, pix_to_node)
+    nat_traced = None
+    try:
+        from mogu._native import trace_skeleton_branches_native
+        nat_traced = trace_skeleton_branches_native(skeleton)
+    except Exception:
+        nat_traced = None
+    if nat_traced is not None:
+        raw_nodes, raw_branches = nat_traced
+        if not raw_nodes and not raw_branches:
+            return [], {"branches": 0, "nodes": 0, "chains_before_normalize": 0, "chains_after_normalize": 0}
+        nodes = [
+            _Node(nid, [], cx, cy, is_junc)
+            for nid, (cx, cy, is_junc) in enumerate(raw_nodes)
+        ]
+        branches = [
+            _Branch(bid, a_node, b_node, pts_b, blen)
+            for bid, (a_node, b_node, pts_b, blen) in enumerate(raw_branches)
+        ]
+    else:
+        pts, adj = _build_pixel_graph(skeleton > 0)
+        if not pts:
+            return [], {"branches": 0, "nodes": 0, "chains_before_normalize": 0, "chains_after_normalize": 0}
+        nodes, pix_to_node = _cluster_nodes(pts, adj)
+        branches = _trace_branches(nodes, adj, pix_to_node)
     branches = _contract_junction_clusters(branches, nodes)
     branches, pruned = _prune_spurs(branches, min_spur_len=min_spur_len)
     connections, _ = _pair_branches(branches, nodes, script)

@@ -386,10 +386,10 @@ void raster_ribbon_c(
         for (int i = a0; i < a1 - 1; ++i) {
             double x0 = pts_flat[2 * i],     y0 = pts_flat[2 * i + 1];
             double x1 = pts_flat[2 * (i + 1)], y1 = pts_flat[2 * (i + 1) + 1];
-            int px0 = (int)llround((x0 - mid_x) * scale_to_px + half_sz);
-            int py0 = (int)llround((y0 - mid_y) * scale_to_px + half_sz);
-            int px1 = (int)llround((x1 - mid_x) * scale_to_px + half_sz);
-            int py1 = (int)llround((y1 - mid_y) * scale_to_px + half_sz);
+            int px0 = (int)llrint((x0 - mid_x) * scale_to_px + half_sz);
+            int py0 = (int)llrint((y0 - mid_y) * scale_to_px + half_sz);
+            int px1 = (int)llrint((x1 - mid_x) * scale_to_px + half_sz);
+            int py1 = (int)llrint((y1 - mid_y) * scale_to_px + half_sz);
             if (px0 < 0) px0 = 0; else if (px0 >= size) px0 = size - 1;
             if (py0 < 0) py0 = 0; else if (py0 >= size) py0 = size - 1;
             if (px1 < 0) px1 = 0; else if (px1 >= size) px1 = size - 1;
@@ -404,8 +404,8 @@ void raster_ribbon_c(
 
             for (int step = 0; step <= steps; ++step) {
                 double t = (double)step / (double)steps;
-                int cx = (int)llround((double)px0 + (double)dx * t);
-                int cy = (int)llround((double)py0 + (double)dy * t);
+                int cx = (int)llrint((double)px0 + (double)dx * t);
+                int cy = (int)llrint((double)py0 + (double)dy * t);
                 int ys0 = cy - rad; if (ys0 < 0) ys0 = 0;
                 int ys1 = cy + rad; if (ys1 >= size) ys1 = size - 1;
                 int xs0 = cx - rad; if (xs0 < 0) xs0 = 0;
@@ -1166,5 +1166,461 @@ int simplify_and_fit_em_c(
     free(pts);
     free(smooth);
     free(simp);
+    return 0;
+}
+
+
+/* =========================================================================
+ * 9. Normal-ray ink radius sampling (stage01._normal_radii_px)
+ * ========================================================================= */
+int normal_radii_px_c(
+    const unsigned char *canvas, int h, int w,
+    const float *dist,
+    const double *pts_xy, int n,
+    double step, double max_r, double max_dist_factor,
+    double *out_left, double *out_right
+) {
+    if (!canvas || !pts_xy || !out_left || !out_right || h <= 0 || w <= 0 || n <= 0) {
+        return -1;
+    }
+    if (step <= 1e-9) step = 0.5;
+    for (int i = 0; i < n; ++i) {
+        int j0 = i > 0 ? i - 1 : 0;
+        int j1 = i + 1 < n ? i + 1 : n - 1;
+        double x = pts_xy[2 * i];
+        double y = pts_xy[2 * i + 1];
+        double tx = pts_xy[2 * j1] - pts_xy[2 * j0];
+        double ty = pts_xy[2 * j1 + 1] - pts_xy[2 * j0 + 1];
+        double tlen = hypot(tx, ty);
+        if (tlen < 1e-6) {
+            tx = 1.0; ty = 0.0; tlen = 1.0;
+        }
+        double nx = -ty / tlen;
+        double ny = tx / tlen;
+
+        double cap = max_r;
+        if (dist) {
+            double cx = x < 0.0 ? 0.0 : (x > (double)(w - 1) ? (double)(w - 1) : x);
+            double cy = y < 0.0 ? 0.0 : (y > (double)(h - 1) ? (double)(h - 1) : y);
+            int xi0 = (int)llrint(cx);
+            int yi0 = (int)llrint(cy);
+            if (xi0 < 0) xi0 = 0; else if (xi0 >= w) xi0 = w - 1;
+            if (yi0 < 0) yi0 = 0; else if (yi0 >= h) yi0 = h - 1;
+            double dc = max_dist_factor * (double)dist[yi0 * w + xi0];
+            if (dc < step) dc = step;
+            if (dc < cap) cap = dc;
+        }
+
+        for (int s = 0; s < 2; ++s) {
+            double sign = (s == 0) ? 1.0 : -1.0;
+            double d = 0.0;
+            double res = cap;
+            while (d < cap) {
+                d += step;
+                int px = (int)llrint(x + sign * nx * d);
+                int py = (int)llrint(y + sign * ny * d);
+                if (px < 0 || px >= w || py < 0 || py >= h || canvas[py * w + px] == 0) {
+                    double r = d - 0.5 * step;
+                    res = r > step ? r : step;
+                    break;
+                }
+            }
+            if (s == 0) out_left[i] = res;
+            else out_right[i] = res;
+        }
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * 10. Skeleton pixel graph + node clustering + branch tracing
+ *     (stroke_geometry._build_pixel_graph + _cluster_nodes + _trace_branches)
+ * ========================================================================= */
+static inline int skel_pixel_neighbors(const unsigned char *skel, int h, int w, int x, int y, int out_nbrs[8]) {
+    static const int DX[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+    static const int DY[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+    int c = 0;
+    for (int d = 0; d < 8; ++d) {
+        int nx = x + DX[d];
+        int ny = y + DY[d];
+        if ((unsigned)nx >= (unsigned)w || (unsigned)ny >= (unsigned)h) continue;
+        int nidx = ny * w + nx;
+        if (!skel[nidx]) continue;
+        if (DX[d] != 0 && DY[d] != 0) {
+            if (skel[y * w + nx] || skel[ny * w + x]) continue;
+        }
+        out_nbrs[c++] = nidx;
+    }
+    return c;
+}
+
+int trace_skeleton_branches_c(
+    const unsigned char *skel, int h, int w,
+    double *out_node_cx, double *out_node_cy, int *out_node_is_junc,
+    int max_nodes, int *out_n_nodes,
+    int *out_br_a, int *out_br_b, int *out_br_off, int *out_br_cnt, double *out_br_len,
+    int max_branches, int *out_n_branches,
+    double *out_pts_xy, int max_pts, int *out_n_pts
+) {
+    if (!skel || h <= 0 || w <= 0) return -1;
+    int hw = h * w;
+    /* Compact L1-friendly working set: only active pixel list + flat pix_to_node/visited */
+    int *active = (int *)malloc((size_t)(max_nodes + max_pts + 64) * sizeof(int));
+    int active_cap = max_nodes + max_pts + 64;
+    if (active_cap > hw) active_cap = hw;
+    unsigned char *deg = (unsigned char *)calloc((size_t)hw, 1);
+    int *pix_to_node = (int *)malloc((size_t)hw * sizeof(int));
+    unsigned char *visited = (unsigned char *)calloc((size_t)hw, 1);
+    if (!active || !deg || !pix_to_node || !visited) {
+        free(active); free(deg); free(pix_to_node); free(visited);
+        return -1;
+    }
+
+    int n_active = 0;
+    int nbrs_tmp[8];
+    /* Scan in (x, y) ascending order so active[] and node_pixels are already sorted! */
+    for (int y = 0; y < h; ++y) {
+        const unsigned char *row = skel + y * w;
+        for (int x = 0; x < w; ++x) {
+            if (!row[x]) continue;
+            int idx = y * w + x;
+            pix_to_node[idx] = -1;
+            deg[idx] = (unsigned char)skel_pixel_neighbors(skel, h, w, x, y, nbrs_tmp);
+            if (n_active < active_cap) active[n_active++] = idx;
+        }
+    }
+    if (n_active == 0) {
+        *out_n_nodes = 0; *out_n_branches = 0; *out_n_pts = 0;
+        free(active); free(deg); free(pix_to_node); free(visited);
+        return 0;
+    }
+
+    /* Sort active pixels by (x, y) ascending only for node pixels */
+    int *node_pix = (int *)malloc((size_t)(n_active + 1) * sizeof(int));
+    int *stack = (int *)malloc((size_t)(n_active + 1) * sizeof(int));
+    int *chain = (int *)malloc((size_t)(n_active + 1) * sizeof(int));
+    int *node_pix_off = (int *)malloc((size_t)(max_nodes + 1) * sizeof(int));
+    int *node_pix_buf = (int *)malloc((size_t)(n_active + 1) * sizeof(int));
+    double *tmp_x = (double *)malloc((size_t)(n_active + 4) * sizeof(double));
+    double *tmp_y = (double *)malloc((size_t)(n_active + 4) * sizeof(double));
+    if (!node_pix || !stack || !chain || !node_pix_off || !node_pix_buf || !tmp_x || !tmp_y) {
+        free(active); free(deg); free(pix_to_node); free(visited);
+        free(node_pix); free(stack); free(chain); free(node_pix_off); free(node_pix_buf);
+        free(tmp_x); free(tmp_y);
+        return -1;
+    }
+
+    /* Collect and insertion-sort node pixels by (x, y) */
+    int n_npix = 0;
+    for (int i = 0; i < n_active; ++i) {
+        int idx = active[i];
+        if (deg[idx] != 2) node_pix[n_npix++] = idx;
+    }
+    for (int i = 1; i < n_npix; ++i) {
+        int key = node_pix[i];
+        int kx = key % w, ky = key / w;
+        int j = i - 1;
+        while (j >= 0) {
+            int jx = node_pix[j] % w, jy = node_pix[j] / w;
+            if (jx > kx || (jx == kx && jy > ky)) {
+                node_pix[j + 1] = node_pix[j];
+                --j;
+            } else break;
+        }
+        node_pix[j + 1] = key;
+    }
+
+    int n_nodes = 0;
+    int npix_total = 0;
+    for (int i = 0; i < n_npix; ++i) {
+        int idx = node_pix[i];
+        if (pix_to_node[idx] >= 0) continue;
+        if (n_nodes >= max_nodes) {
+            free(active); free(deg); free(pix_to_node); free(visited);
+            free(node_pix); free(stack); free(chain); free(node_pix_off); free(node_pix_buf);
+            free(tmp_x); free(tmp_y);
+            return -2;
+        }
+        int nid = n_nodes++;
+        node_pix_off[nid] = npix_total;
+        int top = 0;
+        stack[top++] = idx;
+        pix_to_node[idx] = nid;
+        double sx = 0.0, sy = 0.0;
+        int cnt = 0, is_junc = 0;
+        while (top > 0) {
+            int q = stack[--top];
+            node_pix_buf[npix_total++] = q;
+            int qx = q % w, qy = q / w;
+            sx += (double)qx; sy += (double)qy; ++cnt;
+            if (deg[q] >= 3) is_junc = 1;
+            for (int dx = -1; dx <= 1; ++dx) {
+                int nx = qx + dx;
+                if ((unsigned)nx >= (unsigned)w) continue;
+                for (int dy = -1; dy <= 1; ++dy) {
+                    if (dx == 0 && dy == 0) continue;
+                    int ny = qy + dy;
+                    if ((unsigned)ny >= (unsigned)h) continue;
+                    int nidx = ny * w + nx;
+                    if (skel[nidx] && deg[nidx] != 2 && pix_to_node[nidx] < 0) {
+                        pix_to_node[nidx] = nid;
+                        stack[top++] = nidx;
+                    }
+                }
+            }
+        }
+        out_node_cx[nid] = sx / (double)cnt;
+        out_node_cy[nid] = sy / (double)cnt;
+        out_node_is_junc[nid] = is_junc;
+    }
+    node_pix_off[n_nodes] = npix_total;
+
+    int n_br = 0, n_pts = 0;
+    unsigned char *node_attached = (unsigned char *)calloc((size_t)(n_nodes > 0 ? n_nodes : 1), 1);
+
+    #define EMIT_BRANCH(ANODE, BNODE, BUF_X, BUF_Y, CNT) do { \
+        if (n_br >= max_branches || n_pts + (CNT) > max_pts) { \
+            free(active); free(deg); free(pix_to_node); free(visited); \
+            free(node_pix); free(stack); free(chain); free(node_pix_off); free(node_pix_buf); \
+            free(tmp_x); free(tmp_y); free(node_attached); \
+            return -2; \
+        } \
+        int _off = n_pts; \
+        double _len = 0.0; \
+        for (int _k = 0; _k < (CNT); ++_k) { \
+            out_pts_xy[2 * n_pts] = (BUF_X)[_k]; \
+            out_pts_xy[2 * n_pts + 1] = (BUF_Y)[_k]; \
+            if (_k > 0) _len += hypot((BUF_X)[_k] - (BUF_X)[_k - 1], (BUF_Y)[_k] - (BUF_Y)[_k - 1]); \
+            ++n_pts; \
+        } \
+        out_br_a[n_br] = (ANODE); out_br_b[n_br] = (BNODE); \
+        out_br_off[n_br] = _off; out_br_cnt[n_br] = (CNT); out_br_len[n_br] = _len; \
+        if ((ANODE) >= 0) node_attached[(ANODE)] = 1; \
+        if ((BNODE) >= 0) node_attached[(BNODE)] = 1; \
+        ++n_br; \
+    } while (0)
+
+    for (int nid = 0; nid < n_nodes; ++nid) {
+        for (int pi = node_pix_off[nid]; pi < node_pix_off[nid + 1]; ++pi) {
+            int p = node_pix_buf[pi];
+            int px = p % w, py = p / w;
+            int dp = skel_pixel_neighbors(skel, h, w, px, py, nbrs_tmp);
+            for (int k = 0; k < dp; ++k) {
+                int q = nbrs_tmp[k];
+                if (pix_to_node[q] >= 0) {
+                    int other = pix_to_node[q];
+                    if (other != nid) {
+                        tmp_x[0] = (double)px; tmp_y[0] = (double)py;
+                        tmp_x[1] = (double)(q % w); tmp_y[1] = (double)(q / w);
+                        EMIT_BRANCH(nid, other, tmp_x, tmp_y, 2);
+                    }
+                    continue;
+                }
+                if (visited[q]) continue;
+                int prev = p, cur = q, clen = 0;
+                int cur_nbrs[8];
+                while (pix_to_node[cur] < 0 && !visited[cur]) {
+                    visited[cur] = 1;
+                    chain[clen++] = cur;
+                    int dc = skel_pixel_neighbors(skel, h, w, cur % w, cur / w, cur_nbrs);
+                    if (dc != 2) break;
+                    int nxt = (cur_nbrs[1] == prev) ? cur_nbrs[0] : cur_nbrs[1];
+                    prev = cur;
+                    cur = nxt;
+                    if (pix_to_node[cur] >= 0) break;
+                }
+                int end_node = pix_to_node[cur];
+                if (clen == 0 && end_node < 0) continue;
+                int m = 0;
+                tmp_x[m] = (double)px; tmp_y[m] = (double)py; ++m;
+                for (int ci = 0; ci < clen; ++ci) {
+                    double cx = (double)(chain[ci] % w), cy = (double)(chain[ci] / w);
+                    if (hypot(cx - tmp_x[m - 1], cy - tmp_y[m - 1]) > 1e-4) {
+                        tmp_x[m] = cx; tmp_y[m] = cy; ++m;
+                    }
+                }
+                if (end_node >= 0) {
+                    double ex = (double)(cur % w), ey = (double)(cur / w);
+                    if (hypot(ex - tmp_x[m - 1], ey - tmp_y[m - 1]) > 1e-4) {
+                        tmp_x[m] = ex; tmp_y[m] = ey; ++m;
+                    }
+                }
+                if (m == 1) {
+                    tmp_x[1] = tmp_x[0] + 0.25; tmp_y[1] = tmp_y[0] + 0.25; m = 2;
+                }
+                EMIT_BRANCH(nid, end_node, tmp_x, tmp_y, m);
+            }
+        }
+    }
+
+    /* Unvisited non-node closed loops */
+    for (int i = 0; i < n_active; ++i) {
+        int idx = active[i];
+        if (pix_to_node[idx] >= 0 || visited[idx]) continue;
+        int top = 0, clen = 0;
+        stack[top++] = idx;
+        visited[idx] = 1;
+        while (top > 0) {
+            int q = stack[--top];
+            chain[clen++] = q;
+            int dq = skel_pixel_neighbors(skel, h, w, q % w, q / w, nbrs_tmp);
+            for (int k = 0; k < dq; ++k) {
+                int n = nbrs_tmp[k];
+                if (pix_to_node[n] < 0 && !visited[n]) {
+                    visited[n] = 1;
+                    stack[top++] = n;
+                }
+            }
+        }
+        if (clen >= 2) {
+            for (int a = 1; a < clen; ++a) {
+                int key = chain[a];
+                int kx = key % w, ky = key / w;
+                int j = a - 1;
+                while (j >= 0) {
+                    int jx = chain[j] % w, jy = chain[j] / w;
+                    if (jx > kx || (jx == kx && jy > ky)) {
+                        chain[j + 1] = chain[j]; --j;
+                    } else break;
+                }
+                chain[j + 1] = key;
+            }
+            for (int a = 0; a < clen; ++a) {
+                tmp_x[a] = (double)(chain[a] % w);
+                tmp_y[a] = (double)(chain[a] / w);
+            }
+            EMIT_BRANCH(-1, -1, tmp_x, tmp_y, clen);
+        }
+    }
+
+    for (int nid = 0; nid < n_nodes; ++nid) {
+        if (!node_attached[nid] && !out_node_is_junc[nid]) {
+            tmp_x[0] = out_node_cx[nid]; tmp_y[0] = out_node_cy[nid];
+            tmp_x[1] = out_node_cx[nid] + 0.4; tmp_y[1] = out_node_cy[nid] + 0.4;
+            EMIT_BRANCH(nid, -1, tmp_x, tmp_y, 2);
+        }
+    }
+
+    #undef EMIT_BRANCH
+    *out_n_nodes = n_nodes; *out_n_branches = n_br; *out_n_pts = n_pts;
+    free(active); free(deg); free(pix_to_node); free(visited);
+    free(node_pix); free(stack); free(chain); free(node_pix_off); free(node_pix_buf);
+    free(tmp_x); free(tmp_y); free(node_attached);
+    return 0;
+}
+
+/* =========================================================================
+ * 11. Single-pass stroke morphology geometry & pressure metrics
+ *     (morphology.extract_stroke_morphology inner loop)
+ * ========================================================================= */
+static int cmp_double_asc(const void *a, const void *b) {
+    double da = *(const double *)a;
+    double db = *(const double *)b;
+    return (da > db) - (da < db);
+}
+
+int stroke_morphology_metrics_c(
+    const double *pts_xy, int n_pts,
+    const double *env, int n_env,
+    double *out_metrics /* length 12 */
+) {
+    /* out_metrics:
+     * [0]=poly_len, [1]=n20, [2]=n45, [3]=max_turn, [4]=mean_sharp_turn, [5]=curv,
+     * [6]=e_ratio, [7]=x_ratio, [8]=peak_pos, [9]=peak_count, [10]=rise, [11]=asym
+     */
+    if (!out_metrics) return -1;
+    for (int i = 0; i < 12; ++i) out_metrics[i] = 0.0;
+
+    double poly_len = 0.0;
+    double sum_turns = 0.0;
+    double sum_sharp = 0.0;
+    double max_turn = 0.0;
+    int n20 = 0, n45 = 0;
+    if (pts_xy && n_pts >= 2) {
+        for (int i = 0; i + 1 < n_pts; ++i) {
+            poly_len += hypot(pts_xy[2 * (i + 1)] - pts_xy[2 * i],
+                              pts_xy[2 * (i + 1) + 1] - pts_xy[2 * i + 1]);
+        }
+        for (int i = 1; i + 1 < n_pts; ++i) {
+            double ax = pts_xy[2 * i] - pts_xy[2 * (i - 1)];
+            double ay = pts_xy[2 * i + 1] - pts_xy[2 * (i - 1) + 1];
+            double bx = pts_xy[2 * (i + 1)] - pts_xy[2 * i];
+            double by = pts_xy[2 * (i + 1) + 1] - pts_xy[2 * i + 1];
+            double la = hypot(ax, ay);
+            double lb = hypot(bx, by);
+            if (la < 1e-6 || lb < 1e-6) continue;
+            double cosv = (ax * bx + ay * by) / (la * lb);
+            if (cosv > 1.0) cosv = 1.0;
+            else if (cosv < -1.0) cosv = -1.0;
+            double deg_t = acos(cosv) * (180.0 / 3.14159265358979323846);
+            sum_turns += deg_t;
+            if (deg_t > max_turn) max_turn = deg_t;
+            if (deg_t >= 20.0) {
+                ++n20;
+                sum_sharp += deg_t;
+                if (deg_t >= 45.0) ++n45;
+            }
+        }
+    }
+    out_metrics[0] = poly_len;
+    out_metrics[1] = (double)n20;
+    out_metrics[2] = (double)n45;
+    out_metrics[3] = max_turn;
+    out_metrics[4] = n20 > 0 ? (sum_sharp / (double)n20) : 0.0;
+    out_metrics[5] = poly_len > 1e-9 ? (sum_turns / poly_len * 1000.0) : 0.0;
+
+    if (env && n_env > 0) {
+        double *srt = (double *)malloc((size_t)n_env * sizeof(double));
+        if (!srt) return -1;
+        double sum_e = 0.0;
+        int peak_idx = 0;
+        double peak_val = env[0];
+        for (int i = 0; i < n_env; ++i) {
+            double v = env[i];
+            srt[i] = v;
+            sum_e += v;
+            if (v > peak_val) {
+                peak_val = v;
+                peak_idx = i;
+            }
+        }
+        qsort(srt, (size_t)n_env, sizeof(double), cmp_double_asc);
+        double med = srt[n_env / 2];
+        free(srt);
+        if (med <= 1e-9) med = 1.0;
+        double mean_env = sum_e / (double)n_env;
+        if (mean_env <= 1e-9) mean_env = 1.0;
+
+        int peak_count = 0;
+        for (int j = 1; j + 1 < n_env; ++j) {
+            if (env[j] >= env[j - 1] && env[j] > env[j + 1] && env[j] > mean_env * 1.05) {
+                ++peak_count;
+            }
+        }
+        int half = n_env / 2;
+        if (half < 1) half = 1;
+        double first_s = 0.0, second_s = 0.0;
+        for (int j = 0; j < half; ++j) first_s += env[j];
+        int rem = n_env - half;
+        for (int j = half; j < n_env; ++j) second_s += env[j];
+        double first = first_s / (double)half;
+        double second = second_s / (double)(rem > 0 ? rem : 1);
+        double rise = first > 1e-9 ? (second / first) : 1.0;
+
+        int k4 = n_env < 4 ? n_env : 4;
+        double head4 = 0.0, tail4 = 0.0;
+        for (int j = 0; j < k4; ++j) {
+            head4 += env[j];
+            tail4 += env[n_env - k4 + j];
+        }
+        double asym = ((tail4 / (double)k4) - (head4 / (double)k4)) / mean_env;
+
+        out_metrics[6] = env[0] / med;
+        out_metrics[7] = env[n_env - 1] / med;
+        out_metrics[8] = (double)peak_idx / (double)(n_env > 1 ? (n_env - 1) : 1);
+        out_metrics[9] = (double)peak_count;
+        out_metrics[10] = rise;
+        out_metrics[11] = asym;
+    }
     return 0;
 }

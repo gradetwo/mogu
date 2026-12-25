@@ -289,6 +289,11 @@ def extract_stroke_morphology(
     turn_tot_20 = 0
     turn_tot_45 = 0
 
+    try:
+        from mogu._native import stroke_morphology_metrics_native as _nat_morph_metrics
+    except Exception:
+        _nat_morph_metrics = None
+
     for i, st in enumerate(clean):
         cls = str(st.get("stroke_class") or "unknown")
         class_seq.append(cls)
@@ -317,54 +322,79 @@ def extract_stroke_morphology(
         exit_rel.append(abs(x_rel))
 
         env = _pressure_env(st)
-        if env:
-            srt = sorted(env)
-            med = srt[len(srt) // 2]
-            med = med if med > 1e-9 else 1.0
-            mean_env = sum(env) / len(env)
-            mean_env = mean_env if mean_env > 1e-9 else 1.0
-            e_ratio = env[0] / med
-            x_ratio = env[-1] / med
-            entry_ratios.append(e_ratio)
-            exit_ratios.append(x_ratio)
-            for r in (e_ratio, x_ratio):
-                tip_total += 1
-                if r <= 0.70:
-                    pointed += 1
-            peak_pos = max(range(len(env)), key=lambda j: env[j]) / max(1, len(env) - 1)
-            peak_count = 0
-            for j in range(1, len(env) - 1):
-                if env[j] >= env[j - 1] and env[j] > env[j + 1] and env[j] > mean_env * 1.05:
-                    peak_count += 1
-            half = max(1, len(env) // 2)
-            first = sum(env[:half]) / half
-            second = sum(env[half:]) / max(1, len(env) - half)
-            rise = second / first if first > 1e-9 else 1.0
-            asym = (sum(env[-4:]) / min(4, len(env)) - sum(env[:4]) / min(4, len(env))) / mean_env
-            pressure_peaks.append(peak_pos)
-            pressure_peak_counts.append(float(peak_count))
-            pressure_rises.append(rise)
-            pressure_asyms.append(asym)
+        nat_m = None
+        if _nat_morph_metrics is not None:
+            try:
+                nat_m = _nat_morph_metrics(pts, env)
+            except Exception:
+                nat_m = None
+        if nat_m is not None:
+            (
+                poly_len, n20, n45, max_turn, mean_turn, curv,
+                e_ratio, x_ratio, peak_pos, peak_count, rise, asym,
+            ) = nat_m
+            if e_ratio is not None and x_ratio is not None:
+                entry_ratios.append(e_ratio)
+                exit_ratios.append(x_ratio)
+                for r in (e_ratio, x_ratio):
+                    tip_total += 1
+                    if r <= 0.70:
+                        pointed += 1
+                pressure_peaks.append(peak_pos)
+                pressure_peak_counts.append(float(peak_count))
+                pressure_rises.append(rise)
+                pressure_asyms.append(asym)
+            turn_tot_20 += n20
+            turn_tot_45 += n45
         else:
-            e_ratio = x_ratio = None
-            peak_pos = None
-            peak_count = 0
-            rise = asym = None
+            if env:
+                srt = sorted(env)
+                med = srt[len(srt) // 2]
+                med = med if med > 1e-9 else 1.0
+                mean_env = sum(env) / len(env)
+                mean_env = mean_env if mean_env > 1e-9 else 1.0
+                e_ratio = env[0] / med
+                x_ratio = env[-1] / med
+                entry_ratios.append(e_ratio)
+                exit_ratios.append(x_ratio)
+                for r in (e_ratio, x_ratio):
+                    tip_total += 1
+                    if r <= 0.70:
+                        pointed += 1
+                peak_pos = max(range(len(env)), key=lambda j: env[j]) / max(1, len(env) - 1)
+                peak_count = 0
+                for j in range(1, len(env) - 1):
+                    if env[j] >= env[j - 1] and env[j] > env[j + 1] and env[j] > mean_env * 1.05:
+                        peak_count += 1
+                half = max(1, len(env) // 2)
+                first = sum(env[:half]) / half
+                second = sum(env[half:]) / max(1, len(env) - half)
+                rise = second / first if first > 1e-9 else 1.0
+                asym = (sum(env[-4:]) / min(4, len(env)) - sum(env[:4]) / min(4, len(env))) / mean_env
+                pressure_peaks.append(peak_pos)
+                pressure_peak_counts.append(float(peak_count))
+                pressure_rises.append(rise)
+                pressure_asyms.append(asym)
+            else:
+                e_ratio = x_ratio = None
+                peak_pos = None
+                peak_count = 0
+                rise = asym = None
 
-        turns = _turn_angles(pts)
-        sharp_turns = [t for t in turns if t >= 20.0]
-        n20 = len(sharp_turns)
-        n45 = sum(1 for t in sharp_turns if t >= 45.0)
-        turn_tot_20 += n20
-        turn_tot_45 += n45
-        max_turn = max(turns) if turns else 0.0
-        mean_turn = _mean(sharp_turns) or 0.0
-        poly_len = 0.0
-        for a, b in zip(pts, pts[1:]):
-            poly_len += _dist(a, b)
-        curv = (sum(turns) / poly_len * 1000.0) if poly_len > 1e-9 else 0.0
+            turns = _turn_angles(pts)
+            sharp_turns = [t for t in turns if t >= 20.0]
+            n20 = len(sharp_turns)
+            n45 = sum(1 for t in sharp_turns if t >= 45.0)
+            turn_tot_20 += n20
+            turn_tot_45 += n45
+            max_turn = max(turns) if turns else 0.0
+            mean_turn = _mean(sharp_turns) or 0.0
+            poly_len = 0.0
+            for a, b in zip(pts, pts[1:]):
+                poly_len += _dist(a, b)
+            curv = (sum(turns) / poly_len * 1000.0) if poly_len > 1e-9 else 0.0
         turn_max.append(max_turn)
-        if sharp_turns:
+        if n20 > 0:
             turn_means.append(mean_turn)
         sq_ratio = (n45 / n20) if n20 > 0 else 0.0
         square_ratios.append(sq_ratio)
@@ -389,7 +419,7 @@ def extract_stroke_morphology(
                 "turn_count_20": int(n20),
                 "turn_count_45": int(n45),
                 "max_turn_deg": _round(max_turn, 2),
-                "mean_turn_deg": _round(mean_turn, 2) if sharp_turns else None,
+                "mean_turn_deg": _round(mean_turn, 2) if n20 > 0 else None,
                 "curvature_deg_per_1000": _round(curv, 2),
                 "arc_chord_ratio": _round(_f(st.get("arc_chord_ratio")), 3),
             }
@@ -424,10 +454,21 @@ def extract_stroke_morphology(
     degrees = [0] * len(clean)
     edges: list[dict[str, Any]] = []
     min_dists: list[float] = []
+    _sqrt = math.sqrt
     for i in range(len(clean)):
         best_i = float("inf")
+        ni = nodes[i][1]
         for j in range(i + 1, len(clean)):
-            d = min(_dist(p, q) for p in nodes[i][1] for q in nodes[j][1])
+            nj = nodes[j][1]
+            best_d2 = float("inf")
+            for px, py in ni:
+                for qx, qy in nj:
+                    dx = px - qx
+                    dy = py - qy
+                    d2 = dx * dx + dy * dy
+                    if d2 < best_d2:
+                        best_d2 = d2
+            d = _sqrt(best_d2)
             if d < best_i:
                 best_i = d
             if d <= THRESH:

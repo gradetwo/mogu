@@ -594,6 +594,17 @@ def _normal_radii_px(
     is capped at ``max_dist_factor * dist[y, x]`` so a ray that enters a crossing or
     neighbouring stroke cannot run away to ``max_r`` and fabricate a 4x-wide stroke.
     """
+    if not pts_px:
+        return [], []
+    try:
+        from mogu._native import normal_radii_px_native
+        nat = normal_radii_px_native(
+            canvas, pts_px, step=step, max_r=max_r, dist=dist, max_dist_factor=max_dist_factor
+        )
+        if nat is not None:
+            return nat
+    except Exception:
+        pass
     h, w = canvas.shape
     n = len(pts_px)
     r_left: list[float] = []
@@ -666,7 +677,7 @@ def _extract_skeleton_strokes(
     )
     if n_junc > 0:
         try:
-            _junc_segs = disentangle_junction_graph(skeleton.astype(np.uint8), dist_map)
+            _junc_segs = disentangle_junction_graph(skeleton.astype(np.uint8), dist)
             merge_meta["junction_disentangled_count"] = sum(1 for s in _junc_segs if s.get("bridged"))
         except Exception:
             merge_meta["junction_disentangled_count"] = 0
