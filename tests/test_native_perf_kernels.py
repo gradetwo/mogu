@@ -213,3 +213,47 @@ def test_category_skeleton_parallel_exact_parity(tmp_cfg, tmp_repo):
     build_category_skeleton(tmp_cfg, tmp_repo, script="kai", full_charset=False, workers=2)
     snap_par = _snapshot()
     assert snap_par == snap_seq
+
+
+def test_skeletonize_zhang_suen_native_bit_exact():
+    from mogu.corpus.stage01 import _skeletonize_fallback
+
+    mask = np.zeros((160, 160), dtype=bool)
+    mask[20:42, 20:140] = True
+    mask[20:145, 70:92] = True
+    for i in range(90):
+        mask[45 + i, max(0, 75 - i // 2):min(160, 90 - i // 2)] = True
+        mask[45 + i, max(0, 75 + i // 2):min(160, 90 + i // 2)] = True
+    sk_nat = nat.skeletonize_zhang_suen_native(mask)
+    sk_py = _skeletonize_fallback(mask)
+    assert sk_nat is not None
+    assert np.array_equal(sk_nat, sk_py)
+
+
+def test_stroke_geometry_tokens_exact_parity():
+    import math
+    from mogu.stats.alignment import stroke_geometry_tokens
+
+    t = np.linspace(0, 1, 25)
+    st = {
+        "centerline_em": [[float(100 + 720 * ti), float(450 + 40 * math.sin(3.5 * ti))] for ti in t],
+        "widths_em": [float(18.0 + 16.0 * math.sin(math.pi * ti)) for ti in t],
+    }
+    tok = stroke_geometry_tokens(st)
+    pts = np.asarray(st["centerline_em"], dtype=np.float64)
+    ws = np.asarray(st["widths_em"], dtype=np.float64)
+    dx, dy = float(pts[-1, 0] - pts[0, 0]), float(pts[-1, 1] - pts[0, 1])
+    chord = math.hypot(dx, dy)
+    arc = float(np.sum(np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))))
+    mean_w = max(1.0, float(np.mean(ws)))
+    p90 = float(np.percentile(ws, 90))
+    p10 = max(1.0, float(np.percentile(ws, 10)))
+    expected = {
+        "chord_angle_deg": round(math.degrees(math.atan2(dy, dx)), 3),
+        "arc_chord_ratio": round(arc / max(1.0, chord), 4),
+        "thick_thin_ratio": round(p10 / max(1.0, p90), 4),
+        "entry_width_ratio": round(float(ws[0]) / mean_w, 4),
+        "exit_width_ratio": round(float(ws[-1]) / mean_w, 4),
+        "width_mean_em": round(mean_w, 3),
+    }
+    assert tok == expected

@@ -451,6 +451,13 @@ def _skeletonize_fallback(mask: np.ndarray) -> np.ndarray:
 def _skeletonize(mask: np.ndarray) -> np.ndarray:
     if HAS_SKIMAGE and _skimage_skeletonize is not None:
         return _skimage_skeletonize(mask)
+    try:
+        from mogu._native import skeletonize_zhang_suen_native
+        nat = skeletonize_zhang_suen_native(mask)
+        if nat is not None:
+            return nat
+    except Exception:
+        pass
     return _skeletonize_fallback(mask)
 
 

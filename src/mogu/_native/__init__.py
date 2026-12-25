@@ -170,6 +170,11 @@ def _load_native_lib() -> ctypes.CDLL | None:
         ]
         lib.clean_simple_polygon_c.restype = ctypes.c_int
 
+        lib.skeletonize_zhang_suen_c.argtypes = [
+            c_u8_p, ctypes.c_int, ctypes.c_int, c_u8_p,
+        ]
+        lib.skeletonize_zhang_suen_c.restype = ctypes.c_int
+
         _LIB = lib
     except Exception:
         _LIB = None
@@ -785,3 +790,19 @@ def clean_simple_polygon_native(
     xs = out[:m, 0].tolist()
     ys = out[:m, 1].tolist()
     return (m, list(zip(xs, ys)))
+
+
+def skeletonize_zhang_suen_native(mask: np.ndarray) -> np.ndarray | None:
+    """Fast C99 active-frontier Zhang-Suen thinning with bit-exact parity."""
+    lib = _load_native_lib()
+    if lib is None:
+        return None
+    m_in = np.ascontiguousarray(mask > 0, dtype=np.uint8)
+    if m_in.ndim != 2:
+        return None
+    h, w = int(m_in.shape[0]), int(m_in.shape[1])
+    out = np.empty((h, w), dtype=np.uint8)
+    rc = int(lib.skeletonize_zhang_suen_c(m_in.ctypes.data, h, w, out.ctypes.data))
+    if rc != 0:
+        return None
+    return out > 0

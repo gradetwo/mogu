@@ -143,24 +143,58 @@ def compute_pca_modes(
     }
 
 
+def _linear_percentile_sorted(srt: list[float], q: float) -> float:
+    n = len(srt)
+    if n == 1:
+        return srt[0]
+    pos = q * (n - 1)
+    lo = int(pos)
+    hi = lo + 1 if lo + 1 < n else lo
+    return srt[lo] + (pos - lo) * (srt[hi] - srt[lo])
+
+
 def stroke_geometry_tokens(stroke: dict[str, Any]) -> dict[str, float]:
     """Extract geometric tokens (chord angle, arc/chord ratio, thick/thin, entry/exit width ratios)."""
-    pts = np.asarray(stroke["centerline_em"], dtype=np.float64)
-    ws = np.asarray(stroke["widths_em"], dtype=np.float64)
-    dx, dy = float(pts[-1, 0] - pts[0, 0]), float(pts[-1, 1] - pts[0, 1])
+    pts = stroke["centerline_em"]
+    ws_raw = stroke["widths_em"]
+    if isinstance(pts, np.ndarray):
+        n_pts = int(pts.shape[0])
+        dx = float(pts[-1, 0] - pts[0, 0])
+        dy = float(pts[-1, 1] - pts[0, 1])
+        if n_pts > 1:
+            diffs = np.diff(pts, axis=0)
+            arc = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
+        else:
+            arc = 0.0
+    else:
+        n_pts = len(pts)
+        p0 = pts[0]
+        p_last = pts[-1]
+        dx = float(p_last[0]) - float(p0[0])
+        dy = float(p_last[1]) - float(p0[1])
+        arc = 0.0
+        _hypot = math.hypot
+        if n_pts > 1:
+            px, py = float(p0[0]), float(p0[1])
+            for i in range(1, n_pts):
+                q = pts[i]
+                qx, qy = float(q[0]), float(q[1])
+                arc += _hypot(qx - px, qy - py)
+                px, py = qx, qy
     chord = math.hypot(dx, dy)
-    diffs = np.diff(pts, axis=0)
-    arc = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1]))) if len(diffs) else 0.0
     ang = math.degrees(math.atan2(dy, dx)) if chord > 1e-3 else 0.0
-    mean_w = max(1.0, float(np.mean(ws)))
-    p90 = float(np.percentile(ws, 90))
-    p10 = max(1.0, float(np.percentile(ws, 10)))
+    ws = [float(v) for v in ws_raw]
+    n_w = len(ws)
+    mean_w = max(1.0, sum(ws) / n_w)
+    srt = sorted(ws)
+    p90 = _linear_percentile_sorted(srt, 0.90)
+    p10 = max(1.0, _linear_percentile_sorted(srt, 0.10))
     return {
         "chord_angle_deg": round(ang, 3),
         "arc_chord_ratio": round(arc / max(1.0, chord), 4),
         "thick_thin_ratio": round(p10 / max(1.0, p90), 4),
-        "entry_width_ratio": round(float(ws[0]) / mean_w, 4),
-        "exit_width_ratio": round(float(ws[-1]) / mean_w, 4),
+        "entry_width_ratio": round(ws[0] / mean_w, 4),
+        "exit_width_ratio": round(ws[-1] / mean_w, 4),
         "width_mean_em": round(mean_w, 3),
     }
 

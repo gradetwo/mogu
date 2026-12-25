@@ -1798,3 +1798,106 @@ int clean_simple_polygon_c(
     }
     return m;
 }
+
+
+/* =========================================================================
+ * 17. Active-frontier LUT Zhang-Suen thinning for stage01._skeletonize
+ *
+ * Bit-exact parity with stage01._skeletonize_fallback (128-iter Zhang-Suen),
+ * using precomputed 256-entry 8-neighbor LUTs and a compact active-pixel
+ * list so only foreground pixels are visited on each sub-iteration.
+ * ========================================================================= */
+int skeletonize_zhang_suen_c(
+    const unsigned char *mask_in,
+    int height,
+    int width,
+    unsigned char *mask_out
+) {
+    if (height <= 0 || width <= 0) return 0;
+    int ph = height + 2;
+    int pw = width + 2;
+    size_t psize = (size_t)ph * (size_t)pw;
+    unsigned char *pad = (unsigned char *)calloc(psize, 1);
+    int *active = (int *)malloc((size_t)height * (size_t)width * sizeof(int));
+    int *del_buf = (int *)malloc((size_t)height * (size_t)width * sizeof(int));
+    if (!pad || !active || !del_buf) {
+        free(pad); free(active); free(del_buf);
+        return -1;
+    }
+
+    /* Build 256-entry LUTs for step 0 and step 1 */
+    unsigned char lut0[256], lut1[256];
+    for (int m = 0; m < 256; ++m) {
+        int p2 = (m >> 0) & 1;
+        int p3 = (m >> 1) & 1;
+        int p4 = (m >> 2) & 1;
+        int p5 = (m >> 3) & 1;
+        int p6 = (m >> 4) & 1;
+        int p7 = (m >> 5) & 1;
+        int p8 = (m >> 6) & 1;
+        int p9 = (m >> 7) & 1;
+        int nbrs = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+        int trans = (!p2 && p3) + (!p3 && p4) + (!p4 && p5) + (!p5 && p6)
+                  + (!p6 && p7) + (!p7 && p8) + (!p8 && p9) + (!p9 && p2);
+        int base = (nbrs >= 2 && nbrs <= 6 && trans == 1);
+        lut0[m] = (unsigned char)(base && ((p2 & p4 & p6) == 0) && ((p4 & p6 & p8) == 0));
+        lut1[m] = (unsigned char)(base && ((p2 & p4 & p8) == 0) && ((p2 & p6 & p8) == 0));
+    }
+
+    int n_act = 0;
+    for (int y = 0; y < height; ++y) {
+        const unsigned char *src = mask_in + (size_t)y * (size_t)width;
+        unsigned char *dst = pad + (size_t)(y + 1) * (size_t)pw + 1;
+        int row_off = (y + 1) * pw + 1;
+        for (int x = 0; x < width; ++x) {
+            if (src[x]) {
+                dst[x] = 1;
+                active[n_act++] = row_off + x;
+            }
+        }
+    }
+
+    for (int iter = 0; iter < 128 && n_act > 0; ++iter) {
+        int changed = 0;
+        for (int step = 0; step < 2; ++step) {
+            const unsigned char *lut = (step == 0) ? lut0 : lut1;
+            int n_del = 0;
+            int n_keep = 0;
+            for (int k = 0; k < n_act; ++k) {
+                int idx = active[k];
+                int m = (pad[idx - pw]     << 0)
+                      | (pad[idx - pw + 1] << 1)
+                      | (pad[idx + 1]      << 2)
+                      | (pad[idx + pw + 1] << 3)
+                      | (pad[idx + pw]     << 4)
+                      | (pad[idx + pw - 1] << 5)
+                      | (pad[idx - 1]      << 6)
+                      | (pad[idx - pw - 1] << 7);
+                if (lut[m]) {
+                    del_buf[n_del++] = idx;
+                } else {
+                    active[n_keep++] = idx;
+                }
+            }
+            if (n_del > 0) {
+                for (int d = 0; d < n_del; ++d) {
+                    pad[del_buf[d]] = 0;
+                }
+                n_act = n_keep;
+                changed = 1;
+            }
+        }
+        if (!changed) break;
+    }
+
+    for (int y = 0; y < height; ++y) {
+        memcpy(
+            mask_out + (size_t)y * (size_t)width,
+            pad + (size_t)(y + 1) * (size_t)pw + 1,
+            (size_t)width
+        );
+    }
+
+    free(pad); free(active); free(del_buf);
+    return 0;
+}
