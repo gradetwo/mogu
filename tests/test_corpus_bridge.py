@@ -244,3 +244,34 @@ def test_bridge_ingest_parallel_workers_and_l2_job(tmp_cfg, tmp_repo) -> None:
     assert job_res["ok"] is True
     assert job_res["glyph_count"] == 5
     assert Path(job_res["style_pack"]).exists()
+
+
+def test_full_force_ingest_prunes_stale_glyph_rows(tmp_cfg, tmp_repo) -> None:
+    _seed_stage2(
+        tmp_repo, record_id="keep00000000", char="永", script="kai",
+        callig="测试家", source_id="src_kai",
+    )
+    repo_iface = Repository(tmp_cfg.paths.db_path, tmp_cfg.paths.os_v2)
+    res = ingest_stage2_glyphs(
+        tmp_cfg, repo_iface, scripts=["kai", "running", "cursive", "clerical", "seal"],
+        force=True, progress=False,
+    )
+    assert res["persisted"] == 1 and res["glyphs_table_total"] == 1
+    # Simulate a stale GlyphIR row left over from an earlier production run.
+    repo_iface.conn.execute(
+        """INSERT INTO glyphs
+           (glyph_id, master_id, work_id, char, script, variant, provenance_grade,
+            ir_path, ir_sha256, crop_sha256, confidence, accepted, source_plate_id,
+            fit_run_id, created_at, source_sha256)
+           VALUES ('stale/row/火/kai', 'm_x', 'w', '火', 'kai', 'traditional', 'authentic',
+                   '/tmp/nonexistent.json', 'x', 'x', 0.9, 1, '', 'old', '2025-01-01T00:00:00Z', 'old')"""
+    )
+    repo_iface.conn.commit()
+    assert repo_iface.conn.execute("SELECT COUNT(*) FROM glyphs").fetchone()[0] == 2
+    res2 = ingest_stage2_glyphs(
+        tmp_cfg, repo_iface, scripts=["kai", "running", "cursive", "clerical", "seal"],
+        force=True, progress=False,
+    )
+    assert res2["pruned_stale"] == 1
+    assert res2["glyphs_table_total"] == 1
+    assert repo_iface.conn.execute("SELECT COUNT(*) FROM glyphs WHERE glyph_id='stale/row/火/kai'").fetchone()[0] == 0

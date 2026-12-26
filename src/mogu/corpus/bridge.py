@@ -736,6 +736,13 @@ def ingest_stage2_glyphs(
     sample_glyphs: list[dict[str, str]] = []
     seen = 0
     persisted = 0
+    full_refresh = bool(
+        force
+        and master is None
+        and limit is None
+        and (not script_list or set(script_list) == set(CANONICAL_SCRIPTS))
+    )
+    candidate_gids: set[str] = set()
 
     fetch_n = max(1, int(batch_size))
     cursor = None if lake is not None else repo.conn.execute(sql, query_params)
@@ -772,6 +779,8 @@ def ingest_stage2_glyphs(
                 if len(ch) == 1:
                     _rk = hashlib.sha1(str(row.get('record_id') or '').encode('utf-8')).hexdigest()[:16]
                     gid = f"{master_id}/{str(row.get('source_id') or 'unknown_source')}/{ch}/{_rk}"
+                    if full_refresh:
+                        candidate_gids.add(gid)
                     if not force and gid in existing_hashes:
                         if existing_hashes[gid] == source_sha:
                             counts["skipped_existing"] += 1
@@ -890,6 +899,27 @@ def ingest_stage2_glyphs(
             except Exception:
                 pass
 
+    pruned_stale = 0
+    if full_refresh:
+        # A full forced rebuild must not leave GlyphIR rows from older runs whose
+        # source records are now below the Stage 0 production-eligibility gate.
+        with repo.transaction():
+            repo.conn.execute("DROP TABLE IF EXISTS temp._ingest_keep_glyphs")
+            repo.conn.execute(
+                "CREATE TEMP TABLE _ingest_keep_glyphs (glyph_id TEXT PRIMARY KEY)"
+            )
+            batch = list(candidate_gids)
+            for i in range(0, len(batch), 5000):
+                repo.conn.executemany(
+                    "INSERT OR IGNORE INTO temp._ingest_keep_glyphs VALUES (?)",
+                    [(g,) for g in batch[i:i + 5000]],
+                )
+            cur = repo.conn.execute(
+                "DELETE FROM glyphs WHERE glyph_id NOT IN (SELECT glyph_id FROM temp._ingest_keep_glyphs)"
+            )
+            pruned_stale = int(cur.rowcount if cur.rowcount is not None else 0)
+            repo.conn.execute("DROP TABLE temp._ingest_keep_glyphs")
+
     return {
         "schema_version": SCHEMA_VERSION,
         "generated_utc": _utc_now(),
@@ -909,6 +939,7 @@ def ingest_stage2_glyphs(
             {"master_id": k, "count": int(v)} for k, v in by_master.most_common(20)
         ],
         "sample_glyphs": sample_glyphs,
+        "pruned_stale": pruned_stale,
         "glyphs_table_total": int(repo.conn.execute("SELECT COUNT(*) FROM glyphs").fetchone()[0] or 0),
         "accepted_glyphs_total": int(
             repo.conn.execute("SELECT COUNT(*) FROM glyphs WHERE accepted = 1").fetchone()[0] or 0
