@@ -118,6 +118,53 @@ def _cmd_curator(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_noise_curator(args: argparse.Namespace) -> int:
+    import cv2
+    import numpy as np
+    from mogu.corpus.char_prior import build_char_prior, load_char_prior_snapshot
+    from mogu.corpus.stage01 import _load_chassis, compute_stage0_from_crop
+    from mogu.vision.provider import create_vlm_provider
+    from mogu.vision.roles.noise_curator import run_noise_curator
+
+    cfg = load_config(args.config)
+    cfg.ensure_dirs()
+    img_path = Path(args.image)
+    gray = cv2.imread(str(img_path), cv2.IMREAD_GRAYSCALE)
+    if gray is None:
+        raise SystemExit(f"cannot read image: {img_path}")
+    chassis_path = Path(args.chassis) if args.chassis else (cfg.paths.layer0_dir / "chassis_10k.jsonl")
+    snap_path = Path(args.char_prior_snapshot) if args.char_prior_snapshot else (cfg.paths.layer0_dir / "char_prior_snapshot.jsonl")
+    chassis_entry = _load_chassis(str(chassis_path) if chassis_path.exists() else None).get(args.char)
+    snap_entry = load_char_prior_snapshot(str(snap_path) if snap_path.exists() else None).get(args.char)
+    char_prior = build_char_prior(args.char, args.script, chassis_entry, snap_entry) if args.use_prior else None
+    c0, _mg, mask = compute_stage0_from_crop(
+        gray, 0.0, {}, None, int(gray.shape[1]), int(gray.shape[0]), char_prior=char_prior
+    )
+    prior_decision = {k: v for k, v in json.loads(c0.get("metrics_json") or "{}").items() if k.startswith("prior_") or k == "char_prior_applied"}
+    provider = create_vlm_provider(cfg.vision, role="noise_curator", cache_dir=cfg.vision.cache_dir)
+    out_path = Path(args.out)
+    res = run_noise_curator(
+        provider,
+        image_path=img_path,
+        mask=mask,
+        char=args.char,
+        script=args.script,
+        out_dir=out_path.parent,
+        glyph_id=args.glyph_id or "",
+        char_prior=char_prior,
+        benchmark_stroke_count=(char_prior or {}).get("stroke_count"),
+        prior_decision=prior_decision,
+        binarization=(json.loads(c0.get("metrics_json") or "{}") or {}).get("binarization"),
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"verdict": res["verdict"], "audit": res["audit"]}
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.cleaned_mask:
+        cv2.imwrite(str(Path(args.cleaned_mask)), (res["mask"].astype(np.uint8) * 255))
+    _print_json({"status": "ok", "out": str(out_path), "verdict": res["verdict"].get("verdict"), "erase_source": res["audit"].get("erase_source")})
+    return 0
+
+
 def _cmd_fit(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.fit_cmd == "ingest":
@@ -1354,6 +1401,30 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
         _print_json(summary)
         return 0 if summary.get("failed", 0) == 0 else 2
 
+    if args.corpus_cmd == "build-char-prior-snapshot":
+        from mogu.corpus.char_prior_snapshot import build_char_prior_snapshot
+
+        from mogu.store import lakehouse as _lh
+
+        cfg = load_config(args.config)
+        chassis = Path(args.chassis) if args.chassis else (cfg.paths.layer0_dir / "chassis_10k.jsonl")
+        if args.stage3:
+            stage3 = Path(args.stage3)
+        else:
+            _lake = _lh.resolve_stage_lake_dir(cfg.paths.db_path, args.lake_dir, stage_store="auto")
+            stage3 = ((_lake or (cfg.paths.os_v2 / "lake")) / "tables" / "corpus_stage3")
+        out = Path(args.out) if args.out else (cfg.paths.layer0_dir / "char_prior_snapshot.jsonl")
+        summary = build_char_prior_snapshot(
+            chassis_path=chassis if chassis.exists() else None,
+            stage3_path=stage3 if stage3.exists() else None,
+            out_path=out,
+            limit=int(args.limit) if args.limit is not None else None,
+        )
+        if args.out_json:
+            Path(args.out_json).write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(summary)
+        return 0
+
     if args.corpus_cmd in ("stage0", "stage1", "stage01", "stage-summary"):
         from mogu.corpus.stage01 import run_stage01, summarize_stage01
 
@@ -1378,6 +1449,9 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                 progress=not bool(args.quiet),
                 lake_dir=stage_lake_dir,
                 stage_store=stage_store,
+                char_prior_snapshot_path=(
+                    Path(args.char_prior_snapshot) if getattr(args, "char_prior_snapshot", None) else None
+                ),
             )
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1611,6 +1685,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_cur_run.add_argument("--out", required=True)
     p_cur_run.add_argument("--manifest-in", default=None)
     p_cur_run.set_defaults(func=_cmd_curator)
+
+    p_ncur = sub.add_parser("noise-curator", help="Vision Noise Curator: mask-level non-stroke audit with hard constraints")
+    p_ncur.add_argument("--image", required=True, help="Character crop image path")
+    p_ncur.add_argument("--char", required=True)
+    p_ncur.add_argument("--script", default=None)
+    p_ncur.add_argument("--glyph-id", default=None)
+    p_ncur.add_argument("--out", required=True, help="Verdict+audit JSON output path")
+    p_ncur.add_argument("--cleaned-mask", default=None, help="Optional PNG path for the constrained cleaned mask")
+    p_ncur.add_argument("--chassis", default=None, help="Path to chassis_10k.jsonl (auto-detected by default)")
+    p_ncur.add_argument("--char-prior-snapshot", default=None)
+    p_ncur.add_argument("--no-prior", dest="use_prior", action="store_false", default=True)
+    p_ncur.add_argument("--config", default=None)
+    p_ncur.set_defaults(func=_cmd_noise_curator)
 
     p_fit = sub.add_parser("fit", help="Fitting ingestion & visual critic operations")
     fit_sub = p_fit.add_subparsers(dest="fit_cmd", required=True)
@@ -1955,12 +2042,30 @@ def build_parser() -> argparse.ArgumentParser:
         p_st.add_argument("--limit", type=int, default=None, help="Limit number of source images (debug/verification only)")
         p_st.add_argument("--resume", action="store_true", help="Skip characters already present in the target stage table")
         p_st.add_argument("--chassis", default=None, help="Path to layer0 chassis_10k.jsonl (auto-detected by default)")
+        p_st.add_argument(
+            "--char-prior-snapshot",
+            default=None,
+            help="Optional frozen JSONL char-prior snapshot (auto-detected at os/v2/layer0_structural/char_prior_snapshot.jsonl)",
+        )
         p_st.add_argument("--quiet", action="store_true")
         p_st.add_argument("--out", default=None)
         p_st.add_argument("--db", default=None)
         p_st.add_argument("--lake-dir", default=None, help="Parquet-native lake dir (default: <db_dir>/lake)")
         p_st.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
         p_st.set_defaults(func=_cmd_corpus)
+
+    p_snap = corpus_sub.add_parser(
+        "build-char-prior-snapshot",
+        help="Assemble frozen char_prior_snapshot.jsonl (chassis anchor + Stage 3 component slots) for prior-aware Stage 0 cleaning",
+    )
+    p_snap.add_argument("--chassis", default=None, help="Path to layer0 chassis_10k.jsonl (auto-detected by default)")
+    p_snap.add_argument("--stage3", default=None, help="Stage 3 parquet dir/file or JSONL (default: <lake>/tables/corpus_stage3)")
+    p_snap.add_argument("--lake-dir", default=None, help="Stage lake dir override (auto-detected by default)")
+    p_snap.add_argument("--out", default=None, help="Output JSONL path (default: <layer0>/char_prior_snapshot.jsonl)")
+    p_snap.add_argument("--out-json", default=None, help="Optional path for build summary JSON")
+    p_snap.add_argument("--limit", type=int, default=None, help="Optional debug row limit on Stage 3 rows")
+    p_snap.add_argument("--config", default=None)
+    p_snap.set_defaults(func=_cmd_corpus)
 
     p_cig = corpus_sub.add_parser(
         "ingest-glyphs",

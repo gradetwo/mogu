@@ -268,3 +268,206 @@ def test_stage1_cleaned_mask_recovers_noisy_speck_glyph() -> None:
     feat = extract_stage1_from_mask(cleaned, "王", "kai", {"stroke_count": 4, "ids_operator": "⿱"})
     assert feat is not None
     assert len(feat["stroke_keypoints"]) <= 8
+
+# ---------------------------------------------------------------------------
+# Non-stroke defense v2: character-prior conditional cleaning + vision agent
+# ---------------------------------------------------------------------------
+def _mask_components(mask: np.ndarray) -> list[int]:
+    n, _labels, stats, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), 8)
+    return sorted(int(stats[i, cv2.CC_STAT_AREA]) for i in range(1, n))
+
+
+def test_char_prior_protects_real_dot() -> None:
+    from mogu.corpus.char_prior import apply_char_prior_cleanup, build_char_prior
+
+    mask = np.zeros((200, 200), dtype=bool)
+    # Main body approximated by a large connected stroke block.
+    mask[60:150, 80:120] = True
+    # A genuine detached dot close to the main ink, inside the prior component box.
+    mask[70:86, 122:138] = True
+    dot_px = (122, 70)
+    # Extra isolated specks far from the body: over budget for a 5-stroke glyph.
+    for (x, y) in [(8, 8), (185, 12), (14, 180), (180, 180), (6, 95)]:
+        mask[y:y + 3, x:x + 3] = True
+    prior = build_char_prior(
+        "玉", "kai", {"stroke_count": 5, "ids_operator": "⿻"},
+        {"char": "玉", "component_boxes": [[300, 300, 800, 850], [550, 300, 800, 550]]},
+    )
+    assert prior is not None and prior["n_max"] == 6 and prior["n_min"] == 4
+    cleaned, info = apply_char_prior_cleanup(mask, prior)
+    assert info["char_prior_applied"] is True
+    assert info["prior_protected_dots"] >= 1
+    assert info["prior_removed_noise"] >= 1
+    assert info["prior_decision"] == "removed_over_budget"
+    # The real dot survives; fewer components remain; no protected id was removed.
+    assert bool(cleaned[dot_px[1]:dot_px[1] + 16, dot_px[0]:dot_px[0] + 16].any())
+    n_after = len(_mask_components(cleaned))
+    assert n_after <= info["prior_n_max"]
+    assert n_after < info["prior_n_components"]
+
+
+def test_char_prior_removes_over_budget_speck() -> None:
+    from mogu.corpus.char_prior import apply_char_prior_cleanup, build_char_prior
+
+    mask = np.zeros((200, 200), dtype=bool)
+    # A single horizontal stroke ("一").
+    mask[96:104, 20:180] = True
+    # Two noise specks far outside the stroke bbox -> "一" promoted to 3 components.
+    mask[25:28, 40:43] = True
+    mask[25:28, 155:158] = True
+    prior = build_char_prior("一", "kai", {"stroke_count": 1, "ids_operator": "single"}, None)
+    assert prior is not None and prior["n_max"] == 2 and prior["n_min"] == 1
+    cleaned, info = apply_char_prior_cleanup(mask, prior)
+    assert info["prior_removed_noise"] == 1
+    assert info["prior_decision"] == "removed_over_budget"
+    areas = _mask_components(cleaned)
+    assert len(areas) == 2
+    assert max(areas) == 8 * 160  # main horizontal stroke intact (8x160 px)
+
+
+def test_cursive_prior_is_soft() -> None:
+    from mogu.corpus.char_prior import apply_char_prior_cleanup, build_char_prior, stage1_prior_status
+
+    mask = np.zeros((160, 160), dtype=bool)
+    mask[60:100, 50:110] = True
+    mask[20:23, 25:28] = True
+    mask[130:133, 130:133] = True
+    prior = build_char_prior("一", "cursive", {"stroke_count": 1, "ids_operator": "single"}, None)
+    assert prior is not None and prior["strength"] == "weak" and prior["n_max"] == 3
+    cleaned, info = apply_char_prior_cleanup(mask, prior)
+    # N=3 <= N_max=3: cursive prior never trims components just for being small.
+    assert info["prior_removed_noise"] == 0
+    assert info["prior_decision"] in ("within_budget", "kept_dot_protected")
+    assert int(cleaned.sum()) == int(mask.sum())
+    # Under-stroke is never flagged for cursive (soft prior).
+    st = stage1_prior_status(info, actual_strokes=1)
+    assert st["stage1_under_stroke"] is False
+
+
+def test_polluted_stat_prior_never_overrides_chassis_anchor() -> None:
+    from mogu.corpus.char_prior import build_char_prior
+
+    snap = {
+        "char": "一", "stroke_count": None,
+        "stat_stroke_prior": {"mean": 9.5, "min_allowed": 1, "max_allowed": 20},
+        "stat_prior_polluted": True,
+    }
+    prior = build_char_prior("一", "kai", {"stroke_count": 1, "ids_operator": "single"}, snap)
+    assert prior is not None
+    assert prior["stroke_count"] == 1
+    assert prior["stroke_count_source"] == "chassis_anchor"
+    assert prior["n_max"] == 2 and prior["n_min"] == 1
+    # Polluted statistics are retained only as flagged reference, never as bounds.
+    assert prior["stat_prior_polluted"] is True
+    assert prior["polluted_stat_reference"]["mean"] == 9.5
+
+
+def _curator_fixture(mask: np.ndarray, verdict_payload: dict) -> tuple:
+    from mogu.vision.provider import FixtureVLMProvider
+
+    return FixtureVLMProvider({"noise_curator": verdict_payload})
+
+
+def test_vision_noise_curator_mask_hard_constraints(tmp_path) -> None:
+    from mogu.vision.roles.noise_curator import needs_noise_review, run_noise_curator
+
+    mask = np.zeros((120, 120), dtype=bool)
+    mask[45:75, 45:75] = True  # main ink
+    mask[8:15, 8:15] = True    # isolated noise speck
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
+    assert n == 3
+    ids = sorted(range(1, n), key=lambda i: int(stats[i, cv2.CC_STAT_AREA]))
+    noise_id, main_id = ids[0], ids[1]
+    img = np.full((120, 120), 245, dtype=np.uint8)
+    img[mask] = 30
+    img_path = tmp_path / "crop.png"
+    cv2.imwrite(str(img_path), img)
+    total_before = int(mask.sum())
+
+    # 1) Asking to erase the main component is a hard conflict -> review, mask untouched.
+    bad_provider = _curator_fixture(
+        mask,
+        {
+            "schema_version": "agent-verdict/1.0", "verdict": "erase",
+            "keep_components": [main_id], "erase_components": [main_id, noise_id],
+            "erase_mask_hint": "", "protected_dots": [], "confidence": 0.9,
+            "reasons": [{"component": main_id, "label": "ink_splatter", "confidence": 0.9}],
+        },
+    )
+    res_bad = run_noise_curator(
+        bad_provider, image_path=img_path, mask=mask, char="玉", script="kai",
+        out_dir=tmp_path / "bad", glyph_id="g_bad",
+    )
+    assert res_bad["verdict"]["verdict"] == "review"
+    assert res_bad["verdict"]["erase_components"] == []
+    assert int(res_bad["mask"].sum()) == total_before
+    assert res_bad["audit"]["erase_source"] == "none"
+    assert any(r["component"] == main_id for r in res_bad["audit"]["rejected_components"])
+    assert res_bad["audit"]["largest_component_ratio_after"] >= res_bad["audit"]["largest_component_ratio_before"]
+
+    # 2) Prior-protected dot cannot be erased by the vision agent.
+    prot_provider = _curator_fixture(
+        mask,
+        {
+            "schema_version": "agent-verdict/1.0", "verdict": "erase",
+            "keep_components": [main_id], "erase_components": [noise_id],
+            "erase_mask_hint": "", "protected_dots": [], "confidence": 0.9,
+            "reasons": [{"component": noise_id, "label": "paper_grain", "confidence": 0.9}],
+        },
+    )
+    res_prot = run_noise_curator(
+        prot_provider, image_path=img_path, mask=mask, char="玉", script="kai",
+        out_dir=tmp_path / "prot", glyph_id="g_prot",
+        prior_protected_component_ids=[noise_id],
+    )
+    assert res_prot["verdict"]["verdict"] == "review"
+    assert int(res_prot["mask"].sum()) == total_before
+    assert res_prot["audit"]["erase_source"] == "none"
+
+    # 3) A legitimate small isolated speck (<8% ink) is erased at mask level only.
+    ok_provider = _curator_fixture(
+        mask,
+        {
+            "schema_version": "agent-verdict/1.0", "verdict": "erase",
+            "keep_components": [main_id], "erase_components": [noise_id],
+            "erase_mask_hint": "", "protected_dots": [], "confidence": 0.88,
+            "reasons": [{"component": noise_id, "label": "ink_splatter", "confidence": 0.88}],
+        },
+    )
+    res_ok = run_noise_curator(
+        ok_provider, image_path=img_path, mask=mask, char="玉", script="kai",
+        out_dir=tmp_path / "ok", glyph_id="g_ok",
+    )
+    assert res_ok["verdict"]["verdict"] == "erase"
+    assert res_ok["verdict"]["erase_components"] == [noise_id]
+    assert res_ok["audit"]["erase_source"] == "vision"
+    assert int(res_ok["mask"].sum()) == total_before - 49
+    assert not res_ok["mask"][8:15, 8:15].any()
+    assert res_ok["mask"][45:75, 45:75].all()
+    delta = res_ok["audit"]["erase_ink_ratio_delta"]
+    assert 0.0 < delta < 0.08
+    for key in ("verdict_id", "rubric_hash", "input_image_sha256", "erase_components", "erase_source"):
+        assert res_ok["audit"].get(key) not in (None, "")
+    assert res_ok["verdict"]["verdict_id"] == res_ok["audit"]["verdict_id"]
+    assert res_ok["verdict"]["rubric_hash"] == res_ok["audit"]["rubric_hash"]
+
+    # 4) Tiered risk triage triggers as specified.
+    hit, reasons = needs_noise_review(
+        quality_grade="B", ink_components_total=24,
+        geometry_confidence={"level": "low", "score": 0.3},
+        prior_decision={"prior_decision": "prior_under_stroke"}, script="kai",
+        stroke_count=3, benchmark_stroke_count=5,
+    )
+    assert hit is True
+    assert "stage0_grade_non_A" in reasons
+    assert "ink_components_total_ge_20" in reasons
+    assert "stage1_geometry_low" in reasons
+    assert "prior_under_stroke" in reasons
+    assert "strict_script_stroke_count_mismatch" in reasons
+    clean_hit, clean_reasons = needs_noise_review(
+        quality_grade="A", ink_components_total=3,
+        geometry_confidence={"level": "high", "score": 0.9},
+        prior_decision={"prior_decision": "within_budget"}, script="kai",
+        stroke_count=5, benchmark_stroke_count=5,
+    )
+    assert clean_hit is False and clean_reasons == []

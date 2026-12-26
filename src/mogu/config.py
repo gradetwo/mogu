@@ -78,6 +78,7 @@ class VisionConfig:
     model_style_auditor: str = ""
     model_blind_rank: str = ""
     model_font_qa: str = ""
+    model_noise_curator: str = ""
     temperature: float = 0.0
     timeout_seconds: int = 120
     max_retries: int = 2
@@ -212,6 +213,7 @@ def load_config(config_path: str | Path | None = None, root_override: str | Path
         model_style_auditor=str(v_sec.get("model_style_auditor", "")),
         model_blind_rank=str(v_sec.get("model_blind_rank", "")),
         model_font_qa=str(v_sec.get("model_font_qa", "")),
+        model_noise_curator=str(v_sec.get("model_noise_curator", "")),
         temperature=float(v_sec.get("temperature", 0.0)),
         timeout_seconds=int(v_sec.get("timeout_seconds", 120)),
         max_retries=int(v_sec.get("max_retries", 2)),

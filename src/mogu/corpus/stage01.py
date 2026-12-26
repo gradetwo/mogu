@@ -28,6 +28,12 @@ import numpy as np
 
 from mogu.store.db import connect, init_db
 from mogu.corpus.geometry_confidence import score_stage1_geometry
+from mogu.corpus.char_prior import (
+    apply_char_prior_cleanup,
+    build_char_prior,
+    load_char_prior_snapshot,
+    stage1_prior_status,
+)
 from mogu.corpus.stroke_geometry import (
     _path_length,
     _resample_polyline,
@@ -433,6 +439,7 @@ def compute_stage0_from_crop(
     dataset_id: str | None,
     image_w: int | None,
     image_h: int | None,
+    char_prior: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
     """Compute Stage 0 metrics on a crop.
 
@@ -443,8 +450,11 @@ def compute_stage0_from_crop(
     metrics_gray, mask_sel, blur, contrast, polarity, mask_meta = _select_ink_mask_details(crop)
     mask, total_comps, sig_comps, largest_ratio = _cleanup_mask(mask_sel)
     mask, border_fragment_info = _strip_isolated_border_fragments(mask)
+    mask, prior_info = apply_char_prior_cleanup(mask, char_prior)
+    prior_conflict = prior_info.get("prior_decision") == "protected_over_budget_conflict"
     final_comps, final_sig, final_lr, _final_px = _mask_component_stats(mask)
     if final_comps > 0:
+        total_comps = final_comps
         sig_comps = final_sig
         largest_ratio = final_lr
     ink_px = int(mask.sum())
@@ -506,6 +516,8 @@ def compute_stage0_from_crop(
         warnings.append("source_quality_blurry")
     elif src_quality == "missing":
         fatal.append("source_quality_missing")
+    if prior_conflict:
+        warnings.append("prior_protected_over_budget_conflict")
 
     if fatal:
         grade, gate = "C", "FAIL"
@@ -566,6 +578,7 @@ def compute_stage0_from_crop(
                 "bbox_fill": round(float(bbox_fill), 4),
                 "source_quality": src_quality,
                 "bbox_clip_ratio": round(float(bbox_clip_ratio), 5),
+                **prior_info,
             }
         ),
     }
@@ -1031,6 +1044,7 @@ def extract_stage1_from_mask(
     char: str,
     script: str | None,
     chassis: dict[str, Any] | None,
+    prior_decision: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Extract Stage 1 keypoints from an ink mask. Returns None when mask is empty."""
     norm = _normalize_mask(mask_raw)
@@ -1129,6 +1143,7 @@ def extract_stage1_from_mask(
     wavy_cnt = int(sum(1 for v in wobble_vals_filtered if v > 6.5))
     wobble_rms = round(float(np.median(wobble_vals_filtered)), 2) if wobble_vals_filtered else 0.0
 
+    stage1_st = stage1_prior_status(prior_decision, sc)
     structural = {
         "ink_bbox": [round(bx0, 1), round(by0, 1), round(bx1, 1), round(by1, 1)],
         "optical_centroid": [round(cen_x, 1), round(cen_y, 1)],
@@ -1142,6 +1157,8 @@ def extract_stage1_from_mask(
         "avoidance_pairs": [],
         "benchmark_stroke_count": ref_sc,
         "stroke_count_delta": (sc - ref_sc) if ref_sc is not None else None,
+        "prior_decision": stage1_st,
+        "prior_under_stroke": bool(stage1_st.get("stage1_under_stroke", False)),
     }
     ligature_rate = min(1.0, float(n_junc) / max(1.0, float(sc)))
     style = {
@@ -1260,6 +1277,8 @@ def _load_chassis(path: str | None) -> dict[str, dict[str, Any]]:
                     out[ch] = {
                         "ids_operator": r.get("ids_operator") or r.get("structure_op") or "single",
                         "stroke_count": r.get("stroke_count"),
+                        "components": r.get("components") or [],
+                        "stroke_order_priors": r.get("stroke_order_priors") or [],
                     }
     except Exception:
         return out
@@ -1273,6 +1292,7 @@ def _worker_init(
     chassis_path: str | None,
     skip_existing: bool,
     lake_mode: bool = False,
+    char_prior_snapshot_path: str | None = None,
 ) -> None:
     cv2.setNumThreads(1)
     dbp = Path(db_path).resolve()
@@ -1288,6 +1308,7 @@ def _worker_init(
             "skip_existing": bool(skip_existing),
             "lake_mode": bool(lake_mode),
             "chassis": _load_chassis(chassis_path),
+            "char_prior_snapshot": load_char_prior_snapshot(char_prior_snapshot_path),
         }
     )
 
@@ -1456,8 +1477,12 @@ def _process_source(
                 errors += 1
                 continue
 
+        chassis_entry = chassis_map.get(c["char"])
+        snap_map = st.get("char_prior_snapshot") or {}
+        snap_entry = snap_map.get(f"{c['char']}|{str(c['script'] or '').strip().lower()}") or snap_map.get(c["char"])
+        char_prior = build_char_prior(c["char"], c["script"], chassis_entry, snap_entry)
         fields0, _mgray, mask_raw = compute_stage0_from_crop(
-            crop, clip_ratio, source_meta, c["dataset_id"], image_w, image_h
+            crop, clip_ratio, source_meta, c["dataset_id"], image_w, image_h, char_prior=char_prior
         )
         grade0 = fields0["quality_grade"]
         if mode in ("stage0", "stage01"):
@@ -1479,7 +1504,14 @@ def _process_source(
                 out1.append(_stage1_stub_row(c, "no_ink", grade0, now))
                 continue
             try:
-                features = extract_stage1_from_mask(mask_raw, c["char"], c["script"], chassis_map.get(c["char"]))
+                try:
+                    m0 = json.loads(fields0.get("metrics_json") or "{}")
+                except Exception:
+                    m0 = {}
+                prior_decision = {k: v for k, v in m0.items() if k.startswith("prior_") or k == "char_prior_applied"}
+                features = extract_stage1_from_mask(
+                    mask_raw, c["char"], c["script"], chassis_entry, prior_decision=prior_decision
+                )
             except Exception as exc:  # noqa: BLE001
                 errors += 1
                 out1.append(_stage1_stub_row(c, "extract_error", grade0, now, f"{type(exc).__name__}: {exc}"[:180]))
@@ -1751,6 +1783,7 @@ def run_stage01(
     chunksize: int | None = None,
     lake_dir: str | Path | None = None,
     stage_store: str = "auto",
+    char_prior_snapshot_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run Stage 0 / Stage 1 processing over all harvested characters.
 
@@ -1771,6 +1804,11 @@ def run_stage01(
         if not default_chassis.exists():
             default_chassis = Path("os/v2/layer0_structural/chassis_10k.jsonl")
         chassis_path = default_chassis if default_chassis.exists() else None
+    if char_prior_snapshot_path is None:
+        default_snap = db.parent / "layer0_structural" / "char_prior_snapshot.jsonl"
+        if not default_snap.exists():
+            default_snap = Path("os/v2/layer0_structural/char_prior_snapshot.jsonl")
+        char_prior_snapshot_path = default_snap if default_snap.exists() else None
     if workers is None:
         workers = max(1, min(4, os.cpu_count() or 1))
 
@@ -1865,6 +1903,7 @@ def run_stage01(
             _worker_init(
                 str(db), str(cache), mode, str(chassis_path) if chassis_path else None,
                 skip_existing, lake_mode=lake_mode,
+                char_prior_snapshot_path=str(char_prior_snapshot_path) if char_prior_snapshot_path else None,
             )
             iterator = map(_process_source_task, tasks)
             pool = None
@@ -1875,6 +1914,7 @@ def run_stage01(
                 initargs=(
                     str(db), str(cache), mode, str(chassis_path) if chassis_path else None,
                     skip_existing, lake_mode,
+                    str(char_prior_snapshot_path) if char_prior_snapshot_path else None,
                 ),
             )
             map_chunksize = int(chunksize) if chunksize and int(chunksize) > 0 else max(

@@ -18,6 +18,7 @@ model_fit_critic = ""
 model_style_auditor = ""
 model_blind_rank = ""
 model_font_qa = ""
+model_noise_curator = ""
 temperature = 0.0
 max_vlm_concurrency = 4
 max_refine_rounds = 4
