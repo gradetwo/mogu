@@ -164,26 +164,30 @@ def _background_normalized_ink_mask(mg: np.ndarray, polarity: str) -> np.ndarray
     Global Otsu over the whole crop captures halftone/paper grain as hundreds of
     isolated ink specks when the crop is small or the paper texture is rough (classic
     ``CalliTrain`` row 949 style scans).  A large morphological background estimate
-    (dilate for dark ink, erode for light ink) followed by delta-Otsu keeps solid ink
-    interiors while removing textured background, then a 3x3 open/close and relative
-    component filter removes residual flecks without harming real dots (typically
-    >0.5% of ink area).
+    followed by delta-Otsu keeps solid ink interiors while removing textured
+    background, then a 3x3 open/close and relative component filter removes residual
+    flecks without harming real dots (typically >0.5% of ink area).
+
+    Median prefilter + wide Gaussian baseline (instead of a raw max/min filter) is
+    critical for speckled paper: dense bright paper flecks otherwise dominate a
+    large dilate and turn the whole page into "ink" (which used to invert dark
+    glyphs to light).
     """
     h, w = mg.shape[:2]
     if min(h, w) < 6 or mg.size < 64:
         return np.zeros(mg.shape, dtype=bool)
     k = int(max(9, min(h, w) * 0.22)) | 1
     k = max(3, min(k, (min(h, w) // 2) * 2 - 1))
-    ker = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    med_k = max(3, min(9, (min(h, w) // 2) * 2 - 1))
+    med = cv2.medianBlur(mg, int(med_k))
+    # A wide Gaussian is the robust local paper/stone baseline.  Morphological
+    # dilation/closing was too easily saturated by bright speckles on rough paper
+    # (whole page became "background"), while opening failed on light ink.
+    bg = cv2.GaussianBlur(med, (0, 0), max(1.0, k / 2.0))
     if polarity == "light_ink":
-        bg = cv2.erode(mg, ker)
+        diff = med.astype(np.float32) - bg.astype(np.float32)
     else:
-        bg = cv2.dilate(mg, ker)
-    bg = cv2.GaussianBlur(bg, (0, 0), max(1.0, k / 3.0))
-    if polarity == "light_ink":
-        diff = mg.astype(np.float32) - bg.astype(np.float32)
-    else:
-        diff = bg.astype(np.float32) - mg.astype(np.float32)
+        diff = bg.astype(np.float32) - med.astype(np.float32)
     diff8 = np.clip(diff, 0.0, 255.0).astype(np.uint8)
     if int(diff8.max()) < 6:
         return np.zeros(mg.shape, dtype=bool)
@@ -210,7 +214,6 @@ def _background_normalized_ink_mask(mg: np.ndarray, polarity: str) -> np.ndarray
     return lut[labels]
 
 
-
 def _ink_candidate_quality(m: np.ndarray) -> float:
     """Rank candidate ink masks by glyph coherence, not border contact.
 
@@ -222,7 +225,7 @@ def _ink_candidate_quality(m: np.ndarray) -> float:
     ir = float(m.mean())
     if ir < 0.004:
         return 10.0 + (0.004 - ir) * 100.0
-    _n, sig, lr, _ink = _mask_component_stats(m)
+    n_comp, sig, lr, _ink = _mask_component_stats(m)
     er = float(m[:2].mean() + m[-2:].mean() + m[:, :2].mean() + m[:, -2:].mean()) / 4.0
     score = (
         (1.0 - min(1.0, lr)) * 1.4
@@ -230,6 +233,8 @@ def _ink_candidate_quality(m: np.ndarray) -> float:
         + max(0.0, er - 0.45) * 1.2
         + er * 0.15
         + abs(ir - 0.22) * 0.8
+        + max(0.0, 0.05 - ir) * 60.0
+        + min(int(n_comp), 60) * 0.005
     )
     if ir > 0.62:
         score += 2.5 + (ir - 0.62) * 4.0
@@ -282,7 +287,7 @@ def _select_ink_mask_details(
     # fragmented/noisy, and accept the candidate only when it preserves the main ink
     # mass.  Clean crops keep byte-identical masks to previous pipeline revisions.
     noisy = (n0 > 12) or (sig0 > 6) or (lr0 < 0.55) or (ink0 > 0.50 * mg.size)
-    if noisy and pol == "light_ink":
+    if pol == "light_ink":
         # Legacy border-penalty scoring can invert tightly cropped dark glyphs on
         # textured paper (it selects the paper-grain as "light_ink").  For noisy
         # light-ink candidates compare both polarities and both binarisers by
@@ -626,6 +631,7 @@ def compute_stage0_from_crop(
                 "thresholds_version": "stage0-v1",
                 "polarity": polarity,
                 "binarization": mask_meta.get("binarization", "otsu"),
+                "polarity_guard": mask_meta.get("polarity_guard"),
                 "raw_ink_components": int(mask_meta.get("raw_components", 0)),
                 "raw_ink_components_significant": int(mask_meta.get("raw_significant_components", 0)),
                 "raw_largest_component_ratio": float(mask_meta.get("raw_largest_component_ratio", 0.0)),

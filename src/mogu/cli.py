@@ -1201,6 +1201,26 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             )
         finally:
             repo.close()
+        # Keep the Parquet/DuckDB lake `glyphs` table consistent with SQLite right
+        # after ingest; otherwise downstream native lake queries silently miss the
+        # newly bridged GlyphIR rows until someone remembers to run lake-export.
+        if not bool(getattr(args, "no_lake_export", False)):
+            lake_dir = Path(args.lake_dir) if getattr(args, "lake_dir", None) else (cfg.paths.db_path.parent / "lake")
+            if lake_dir.exists():
+                try:
+                    from mogu.store.analytics import export_sqlite_to_parquet
+
+                    summary["lake_export"] = export_sqlite_to_parquet(
+                        cfg.paths.db_path,
+                        lake_dir,
+                        tables=["glyphs"],
+                        overwrite=True,
+                        incremental=True,
+                        quiet=True,
+                    )
+                    summary["lake_export"]["lake_dir"] = str(lake_dir)
+                except Exception as exc:  # keep ingest success even if lake is read-only/corrupt
+                    summary["lake_export"] = {"status": "error", "error": str(exc), "lake_dir": str(lake_dir)}
         out_path = Path(args.out) if getattr(args, "out", None) else None
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2083,6 +2103,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cig.add_argument("--force", action="store_true", help="Rewrite existing bridged glyphs instead of skipping")
     p_cig.add_argument("--batch-size", type=int, default=1000, help="Rows per fetch/DB transaction batch")
     p_cig.add_argument("--workers", type=int, default=4, help="Threads for IR JSON serialize/write/sha256")
+    p_cig.add_argument("--lake-dir", default=None, help="Lake directory for auto glyphs export (default: <db_dir>/lake)")
+    p_cig.add_argument("--no-lake-export", action="store_true", help="Skip auto-refreshing lake/tables/glyphs.parquet after ingest")
     p_cig.add_argument("--quiet", action="store_true")
     p_cig.add_argument("--out", default=None)
     p_cig.set_defaults(func=_cmd_corpus)

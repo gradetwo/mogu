@@ -250,9 +250,12 @@ def test_l1_strict_script_filters_wrong_count_and_selects_best_reference(tmp_pat
     assert rec["strokes"][0]["centerline_mean_em"][0][0] > 202.0
 
     # Only wrong-count observations remain -> strict script falls back to assembled.
+    # Unknown components must stay blank (recorded in fallback_components) rather than
+    # fabricating synthetic strokes that turn an unresolved glyph into a black bar.
     source2, n_obs2, payload2, _ = _category_build_char_record(row, locs[:1], **kwargs)
     rec2 = json.loads(payload2)
-    assert source2 == "assembled" and n_obs2 == 0 and len(rec2["strokes"]) == 2
+    assert source2 == "assembled" and n_obs2 == 0 and len(rec2["strokes"]) == 0
+    assert rec2["evidence"]["fallback_components"]
 
 
 def test_stage1_cleaned_mask_recovers_noisy_speck_glyph() -> None:

@@ -38,6 +38,7 @@ from mogu.stats.hierarchical import estimate_variance_components, shrink_covaria
 from mogu.stats.component_templates import (
     adapt_component_cross_slot,
     extract_component_templates,
+    extract_whole_char_template,
     load_chassis_map,
     map_template_to_box,
     normalize_ir_for_components,
@@ -79,21 +80,37 @@ SCRIPT_ZHONGGONG_PRIOR = {
 
 
 def _default_stroke_centerline(kind: str, box: list[float], idx: int, total: int) -> list[list[float]]:
+    """Deterministic thin scaffold stroke with per-lane spread for fallback components.
+
+    Earlier revisions put every repeated ``pie``/``na`` on the same diagonal and every
+    ``shu`` on one of a few lanes; with global median widths (~76em) that turned the
+    fallback component into solid bars.  Every stroke kind now gets a distinct lane
+    and a modest inset, so fallback scaffolds remain open and never collapse.
+    """
     x0, y0, x1, y1 = box
     bw, bh = max(10.0, x1 - x0), max(10.0, y1 - y0)
-    frac = (idx + 1) / (total + 1)
+    n = max(1, int(total))
+    frac = (idx + 0.5) / float(n)
+    spread = (idx / max(1, n - 1)) if n > 1 else 0.5
     if kind in ("heng", "ti"):
-        y = y0 + bh * frac
+        y = y0 + bh * (0.14 + 0.72 * frac)
         dy = -0.06 * bh if kind == "heng" else -0.18 * bh
-        return [[round(x0 + 0.08 * bw, 2), round(y - dy * 0.5, 2)], [round(x1 - 0.08 * bw, 2), round(y + dy * 0.5, 2)]]
+        inset = 0.08 + 0.10 * spread
+        return [[round(x0 + inset * bw, 2), round(y - dy * 0.5, 2)], [round(x1 - inset * bw, 2), round(y + dy * 0.5, 2)]]
     if kind == "shu":
-        x = x0 + bw * frac
-        return [[round(x, 2), round(y0 + 0.08 * bh, 2)], [round(x, 2), round(y1 - 0.08 * bh, 2)]]
+        x = x0 + bw * (0.14 + 0.72 * frac)
+        return [[round(x, 2), round(y0 + 0.10 * bh, 2)], [round(x, 2), round(y1 - 0.10 * bh, 2)]]
     if kind == "pie":
-        return [[round(x0 + 0.65 * bw, 2), round(y0 + 0.15 * bh, 2)], [round(x0 + 0.18 * bw, 2), round(y1 - 0.12 * bh, 2)]]
+        top_x = x0 + bw * (0.30 + 0.50 * frac)
+        bot_x = x0 + bw * (0.10 + 0.35 * frac)
+        return [[round(top_x, 2), round(y0 + 0.12 * bh, 2)], [round(bot_x, 2), round(y1 - 0.12 * bh, 2)]]
     if kind == "na":
-        return [[round(x0 + 0.35 * bw, 2), round(y0 + 0.18 * bh, 2)], [round(x1 - 0.12 * bw, 2), round(y1 - 0.12 * bh, 2)]]
-    return [[round(x0 + 0.42 * bw, 2), round(y0 + 0.25 * bh * (1 + frac), 2)], [round(x0 + 0.58 * bw, 2), round(y0 + 0.38 * bh * (1 + frac), 2)]]
+        top_x = x0 + bw * (0.18 + 0.30 * frac)
+        bot_x = x0 + bw * (0.55 + 0.32 * frac)
+        return [[round(top_x, 2), round(y0 + 0.15 * bh, 2)], [round(bot_x, 2), round(y1 - 0.12 * bh, 2)]]
+    cx = x0 + bw * (0.25 + 0.50 * frac)
+    cy = y0 + bh * (0.20 + 0.55 * frac)
+    return [[round(cx - 0.06 * bw, 2), round(cy - 0.08 * bh, 2)], [round(cx + 0.06 * bw, 2), round(cy + 0.10 * bh, 2)]]
 
 
 def _load_l0_chassis(cfg: MoguConfig) -> list[dict[str, Any]]:
@@ -129,15 +146,28 @@ def _median_bbox(items: list[dict[str, Any]]) -> list[float] | None:
 
 _CAT_WORKER_CHASSIS: dict[str, Any] = {}
 _CAT_WORKER_PROV_WEIGHTS: dict[str, float] = {}
+_CAT_WORKER_WHOLE_NEEDED: set[str] = set()
+
+
+def _collect_whole_char_needed(chassis_map: dict[str, Any]) -> set[str]:
+    """Characters that chassis rows reference as a single-character component."""
+    needed: set[str] = set()
+    for row in chassis_map.values():
+        for comp in (row or {}).get("components") or []:
+            rad = str((comp or {}).get("radical") or "")
+            if len(rad) == 1 and 0x3400 <= ord(rad) <= 0x9FFF:
+                needed.add(rad)
+    return needed
 
 
 def _category_worker_init(
     chassis_map: dict[str, Any],
     prov_weights: dict[str, float],
 ) -> None:
-    global _CAT_WORKER_CHASSIS, _CAT_WORKER_PROV_WEIGHTS
+    global _CAT_WORKER_CHASSIS, _CAT_WORKER_PROV_WEIGHTS, _CAT_WORKER_WHOLE_NEEDED
     _CAT_WORKER_CHASSIS = chassis_map
     _CAT_WORKER_PROV_WEIGHTS = prov_weights
+    _CAT_WORKER_WHOLE_NEEDED = _collect_whole_char_needed(chassis_map)
 
 
 def _category_extract_one(
@@ -147,6 +177,7 @@ def _category_extract_one(
     ir: dict[str, Any],
     chassis_map: dict[str, Any],
     prov_weights: dict[str, float],
+    whole_needed: set[str] | None = None,
 ) -> tuple[Any, ...]:
     w = provenance_weight(prov_grade, prov_weights)
     char = str(ir.get("char") or "")
@@ -189,6 +220,11 @@ def _category_extract_one(
 
     conf_g = float(ir.get("quality", {}).get("confidence", 0.75))
     templates = list(extract_component_templates(ir, chassis_entry, weight=w, confidence=conf_g))
+    needed = _CAT_WORKER_WHOLE_NEEDED if whole_needed is None else whole_needed
+    if char and char in needed:
+        whole = extract_whole_char_template(ir, weight=w, confidence=conf_g)
+        if whole is not None:
+            templates.append(whole)
     return (
         glyph_id, ir_path, str(ir["char"]), float(w), group_key,
         geom_scale, width_scale, adv_doc, stroke_tok_rows, comp_boxes, templates,
@@ -201,7 +237,7 @@ def _category_process_chunk(chunk: list[tuple[str, str, str]]) -> list[tuple[Any
     out: list[tuple[Any, ...]] = []
     for glyph_id, ir_path, prov_grade in chunk:
         ir = fast_json.loads_file(ir_path)
-        out.append(_category_extract_one(glyph_id, ir_path, prov_grade, ir, cmap, pw))
+        out.append(_category_extract_one(glyph_id, ir_path, prov_grade, ir, cmap, pw, _CAT_WORKER_WHOLE_NEEDED))
     return out
 
 
@@ -229,6 +265,175 @@ def _category_pass2_worker_init(
         "stroke_stats": stroke_stats,
     }
 
+
+
+_SLOT_NAMES_BY_OP: dict[str, list[str]] = {
+    "single": ["single"],
+    "⿰": ["left", "right"],
+    "⿱": ["top", "bottom"],
+    "⿲": ["left", "middle", "right"],
+    "⿳": ["top", "middle", "bottom"],
+    "⿴": ["outer", "inner"],
+    "⿵": ["outer", "inner"],
+    "⿶": ["outer", "inner"],
+    "⿷": ["outer_left", "inner"],
+    "⿸": ["outer_tl", "inner"],
+    "⿹": ["outer_tr", "inner"],
+    "⿺": ["outer_bl", "inner"],
+    "⿻": ["outer", "inner"],
+}
+
+
+def _component_specs_for_component(
+    radical: str, chassis_map: dict[str, Any]
+) -> tuple[str, list[dict[str, str]]] | None:
+    """Find sub-components for an unobserved component radical (chassis or simple IDS)."""
+    row = chassis_map.get(radical)
+    if row and row.get("components"):
+        sub_op = str(row.get("structure_op") or row.get("ids_operator") or "single")
+        slots = _SLOT_NAMES_BY_OP.get(sub_op, [])
+        out: list[dict[str, str]] = []
+        for idx, comp in enumerate(row.get("components") or []):
+            rr = str((comp or {}).get("radical") or (comp or {}).get("component") or "")
+            if not rr:
+                continue
+            sl = str((comp or {}).get("slot") or (slots[idx] if idx < len(slots) else idx))
+            out.append({"radical": rr, "slot": sl})
+        if 2 <= len(out) <= 3:
+            return sub_op, out
+    if isinstance(radical, str) and len(radical) >= 3 and radical[0] in _SLOT_NAMES_BY_OP:
+        sub_op = radical[0]
+        slots = _SLOT_NAMES_BY_OP[sub_op]
+        body = list(radical[1:])
+        if sub_op != "single" and len(body) == len(slots) and 2 <= len(body) <= 3:
+            if all(
+                0x2E80 <= ord(c) <= 0x9FFF or 0xF900 <= ord(c) <= 0xFAFF or 0x20000 <= ord(c) <= 0x2FA1F
+                for c in body
+            ):
+                return sub_op, [
+                    {"radical": body[i], "slot": slots[i]} for i in range(len(body))
+                ]
+    return None
+
+
+def _synthesize_component_template(
+    radical: str,
+    slot_name: str,
+    op: str,
+    box: list[float],
+    slot_index: int,
+    chassis_map: dict[str, Any],
+    template_bank: dict[str, list[dict[str, Any]]],
+    *,
+    depth: int = 0,
+    visited: frozenset[str] = frozenset(),
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """Resolve a component from the template bank, falling back to recursive IDS assembly."""
+    candidates = template_bank.get(radical) or []
+    tpl = select_component_template(candidates, slot_name=slot_name, op=op) if candidates else None
+    if tpl is not None:
+        eff_tpl = tpl
+        if str(tpl.get("component_slot_name") or "single").lower() != str(slot_name).lower():
+            eff_tpl = adapt_component_cross_slot(tpl, target_slot_name=slot_name)
+        mapped = map_template_to_box(eff_tpl, box, slot_index)
+        if mapped:
+            return mapped, [{
+                "radical": radical,
+                "slot": slot_name,
+                "source_char": tpl.get("char"),
+                "stroke_count": len(mapped),
+                **({"whole_char": True} if tpl.get("_whole_char") or str(tpl.get("component_slot_name") or "") == "single" and str(tpl.get("radical") or "") == str(tpl.get("char") or "") else {}),
+            }]
+    if depth >= 3 or radical in visited:
+        return None
+    parsed = _component_specs_for_component(radical, chassis_map)
+    if parsed is None:
+        return None
+    sub_op, sub_comps = parsed
+    layout = OP_SLOT_LAYOUTS.get(sub_op) or OP_SLOT_LAYOUTS.get("single") or []
+    if len(sub_comps) > len(layout):
+        return None
+    x0, y0, x1, y1 = [float(v) for v in box]
+    bw, bh = max(10.0, x1 - x0), max(10.0, y1 - y0)
+    all_strokes: list[dict[str, Any]] = []
+    all_hits: list[dict[str, Any]] = []
+    for idx, (sub_c, rel_box) in enumerate(zip(sub_comps, layout)):
+        sr = str(sub_c["radical"])
+        ss = str(sub_c["slot"])
+        rx0, ry0, rx1, ry1 = [max(0.0, min(1000.0, float(v))) for v in rel_box]
+        sub_box = [
+            x0 + bw * rx0 / 1000.0,
+            y0 + bh * ry0 / 1000.0,
+            x0 + bw * rx1 / 1000.0,
+            y0 + bh * ry1 / 1000.0,
+        ]
+        res = _synthesize_component_template(
+            sr, ss, sub_op, sub_box, slot_index, chassis_map, template_bank,
+            depth=depth + 1, visited=visited | {radical},
+        )
+        if res is None:
+            return None
+        sub_strokes, sub_hits = res
+        for st in sub_strokes:
+            st["slot"] = int(slot_index)
+        all_strokes.extend(sub_strokes)
+        all_hits.extend(sub_hits)
+    if not all_strokes:
+        return None
+    return all_strokes, all_hits
+
+
+def _fallback_component_strokes(
+    radical: str,
+    slot_index: int,
+    box: list[float],
+    priors: list[str],
+    stroke_stats: dict[str, Any],
+    overall_width: float,
+) -> list[dict[str, Any]]:
+    """Thin, lane-distributed scaffold for components with no chassis/template information.
+
+    Never uses the global median stroke width (which made 70-80em black bars); caps
+    stroke count and thickness so unknown radicals stay open instead of becoming blobs.
+    """
+    draw_n = max(1, min(len(priors) if priors else 4, 8))
+    x0, y0, x1, y1 = [float(v) for v in box]
+    bw, bh = max(10.0, x1 - x0), max(10.0, y1 - y0)
+    span_w = min(26.0, 0.04 * min(bw, bh))
+    # If the prior slice is one repeated kind (common for an unknown radical whose
+    # strokes all look "shu" from the host char), a pure prior-driven scaffold
+    # degenerates into a barcode.  Mix basic kinds in that case while preserving
+    # the requested number of strokes.
+    use_prior_kinds = len({str(k) for k in (priors or [])}) > 1
+    mixed_kinds = ("heng", "shu", "pie", "na")
+    out: list[dict[str, Any]] = []
+    for j in range(draw_n):
+        if use_prior_kinds and priors:
+            kind = str(priors[j % len(priors)])
+        else:
+            kind = mixed_kinds[j % len(mixed_kinds)]
+        st_stat = stroke_stats.get(kind, {}) if isinstance(stroke_stats, dict) else {}
+        km = overall_width
+        try:
+            wm = ((st_stat or {}).get("width_mean_em") or {})
+            if isinstance(wm, dict) and wm.get("median") is not None:
+                km = float(wm["median"])
+        except (TypeError, ValueError, AttributeError):
+            pass
+        w_mean = max(9.0, min(26.0, span_w, max(10.0, 0.40 * km)))
+        cl = _default_stroke_centerline(kind, box, j, draw_n)
+        out.append({
+            "index": len(out) + 1,
+            "kind": kind,
+            "slot": int(slot_index),
+            "n": 0,
+            "centerline_mean_em": cl,
+            "centerline_std_em": 0.0,
+            "width_mean_em": round(float(w_mean), 2),
+            "fallback": True,
+            "pca_modes": [],
+        })
+    return out
 
 def _category_build_char_record(
     row: dict[str, Any],
@@ -294,10 +499,49 @@ def _category_build_char_record(
     comp_boxes = [slot_boxes[min(i, len(slot_boxes) - 1)] for i in range(len(comps))]
 
     _template_hits: list[dict[str, Any]] = []
+    fallback_components: list[dict[str, Any]] = []
     npz_entry: tuple[str, np.ndarray, float, float] | None = None
+    aggregation_info: dict[str, Any] = {}
     if n_obs >= 2:
         source = "observed"
         backoff_levels = [0] * len(comps)
+
+        # Robust per-kind width prior: observed IRs occasionally carry a corrupted
+        # 2-3x width (e.g. a 田 sample at ~200em vs the corpus median ~77em).  Keeping
+        # those samples in a plain mean turns enclosed characters into solid blobs.
+        kind_width_med: dict[str, float] = {}
+        for kind, st in (stroke_stats or {}).items():
+            try:
+                wm = ((st or {}).get("width_mean_em") or {})
+                v = float(wm.get("median")) if isinstance(wm, dict) and wm.get("median") is not None else None
+                if v is not None and v > 0:
+                    kind_width_med[str(kind)] = v
+            except (TypeError, ValueError, AttributeError):
+                continue
+        if kind_width_med:
+            overall_width = float(np.median(np.asarray(list(kind_width_med.values()), dtype=np.float64)))
+        else:
+            overall_width = 70.0
+
+        def _width_ratios(ir: dict[str, Any]) -> tuple[float, float]:
+            ratios: list[float] = []
+            for st in ir.get("strokes") or []:
+                ws = [float(w) for w in (st.get("widths_em") or []) if isinstance(w, (int, float))]
+                wmean = float(np.mean(ws)) if ws else float(st.get("width_mean_em") or 24.0)
+                km = kind_width_med.get(str(st.get("kind") or ""), overall_width)
+                ratios.append(wmean / max(8.0, km))
+            if not ratios:
+                return 0.0, 0.0
+            return float(np.median(ratios)), float(np.max(ratios))
+
+        ratio_by_id = {id(ir): _width_ratios(ir) for ir in obs_irs}
+        plausible = [
+            ir for ir in obs_irs
+            if ratio_by_id[id(ir)][0] <= 1.65 and ratio_by_id[id(ir)][1] <= 2.35
+        ]
+        width_filtered = len(obs_irs) - len(plausible)
+        if not plausible:
+            plausible = list(obs_irs)
 
         def _ref_rank(ir: dict[str, Any]) -> tuple[Any, ...]:
             gm = ((ir.get("quality") or {}).get("metrics") or {}) if isinstance(ir.get("quality"), dict) else {}
@@ -310,14 +554,14 @@ def _category_build_char_record(
             count_delta = abs(len(ir.get("strokes") or []) - expected_count) if expected_count > 0 else 0
             conf = float((ir.get("quality") or {}).get("confidence", 0.75))
             weight = float(ir.get("_weight", 1.0))
+            wmed_ratio, wmax_ratio = ratio_by_id.get(id(ir), (1.0, 1.0))
+            width_ok = 1 if (wmed_ratio <= 1.35 and wmax_ratio <= 1.85) else 0
             if strict_count:
-                return (count_match, geom_ok, round(gscore, 4), round(conf, 4), weight, -count_delta)
-            # Running/cursive ligatures legitimately change stroke counts; geometry
-            # confidence is the primary reference-quality signal there.
-            return (geom_ok, round(gscore, 4), count_match, round(conf, 4), weight, -count_delta)
+                return (width_ok, count_match, geom_ok, round(gscore, 4), round(conf, 4), weight, -count_delta)
+            return (width_ok, geom_ok, round(gscore, 4), count_match, round(conf, 4), weight, -count_delta)
 
-        ref_ir = max(obs_irs, key=_ref_rank)
-        others = [ir for ir in obs_irs if ir is not ref_ir]
+        ref_ir = max(plausible, key=_ref_rank)
+        others = [ir for ir in plausible if ir is not ref_ir]
         ref_strokes = ref_ir["strokes"]
         ref_resampled = [
             resample_centerline(st["centerline_em"], st["widths_em"], k=16) for st in ref_strokes
@@ -330,6 +574,7 @@ def _category_build_char_record(
         aligned_weights: list[list[float]] = [
             [float(ref_ir.get("_weight", 1.0))] for _ in ref_strokes
         ]
+        max_match_cost = 150.0
         for ir in others:
             cand_strokes = ir["strokes"]
             if not cand_strokes:
@@ -340,15 +585,23 @@ def _category_build_char_record(
             ]
             cand_curves = [c for c, _ in cand_resampled]
             cand_kinds = [st["kind"] for st in cand_strokes]
+            cand_widths = [float(np.mean(w)) for _, w in cand_resampled]
+            # Allow reversed stroke direction: some fitted skeletons store a stroke
+            # backwards; without reversal both endpoints pull the mean into a loop.
+            cand_curves_aug = cand_curves + [c[::-1].copy() for c in cand_curves]
+            cand_kinds_aug = cand_kinds + list(cand_kinds)
+            cand_widths_aug = cand_widths + list(cand_widths)
             matches = match_strokes_hungarian(
                 ref_curves,
-                cand_curves,
+                cand_curves_aug,
                 ref_kinds=ref_kinds,
-                cand_kinds=cand_kinds,
+                cand_kinds=cand_kinds_aug,
             )
-            for r_idx, c_idx, _cost in matches:
-                aligned_curves[r_idx].append(cand_curves[c_idx])
-                aligned_widths[r_idx].append(float(np.mean(cand_resampled[c_idx][1])))
+            for r_idx, c_idx, cost in matches:
+                if cost > max_match_cost:
+                    continue
+                aligned_curves[r_idx].append(cand_curves_aug[c_idx])
+                aligned_widths[r_idx].append(cand_widths_aug[c_idx])
                 aligned_weights[r_idx].append(ir_w)
 
         out_strokes = []
@@ -361,13 +614,17 @@ def _category_build_char_record(
             swts = np.asarray(aligned_weights[s_idx], dtype=np.float64)
             swts_norm = swts / max(1e-9, float(np.sum(swts)))
             pca = compute_pca_modes(curves, max_modes=4, weights=swts)
-            w_mean = round(float(np.dot(np.asarray(widths, dtype=np.float64), swts_norm)), 2) if widths else 24.0
-            weighted_cl = np.tensordot(swts_norm, np.stack(curves, axis=0), axes=(0, 0)) if curves else None
-            cl_mean_out = (
-                [[round(float(x), 2), round(float(y), 2)] for x, y in weighted_cl]
-                if weighted_cl is not None
-                else pca["mean"]
-            )
+            # Coordinate-wise median across compatible aligned curves: resistant to
+            # the occasional outlier skeleton that still slips under the cost gate.
+            curve_arr = np.stack(curves, axis=0)
+            median_cl = np.median(curve_arr, axis=0)
+            cl_mean_out = [[round(float(x), 2), round(float(y), 2)] for x, y in median_cl]
+            diff = curve_arr - median_cl[None, :, :]
+            robust_std = float(np.sqrt(np.mean(np.sum(diff * diff, axis=2)))) if len(curves) > 1 else 0.0
+            kind = str(ref_st.get("kind") or "")
+            km = kind_width_med.get(kind, overall_width)
+            w_med = float(np.median(np.asarray(widths, dtype=np.float64))) if widths else 24.0
+            w_mean = round(min(min(2.0 * km, 160.0), max(max(8.0, 0.30 * km), w_med)), 2)
             out_strokes.append({
                 "index": s_idx + 1,
                 "kind": ref_st["kind"],
@@ -375,7 +632,7 @@ def _category_build_char_record(
                 "n": len(curves),
                 "n_eff": round(float((np.sum(swts) ** 2) / max(1e-9, float(np.sum(swts ** 2)))), 3),
                 "centerline_mean_em": cl_mean_out,
-                "centerline_std_em": pca["std"],
+                "centerline_std_em": round(robust_std, 3),
                 "width_mean_em": w_mean,
                 "pca_modes": [
                     {
@@ -389,7 +646,15 @@ def _category_build_char_record(
             if cl_mean_out:
                 char_mean_stack.append(np.asarray(cl_mean_out, dtype=np.float32))
                 char_widths.append(w_mean)
-                char_stds.append(float(pca["std"]))
+                char_stds.append(robust_std)
+        aggregation_info = {
+            "method": "width_plausible_reversal_median",
+            "n_inputs": n_obs,
+            "n_width_filtered": width_filtered,
+            "n_width_plausible": len(plausible),
+            "matched_counts": [len(a) for a in aligned_curves],
+            "max_match_cost_em": max_match_cost,
+        }
         obs_wts = np.asarray([max(0.05, float(ir.get("_weight", 1.0))) for ir in obs_irs], dtype=np.float64)
         obs_confs = np.asarray([float(ir.get("quality", {}).get("confidence", 0.75)) for ir in obs_irs], dtype=np.float64)
         mean_conf = float(np.dot(obs_confs, obs_wts) / max(1e-9, float(np.sum(obs_wts))))
@@ -455,58 +720,53 @@ def _category_build_char_record(
         out_strokes = []
         total_st = max(1, len(priors))
         template_hits: list[dict[str, Any]] = []
+        fallback_components: list[dict[str, Any]] = []
         covered_components = 0
         prior_cursor = 0
-        uncovered_left = sum(
-            1 for c_obj in comps
-            if select_component_template(
-                template_bank.get(str(c_obj["radical"]), []),
-                slot_name=str(c_obj["slot"]), op=op,
-            ) is None
-        )
+        width_meds: list[float] = []
+        for kind_st in (stroke_stats or {}).values():
+            try:
+                wv = ((kind_st or {}).get("width_mean_em") or {}).get("median")
+                if wv is not None and float(wv) > 0:
+                    width_meds.append(float(wv))
+            except (TypeError, ValueError, AttributeError):
+                continue
+        overall_width = float(np.median(width_meds)) if width_meds else 70.0
+        remaining_left = len(comps)
         for idx_c, c_obj in enumerate(comps):
             rad = str(c_obj["radical"])
             sl = str(c_obj["slot"])
-            tpl = select_component_template(
-                template_bank.get(rad, []), slot_name=sl, op=op
+            res = _synthesize_component_template(
+                rad, sl, op, comp_boxes[idx_c], idx_c,
+                chassis_map, template_bank, depth=0, visited=frozenset(),
             )
-            if tpl is not None:
-                eff_tpl = tpl
-                if str(tpl.get("component_slot_name") or "single").lower() != sl.lower():
-                    eff_tpl = adapt_component_cross_slot(tpl, target_slot_name=sl)
-                mapped = map_template_to_box(eff_tpl, comp_boxes[idx_c], idx_c)
-                if mapped:
-                    out_strokes.extend(mapped)
-                    covered_components += 1
-                    template_hits.append({
-                        "radical": rad,
-                        "slot": sl,
-                        "source_char": tpl.get("char"),
-                        "stroke_count": len(mapped),
-                    })
-                    continue
-            if uncovered_left > 0:
-                take_n = max(1, int(round((total_st - prior_cursor) / uncovered_left)))
-            else:
-                take_n = 1
+            if res is not None:
+                mapped, hits = res
+                out_strokes.extend(mapped)
+                covered_components += 1
+                template_hits.extend(hits)
+                remaining_left = max(1, remaining_left - 1)
+                continue
+            take_n = max(1, int(round((total_st - prior_cursor) / max(1, remaining_left))))
             take_n = min(take_n, max(1, total_st - prior_cursor))
-            for j in range(take_n):
-                kind = str(priors[(prior_cursor + j) % len(priors)]) if priors else "heng"
-                st_stat = stroke_stats.get(kind, {})
-                w_mean = float(st_stat.get("width_mean_em", {}).get("median", 24.0)) if st_stat else 24.0
-                cl = _default_stroke_centerline(kind, comp_boxes[idx_c], j, take_n)
-                out_strokes.append({
-                    "index": len(out_strokes) + 1,
-                    "kind": kind,
-                    "slot": idx_c,
-                    "n": int(st_stat.get("n", 0)),
-                    "centerline_mean_em": cl,
-                    "centerline_std_em": 8.0,
-                    "width_mean_em": round(w_mean, 2),
-                    "pca_modes": [],
-                })
+            prior_slice = [
+                str(priors[(prior_cursor + j) % len(priors)]) if priors else "heng"
+                for j in range(take_n)
+            ]
+            # No template and no decomposable chassis children: do NOT invent fake
+            # strokes from the global prior (that was the source of black bars and
+            # non-stroke artifacts in the compiled font).  Leave the component blank
+            # and lower confidence; downstream QA/ledgers can see the exact gap.
+            fallback_components.append({
+                "component": rad,
+                "slot": sl,
+                "slot_index": idx_c,
+                "requested_strokes": take_n,
+                "drawn_strokes": 0,
+                "reason": "no_template_or_decomposable_chassis",
+            })
             prior_cursor += take_n
-            uncovered_left -= 1
+            remaining_left = max(1, remaining_left - 1)
         for si_out, st_out in enumerate(out_strokes):
             st_out["index"] = si_out + 1
 
@@ -514,6 +774,7 @@ def _category_build_char_record(
         hit_ratio = covered_components / max(1, len(comps))
         template_bonus = 0.12 * hit_ratio if covered_components > 0 else 0.0
         complexity_pen = min(0.12, 0.005 * max(0, len(out_strokes) - 4))
+        unresolved_pen = 0.18 * len(fallback_components) / max(1, len(comps))
         op_bonus = 0.03 if op != "single" else 0.0
         confidence = round(
             max(
@@ -525,7 +786,8 @@ def _category_build_char_record(
                     + 0.14 * hit_ratio
                     + template_bonus
                     + op_bonus
-                    - complexity_pen,
+                    - complexity_pen
+                    - unresolved_pen,
                 ),
             ),
             4,
@@ -547,7 +809,9 @@ def _category_build_char_record(
             "n_glyphs": n_obs,
             "n_masters": n_masters,
             "backoff_levels": backoff_levels,
+            **({"aggregation": aggregation_info} if aggregation_info else {}),
             **({"template_hits": _template_hits} if source == "assembled" else {}),
+            **({"fallback_components": fallback_components} if source == "assembled" and fallback_components else {}),
         },
         "strokes": out_strokes,
         "layout": {
@@ -778,11 +1042,12 @@ def build_category_skeleton(
 
     if not used_proc:
         prov_w = dict(cfg.provenance_weights)
+        whole_needed = _collect_whole_char_needed(chassis_map)
         for row_idx, r in enumerate(eligible_rows):
             ir = repo.load_ir(r)
             item = _category_extract_one(
                 str(r["glyph_id"]), str(r["ir_path"]), str(r["provenance_grade"]),
-                ir, chassis_map, prov_w,
+                ir, chassis_map, prov_w, whole_needed,
             )
             _accumulate_extracted(row_idx, item)
     del eligible_rows

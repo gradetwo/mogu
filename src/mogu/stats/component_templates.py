@@ -386,6 +386,69 @@ def extract_component_templates(
     return templates
 
 
+
+def extract_whole_char_template(
+    ir_norm: dict[str, Any],
+    *,
+    weight: float = 1.0,
+    confidence: float = 0.8,
+) -> dict[str, Any] | None:
+    """Build a reusable standalone-character template keyed by the character itself.
+
+    Chassis component keys are radicals (e.g. ``囗``/``⿰丿㇄``), so a character such as
+    ``四`` never appears as a template even when glyphs of ``四`` are observed.  Later
+    assembly of ``驷``/``泗`` needs the whole ``四`` glyph; this helper makes it
+    available for cross-slot adaptation without changing the chassis key space.
+    """
+    char = str(ir_norm.get("char") or "")
+    if not char:
+        return None
+    strokes = list(ir_norm.get("strokes") or [])
+    all_pts = [p for st in strokes for p in _stroke_points(st)]
+    if not all_pts:
+        return None
+    xs = [p[0] for p in all_pts]
+    ys = [p[1] for p in all_pts]
+    x0, y0, x1, y1 = min(xs), min(ys), max(xs), max(ys)
+    bw, bh = max(1.0, x1 - x0), max(1.0, y1 - y0)
+    span = max(bw, bh)
+    centerlines_norm: list[list[list[float]]] = []
+    stroke_kinds: list[str] = []
+    widths_norm: list[float] = []
+    widths_em: list[float] = []
+    for st in strokes:
+        pts = _stroke_points(st)
+        if len(pts) < 2:
+            continue
+        rs = resample_points(pts, k=9)
+        centerlines_norm.append([
+            [round((p[0] - x0) / bw, 5), round((p[1] - y0) / bh, 5)]
+            for p in rs
+        ])
+        ws = [float(w) for w in (st.get("widths_em") or []) if isinstance(w, (int, float))]
+        wmean = float(np.mean(ws)) if ws else float(st.get("width_mean_em") or 32.0)
+        stroke_kinds.append(str(st.get("kind") or "heng"))
+        widths_em.append(round(wmean, 2))
+        widths_norm.append(round(float(max(6.0, wmean)) / span, 5))
+    if not centerlines_norm:
+        return None
+    return {
+        "char": char,
+        "radical": char,
+        "component_slot": 0,
+        "component_slot_name": "single",
+        "structure_op": "single",
+        "bbox_em": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+        "stroke_count": len(centerlines_norm),
+        "stroke_kinds": stroke_kinds,
+        "centerlines_norm": centerlines_norm,
+        "widths_norm": widths_norm,
+        "widths_em": widths_em,
+        "weight": round(float(weight), 4),
+        "confidence": round(float(confidence), 4),
+        "_whole_char": True,
+    }
+
 def select_component_template(
     candidates: list[dict[str, Any]], *, slot_name: str, op: str
 ) -> dict[str, Any] | None:
@@ -621,6 +684,20 @@ def map_template_to_box(
     span = max(bw, bh)
     widths_em_raw = list(tpl.get("widths_em") or [])
     widths_norm_raw = list(tpl.get("widths_norm") or [])
+    # When a standalone-char template is shrunk into a component slot (e.g. 四 -> 驷 right),
+    # conserve relative ink thickness rather than keeping the full-glyph em width, and
+    # hard-cap thickness against the target box so fallback/template strokes cannot
+    # collapse into solid bars or blobs.
+    src_bbox = tpl.get("bbox_em")
+    width_scale = 1.0
+    if isinstance(src_bbox, (list, tuple)) and len(src_bbox) == 4:
+        try:
+            src_w = max(40.0, float(src_bbox[2]) - float(src_bbox[0]))
+            src_h = max(40.0, float(src_bbox[3]) - float(src_bbox[1]))
+            width_scale = min(1.0, max(0.25, min(bw, bh) / min(src_w, src_h)))
+        except (TypeError, ValueError):
+            width_scale = 1.0
+    max_w_em = max(12.0, 0.18 * min(bw, bh))
     out: list[dict[str, Any]] = []
     for idx, (kind, cl) in enumerate(
         zip(
@@ -639,12 +716,12 @@ def map_template_to_box(
             continue
         # Radius conservation: prefer original observed em width instead of scaling by box Jacobian
         if idx < len(widths_em_raw) and float(widths_em_raw[idx]) > 0.0:
-            base_w = float(widths_em_raw[idx]) * width_mul
+            base_w = float(widths_em_raw[idx]) * width_scale * width_mul
         elif idx < len(widths_norm_raw):
             base_w = float(widths_norm_raw[idx]) * span * width_mul
         else:
             base_w = 32.0 * width_mul
-        w_em = max(8.0, min(180.0, base_w))
+        w_em = max(8.0, min(180.0, max_w_em, base_w))
         out.append(
             {
                 "index": idx + 1,
