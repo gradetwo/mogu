@@ -1,6 +1,13 @@
 """Font compilation plane: stroke outlines, pathops union, TTF builder, coverage, and rendering."""
 
 from .builder import FontBuildResult, build_ttf_font
+from .chisel import (
+    ChiselMaterialProfile,
+    apply_chisel_physics_to_glyph_ir,
+    apply_chisel_physics_to_stroke_ir,
+    measure_chisel_edge_metrics,
+    resolve_chisel_profile,
+)
 from .coverage import analyze_ttf_coverage, gb2312_hanzi_set
 from .outlines import glyph_ir_to_stroke_polygons, stroke_ir_to_polygon
 from .recording import (
@@ -17,7 +24,12 @@ from .render import export_bare_transparent_png, render_font_qa_sheets
 from .union import OutlineValidationError, union_and_validate_polygons
 
 __all__ = [
+    "ChiselMaterialProfile",
     "FontBuildResult",
+    "apply_chisel_physics_to_glyph_ir",
+    "apply_chisel_physics_to_stroke_ir",
+    "measure_chisel_edge_metrics",
+    "resolve_chisel_profile",
     "OutlineValidationError",
     "analyze_ttf_coverage",
     "build_ttf_font",
