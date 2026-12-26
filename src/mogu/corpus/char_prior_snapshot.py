@@ -40,6 +40,14 @@ def _iter_stage3(stage3_path: str | Path | None, limit: int | None = None) -> It
     p = Path(stage3_path)
     if not p.exists():
         return
+    if p.is_file() and p.suffix.lower() in (".jsonl", ".ndjson"):
+        emitted = 0
+        for row in _iter_jsonl(p):
+            yield row
+            emitted += 1
+            if limit is not None and int(limit) > 0 and emitted >= int(limit):
+                break
+        return
     try:
         import duckdb
     except Exception:
@@ -93,6 +101,7 @@ def build_char_prior_snapshot(
     out_p = Path(out_path)
     out_p.parent.mkdir(parents=True, exist_ok=True)
     seen: set[tuple[str, str]] = set()
+    seen_chars: set[str] = set()
     n_stage3 = 0
     n_chassis_only = 0
     with out_p.open("w", encoding="utf-8") as fh:
@@ -105,6 +114,7 @@ def build_char_prior_snapshot(
             if key in seen:
                 continue
             seen.add(key)
+            seen_chars.add(ch)
             ch_row = chassis.get(ch) or {}
             slots_raw = row.get("component_slots_json")
             stats_raw = row.get("stroke_count_prior_json")
@@ -128,9 +138,9 @@ def build_char_prior_snapshot(
             fh.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
             n_stage3 += 1
         for ch, ch_row in chassis.items():
-            if limit is not None and int(limit) > 0 and n_stage3 >= int(limit):
+            if limit is not None and int(limit) > 0 and (n_stage3 + n_chassis_only) >= int(limit):
                 break
-            if any(k[0] == ch for k in seen):
+            if ch in seen_chars:
                 continue
             rec = {
                 "char": ch,
@@ -147,6 +157,6 @@ def build_char_prior_snapshot(
         "out": str(out_p),
         "rows_stage3": n_stage3,
         "rows_chassis_only": n_chassis_only,
-        "chars_in_snapshot": len({k[0] for k in seen}),
+        "chars_in_snapshot": len(seen_chars),
         "chassis_chars": len(chassis),
     }

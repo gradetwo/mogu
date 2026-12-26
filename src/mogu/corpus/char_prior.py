@@ -223,20 +223,39 @@ def apply_char_prior_cleanup(mask: np.ndarray, char_prior: dict[str, Any] | None
         info["prior_n_components"] = 0
         info["prior_decision"] = "empty_mask"
         return mask, info
-    total_px = int(mask.sum())
+    total_px = int(stats[1:, cv2.CC_STAT_AREA].sum())
     areas = stats[1:, cv2.CC_STAT_AREA].astype(float)
     n_comp = int(len(areas))
     info["prior_n_components"] = n_comp
+    if n_comp <= 1:
+        info["prior_decision"] = "within_budget" if n_comp <= n_max else "protected_over_budget_conflict"
+        return mask, info
     main_idx = int(np.argmax(areas)) + 1
     h, w = mask.shape[:2]
     shorter = max(1, min(h, w))
-    dist_to_main = cv2.distanceTransform((labels != main_idx).astype(np.uint8), cv2.DIST_L2, 3)
-    main_x = int(stats[main_idx, cv2.CC_STAT_LEFT])
-    main_y = int(stats[main_idx, cv2.CC_STAT_TOP])
-    main_w = int(stats[main_idx, cv2.CC_STAT_WIDTH])
-    main_h = int(stats[main_idx, cv2.CC_STAT_HEIGHT])
-    main_pad = 0.10 * shorter
-    main_bbox = (main_x - main_pad, main_y - main_pad, main_x + main_w + main_pad, main_y + main_h + main_pad)
+    # Multi-radical core: main component plus any major radical (>= 12% of glyph ink)
+    # so detached dots near a secondary radical (e.g. 林/明/川) are measured to the nearest radical core.
+    core_lut = np.zeros(n, dtype=bool)
+    core_ids: list[int] = []
+    for cid in range(1, n):
+        if cid == main_idx or float(stats[cid, cv2.CC_STAT_AREA]) / max(1.0, float(total_px)) >= 0.12:
+            core_lut[cid] = True
+            core_ids.append(cid)
+    if len(core_ids) == 1:
+        dist_to_core = cv2.distanceTransform((labels != main_idx).astype(np.uint8), cv2.DIST_L2, 3)
+    else:
+        dist_to_core = cv2.distanceTransform((~core_lut[labels]).astype(np.uint8), cv2.DIST_L2, 3)
+    pad_scale = 0.10 if len(core_ids) == 1 else 0.05
+    main_pad = pad_scale * shorter
+    core_bboxes = [
+        (
+            int(stats[cid, cv2.CC_STAT_LEFT]) - main_pad,
+            int(stats[cid, cv2.CC_STAT_TOP]) - main_pad,
+            int(stats[cid, cv2.CC_STAT_LEFT]) + int(stats[cid, cv2.CC_STAT_WIDTH]) + main_pad,
+            int(stats[cid, cv2.CC_STAT_TOP]) + int(stats[cid, cv2.CC_STAT_HEIGHT]) + main_pad,
+        )
+        for cid in core_ids
+    ]
     boxes = char_prior.get("component_boxes") or []
     features: dict[int, dict[str, Any]] = {}
     protected_ids: list[int] = []
@@ -249,7 +268,13 @@ def apply_char_prior_cleanup(mask: np.ndarray, char_prior: dict[str, Any] | None
         cx_n = cx / max(1, w) * 1000.0
         cy_n = cy / max(1, h) * 1000.0
         area_ratio = float(area) / max(1.0, float(total_px))
-        gap = float(dist_to_main[labels == idx].min()) if (labels == idx).any() else 0.0
+        if core_lut[idx]:
+            gap = 0.0
+        else:
+            sub_lbl = labels[y : y + hh, x : x + ww]
+            sub_dist = dist_to_core[y : y + hh, x : x + ww]
+            sub_hit = sub_lbl == idx
+            gap = float(sub_dist[sub_hit].min()) if sub_hit.any() else 0.0
         gap_frac = gap / shorter
         if boxes:
             in_prior_box = False
@@ -262,8 +287,9 @@ def apply_char_prior_cleanup(mask: np.ndarray, char_prior: dict[str, Any] | None
                     break
             protected = in_prior_box and gap_frac <= (0.25 if strength == "strict" else 0.34)
         else:
-            in_prior_box = main_bbox[0] <= cx <= main_bbox[2] and main_bbox[1] <= cy <= main_bbox[3]
-            protected = bool(in_prior_box and gap_frac <= (0.30 if strength == "strict" else 0.36))
+            in_prior_box = any(b0 <= cx <= b2 and b1 <= cy <= b3 for b0, b1, b2, b3 in core_bboxes)
+            gap_cap = (0.30 if strength == "strict" else 0.36) if len(core_ids) == 1 else (0.16 if strength == "strict" else 0.24)
+            protected = bool(core_lut[idx] or (in_prior_box and gap_frac <= gap_cap))
         if protected:
             protected_ids.append(idx)
         suspicion = (

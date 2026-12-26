@@ -35,15 +35,19 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _component_table(mask: np.ndarray, char_prior: dict[str, Any] | None, protected_ids: list[int]) -> tuple[dict[int, dict[str, Any]], int, int]:
+def _component_table_with_ccl(
+    mask: np.ndarray,
+    char_prior: dict[str, Any] | None,
+    protected_ids: list[int],
+) -> tuple[dict[int, dict[str, Any]], int, int, np.ndarray, np.ndarray, int]:
     u = (mask > 0).astype(np.uint8)
     n, labels, stats, cents = cv2.connectedComponentsWithStats(u, 8)
-    total_px = int(u.sum())
+    total_px = int(stats[1:, cv2.CC_STAT_AREA].sum()) if n > 1 else 0
     if n <= 1 or total_px <= 0:
-        return {}, 0, total_px
+        return {}, 0, total_px, labels, stats, n
     areas = stats[1:, cv2.CC_STAT_AREA].astype(float)
     main_idx = int(np.argmax(areas)) + 1
-    dist = cv2.distanceTransform((labels != main_idx).astype(np.uint8), cv2.DIST_L2, 3)
+    dist = cv2.distanceTransform((labels != main_idx).astype(np.uint8), cv2.DIST_L2, 3) if n > 2 else None
     h, w = mask.shape[:2]
     shorter = max(1, min(h, w))
     boxes = (char_prior or {}).get("component_boxes") or []
@@ -59,7 +63,13 @@ def _component_table(mask: np.ndarray, char_prior: dict[str, Any] | None, protec
                 if float(b[0]) - 40 <= cx_n <= float(b[2]) + 40 and float(b[1]) - 40 <= cy_n <= float(b[3]) + 40:
                     in_box = True
                     break
-        gap_px = float(dist[labels == idx].min()) if np.any(labels == idx) else 0.0
+        if dist is None or idx == main_idx:
+            gap_px = 0.0
+        else:
+            sub_lbl = labels[y : y + hh, x : x + ww]
+            sub_dist = dist[y : y + hh, x : x + ww]
+            sub_hit = sub_lbl == idx
+            gap_px = float(sub_dist[sub_hit].min()) if sub_hit.any() else 0.0
         table[idx] = {
             "component": idx,
             "area_px": int(area),
@@ -73,6 +83,11 @@ def _component_table(mask: np.ndarray, char_prior: dict[str, Any] | None, protec
             "is_main": bool(idx == main_idx),
             "prior_protected": bool(idx in pset),
         }
+    return table, main_idx, total_px, labels, stats, n
+
+
+def _component_table(mask: np.ndarray, char_prior: dict[str, Any] | None, protected_ids: list[int]) -> tuple[dict[int, dict[str, Any]], int, int]:
+    table, main_idx, total_px, _labels, _stats, _n = _component_table_with_ccl(mask, char_prior, protected_ids)
     return table, main_idx, total_px
 
 
@@ -83,6 +98,7 @@ def generate_noise_curator_panel(
     *,
     char_prior: dict[str, Any] | None = None,
     protected_ids: list[int] | None = None,
+    precomputed_table: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Render a side-by-side original crop + numbered mask overlay panel."""
     src = Image.open(image_path).convert("RGB")
@@ -100,7 +116,10 @@ def generate_noise_curator_panel(
     panel.paste(right, (pw + 12, 0))
     draw = ImageDraw.Draw(panel)
     off = pw + 12
-    table, main_idx, _ = _component_table(mask, char_prior, protected_ids or [])
+    if precomputed_table is not None:
+        table = precomputed_table
+    else:
+        table, _main_idx, _ = _component_table(mask, char_prior, protected_ids or [])
     # prior boxes (blue)
     for b in (char_prior or {}).get("component_boxes") or []:
         if isinstance(b, (list, tuple)) and len(b) >= 4:
@@ -192,15 +211,15 @@ def run_noise_curator(
     input_image_sha256 = _sha256_file(image_path) if image_path.exists() else ""
     prior_decision = dict(prior_decision or {})
     protected_ids = list(prior_protected_component_ids or prior_decision.get("prior_protected_component_ids") or [])
-    table, main_idx, total_px = _component_table(mask, char_prior, protected_ids)
+    table, main_idx, total_px, labels, stats, n = _component_table_with_ccl(mask, char_prior, protected_ids)
     mask_u = (mask > 0).astype(np.uint8)
-    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask_u, 8)
     protected_ids = sorted(set(int(i) for i in protected_ids if 1 <= int(i) < n))
     protected_ids = sorted(set(protected_ids + ([main_idx] if main_idx else [])))
     tag = glyph_id or f"{char}_{hashlib.sha256(f'{char}|{script}'.encode()).hexdigest()[:8]}"
     panel = generate_noise_curator_panel(
         image_path, mask, out_dir / f"noise_curator_{tag}.png",
         char_prior=char_prior, protected_ids=protected_ids,
+        precomputed_table=table,
     )
     context = {
         "glyph_id": glyph_id,
@@ -273,9 +292,22 @@ def run_noise_curator(
     erased_px = int(erase_mask.sum())
     erase_delta = float(erased_px) / max(1.0, float(total_px))
     before_largest = float(stats[1:, cv2.CC_STAT_AREA].max()) / max(1, total_px) if len(stats) > 1 else 0.0
-    after_stats = cv2.connectedComponentsWithStats(cleaned_mask.astype(np.uint8), 8)[2]
-    after_total = int(cleaned_mask.sum())
-    after_largest = float(after_stats[1:, cv2.CC_STAT_AREA].max()) / max(1, after_total) if after_total > 0 and len(after_stats) > 1 else 0.0
+    if verdict["erase_components"] and erased_px > 0:
+        after_stats = cv2.connectedComponentsWithStats(cleaned_mask.astype(np.uint8), 8)[2]
+        after_total = int(cleaned_mask.sum())
+        after_largest = float(after_stats[1:, cv2.CC_STAT_AREA].max()) / max(1, after_total) if after_total > 0 and len(after_stats) > 1 else 0.0
+        # Enforce deterministic invariant: erasing noise must never empty the mask or decrease largest-component ratio
+        if after_total <= 0 or after_largest < before_largest - 1e-6:
+            conflict_reasons.append("largest_component_ratio_decreased")
+            verdict["verdict"] = "review"
+            verdict["erase_components"] = []
+            erase_mask = np.zeros_like(mask_u, dtype=np.uint8)
+            cleaned_mask = mask_u > 0
+            erased_px = 0
+            erase_delta = 0.0
+            after_largest = before_largest
+    else:
+        after_largest = before_largest
     erase_source = "vision" if verdict["erase_components"] and erased_px > 0 else "none"
     verdict_id = hashlib.sha256(
         json.dumps(

@@ -321,7 +321,9 @@ def _strip_isolated_border_fragments(mask: np.ndarray) -> tuple[np.ndarray, dict
         touches_border = x <= 0 or y <= 0 or x + ww >= w or y + hh >= h
         if not touches_border:
             continue
-        gap = float(dist_to_main[labels == idx].min())
+        sub_lbl = labels[y : y + hh, x : x + ww]
+        sub_dist = dist_to_main[y : y + hh, x : x + ww]
+        gap = float(sub_dist[sub_lbl == idx].min())
         if gap < gap_min:
             continue
         remove_idx.append(idx)
@@ -452,12 +454,14 @@ def compute_stage0_from_crop(
     mask, border_fragment_info = _strip_isolated_border_fragments(mask)
     mask, prior_info = apply_char_prior_cleanup(mask, char_prior)
     prior_conflict = prior_info.get("prior_decision") == "protected_over_budget_conflict"
-    final_comps, final_sig, final_lr, _final_px = _mask_component_stats(mask)
-    if final_comps > 0:
-        total_comps = final_comps
-        sig_comps = final_sig
-        largest_ratio = final_lr
-    ink_px = int(mask.sum())
+    if border_fragment_info.get("removed", 0) > 0 or prior_info.get("prior_removed_noise", 0) > 0:
+        final_comps, final_sig, final_lr, ink_px = _mask_component_stats(mask)
+        if final_comps > 0:
+            total_comps = final_comps
+            sig_comps = final_sig
+            largest_ratio = final_lr
+    else:
+        ink_px = int(mask.sum())
     ink_ratio = float(ink_px) / max(1, mask.size)
     if ink_px > 0:
         border = np.concatenate([mask[:2].ravel(), mask[-2:].ravel(), mask[:, :2].ravel(), mask[:, -2:].ravel()])

@@ -471,3 +471,55 @@ def test_vision_noise_curator_mask_hard_constraints(tmp_path) -> None:
         stroke_count=5, benchmark_stroke_count=5,
     )
     assert clean_hit is False and clean_reasons == []
+
+
+def test_char_prior_protects_detached_dot_near_secondary_radical() -> None:
+    """In multi-radical glyphs (e.g. 林/明), a genuine dot near the right radical must be protected while corner noise is removed."""
+    import cv2
+    import numpy as np
+    from mogu.corpus.char_prior import apply_char_prior_cleanup, build_char_prior
+
+    m = np.zeros((192, 192), dtype=np.uint8)
+    # Left radical (largest component)
+    cv2.line(m, (20, 60), (70, 60), 255, 10)
+    cv2.line(m, (45, 24), (45, 166), 255, 11)
+    # Right radical (secondary core component >= 12% ink, detached from left)
+    cv2.line(m, (112, 60), (166, 60), 255, 10)
+    cv2.line(m, (138, 24), (138, 166), 255, 10)
+    # Genuine detached dot right next to the right radical (far from left radical!)
+    cv2.circle(m, (162, 116), 5, 255, -1)
+    # Two far stray noise specks in opposite corners
+    cv2.circle(m, (4, 4), 3, 255, -1)
+    cv2.circle(m, (186, 186), 3, 255, -1)
+
+    # 5 components total; n_max = 3 -> budget = 2 -> must remove both corner specks and keep the right-radical dot
+    prior = build_char_prior("林", "kai", chassis_entry={"stroke_count": 2})
+    cleaned, info = apply_char_prior_cleanup(m > 0, prior)
+    assert cleaned[116, 162], "genuine dot near secondary right radical must be protected"
+    assert not cleaned[4, 4], "top-left corner noise must be removed"
+    assert not cleaned[186, 186], "bottom-right corner noise must be removed"
+    assert info["prior_removed_noise"] == 2
+    assert info["prior_decision"] == "removed_over_budget"
+
+
+def test_build_char_prior_snapshot_supports_jsonl_stage3_and_respects_limit(tmp_path: Path) -> None:
+    """build_char_prior_snapshot must read .jsonl stage3 inputs even when duckdb is installed, and cap total rows by limit."""
+    import json
+    from mogu.corpus.char_prior_snapshot import build_char_prior_snapshot
+
+    ch_p = tmp_path / "chassis.jsonl"
+    s3_p = tmp_path / "stage3.jsonl"
+    out_p = tmp_path / "snap.jsonl"
+    ch_p.write_text(
+        "\n".join(json.dumps({"char": ch, "stroke_count": 5}, ensure_ascii=False) for ch in ("一", "二", "三", "四", "五")) + "\n",
+        encoding="utf-8",
+    )
+    s3_p.write_text(
+        json.dumps({"char": "一", "script_category": "kai", "component_slots_json": "[]", "stroke_count_prior_json": "null"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    res = build_char_prior_snapshot(chassis_path=ch_p, stage3_path=s3_p, out_path=out_p, limit=3)
+    lines = [ln for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert res["rows_stage3"] == 1
+    assert res["rows_chassis_only"] == 2
+    assert len(lines) == 3
