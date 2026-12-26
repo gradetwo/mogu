@@ -27,6 +27,12 @@ from mogu.compose.request_builder import _load_style_pack, build_style_fit_reque
 from mogu.config import MoguConfig
 from mogu.font.builder import build_ttf_font, glyph_ir_is_better
 from mogu.font.coverage import analyze_ttf_coverage
+from mogu.font.chisel import (
+    apply_chisel_physics_to_glyph_ir,
+    decarve_glyph_ir,
+    resolve_chisel_profile,
+    resolve_decarve_profile,
+)
 from mogu.font.outlines import glyph_ir_to_stroke_polygons
 from mogu.font.recording import glyph_ir_to_ink_recording, save_ink_recording
 from mogu.font.render import export_bare_transparent_png, render_font_qa_sheets
@@ -65,6 +71,8 @@ def _export_ink_artifacts(
     sample_limit: int = 24,
     export_recordings: bool = True,
     export_bare_ink: bool = True,
+    chisel: Any = None,
+    decarve: Any = None,
 ) -> dict[str, Any]:
     """Wire Hanmo-compatible ink recordings and bare transparent QA ink exports into font releases."""
     out: dict[str, Any] = {"ink_recordings": None, "bare_transparent_exports": []}
@@ -90,7 +98,12 @@ def _export_ink_artifacts(
             index_rows: list[dict[str, Any]] = []
             for ch in sampled:
                 try:
-                    rec = glyph_ir_to_ink_recording(best[ch], canvas_size=512.0, jitter_seed=ord(ch))
+                    rec_ir = best[ch]
+                    if chisel is not None:
+                        rec_ir = apply_chisel_physics_to_glyph_ir(rec_ir, chisel)
+                    if decarve is not None:
+                        rec_ir = decarve_glyph_ir(rec_ir, decarve)
+                    rec = glyph_ir_to_ink_recording(rec_ir, canvas_size=512.0, jitter_seed=ord(ch))
                     rec_path = rec_dir / f"u{ord(ch):04x}.recording.json"
                     save_ink_recording(rec_path, rec)
                     strokes = rec.get("strokes") or []
@@ -1566,6 +1579,9 @@ def run_font_pipeline(
     export_bare_ink: bool = True,
 ) -> dict[str, Any]:
     """Full font release pipeline: Collect -> Build TTF -> DB register -> Specimens -> Raster Veto -> Batched FontQA."""
+    # Fail-fast validation before expensive DB queries or L1 skeleton loading
+    resolve_chisel_profile(chisel)
+    resolve_decarve_profile(decarve)
     cfg.ensure_dirs()
     queue = HumanReviewQueue(cfg.paths.review_queue_path)
     sm = JobStateMachine(repo, kind="font")
@@ -1835,6 +1851,8 @@ def run_font_pipeline(
             sheets,
             export_recordings=export_ink_recordings,
             export_bare_ink=export_bare_ink,
+            chisel=chisel,
+            decarve=decarve,
         )
 
         # Unified structural/energy QA on the *compiled* TTF: automatically chain

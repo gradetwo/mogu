@@ -19,6 +19,7 @@ chisel cutting brittle-ductile stone:
 from __future__ import annotations
 
 import copy
+import json
 import math
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -105,23 +106,77 @@ class ChiselMaterialProfile:
         return asdict(self)
 
 
+def _coerce_override_value(raw: str) -> Any:
+    val = raw.strip()
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    try:
+        if "." not in val and "e" not in low:
+            return int(val)
+        return float(val)
+    except ValueError:
+        return val
+
+
+def _parse_profile_spec(spec: str, valid_fields: set[str]) -> tuple[str | None, dict[str, Any]]:
+    """Parse 'preset', 'preset:k=v,k2=v2', or JSON dict string into (preset_name, overrides)."""
+    s = spec.strip()
+    if not s:
+        raise ValueError("Profile specification cannot be empty.")
+    if s.startswith("{"):
+        parsed = json.loads(s)
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON profile specification must decode to an object.")
+        preset_name = str(parsed["preset"]) if "preset" in parsed else None
+        overrides = {k: v for k, v in parsed.items() if k != "preset"}
+    elif ":" in s:
+        preset_part, kv_part = s.split(":", 1)
+        preset_name = preset_part.strip() or None
+        overrides = {}
+        for item in kv_part.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if "=" not in item:
+                raise ValueError(f"Invalid profile override token {item!r}; expected key=value.")
+            k, v = item.split("=", 1)
+            overrides[k.strip()] = _coerce_override_value(v)
+    else:
+        return s, {}
+
+    unknown = sorted(set(overrides) - valid_fields)
+    if unknown:
+        raise ValueError(f"Unknown profile override field(s): {', '.join(unknown)}")
+    return preset_name, overrides
+
+
 def resolve_chisel_profile(
     chisel: ChiselMaterialProfile | str | dict[str, Any] | None,
 ) -> ChiselMaterialProfile | None:
-    """Resolve a profile instance, preset name, or dict into a ChiselMaterialProfile."""
+    """Resolve a profile instance, preset/override string, or dict into a ChiselMaterialProfile."""
     if chisel is None:
         return None
     if isinstance(chisel, ChiselMaterialProfile):
         return chisel
+    fields = set(ChiselMaterialProfile.__dataclass_fields__)
     if isinstance(chisel, str):
-        return ChiselMaterialProfile.preset(chisel)
+        preset_name, overrides = _parse_profile_spec(chisel, fields)
+        base = ChiselMaterialProfile.preset(preset_name) if preset_name else ChiselMaterialProfile()
+        if not overrides:
+            return base
+        merged = base.to_dict()
+        merged.update(overrides)
+        return ChiselMaterialProfile(**merged)
     if isinstance(chisel, dict):
         if "preset" in chisel:
             base = ChiselMaterialProfile.preset(str(chisel["preset"]))
             merged = base.to_dict()
             merged.update({k: v for k, v in chisel.items() if k != "preset" and k in merged})
             return ChiselMaterialProfile(**merged)
-        valid = {k: v for k, v in chisel.items() if k in ChiselMaterialProfile.__dataclass_fields__}
+        valid = {k: v for k, v in chisel.items() if k in fields}
         return ChiselMaterialProfile(**valid)
     raise TypeError(f"Unsupported chisel profile type: {type(chisel).__name__}")
 
@@ -529,6 +584,10 @@ class DecarveBrushProfile:
     despike: bool = True
     soften_discrete_entry: bool = True
     density_guard: bool = True
+    preserve_corner_dwell: bool = True
+    corner_protect_deg: float = 35.0
+    skip_l1_skeletons: bool = True
+    adaptive_roughness_gate: bool = True
 
     @classmethod
     def preset(cls, name: str) -> DecarveBrushProfile:
@@ -590,31 +649,73 @@ class DecarveBrushProfile:
 def resolve_decarve_profile(
     decarve: DecarveBrushProfile | str | dict[str, Any] | None,
 ) -> DecarveBrushProfile | None:
-    """Resolve a profile instance, preset name, or dict into a DecarveBrushProfile."""
+    """Resolve a profile instance, preset/override string, or dict into a DecarveBrushProfile."""
     if decarve is None:
         return None
     if isinstance(decarve, DecarveBrushProfile):
         return decarve
+    fields = set(DecarveBrushProfile.__dataclass_fields__)
     if isinstance(decarve, str):
-        return DecarveBrushProfile.preset(decarve)
+        preset_name, overrides = _parse_profile_spec(decarve, fields)
+        base = DecarveBrushProfile.preset(preset_name) if preset_name else DecarveBrushProfile()
+        if not overrides:
+            return base
+        merged = base.to_dict()
+        merged.update(overrides)
+        return DecarveBrushProfile(**merged)
     if isinstance(decarve, dict):
         if "preset" in decarve:
             base = DecarveBrushProfile.preset(str(decarve["preset"]))
             merged = base.to_dict()
             merged.update({k: v for k, v in decarve.items() if k != "preset" and k in merged})
             return DecarveBrushProfile(**merged)
-        valid = {k: v for k, v in decarve.items() if k in DecarveBrushProfile.__dataclass_fields__}
+        valid = {k: v for k, v in decarve.items() if k in fields}
         return DecarveBrushProfile(**valid)
     raise TypeError(f"Unsupported decarve profile type: {type(decarve).__name__}")
 
 
-def _median_despike_1d(values: np.ndarray) -> np.ndarray:
-    """3-point median pre-filter removing isolated 1-vertex stone-spall spikes while preserving endpoints."""
+def is_l1_skeleton_glyph_ir(ir_doc: dict[str, Any]) -> bool:
+    """Return True if a GlyphIR is a clean L1 category skeleton rather than an extracted rubbing."""
+    src = ir_doc.get("source")
+    if isinstance(src, dict) and str(src.get("dataset_id") or "") == "l1_category_skeleton":
+        return True
+    prov = ir_doc.get("provenance")
+    if isinstance(prov, dict) and str(prov.get("generated_from") or "") == "mogu_l1_category_skeleton":
+        return True
+    return False
+
+
+def _detect_corner_mask(pts: np.ndarray, min_turn_deg: float = 35.0) -> np.ndarray:
+    """Detect interior fold/hook vertices (turn angle >= min_turn_deg) to preserve brush corner dwell."""
+    n = len(pts)
+    mask = np.zeros(n, dtype=bool)
+    if n < 3 or min_turn_deg <= 0.0:
+        return mask
+    vecs = np.diff(pts, axis=0)
+    lens = np.hypot(vecs[:, 0], vecs[:, 1])
+    cos_thresh = math.cos(math.radians(min_turn_deg))
+    for i in range(1, n - 1):
+        l0, l1 = float(lens[i - 1]), float(lens[i])
+        if l0 < 1e-4 or l1 < 1e-4:
+            continue
+        dot = float(vecs[i - 1, 0] * vecs[i, 0] + vecs[i - 1, 1] * vecs[i, 1]) / (l0 * l1)
+        if dot <= cos_thresh:
+            mask[i] = True
+    return mask
+
+
+def _median_despike_1d(values: np.ndarray, protect_mask: np.ndarray | None = None) -> np.ndarray:
+    """3-point median pre-filter removing isolated 1-vertex stone-spall spikes while preserving endpoints/corners."""
     if len(values) < 3:
         return values.copy()
     out = values.copy()
     triples = np.stack([values[:-2], values[1:-1], values[2:]], axis=1)
-    out[1:-1] = np.median(triples, axis=1)
+    med = np.median(triples, axis=1)
+    if protect_mask is not None and len(protect_mask) == len(values):
+        inner_keep = protect_mask[1:-1]
+        out[1:-1] = np.where(inner_keep, values[1:-1], med)
+    else:
+        out[1:-1] = med
     return out
 
 
@@ -662,11 +763,38 @@ def _estimate_ir_ink_density(ir_doc: dict[str, Any]) -> float:
     return float(total / max(scale * scale, 1e-9))
 
 
+def _estimate_glyph_roughness_em(ir_doc: dict[str, Any]) -> float:
+    """Estimate mean high-frequency edge roughness (in em units) across strokes for adaptive gating."""
+    vals: list[float] = []
+    for st in ir_doc.get("strokes") or []:
+        pts = _extract_centerline_pts(st)
+        if len(pts) < 3:
+            continue
+        scale = 1000.0 if float(np.max(np.abs(pts))) <= 2.5 else 1.0
+        wl = st.get("width_left_em") or st.get("width_left")
+        wr = st.get("width_right_em") or st.get("width_right")
+        if not wl or not wr:
+            raw_w = st.get("widths_em") or st.get("widths")
+            if not raw_w or len(raw_w) < 3:
+                continue
+            arr = np.asarray(raw_w, dtype=np.float64) * 0.5 * scale
+            vals.append(float(np.sqrt(np.mean(np.diff(arr, n=2) ** 2))))
+            continue
+        al = np.asarray(wl, dtype=np.float64) * scale
+        ar = np.asarray(wr, dtype=np.float64) * scale
+        if al.size >= 3 and ar.size >= 3:
+            rl = float(np.sqrt(np.mean(np.diff(al, n=2) ** 2)))
+            rr = float(np.sqrt(np.mean(np.diff(ar, n=2) ** 2)))
+            vals.append(max(rl, rr))
+    return float(np.mean(vals)) if vals else 0.0
+
+
 def decarve_stroke_ir(
     stroke: dict[str, Any],
     profile: DecarveBrushProfile | str | dict[str, Any] = "decarve_stele",
     *,
     ink_meat_scale: float = 1.0,
+    smooth_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Analytical inverse operator ("透过刀锋看笔锋"): strip carving/weathering artifacts from a StrokeIR.
 
@@ -695,9 +823,14 @@ def decarve_stroke_ir(
     wl = np.maximum(2.0 * coord_unit, _interp_1d(left_src, n, half_default))
     wr = np.maximum(2.0 * coord_unit, _interp_1d(right_src, n, half_default))
 
+    corner_mask = (
+        _detect_corner_mask(pts, float(prof.corner_protect_deg))
+        if prof.preserve_corner_dwell
+        else np.zeros(n, dtype=bool)
+    )
     if prof.despike and n >= 5:
-        wl = _median_despike_1d(wl)
-        wr = _median_despike_1d(wr)
+        wl = _median_despike_1d(wl, protect_mask=corner_mask)
+        wr = _median_despike_1d(wr, protect_mask=corner_mask)
 
     seg_vecs = np.diff(pts, axis=0)
     seg_lens = np.hypot(seg_vecs[:, 0], seg_vecs[:, 1])
@@ -711,8 +844,20 @@ def decarve_stroke_ir(
     wl_smooth = _arc_gaussian_smooth_1d(arc, wl, sigma)
     wr_smooth = _arc_gaussian_smooth_1d(arc, wr, sigma)
 
-    b_str = float(np.clip(prof.bevel_smooth_strength, 0.0, 1.0))
-    s_str = float(np.clip(prof.steep_smooth_strength, 0.0, 1.0))
+    # Preserve genuine brush corner-dwell pressure thickening at fold/hook vertices
+    corner_atten = np.ones(n, dtype=np.float64)
+    if np.any(corner_mask):
+        corner_idxs = np.flatnonzero(corner_mask)
+        for ci in corner_idxs:
+            corner_atten[ci] = 0.25
+            if ci - 1 > 0:
+                corner_atten[ci - 1] = min(corner_atten[ci - 1], 0.60)
+            if ci + 1 < n - 1:
+                corner_atten[ci + 1] = min(corner_atten[ci + 1], 0.60)
+
+    s_gate = float(np.clip(smooth_scale, 0.0, 1.0))
+    b_str = float(np.clip(prof.bevel_smooth_strength, 0.0, 1.0)) * s_gate * corner_atten
+    s_str = float(np.clip(prof.steep_smooth_strength, 0.0, 1.0)) * s_gate * corner_atten
     if r_left >= r_right:
         wl_clean = wl * (1.0 - b_str) + wl_smooth * b_str
         wr_clean = wr * (1.0 - s_str) + wr_smooth * s_str
@@ -795,26 +940,44 @@ def decarve_glyph_ir(
 ) -> dict[str, Any]:
     """Apply analytical inverse de-carving across every stroke in a GlyphIR document.
 
-    When ``profile.density_guard`` is enabled, dense multi-stroke glyphs smoothly fade
-    ``ink_meat_gain`` down to 0 so enclosed counters never clog in TTF compilation.
+    - Skips clean L1 category skeletons when ``profile.skip_l1_skeletons`` is enabled.
+    - When ``profile.density_guard`` is enabled, dense multi-stroke glyphs throttle
+      ``ink_meat_gain`` down to a 40% floor so enclosed counters stay open in TTF builds.
+    - When ``profile.adaptive_roughness_gate`` is enabled, ultra-clean ink glyphs
+      (roughness < 1.2 em) smoothly attenuate de-chipping strength.
     """
     prof = resolve_decarve_profile(profile)
     assert prof is not None
+    out = copy.deepcopy(ir_doc)
+    if prof.skip_l1_skeletons and is_l1_skeleton_glyph_ir(ir_doc):
+        meta = prof.to_dict()
+        meta["skipped_reason"] = "l1_category_skeleton"
+        meta["effective_ink_meat_gain"] = 0.0
+        meta["effective_smooth_scale"] = 0.0
+        out["decarve_profile"] = meta
+        return out
+
     meat_scale = 1.0
     if prof.density_guard and prof.ink_meat_gain > 0.0:
         est_cov = _estimate_ir_ink_density(ir_doc)
         n_strokes = len(ir_doc.get("strokes") or [])
-        # Calibrated to real CJK stele rubbings: full restoration <= 0.12 coverage, fade to 0 by 0.22
+        # Calibrated to real CJK stele rubbings: full restoration <= 0.12 coverage, floor 0.40 on dense glyphs
         cov_scale = float(np.clip((0.26 - est_cov) / 0.14, 0.45, 1.0))
         stroke_scale = float(np.clip((18 - n_strokes) / 10.0, 0.55, 1.0))
         meat_scale = max(0.40, cov_scale * stroke_scale)
 
-    out = copy.deepcopy(ir_doc)
+    smooth_scale = 1.0
+    if prof.adaptive_roughness_gate:
+        rough_em = _estimate_glyph_roughness_em(ir_doc)
+        if rough_em < 1.2:
+            smooth_scale = float(np.clip(rough_em / 1.2, 0.20, 1.0))
+
     out["strokes"] = [
-        decarve_stroke_ir(st, prof, ink_meat_scale=meat_scale)
+        decarve_stroke_ir(st, prof, ink_meat_scale=meat_scale, smooth_scale=smooth_scale)
         for st in (out.get("strokes") or [])
     ]
     meta = prof.to_dict()
     meta["effective_ink_meat_gain"] = round(float(prof.ink_meat_gain) * meat_scale, 4)
+    meta["effective_smooth_scale"] = round(smooth_scale, 3)
     out["decarve_profile"] = meta
     return out

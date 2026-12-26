@@ -10,6 +10,7 @@ from .chisel import (
     apply_chisel_physics_to_stroke_ir,
     measure_chisel_edge_metrics,
     resolve_chisel_profile,
+    is_l1_skeleton_glyph_ir,
     resolve_decarve_profile,
 )
 from .coverage import analyze_ttf_coverage, gb2312_hanzi_set
@@ -37,6 +38,7 @@ __all__ = [
     "apply_chisel_physics_to_stroke_ir",
     "measure_chisel_edge_metrics",
     "resolve_chisel_profile",
+    "is_l1_skeleton_glyph_ir",
     "resolve_decarve_profile",
     "OutlineValidationError",
     "analyze_ttf_coverage",

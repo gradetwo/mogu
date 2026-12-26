@@ -383,3 +383,124 @@ def test_cli_pipeline_font_parses_chisel_and_decarve_flags() -> None:
     ])
     assert args_flags.chisel == "jiuchenggong_stele"
     assert args_flags.decarve == "decarve_rubbing_font"
+
+
+def test_decarve_preserves_fold_corner_dwell_while_despiking_straight_spalls() -> None:
+    """90-degree fold corner dwell thickening must survive despike/smoothing while straight-segment spalls are killed."""
+    from mogu.font import resolve_decarve_profile
+
+    stroke = {
+        "centerline_em": [
+            [150.0, 760.0],
+            [280.0, 760.0],
+            [410.0, 760.0],  # idx 2: straight-segment stone-spall spike
+            [540.0, 760.0],
+            [700.0, 760.0],  # idx 4: 90-degree fold corner with genuine brush dwell
+            [700.0, 610.0],
+            [700.0, 460.0],
+            [700.0, 310.0],
+        ],
+        "width_left_em":  [22.0, 22.0, 56.0, 22.0, 44.0, 22.0, 22.0, 22.0],
+        "width_right_em": [22.0, 22.0, 22.0, 22.0, 44.0, 22.0, 22.0, 22.0],
+        "entry_style": "cang_feng",
+        "exit_style": "chui_lu",
+    }
+    dec_protected = decarve_stroke_ir(stroke, "decarve_rubbing_font")
+    dec_unprotected = decarve_stroke_ir(
+        stroke,
+        resolve_decarve_profile("decarve_rubbing_font:preserve_corner_dwell=false"),
+    )
+    # Straight-segment stone spall (idx 2) is killed in both modes
+    assert dec_protected["width_left_em"][2] < 32.0
+    # 90-degree fold corner dwell (idx 4) is preserved much better when corner protection is on
+    assert dec_protected["width_left_em"][4] > dec_unprotected["width_left_em"][4] + 8.0
+
+
+def test_decarve_skips_l1_skeletons_and_gates_clean_ink_glyphs() -> None:
+    """L1 category skeletons must be skipped by decarve by default, and ultra-clean ink glyphs get adaptive gating."""
+    from mogu.font import is_l1_skeleton_glyph_ir
+
+    l1_ir = {
+        "char": "永",
+        "glyph_id": "category_kai/skeleton/永/deadbeef",
+        "source": {"dataset_id": "l1_category_skeleton"},
+        "provenance": {"provenance_grade": "synthetic", "generated_from": "mogu_l1_category_skeleton"},
+        "strokes": [
+            {
+                "centerline_em": [[200.0, 500.0], [500.0, 500.0], [800.0, 500.0]],
+                "width_left_em": [25.0, 25.0, 25.0],
+                "width_right_em": [25.0, 25.0, 25.0],
+            }
+        ],
+    }
+    assert is_l1_skeleton_glyph_ir(l1_ir)
+    dec_skip = decarve_glyph_ir(l1_ir, "decarve_rubbing_font")
+    assert dec_skip["decarve_profile"]["skipped_reason"] == "l1_category_skeleton"
+    assert dec_skip["strokes"][0]["width_left_em"] == [25.0, 25.0, 25.0]
+
+    # Explicit override skip_l1_skeletons=false still works
+    dec_force = decarve_glyph_ir(l1_ir, "decarve_rubbing_font:skip_l1_skeletons=false")
+    assert "skipped_reason" not in dec_force["decarve_profile"]
+
+    # Ultra-clean non-skeleton ink glyph (0 roughness) triggers adaptive roughness gate
+    clean_ink_ir = {
+        "char": "一",
+        "glyph_id": "authentic_clean_1",
+        "strokes": [
+            {
+                "centerline_em": [[150.0, 500.0], [400.0, 500.0], [650.0, 500.0], [850.0, 500.0]],
+                "width_left_em": [24.0, 24.0, 24.0, 24.0],
+                "width_right_em": [24.0, 24.0, 24.0, 24.0],
+            }
+        ],
+    }
+    dec_clean = decarve_glyph_ir(clean_ink_ir, "decarve_rubbing_font")
+    assert dec_clean["decarve_profile"]["effective_smooth_scale"] <= 0.25
+
+
+def test_profile_override_spec_fail_fast_and_ink_recording_sync(tmp_cfg, tmp_repo, tmp_path) -> None:
+    """Verify preset:k=v / JSON overrides, run_font_pipeline fail-fast validation, and _export_ink_artifacts sync."""
+    import json
+    from mogu.font import resolve_decarve_profile
+    from mogu.orchestrator.pipelines import _export_ink_artifacts, run_font_pipeline
+
+    # 1. Inline preset:k=v and JSON spec parsing
+    p1 = resolve_decarve_profile("decarve_rubbing_font:ink_meat_gain=0.03,despike=false")
+    assert p1 is not None and p1.ink_meat_gain == 0.03 and p1.despike is False
+    p2 = resolve_chisel_profile('{"preset": "jiuchenggong_stele", "brittleness": 0.42}')
+    assert p2 is not None and p2.brittleness == 0.42
+
+    with pytest.raises(ValueError, match="Unknown profile override"):
+        resolve_decarve_profile("decarve_rubbing_font:nonexistent_param=1")
+
+    # 2. run_font_pipeline must fail fast on invalid preset before querying DB
+    with pytest.raises(ValueError, match="Unknown decarve profile preset"):
+        run_font_pipeline(tmp_cfg, tmp_repo, master_id="missing_master", decarve="typo_preset")
+
+    # 3. _export_ink_artifacts must apply decarve to exported Hanmo recordings
+    spiky_ir = {
+        "char": "一",
+        "glyph_id": "rubbing_yi",
+        "strokes": [
+            {
+                "centerline_em": [[150.0 + i * 70.0, 500.0] for i in range(11)],
+                "width_left_em": [24.0, 24.0, 24.0, 24.0, 24.0, 62.0, 24.0, 24.0, 24.0, 24.0, 24.0],
+                "width_right_em": [24.0] * 11,
+            }
+        ],
+    }
+    b_raw = tmp_path / "b_raw"
+    b_dec = tmp_path / "b_dec"
+    b_raw.mkdir()
+    b_dec.mkdir()
+    (b_raw / "manifest.json").write_text("{}", encoding="utf-8")
+    (b_dec / "manifest.json").write_text("{}", encoding="utf-8")
+
+    _export_ink_artifacts(b_raw, b_raw / "manifest.json", [spiky_ir], {}, export_recordings=True, export_bare_ink=False)
+    _export_ink_artifacts(
+        b_dec, b_dec / "manifest.json", [spiky_ir], {},
+        export_recordings=True, export_bare_ink=False, decarve="decarve_rubbing_font",
+    )
+    rec_raw = json.loads((b_raw / "ink_recordings" / "u4e00.recording.json").read_text(encoding="utf-8"))
+    rec_dec = json.loads((b_dec / "ink_recordings" / "u4e00.recording.json").read_text(encoding="utf-8"))
+    assert rec_raw != rec_dec

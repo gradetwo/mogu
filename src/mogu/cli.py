@@ -1962,9 +1962,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_pf.add_argument("--corner-dwell-gain", type=float, default=0.2,
                       help="Corner-dwell pressure width gain at 折/钩 turns (default: 0.2; 0 disables)")
     p_pf.add_argument("--chisel", default=None,
-                      help="Apply single-blade stone carving physics preset (jiuchenggong_stele, qingtian_biankuan, shoushan_soft)")
+                      help="Single-blade stone carving preset or preset:k=v override (jiuchenggong_stele, qingtian_biankuan, shoushan_soft)")
     p_pf.add_argument("--decarve", default=None,
-                      help="Apply analytical inverse de-carving preset for stele rubbings (decarve_rubbing_font, decarve_stele, decarve_weathered_rubbing)")
+                      help="Analytical inverse de-carving preset or preset:k=v override (decarve_rubbing_font, decarve_stele, decarve_weathered_rubbing)")
     p_pf.add_argument("--export-ink-recordings", action=argparse.BooleanOptionalAction, default=True,
                       help="Export sampled Hanmo-compatible stroke recordings into the build dir")
     p_pf.add_argument("--export-bare-ink", action=argparse.BooleanOptionalAction, default=True,
