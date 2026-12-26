@@ -449,6 +449,59 @@ def extract_whole_char_template(
         "_whole_char": True,
     }
 
+def extract_skeleton_record_template(
+    rec: dict[str, Any],
+    *,
+    weight: float = 0.5,
+    confidence: float = 0.6,
+    source_script: str = "",
+    width_scale_by_kind: dict[str, float] | None = None,
+) -> dict[str, Any] | None:
+    """Convert an already-aggregated L1 skeleton record into a standalone template.
+
+    Used for cross-script structural fallback: when a script has no observed glyph for
+    a single-character radical (e.g. clerical 鼠, seal 段), borrow the normalized
+    structure of that character from another script's clean L1 skeleton instead of
+    leaving the component blank.  The template is marked with its source script and
+    gets a lower weight so same-script templates always win.
+    """
+    ch = str(rec.get("char") or "")
+    if not ch:
+        return None
+    strokes: list[dict[str, Any]] = []
+    for st in rec.get("strokes") or []:
+        pts = st.get("centerline_mean_em") or st.get("centerline_em") or []
+        if not isinstance(pts, (list, tuple)) or len(pts) < 2:
+            continue
+        w = st.get("width_mean_em")
+        if w is None:
+            ws = [float(x) for x in (st.get("widths_em") or []) if isinstance(x, (int, float))]
+            w = float(np.mean(ws)) if ws else 32.0
+        if width_scale_by_kind:
+            try:
+                scale = float(width_scale_by_kind.get(str(st.get("kind") or "heng"), 1.0))
+                w = float(w) * max(0.35, min(1.60, scale))
+            except (TypeError, ValueError):
+                pass
+        strokes.append({
+            "kind": str(st.get("kind") or "heng"),
+            "centerline_em": pts,
+            "widths_em": [float(w)] * len(pts),
+        })
+    if not strokes:
+        return None
+    tpl = extract_whole_char_template(
+        {"char": ch, "strokes": strokes},
+        weight=weight,
+        confidence=confidence,
+    )
+    if tpl is None:
+        return None
+    tpl["_cross_script_source"] = str(source_script or "")
+    tpl["_cross_script"] = True
+    return tpl
+
+
 def select_component_template(
     candidates: list[dict[str, Any]], *, slot_name: str, op: str
 ) -> dict[str, Any] | None:

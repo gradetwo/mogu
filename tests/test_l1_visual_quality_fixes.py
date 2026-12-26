@@ -96,3 +96,179 @@ def test_stage0_metrics_persist_polarity_guard() -> None:
     assert meta["polarity"] == "dark_ink"
     guard = meta.get("polarity_guard")
     assert isinstance(guard, dict) and guard.get("switched") is True
+
+
+def test_single_observation_width_is_robustly_clamped(tmp_path, monkeypatch=None) -> None:
+    from mogu.ir import fast_json
+    from mogu.stats.category import _category_build_char_record
+
+    ir = {
+        "char": "勋",
+        "script": "kai",
+        "quality": {"confidence": 0.9, "metrics": {"geometry_score": 0.8}},
+        "provenance": {"master_id": "m1"},
+        "strokes": [
+            _stroke("heng", [[120, 260], [880, 260]], 120.0),
+            _stroke("shu", [[500, 180], [500, 800]], 118.0),
+            _stroke("pie", [[500, 400], [220, 850]], 116.0),
+        ],
+    }
+    path = tmp_path / "xun.json"
+    path.write_text(json.dumps(ir), encoding="utf-8")
+    row = {"char": "勋", "structure_op": "single", "components": [{"slot": "single", "radical": "勋"}],
+           "stroke_order_priors": ["heng", "shu", "pie"], "stroke_count": 3}
+    stroke_stats = {
+        "heng": {"width_mean_em": {"median": 80.0}},
+        "shu": {"width_mean_em": {"median": 80.0}},
+        "pie": {"width_mean_em": {"median": 80.0}},
+    }
+    source, n_obs, payload, _ = _category_build_char_record(
+        row, [("x", str(path), 1.0)], cat="kai", version="test",
+        chassis_map={"勋": {"stroke_count": 3, "ids_operator": "single"}},
+        learned_comp_box={}, learned_comp_any_box={}, template_bank={},
+        stroke_stats=stroke_stats, load_ir_fn=fast_json.loads_file,
+    )
+    rec = json.loads(payload)
+    assert source == "mixed" and n_obs == 1
+    assert max(st["width_mean_em"] for st in rec["strokes"]) <= 130.0
+
+
+def test_strict_count_keeps_one_stroke_delta_when_expected_ge3(tmp_path) -> None:
+    from mogu.ir import fast_json
+    from mogu.stats.category import _category_build_char_record
+
+    def mk_stroke(kind, y):
+        return _stroke(kind, [[150, y], [850, y]], 70.0)
+
+    ir = {
+        "char": "瓦",
+        "script": "kai",
+        "quality": {"confidence": 0.9, "metrics": {"geometry_score": 0.8}},
+        "provenance": {"master_id": "m1"},
+        "strokes": [mk_stroke("heng", 200 + i * 120) for i in range(5)],
+    }
+    path = tmp_path / "wa.json"
+    path.write_text(json.dumps(ir), encoding="utf-8")
+    row = {"char": "瓦", "structure_op": "single", "components": [{"slot": "single", "radical": "瓦"}],
+           "stroke_order_priors": ["shu"] * 4, "stroke_count": 4}
+    source, n_obs, payload, _ = _category_build_char_record(
+        row, [("x", str(path), 1.0)], cat="kai", version="test",
+        chassis_map={"瓦": {"stroke_count": 4, "ids_operator": "single"}},
+        learned_comp_box={}, learned_comp_any_box={}, template_bank={},
+        stroke_stats={}, load_ir_fn=fast_json.loads_file,
+    )
+    rec = json.loads(payload)
+    assert source == "mixed" and n_obs == 1
+    assert rec["evidence"]["count_filter"]["mode"] == "nearest_delta1"
+    assert rec["evidence"]["count_filter"]["kept_count"] == 1
+
+
+def test_cross_script_skeleton_template_borrows_missing_radical(tmp_path) -> None:
+    from types import SimpleNamespace
+    from mogu.stats.category import _augment_template_bank_from_other_scripts
+
+    src_dir = tmp_path / "kai"
+    src_dir.mkdir(parents=True)
+    rec = {
+        "char": "鼠",
+        "source": "observed",
+        "confidence": 0.8,
+        "strokes": [
+            {"kind": "shu", "centerline_mean_em": [[300, 120], [300, 500]], "width_mean_em": 60.0},
+            {"kind": "heng", "centerline_mean_em": [[300, 500], [720, 520]], "width_mean_em": 58.0},
+            {"kind": "na", "centerline_mean_em": [[520, 420], [820, 860]], "width_mean_em": 62.0},
+        ],
+    }
+    (src_dir / "skeleton.jsonl").write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+    cfg = SimpleNamespace(paths=SimpleNamespace(layer1_dir=tmp_path))
+    chassis = {"鼹": {"components": [{"slot": "left", "radical": "鼠"}, {"slot": "right", "radical": "晏"}]}}
+    bank: dict = {}
+    stats = _augment_template_bank_from_other_scripts(bank, cfg, "clerical", chassis)
+    assert stats["borrowed"] == 1
+    assert "鼠" in bank and bank["鼠"][0]["_cross_script_source"] == "kai"
+    assert bank["鼠"][0]["weight"] < 1.0
+
+
+
+def test_single_observation_width_outlier_falls_back_to_assembly(tmp_path) -> None:
+    from mogu.ir import fast_json
+    from mogu.stats.category import _category_build_char_record
+
+    ir = {
+        "char": "勋",
+        "script": "kai",
+        "quality": {"confidence": 0.85, "metrics": {"geometry_score": 0.85}},
+        "provenance": {"master_id": "unattributed"},
+        "strokes": [
+            _stroke("heng", [[120, 260], [880, 260]], 260.0),
+            _stroke("shu", [[500, 180], [500, 800]], 280.0),
+            _stroke("pie", [[500, 400], [220, 850]], 240.0),
+        ],
+    }
+    path = tmp_path / "xun_bad.json"
+    path.write_text(json.dumps(ir), encoding="utf-8")
+    row = {"char": "勋", "structure_op": "single", "components": [{"slot": "single", "radical": "勋"}],
+           "stroke_order_priors": ["heng", "shu", "pie"], "stroke_count": 3}
+    stroke_stats = {k: {"width_mean_em": {"median": 80.0}} for k in ("heng", "shu", "pie")}
+    source, n_obs, payload, _ = _category_build_char_record(
+        row, [("x", str(path), 1.0)], cat="kai", version="test",
+        chassis_map={"勋": {"stroke_count": 3, "ids_operator": "single"}},
+        learned_comp_box={}, learned_comp_any_box={}, template_bank={},
+        stroke_stats=stroke_stats, load_ir_fn=fast_json.loads_file,
+    )
+    rec = json.loads(payload)
+    assert source == "assembled" and n_obs == 0
+    assert rec["evidence"]["count_filter"]["mode"] == "single_width_outlier_rejected"
+
+
+def test_cross_script_template_widths_are_normalized_to_target_script() -> None:
+    from mogu.stats.component_templates import extract_skeleton_record_template
+
+    rec = {
+        "char": "鼠",
+        "source": "observed",
+        "confidence": 0.8,
+        "strokes": [
+            {"kind": "shu", "centerline_mean_em": [[300, 120], [300, 500]], "width_mean_em": 60.0},
+            {"kind": "heng", "centerline_mean_em": [[300, 500], [720, 520]], "width_mean_em": 58.0},
+        ],
+    }
+    tpl = extract_skeleton_record_template(rec, width_scale_by_kind={"shu": 0.5, "heng": 0.5})
+    assert tpl is not None
+    assert tpl["widths_em"] == [30.0, 29.0]
+
+
+def test_mixed_width_clamped_again_after_script_grammar(tmp_path) -> None:
+    from mogu.ir import fast_json
+    from mogu.stats.category import _category_build_char_record
+
+    # Narrow glyph in clerical: aspect grammar stretches x by 1.6x and inflates
+    # stroke widths by 1.21x; the post-grammar clamp must keep them <= ceiling.
+    ir = {
+        "char": "丨",
+        "script": "clerical",
+        "quality": {"confidence": 0.9, "metrics": {"geometry_score": 0.8}},
+        "provenance": {"master_id": "m1"},
+        "strokes": [
+            _stroke("shu", [[490, 100], [510, 900]], 115.0),
+            _stroke("heng", [[480, 500], [520, 520]], 115.0),
+        ],
+    }
+    path = tmp_path / "narrow.json"
+    path.write_text(json.dumps(ir), encoding="utf-8")
+    row = {"char": "丨", "structure_op": "single", "components": [{"slot": "single", "radical": "丨"}],
+           "stroke_order_priors": ["shu", "heng"], "stroke_count": 2}
+    stroke_stats = {
+        "shu": {"width_mean_em": {"median": 80.0}},
+        "heng": {"width_mean_em": {"median": 80.0}},
+    }
+    source, n_obs, payload, _ = _category_build_char_record(
+        row, [("x", str(path), 1.0)], cat="clerical", version="test",
+        chassis_map={"丨": {"stroke_count": 2, "ids_operator": "single"}},
+        learned_comp_box={}, learned_comp_any_box={}, template_bank={},
+        stroke_stats=stroke_stats, load_ir_fn=fast_json.loads_file,
+    )
+    rec = json.loads(payload)
+    assert source == "mixed" and n_obs == 1
+    assert max(st["width_mean_em"] for st in rec["strokes"]) <= 120.0
+    assert rec["evidence"]["post_grammar_width_clamp"]["n_strokes_clamped"] >= 1
