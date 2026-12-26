@@ -10,6 +10,7 @@ from .chisel import (
     apply_chisel_physics_to_stroke_ir,
     measure_chisel_edge_metrics,
     resolve_chisel_profile,
+    resolve_decarve_profile,
 )
 from .coverage import analyze_ttf_coverage, gb2312_hanzi_set
 from .outlines import glyph_ir_to_stroke_polygons, stroke_ir_to_polygon
@@ -36,6 +37,7 @@ __all__ = [
     "apply_chisel_physics_to_stroke_ir",
     "measure_chisel_edge_metrics",
     "resolve_chisel_profile",
+    "resolve_decarve_profile",
     "OutlineValidationError",
     "analyze_ttf_coverage",
     "build_ttf_font",

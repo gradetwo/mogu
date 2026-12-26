@@ -237,3 +237,149 @@ def test_decarve_closed_loop_recovers_brush_contour_and_reduces_chipping() -> No
 
     with pytest.raises(ValueError):
         DecarveBrushProfile.preset("unknown_decarve")
+
+
+def test_decarve_despike_discrete_qiefeng_and_density_guard() -> None:
+    """Verify 3-point median despiking, discrete qie_feng softening, and density_guard throttling."""
+    import numpy as np
+    from mogu.font import resolve_decarve_profile
+
+    # 1. Preset resolution & dict override
+    prof = resolve_decarve_profile("decarve_rubbing_font")
+    assert prof is not None and prof.name == "decarve_rubbing_font"
+    assert prof.restore_corner_style == "round"
+    assert resolve_decarve_profile({"preset": "decarve_rubbing_font", "ink_meat_gain": 0.04}).ink_meat_gain == 0.04
+    assert resolve_decarve_profile(None) is None
+
+    # 2. Isolated stone-spall spike must be suppressed by 3-point median despike
+    spiked_stroke = {
+        "centerline_em": [[150.0 + i * 70.0, 500.0] for i in range(11)],
+        "width_left_em": [24.0, 24.0, 24.0, 24.0, 24.0, 62.0, 24.0, 24.0, 24.0, 24.0, 24.0],
+        "width_right_em": [24.0] * 11,
+        "entry_style": "qie_feng",
+        "exit_style": "hui_feng",
+        "corner_style": "square_chisel",
+    }
+    dec_despike = decarve_stroke_ir(spiked_stroke, DecarveBrushProfile.preset("decarve_rubbing_font"))
+    dec_nodespike = decarve_stroke_ir(
+        spiked_stroke,
+        resolve_decarve_profile({"preset": "decarve_rubbing_font", "despike": False, "soften_discrete_entry": False}),
+    )
+    assert max(dec_despike["width_left_em"]) < max(dec_nodespike["width_left_em"]) - 4.0
+    # Discrete qie_feng without entry_micro softens to native cang_feng
+    assert dec_despike["entry_style"] == "cang_feng"
+    assert dec_despike["corner_style"] == "round"
+    assert dec_nodespike["entry_style"] == "qie_feng"
+
+    # 3. density_guard must throttle ink_meat_gain on dense multi-stroke glyphs
+    def _make_bar(y: float) -> dict:
+        return {
+            "centerline_em": [[120.0, y], [500.0, y], [880.0, y]],
+            "widths_em": [46.0, 46.0, 46.0],
+            "entry_style": "cang_feng",
+            "exit_style": "hui_feng",
+        }
+
+    sparse_ir = {"char": "一", "glyph_id": "sparse_1", "strokes": [_make_bar(500.0)]}
+    dense_ir = {
+        "char": "鬱",
+        "glyph_id": "dense_18",
+        "strokes": [_make_bar(80.0 + i * 48.0) for i in range(18)],
+    }
+    prof_guard = DecarveBrushProfile.preset("decarve_rubbing_font")
+    sparse_dec = decarve_glyph_ir(sparse_ir, prof_guard)
+    dense_dec = decarve_glyph_ir(dense_ir, prof_guard)
+    sparse_mean_w = float(np.mean(sparse_dec["strokes"][0]["width_left_em"]))
+    dense_mean_w = float(np.mean(dense_dec["strokes"][0]["width_left_em"]))
+    assert dense_mean_w < sparse_mean_w, (
+        f"density_guard should throttle ink_meat_gain on dense glyph: dense={dense_mean_w:.3f} vs sparse={sparse_mean_w:.3f}"
+    )
+
+
+def test_build_ttf_font_chisel_and_decarve_switches_and_cache_isolation(tmp_cfg, tmp_path) -> None:
+    """End-to-end build_ttf_font must support chisel/decarve, isolate outline cache keys, and record manifest metadata."""
+    import json
+    from fontTools.ttLib import TTFont
+    from mogu.font.builder import build_ttf_font
+
+    cfg = tmp_cfg
+    shared_cache = tmp_path / "shared_outline_cache"
+    ir = _make_yong_glyph_ir()
+
+    res_base = build_ttf_font(
+        cfg,
+        master_id="test_kai",
+        glyph_irs=[ir],
+        build_id="b_base",
+        outline_cache_dir=shared_cache,
+    )
+    res_chisel = build_ttf_font(
+        cfg,
+        master_id="test_kai",
+        glyph_irs=[ir],
+        build_id="b_chisel",
+        outline_cache_dir=shared_cache,
+        chisel="jiuchenggong_stele",
+    )
+    res_decarve = build_ttf_font(
+        cfg,
+        master_id="test_kai",
+        glyph_irs=[ir],
+        build_id="b_decarve",
+        outline_cache_dir=shared_cache,
+        decarve="decarve_rubbing_font",
+    )
+    res_decarve_cached = build_ttf_font(
+        cfg,
+        master_id="test_kai",
+        glyph_irs=[ir],
+        build_id="b_decarve_2",
+        outline_cache_dir=shared_cache,
+        decarve="decarve_rubbing_font",
+    )
+
+    assert res_base.compiled_count == 1
+    assert res_chisel.compiled_count == 1
+    assert res_decarve.compiled_count == 1
+    # Distinct modes must NOT collide in shared outline cache
+    assert res_chisel.cache_hits == 0
+    assert res_decarve.cache_hits == 0
+    # Re-running the same decarve preset MUST hit the cache
+    assert res_decarve_cached.cache_hits == 1
+
+    # Distinct modes produce distinct TTF binaries
+    assert res_base.ttf_sha256 != res_chisel.ttf_sha256
+    assert res_base.ttf_sha256 != res_decarve.ttf_sha256
+    assert res_chisel.ttf_sha256 != res_decarve.ttf_sha256
+
+    # Valid TTFs & manifest metadata
+    for res, exp_ch, exp_dc in (
+        (res_base, None, None),
+        (res_chisel, "jiuchenggong_stele", None),
+        (res_decarve, None, "decarve_rubbing_font"),
+    ):
+        tt = TTFont(str(res.ttf_path))
+        assert ord("永") in tt.getBestCmap()
+        tt.close()
+        m = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+        assert (m["chisel_profile"]["name"] if m["chisel_profile"] else None) == exp_ch
+        assert (m["decarve_profile"]["name"] if m["decarve_profile"] else None) == exp_dc
+
+
+def test_cli_pipeline_font_parses_chisel_and_decarve_flags() -> None:
+    """CLI `mogu pipeline font` must accept --chisel and --decarve flags."""
+    from mogu.cli import build_parser
+
+    parser = build_parser()
+    args_default = parser.parse_args(["pipeline", "font", "--master", "jiuchenggong"])
+    assert args_default.chisel is None
+    assert args_default.decarve is None
+
+    args_flags = parser.parse_args([
+        "pipeline", "font",
+        "--master", "jiuchenggong",
+        "--chisel", "jiuchenggong_stele",
+        "--decarve", "decarve_rubbing_font",
+    ])
+    assert args_flags.chisel == "jiuchenggong_stele"
+    assert args_flags.decarve == "decarve_rubbing_font"

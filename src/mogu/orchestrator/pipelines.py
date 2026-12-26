@@ -1560,6 +1560,8 @@ def run_font_pipeline(
     yanshi_qa_apply: bool = True,
     include_skeletons: bool = True,
     corner_dwell_gain: float = 0.2,
+    chisel: str | dict[str, Any] | None = None,
+    decarve: str | dict[str, Any] | None = None,
     export_ink_recordings: bool = True,
     export_bare_ink: bool = True,
 ) -> dict[str, Any]:
@@ -1674,6 +1676,8 @@ def run_font_pipeline(
             alt_glyph_irs=alt_glyph_irs or None,
             fallback_glyph_irs=skeleton_fallback_irs or None,
             corner_dwell_gain=float(corner_dwell_gain or 0.0),
+            chisel=chisel,
+            decarve=decarve,
         )
         for fg in res.failed_glyphs:
             queue.enqueue(
@@ -1778,6 +1782,8 @@ def run_font_pipeline(
                     alt_glyph_irs=kept_alts or None,
                     fallback_glyph_irs=skeleton_fallback_irs or None,
                     corner_dwell_gain=float(corner_dwell_gain or 0.0),
+                    chisel=chisel,
+                    decarve=decarve,
                 )
                 glyph_irs = kept_irs
                 res = rebuilt
@@ -2061,6 +2067,8 @@ def run_font_pipeline(
             "quarantined_glyphs": quarantined_glyphs,
             "quarantined_count": len(quarantined_glyphs),
             "corner_dwell_gain": float(corner_dwell_gain or 0.0),
+            "chisel": chisel,
+            "decarve": decarve,
             "ink_recordings": ink_artifacts.get("ink_recordings"),
             "bare_transparent_exports": ink_artifacts.get("bare_transparent_exports") or [],
         }

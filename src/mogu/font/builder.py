@@ -27,6 +27,7 @@ from mogu import __version__ as MOGU_VERSION
 from mogu.config import MoguConfig
 from mogu.ir.canonical import atomic_write_json
 from mogu.font.coverage import analyze_ttf_coverage, gb2312_hanzi_set
+from mogu.font.chisel import resolve_chisel_profile, resolve_decarve_profile
 from mogu.font.outlines import fit_quadratic_bezier_contours, glyph_ir_to_stroke_polygons
 from mogu.font.homogenize import homogenize_glyph_contours
 from mogu.font.union import OutlineValidationError, union_and_validate_polygons
@@ -458,12 +459,17 @@ def _build_vertical_gsub_features(
 
 
 def _compile_alt_glyph_worker(
-    args: tuple[str, str, dict[str, Any], float, float, int, bool, int, float],
+    args: tuple[str, str, dict[str, Any], float, float, int, bool, int, float, dict[str, Any] | None, dict[str, Any] | None],
 ) -> tuple[str, str, list[list[tuple[float, float]]]] | None:
     """Compile one alternate glyph (ss01/calt) outline in a worker process."""
-    alt_ch, base_gname, alt_ir, min_area_ratio, max_area_ratio, upm, homogenize, _asc, corner_dwell_gain = args
+    alt_ch, base_gname, alt_ir, min_area_ratio, max_area_ratio, upm, homogenize, _asc, corner_dwell_gain, chisel_cfg, decarve_cfg = args
     try:
-        alt_polys = glyph_ir_to_stroke_polygons(alt_ir, corner_dwell_gain=corner_dwell_gain)
+        alt_polys = glyph_ir_to_stroke_polygons(
+            alt_ir,
+            corner_dwell_gain=corner_dwell_gain,
+            chisel=chisel_cfg,
+            decarve=decarve_cfg,
+        )
         alt_contours, _ = union_and_validate_polygons(
             alt_polys,
             min_area_ratio=min_area_ratio,
@@ -488,13 +494,18 @@ def _compile_alt_glyph_worker(
 
 
 def _compile_outline_worker(
-    args: tuple[dict[str, Any], str, str, str, float, float, float],
+    args: tuple[dict[str, Any], str, str, str, float, float, float, dict[str, Any] | None, dict[str, Any] | None],
 ) -> tuple[list[list[tuple[float, float]]] | None, str | None]:
     """Top-level picklable worker for multi-process cold glyph outline compilation."""
-    ir_doc, gid_val, ir_hash_val, cfile_str, eff_min_area, max_area, corner_dwell_gain = args
+    ir_doc, gid_val, ir_hash_val, cfile_str, eff_min_area, max_area, corner_dwell_gain, chisel_cfg, decarve_cfg = args
     cfile = Path(cfile_str)
     try:
-        polys = glyph_ir_to_stroke_polygons(ir_doc, corner_dwell_gain=corner_dwell_gain)
+        polys = glyph_ir_to_stroke_polygons(
+            ir_doc,
+            corner_dwell_gain=corner_dwell_gain,
+            chisel=chisel_cfg,
+            decarve=decarve_cfg,
+        )
         ctrs, _stats = union_and_validate_polygons(
             polys,
             min_area_ratio=eff_min_area,
@@ -614,6 +625,8 @@ def build_ttf_font(
     alt_glyph_irs: dict[str, dict[str, Any]] | None = None,
     fallback_glyph_irs: dict[str, dict[str, Any]] | None = None,
     corner_dwell_gain: float = 0.0,
+    chisel: Any = None,
+    decarve: Any = None,
 ) -> FontBuildResult:
     """Compile accepted GlyphIR records into a real TTF with vhea/vmtx and manifest.json.
 
@@ -623,6 +636,13 @@ def build_ttf_font(
     ``fallback_glyph_irs`` supplies per-character backup IRs (typically L1 category
     skeletons) tried when every observed duplicate fails outline validation.
     """
+    resolved_chisel = resolve_chisel_profile(chisel)
+    resolved_decarve = resolve_decarve_profile(decarve)
+    chisel_cfg: dict[str, Any] | None = resolved_chisel.to_dict() if resolved_chisel is not None else None
+    decarve_cfg: dict[str, Any] | None = resolved_decarve.to_dict() if resolved_decarve is not None else None
+    _chisel_tag = f":ch{canonical_sha256(chisel_cfg)[:8]}" if chisel_cfg is not None else ""
+    _decarve_tag = f":dc{canonical_sha256(decarve_cfg)[:8]}" if decarve_cfg is not None else ""
+
     glyph_irs = inject_physics_prior_tips(glyph_irs, physics_prior)
     if alt_glyph_irs:
         alt_glyph_irs = {
@@ -677,7 +697,7 @@ def build_ttf_font(
         ir_doc: dict[str, Any], ch_val: str, gid_val: str, ir_hash_val: str, cfile: Path
     ) -> tuple[list[list[tuple[float, float]]] | None, str | None]:
         try:
-            polys = glyph_ir_to_stroke_polygons(ir_doc, corner_dwell_gain=corner_dwell_gain)
+            polys = glyph_ir_to_stroke_polygons(ir_doc, corner_dwell_gain=corner_dwell_gain, chisel=chisel_cfg, decarve=decarve_cfg)
             ctrs, _stats = union_and_validate_polygons(
                 polys,
                 min_area_ratio=_effective_min_area(ch_val),
@@ -708,7 +728,7 @@ def build_ttf_font(
             f"v4:{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}:cd{_cd_gain:.4f}"
             if _cd_gain > 0.0
             else f"v2:{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}"
-        )
+        ) + _chisel_tag + _decarve_tag
         cache_key_val = hashlib.sha256(_ck_prefix.encode("utf-8")).hexdigest()[:24]
         desc = glyph_style_descriptor(ir_doc)
         rank = glyph_quality_rank(ir_doc)
@@ -800,7 +820,7 @@ def build_ttf_font(
     if len(cold_entries) >= 32:
         workers = min(4, os.cpu_count() or 2, max(1, len(cold_entries) // 16))
         worker_args = [
-            (e["ir"], e["gid"], e["ir_hash"], str(e["cache_file"]), _effective_min_area(e["char"]), max_area_ratio, float(corner_dwell_gain))
+            (e["ir"], e["gid"], e["ir_hash"], str(e["cache_file"]), _effective_min_area(e["char"]), max_area_ratio, float(corner_dwell_gain), chisel_cfg, decarve_cfg)
             for e in cold_entries
         ]
         try:
@@ -994,6 +1014,7 @@ def build_ttf_font(
             alt_tasks.append((
                 alt_ch, base_gname, alt_ir,
                 min_area_ratio, max_area_ratio, upm, homogenize, ascender, float(corner_dwell_gain),
+                chisel_cfg, decarve_cfg,
             ))
         alt_compiled: list[tuple[str, str, list[list[tuple[float, float]]]] | None] = []
         alt_workers = min(4, os.cpu_count() or 1)
@@ -1151,6 +1172,8 @@ def build_ttf_font(
         "descender": descender,
         "compiled_glyph_count": len(seen_codepoints),
         "corner_dwell_gain": float(corner_dwell_gain or 0.0),
+        "chisel_profile": chisel_cfg,
+        "decarve_profile": decarve_cfg,
         "outline_cache_hits": cache_hits,
         "failed_glyphs": failed_glyphs,
         "fallback_glyphs": fallback_glyphs,

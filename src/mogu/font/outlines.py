@@ -307,6 +307,7 @@ def stroke_ir_to_polygon(
     max_chord_em: float = 8.0,
     corner_dwell_gain: float = 0.0,
     chisel: Any = None,
+    decarve: Any = None,
     stroke_index: int = 0,
 ) -> list[tuple[float, float]]:
     """Convert a single StrokeIR dictionary to a closed polygon in em-square coordinates.
@@ -320,6 +321,12 @@ def stroke_ir_to_polygon(
         resolved_chisel = resolve_chisel_profile(chisel)
         if resolved_chisel is not None:
             stroke = apply_chisel_physics_to_stroke_ir(stroke, resolved_chisel, stroke_index=stroke_index)
+    if decarve is not None:
+        from .chisel import decarve_stroke_ir, resolve_decarve_profile
+
+        resolved_decarve = resolve_decarve_profile(decarve)
+        if resolved_decarve is not None:
+            stroke = decarve_stroke_ir(stroke, resolved_decarve)
 
     raw_pts = np.asarray(stroke.get("centerline_em") or stroke.get("centerline") or [], dtype=np.float64)
     if len(raw_pts) < 2:
@@ -483,20 +490,30 @@ def glyph_ir_to_stroke_polygons(
     max_chord_em: float = 8.0,
     corner_dwell_gain: float = 0.0,
     chisel: Any = None,
+    decarve: Any = None,
 ) -> list[list[tuple[float, float]]]:
     """Convert all strokes in a GlyphIR to closed ribbon polygons.
 
-    When ``chisel`` is provided (a ``ChiselMaterialProfile``, preset name, or dict),
-    applies single-blade stone carving physics before ribbon sweeping.
+    Optionally applies ``chisel`` (single-blade stone carving) and/or ``decarve``
+    (analytical rubbing-to-brush restoration with density-guarded ink-meat recovery).
     """
-    gain = effective_corner_dwell_gain(ir_doc, corner_dwell_gain)
+    work_doc = ir_doc
+    if chisel is not None:
+        from .chisel import apply_chisel_physics_to_glyph_ir
+
+        work_doc = apply_chisel_physics_to_glyph_ir(work_doc, chisel)
+    if decarve is not None:
+        from .chisel import decarve_glyph_ir
+
+        work_doc = decarve_glyph_ir(work_doc, decarve)
+
+    gain = effective_corner_dwell_gain(work_doc, corner_dwell_gain)
     polys: list[list[tuple[float, float]]] = []
-    for idx, stroke in enumerate(ir_doc.get("strokes", [])):
+    for idx, stroke in enumerate(work_doc.get("strokes", [])):
         poly = stroke_ir_to_polygon(
             stroke,
             max_chord_em=max_chord_em,
             corner_dwell_gain=gain,
-            chisel=chisel,
             stroke_index=idx,
         )
         if len(poly) >= 3:

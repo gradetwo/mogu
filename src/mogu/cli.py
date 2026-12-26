@@ -1042,6 +1042,8 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 yanshi_qa_apply=bool(getattr(args, "yanshi_qa_apply", True)),
                 include_skeletons=bool(getattr(args, "include_skeletons", True)),
                 corner_dwell_gain=float(getattr(args, "corner_dwell_gain", 0.0) or 0.0),
+                chisel=getattr(args, "chisel", None),
+                decarve=getattr(args, "decarve", None),
                 export_ink_recordings=bool(getattr(args, "export_ink_recordings", True)),
                 export_bare_ink=bool(getattr(args, "export_bare_ink", True)),
             )
@@ -1959,6 +1961,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Bridge L1 category skeletons for uncovered chars (default: on)")
     p_pf.add_argument("--corner-dwell-gain", type=float, default=0.2,
                       help="Corner-dwell pressure width gain at 折/钩 turns (default: 0.2; 0 disables)")
+    p_pf.add_argument("--chisel", default=None,
+                      help="Apply single-blade stone carving physics preset (jiuchenggong_stele, qingtian_biankuan, shoushan_soft)")
+    p_pf.add_argument("--decarve", default=None,
+                      help="Apply analytical inverse de-carving preset for stele rubbings (decarve_rubbing_font, decarve_stele, decarve_weathered_rubbing)")
     p_pf.add_argument("--export-ink-recordings", action=argparse.BooleanOptionalAction, default=True,
                       help="Export sampled Hanmo-compatible stroke recordings into the build dir")
     p_pf.add_argument("--export-bare-ink", action=argparse.BooleanOptionalAction, default=True,

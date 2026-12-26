@@ -526,6 +526,9 @@ class DecarveBrushProfile:
     bevel_relax: float = 0.90
     corner_relax: float = 0.72
     restore_corner_style: str = "round"
+    despike: bool = True
+    soften_discrete_entry: bool = True
+    density_guard: bool = True
 
     @classmethod
     def preset(cls, name: str) -> DecarveBrushProfile:
@@ -541,6 +544,9 @@ class DecarveBrushProfile:
                 bevel_relax=0.92,
                 corner_relax=0.75,
                 restore_corner_style="round",
+                despike=True,
+                soften_discrete_entry=True,
+                density_guard=True,
             )
         if key in {"decarve_weathered_rubbing", "weathered_rubbing", "rubbing"}:
             return cls(
@@ -553,14 +559,63 @@ class DecarveBrushProfile:
                 bevel_relax=0.94,
                 corner_relax=0.78,
                 restore_corner_style="round",
+                despike=True,
+                soften_discrete_entry=True,
+                density_guard=True,
+            )
+        if key in {"decarve_rubbing_font", "rubbing_font", "stele_font"}:
+            return cls(
+                name="decarve_rubbing_font",
+                dechip_sigma_em=26.0,
+                bevel_smooth_strength=0.92,
+                steep_smooth_strength=0.42,
+                recenter_strength=0.65,
+                ink_meat_gain=0.055,
+                bevel_relax=0.90,
+                corner_relax=0.70,
+                restore_corner_style="round",
+                despike=True,
+                soften_discrete_entry=True,
+                density_guard=True,
             )
         raise ValueError(
             f"Unknown decarve profile preset {name!r}; "
-            "expected 'decarve_stele' or 'decarve_weathered_rubbing'."
+            "expected 'decarve_stele', 'decarve_weathered_rubbing', or 'decarve_rubbing_font'."
         )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def resolve_decarve_profile(
+    decarve: DecarveBrushProfile | str | dict[str, Any] | None,
+) -> DecarveBrushProfile | None:
+    """Resolve a profile instance, preset name, or dict into a DecarveBrushProfile."""
+    if decarve is None:
+        return None
+    if isinstance(decarve, DecarveBrushProfile):
+        return decarve
+    if isinstance(decarve, str):
+        return DecarveBrushProfile.preset(decarve)
+    if isinstance(decarve, dict):
+        if "preset" in decarve:
+            base = DecarveBrushProfile.preset(str(decarve["preset"]))
+            merged = base.to_dict()
+            merged.update({k: v for k, v in decarve.items() if k != "preset" and k in merged})
+            return DecarveBrushProfile(**merged)
+        valid = {k: v for k, v in decarve.items() if k in DecarveBrushProfile.__dataclass_fields__}
+        return DecarveBrushProfile(**valid)
+    raise TypeError(f"Unsupported decarve profile type: {type(decarve).__name__}")
+
+
+def _median_despike_1d(values: np.ndarray) -> np.ndarray:
+    """3-point median pre-filter removing isolated 1-vertex stone-spall spikes while preserving endpoints."""
+    if len(values) < 3:
+        return values.copy()
+    out = values.copy()
+    triples = np.stack([values[:-2], values[1:-1], values[2:]], axis=1)
+    out[1:-1] = np.median(triples, axis=1)
+    return out
 
 
 def _arc_gaussian_smooth_1d(arc: np.ndarray, values: np.ndarray, sigma: float) -> np.ndarray:
@@ -568,7 +623,6 @@ def _arc_gaussian_smooth_1d(arc: np.ndarray, values: np.ndarray, sigma: float) -
     n = len(values)
     if n < 3 or sigma <= 1e-5:
         return values.copy()
-    # Subtract linear endpoint trend before smoothing so global stroke taper is preserved verbatim
     s_norm = (arc - arc[0]) / max(float(arc[-1] - arc[0]), 1e-5)
     trend = values[0] * (1.0 - s_norm) + values[-1] * s_norm
     resid = values - trend
@@ -583,19 +637,49 @@ def _arc_gaussian_smooth_1d(arc: np.ndarray, values: np.ndarray, sigma: float) -
     return out
 
 
+def _estimate_ir_ink_density(ir_doc: dict[str, Any]) -> float:
+    """Cheap ordering-independent stroke-area proxy (0..1+) used by density_guard."""
+    total = 0.0
+    max_abs = 0.0
+    for stroke in ir_doc.get("strokes") or []:
+        pts = _extract_centerline_pts(stroke)
+        if len(pts) < 2:
+            continue
+        max_abs = max(max_abs, float(np.max(np.abs(pts))))
+        widths = stroke.get("widths_em") or stroke.get("widths")
+        if widths:
+            mean_w = float(np.mean(np.asarray(widths, dtype=np.float64)))
+        else:
+            wl = stroke.get("width_left_em") or stroke.get("width_left")
+            wr = stroke.get("width_right_em") or stroke.get("width_right")
+            if not wl or not wr:
+                continue
+            mean_w = float(np.mean(np.asarray(wl, dtype=np.float64)) + np.mean(np.asarray(wr, dtype=np.float64)))
+        seg = np.diff(pts, axis=0)
+        length = float(np.hypot(seg[:, 0], seg[:, 1]).sum())
+        total += length * mean_w
+    scale = 1000.0 if max_abs > 2.5 else 1.0
+    return float(total / max(scale * scale, 1e-9))
+
+
 def decarve_stroke_ir(
     stroke: dict[str, Any],
-    profile: DecarveBrushProfile | str = "decarve_stele",
+    profile: DecarveBrushProfile | str | dict[str, Any] = "decarve_stele",
+    *,
+    ink_meat_scale: float = 1.0,
 ) -> dict[str, Any]:
-    """Analytical inverse operator ("透过刀锋看笔锋"): strip carving artifacts from a StrokeIR.
+    """Analytical inverse operator ("透过刀锋看笔锋"): strip carving/weathering artifacts from a StrokeIR.
 
-    1. Auto-detects the rougher bevel/chipped side vs cleaner steep side and applies
+    1. Optional 3-point median despiking removes isolated stone-spall outlier spikes.
+    2. Auto-detects the rougher bevel/chipped side vs cleaner steep side and applies
        asymmetric arc-length Gaussian de-chipping while preserving low-frequency taper.
-    2. Re-centers rigid-body wedge asymmetry back toward elastic brush hair symmetry.
-    3. Applies optional rubbing-thinning ink-meat compensation.
-    4. Relaxes flat chisel entry/exit bevels and hard corner ridges back to brush curves.
+    3. Re-centers rigid-body wedge asymmetry back toward elastic brush hair symmetry.
+    4. Applies density-guarded rubbing-thinning ink-meat compensation.
+    5. Relaxes flat chisel entry/exit bevels (both continuous TipMicroContourIr and
+       discrete qie_feng/square/chisel styles) and hard corner ridges back to brush curves.
     """
-    prof = DecarveBrushProfile.preset(profile) if isinstance(profile, str) else profile
+    prof = resolve_decarve_profile(profile)
+    assert prof is not None
     pts = _extract_centerline_pts(stroke)
     if len(pts) < 2:
         return copy.deepcopy(stroke)
@@ -610,6 +694,10 @@ def decarve_stroke_ir(
     right_src = stroke.get("width_right_em") or stroke.get("width_right") or half_w_src
     wl = np.maximum(2.0 * coord_unit, _interp_1d(left_src, n, half_default))
     wr = np.maximum(2.0 * coord_unit, _interp_1d(right_src, n, half_default))
+
+    if prof.despike and n >= 5:
+        wl = _median_despike_1d(wl)
+        wr = _median_despike_1d(wr)
 
     seg_vecs = np.diff(pts, axis=0)
     seg_lens = np.hypot(seg_vecs[:, 0], seg_vecs[:, 1])
@@ -639,8 +727,9 @@ def decarve_stroke_ir(
     wl_bal = wl_clean * (1.0 - rec) + half_sym * rec
     wr_bal = wr_clean * (1.0 - rec) + half_sym * rec
 
-    # 3. Rubbing thinning / V-trough ink-meat compensation
-    meat_mul = max(0.85, 1.0 + float(prof.ink_meat_gain))
+    # 3. Density-guarded rubbing thinning / V-trough ink-meat compensation
+    eff_gain = float(prof.ink_meat_gain) * max(0.0, float(ink_meat_scale))
+    meat_mul = max(0.85, 1.0 + eff_gain)
     min_half = 2.0 * coord_unit
     wl_out = np.maximum(min_half, wl_bal * meat_mul)
     wr_out = np.maximum(min_half, wr_bal * meat_mul)
@@ -653,9 +742,10 @@ def decarve_stroke_ir(
     out_stroke["widths_em"] = [round(float(wl_out[i] + wr_out[i]), 3) for i in range(n)]
     out_stroke["corner_style"] = prof.restore_corner_style
 
-    # 4. Relax rigid chisel TipMicroContourIr back to elastic brush tip curves
+    # 4. Relax rigid chisel tips (both continuous TipMicroContourIr and discrete stele entry enums)
     bevel_relax = float(np.clip(prof.bevel_relax, 0.0, 1.0))
     tips = out_stroke.get("tips")
+    has_entry_micro = isinstance(tips, dict) and isinstance(tips.get("entry_micro"), dict)
     if isinstance(tips, dict):
         for tip_key in ("entry_micro", "exit_micro"):
             tm = tips.get(tip_key)
@@ -663,7 +753,6 @@ def decarve_stroke_ir(
                 continue
             orig_bevel = float(tm.get("bevel_flatness", 0.0))
             if orig_bevel > 0.12:
-                # Dissolve flat knife-edge bevel into rounded brush cangfeng/huifeng contour
                 new_bevel = orig_bevel * (1.0 - bevel_relax)
                 tm["bevel_flatness"] = 0.0 if new_bevel < 0.12 else round(new_bevel, 3)
                 tm["apex_sharpness"] = round(min(float(tm.get("apex_sharpness", 0.5)), 0.35), 3)
@@ -671,6 +760,11 @@ def decarve_stroke_ir(
                 tm["apex_lateral_offset"] = round(float(tm.get("apex_lateral_offset", 0.0)) * (1.0 - rec), 3)
                 tm["shoulder_bulge_left"] = round(float(tm.get("shoulder_bulge_left", 0.0)) * 0.35, 3)
                 tm["shoulder_bulge_right"] = round(float(tm.get("shoulder_bulge_right", 0.0)) * 0.35, 3)
+
+    if prof.soften_discrete_entry and not has_entry_micro:
+        raw_entry = str(out_stroke.get("entry_style", "")).strip().lower().replace("-", "_")
+        if raw_entry in {"qie_feng", "qiefeng", "square", "chisel", "exposed_tip"}:
+            out_stroke["entry_style"] = "cang_feng"
 
     # 5. Relax hard chisel corner_pivots into elastic brush shoulder folds
     corner_relax = float(np.clip(prof.corner_relax, 0.0, 1.0))
@@ -697,11 +791,30 @@ def decarve_stroke_ir(
 
 def decarve_glyph_ir(
     ir_doc: dict[str, Any],
-    profile: DecarveBrushProfile | str = "decarve_stele",
+    profile: DecarveBrushProfile | str | dict[str, Any] = "decarve_stele",
 ) -> dict[str, Any]:
-    """Apply analytical inverse de-carving across every stroke in a GlyphIR document."""
-    prof = DecarveBrushProfile.preset(profile) if isinstance(profile, str) else profile
+    """Apply analytical inverse de-carving across every stroke in a GlyphIR document.
+
+    When ``profile.density_guard`` is enabled, dense multi-stroke glyphs smoothly fade
+    ``ink_meat_gain`` down to 0 so enclosed counters never clog in TTF compilation.
+    """
+    prof = resolve_decarve_profile(profile)
+    assert prof is not None
+    meat_scale = 1.0
+    if prof.density_guard and prof.ink_meat_gain > 0.0:
+        est_cov = _estimate_ir_ink_density(ir_doc)
+        n_strokes = len(ir_doc.get("strokes") or [])
+        # Calibrated to real CJK stele rubbings: full restoration <= 0.12 coverage, fade to 0 by 0.22
+        cov_scale = float(np.clip((0.26 - est_cov) / 0.14, 0.45, 1.0))
+        stroke_scale = float(np.clip((18 - n_strokes) / 10.0, 0.55, 1.0))
+        meat_scale = max(0.40, cov_scale * stroke_scale)
+
     out = copy.deepcopy(ir_doc)
-    out["strokes"] = [decarve_stroke_ir(st, prof) for st in (out.get("strokes") or [])]
-    out["decarve_profile"] = prof.to_dict()
+    out["strokes"] = [
+        decarve_stroke_ir(st, prof, ink_meat_scale=meat_scale)
+        for st in (out.get("strokes") or [])
+    ]
+    meta = prof.to_dict()
+    meta["effective_ink_meat_gain"] = round(float(prof.ink_meat_gain) * meat_scale, 4)
+    out["decarve_profile"] = meta
     return out
