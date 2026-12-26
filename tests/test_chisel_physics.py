@@ -504,3 +504,27 @@ def test_profile_override_spec_fail_fast_and_ink_recording_sync(tmp_cfg, tmp_rep
     rec_raw = json.loads((b_raw / "ink_recordings" / "u4e00.recording.json").read_text(encoding="utf-8"))
     rec_dec = json.loads((b_dec / "ink_recordings" / "u4e00.recording.json").read_text(encoding="utf-8"))
     assert rec_raw != rec_dec
+
+
+def test_union_shapely_fallback_recovers_when_pathops_resolve_fails(monkeypatch) -> None:
+    """When Skia pathops.OpBuilder.resolve() fails (e.g. collinear seal loops), union must fall back cleanly to Shapely."""
+    import pathops
+    from mogu.font.union import union_and_validate_polygons
+
+    orig_builder = pathops.OpBuilder
+
+    class _FailingBuilder:
+        def add(self, *args, **kwargs):
+            return None
+
+        def resolve(self):
+            raise RuntimeError("operation did not succeed")
+
+    monkeypatch.setattr(pathops, "OpBuilder", _FailingBuilder)
+    try:
+        polys = glyph_ir_to_stroke_polygons(_make_yong_glyph_ir())
+        contours, stats = union_and_validate_polygons(polys)
+        assert len(contours) >= 1
+        assert stats["area_ratio"] > 0.05
+    finally:
+        monkeypatch.setattr(pathops, "OpBuilder", orig_builder)

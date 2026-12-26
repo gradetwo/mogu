@@ -228,20 +228,27 @@ def compute_corner_dwell_gauss(
     total_arc = max(float(arc[-1]), 1e-3)
     corner_gauss = np.zeros(arr.shape[0], dtype=np.float64)
     sigma = max(total_arc * float(sigma_ratio), float(min_sigma))
-    for i in range(1, arr.shape[0] - 1):
-        v0 = seg_vecs[i - 1]
-        v1 = seg_vecs[i]
-        l0 = seg_lens[i - 1]
-        l1 = seg_lens[i]
-        if l0 < 1e-4 or l1 < 1e-4:
-            continue
-        cos_th = float(np.clip(np.dot(v0, v1) / (l0 * l1), -1.0, 1.0))
-        turn_deg = math.degrees(math.acos(cos_th))
+    l0 = seg_lens[:-1]
+    l1 = seg_lens[1:]
+    valid = (l0 >= 1e-4) & (l1 >= 1e-4)
+    if not np.any(valid):
+        return corner_gauss
+    dots = seg_vecs[:-1, 0] * seg_vecs[1:, 0] + seg_vecs[:-1, 1] * seg_vecs[1:, 1]
+    denom = np.where(valid, l0 * l1, 1.0)
+    cos_vals = np.clip(dots / denom, -1.0, 1.0)
+    cos_thresh = math.cos(math.radians(turn_threshold_deg))
+    hit_idxs = np.flatnonzero(valid & (cos_vals < cos_thresh))
+    if hit_idxs.size == 0:
+        return corner_gauss
+    inv_2sig2 = -0.5 / (sigma * sigma)
+    span = max(1e-6, hook_threshold_deg - turn_threshold_deg)
+    for k in hit_idxs:
+        turn_deg = math.degrees(math.acos(float(cos_vals[k])))
         if turn_deg > turn_threshold_deg:
-            weight = 1.0 if turn_deg > hook_threshold_deg else (turn_deg - turn_threshold_deg) / max(1e-6, hook_threshold_deg - turn_threshold_deg)
-            dist_from_corner = arc - arc[i]
-            g = weight * np.exp(-0.5 * (dist_from_corner / sigma) ** 2)
-            corner_gauss = np.maximum(corner_gauss, g)
+            weight = 1.0 if turn_deg > hook_threshold_deg else (turn_deg - turn_threshold_deg) / span
+            diff = arc - arc[int(k) + 1]
+            g = weight * np.exp(inv_2sig2 * (diff * diff))
+            np.maximum(corner_gauss, g, out=corner_gauss)
     return corner_gauss
 
 

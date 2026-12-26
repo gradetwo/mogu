@@ -502,13 +502,13 @@ def apply_chisel_physics_to_stroke_ir(
             }
         )
 
-    out_stroke = copy.deepcopy(stroke)
-    out_stroke["centerline_em"] = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in pts]
+    out_stroke = dict(stroke)
+    out_stroke["centerline_em"] = np.round(pts, 3).tolist()
     # Remove centerline_bezier so outlines.py uses our physics-resampled centerline & asymmetric edges directly
     out_stroke.pop("centerline_bezier", None)
-    out_stroke["width_left_em"] = [round(float(v), 3) for v in wl_out]
-    out_stroke["width_right_em"] = [round(float(v), 3) for v in wr_out]
-    out_stroke["widths_em"] = [round(float(wl_out[i] + wr_out[i]), 3) for i in range(n)]
+    out_stroke["width_left_em"] = np.round(wl_out, 3).tolist()
+    out_stroke["width_right_em"] = np.round(wr_out, 3).tolist()
+    out_stroke["widths_em"] = np.round(wl_out + wr_out, 3).tolist()
     out_stroke["corner_style"] = "square_chisel"
     if corner_pivots:
         out_stroke["corner_pivots"] = corner_pivots
@@ -528,8 +528,8 @@ def apply_chisel_physics_to_glyph_ir(
     """Apply single-blade stone carving physics across every stroke in a GlyphIR document."""
     resolved = resolve_chisel_profile(profile)
     assert resolved is not None
-    out = copy.deepcopy(ir_doc)
-    strokes = out.get("strokes") or []
+    out = dict(ir_doc)
+    strokes = ir_doc.get("strokes") or []
     out["strokes"] = [
         apply_chisel_physics_to_stroke_ir(st, resolved, stroke_index=idx)
         for idx, st in enumerate(strokes)
@@ -693,14 +693,13 @@ def _detect_corner_mask(pts: np.ndarray, min_turn_deg: float = 35.0) -> np.ndarr
         return mask
     vecs = np.diff(pts, axis=0)
     lens = np.hypot(vecs[:, 0], vecs[:, 1])
-    cos_thresh = math.cos(math.radians(min_turn_deg))
-    for i in range(1, n - 1):
-        l0, l1 = float(lens[i - 1]), float(lens[i])
-        if l0 < 1e-4 or l1 < 1e-4:
-            continue
-        dot = float(vecs[i - 1, 0] * vecs[i, 0] + vecs[i - 1, 1] * vecs[i, 1]) / (l0 * l1)
-        if dot <= cos_thresh:
-            mask[i] = True
+    l0, l1 = lens[:-1], lens[1:]
+    valid = (l0 >= 1e-4) & (l1 >= 1e-4)
+    if not np.any(valid):
+        return mask
+    dots = vecs[:-1, 0] * vecs[1:, 0] + vecs[:-1, 1] * vecs[1:, 1]
+    cos_vals = dots / np.where(valid, l0 * l1, 1.0)
+    mask[1:-1] = valid & (cos_vals <= math.cos(math.radians(min_turn_deg)))
     return mask
 
 
@@ -879,25 +878,30 @@ def decarve_stroke_ir(
     wl_out = np.maximum(min_half, wl_bal * meat_mul)
     wr_out = np.maximum(min_half, wr_bal * meat_mul)
 
-    out_stroke = copy.deepcopy(stroke)
-    out_stroke["centerline_em"] = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in pts]
+    out_stroke = dict(stroke)
+    out_stroke["centerline_em"] = np.round(pts, 3).tolist()
     out_stroke.pop("centerline_bezier", None)
-    out_stroke["width_left_em"] = [round(float(v), 3) for v in wl_out]
-    out_stroke["width_right_em"] = [round(float(v), 3) for v in wr_out]
-    out_stroke["widths_em"] = [round(float(wl_out[i] + wr_out[i]), 3) for i in range(n)]
+    out_stroke["width_left_em"] = np.round(wl_out, 3).tolist()
+    out_stroke["width_right_em"] = np.round(wr_out, 3).tolist()
+    out_stroke["widths_em"] = np.round(wl_out + wr_out, 3).tolist()
     out_stroke["corner_style"] = prof.restore_corner_style
 
     # 4. Relax rigid chisel tips (both continuous TipMicroContourIr and discrete stele entry enums)
     bevel_relax = float(np.clip(prof.bevel_relax, 0.0, 1.0))
-    tips = out_stroke.get("tips")
-    has_entry_micro = isinstance(tips, dict) and isinstance(tips.get("entry_micro"), dict)
-    if isinstance(tips, dict):
+    raw_tips = stroke.get("tips")
+    has_entry_micro = isinstance(raw_tips, dict) and isinstance(raw_tips.get("entry_micro"), dict)
+    if isinstance(raw_tips, dict):
+        tips = dict(raw_tips)
+        tips_changed = False
         for tip_key in ("entry_micro", "exit_micro"):
-            tm = tips.get(tip_key)
-            if not isinstance(tm, dict):
+            raw_tm = raw_tips.get(tip_key)
+            if not isinstance(raw_tm, dict):
                 continue
-            orig_bevel = float(tm.get("bevel_flatness", 0.0))
+            orig_bevel = float(raw_tm.get("bevel_flatness", 0.0))
             if orig_bevel > 0.12:
+                tm = dict(raw_tm)
+                tips[tip_key] = tm
+                tips_changed = True
                 new_bevel = orig_bevel * (1.0 - bevel_relax)
                 tm["bevel_flatness"] = 0.0 if new_bevel < 0.12 else round(new_bevel, 3)
                 tm["apex_sharpness"] = round(min(float(tm.get("apex_sharpness", 0.5)), 0.35), 3)
@@ -905,6 +909,8 @@ def decarve_stroke_ir(
                 tm["apex_lateral_offset"] = round(float(tm.get("apex_lateral_offset", 0.0)) * (1.0 - rec), 3)
                 tm["shoulder_bulge_left"] = round(float(tm.get("shoulder_bulge_left", 0.0)) * 0.35, 3)
                 tm["shoulder_bulge_right"] = round(float(tm.get("shoulder_bulge_right", 0.0)) * 0.35, 3)
+        if tips_changed:
+            out_stroke["tips"] = tips
 
     if prof.soften_discrete_entry and not has_entry_micro:
         raw_entry = str(out_stroke.get("entry_style", "")).strip().lower().replace("-", "_")
@@ -948,8 +954,8 @@ def decarve_glyph_ir(
     """
     prof = resolve_decarve_profile(profile)
     assert prof is not None
-    out = copy.deepcopy(ir_doc)
     if prof.skip_l1_skeletons and is_l1_skeleton_glyph_ir(ir_doc):
+        out = dict(ir_doc)
         meta = prof.to_dict()
         meta["skipped_reason"] = "l1_category_skeleton"
         meta["effective_ink_meat_gain"] = 0.0
@@ -972,9 +978,10 @@ def decarve_glyph_ir(
         if rough_em < 1.2:
             smooth_scale = float(np.clip(rough_em / 1.2, 0.20, 1.0))
 
+    out = dict(ir_doc)
     out["strokes"] = [
         decarve_stroke_ir(st, prof, ink_meat_scale=meat_scale, smooth_scale=smooth_scale)
-        for st in (out.get("strokes") or [])
+        for st in (ir_doc.get("strokes") or [])
     ]
     meta = prof.to_dict()
     meta["effective_ink_meat_gain"] = round(float(prof.ink_meat_gain) * meat_scale, 4)

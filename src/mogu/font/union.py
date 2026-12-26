@@ -15,14 +15,14 @@ class OutlineValidationError(ValueError):
 
 
 def _polygon_area(contour: list[tuple[float, float]]) -> float:
-    if len(contour) < 3:
-        return 0.0
-    area = 0.0
     n = len(contour)
-    for i in range(n):
-        x0, y0 = contour[i]
-        x1, y1 = contour[(i + 1) % n]
+    if n < 3:
+        return 0.0
+    x0, y0 = contour[-1]
+    area = 0.0
+    for x1, y1 in contour:
         area += x0 * y1 - x1 * y0
+        x0, y0 = x1, y1
     return 0.5 * area
 
 
@@ -124,8 +124,10 @@ def union_and_validate_polygons(
         except Exception:  # noqa: BLE001
             return []
 
+    valid_rings: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
     for poly in polygons:
         for ext_ring, hole_rings in _iter_valid_polys(poly):
+            valid_rings.append((ext_ring, hole_rings))
             sp = pathops.Path()
             sp.fillType = pathops.FillType.WINDING
             sp.moveTo(ext_ring[0][0], ext_ring[0][1])
@@ -143,14 +145,45 @@ def union_and_validate_polygons(
     if added == 0:
         raise OutlineValidationError("No valid stroke polygons (>= 3 points) provided")
 
-    try:
-        combined = builder.resolve()
-        combined.simplify(fix_winding=True)
-    except Exception as exc:  # noqa: BLE001
-        raise OutlineValidationError(f"pathops union failed: {exc}") from exc
-
     contours: list[list[tuple[float, float]]] = []
-    for sub in combined.contours:
+    try:
+        # OpBuilder.resolve() already resolves and simplifies the unioned SkPath;
+        # nesting orientation is enforced deterministically below.
+        combined = builder.resolve()
+    except Exception as exc:  # noqa: BLE001
+        # Deterministic Shapely unary_union fallback when Skia pathops hits
+        # collinear/nearly-tangent loops (e.g. dense seal-script strokes).
+        try:
+            from shapely.ops import unary_union
+            sh_polys = []
+            for ext_ring, hole_rings in valid_rings:
+                pg = Polygon(ext_ring, hole_rings) if hole_rings else Polygon(ext_ring)
+                if not pg.is_valid:
+                    pg = pg.buffer(0)
+                if not pg.is_empty:
+                    sh_polys.append(pg)
+            merged = unary_union(sh_polys)
+            if merged.is_empty:
+                raise OutlineValidationError(f"pathops union failed: {exc}") from exc
+            geoms = list(merged.geoms) if isinstance(merged, MultiPolygon) else ([merged] if isinstance(merged, Polygon) else [])
+            for pg in geoms:
+                if pg.is_empty or pg.area < 1.0:
+                    continue
+                pg = orient_polygon(pg, sign=1.0)
+                ext = [(round(float(x), 2), round(float(y), 2)) for x, y in list(pg.exterior.coords)[:-1]]
+                if len(ext) >= 3 and abs(_polygon_area(ext)) > 1.0:
+                    contours.append(_simplify_contour(ext, tol=simplify_tol))
+                for interior in pg.interiors:
+                    h_pts = [(round(float(x), 2), round(float(y), 2)) for x, y in list(interior.coords)[:-1]]
+                    if len(h_pts) >= 3 and abs(_polygon_area(h_pts)) > 1.0:
+                        contours.append(_simplify_contour(h_pts, tol=simplify_tol))
+            combined = None
+        except OutlineValidationError:
+            raise
+        except Exception:  # noqa: BLE001
+            raise OutlineValidationError(f"pathops union failed: {exc}") from exc
+
+    for sub in (combined.contours if combined is not None else ()):
         pts: list[tuple[float, float]] = []
         for verb, coords in sub:
             if verb == pathops.PathVerb.MOVE:
@@ -181,9 +214,15 @@ def union_and_validate_polygons(
             elif verb in (pathops.PathVerb.QUAD, pathops.PathVerb.CUBIC):
                 pts.append((float(coords[-1][0]), float(coords[-1][1])))
         dedup: list[tuple[float, float]] = []
-        for p in pts:
-            if not dedup or math.hypot(p[0] - dedup[-1][0], p[1] - dedup[-1][1]) > 0.15:
-                dedup.append((round(p[0], 2), round(p[1], 2)))
+        last_x = 0.0
+        last_y = 0.0
+        for px, py in pts:
+            if not dedup or (px - last_x) * (px - last_x) + (py - last_y) * (py - last_y) > 0.0225:
+                rx = round(px, 2)
+                ry = round(py, 2)
+                dedup.append((rx, ry))
+                last_x = rx
+                last_y = ry
         if len(dedup) >= 3 and abs(_polygon_area(dedup)) > 1.0:
             contours.append(_simplify_contour(dedup, tol=simplify_tol))
 
@@ -205,6 +244,7 @@ def union_and_validate_polygons(
         if not filtered:
             raise OutlineValidationError("All union contours were below minimum ring area")
         nat_depths = None
+        all_verified_simple = False
         if _clean_simple_poly_native is not None:
             try:
                 from mogu._native import contour_nesting_depths_native
@@ -215,6 +255,7 @@ def union_and_validate_polygons(
                     for c in filtered
                 )
                 if all_simple:
+                    all_verified_simple = True
                     nat_depths = contour_nesting_depths_native(filtered)
             except Exception:  # noqa: BLE001
                 nat_depths = None
@@ -277,8 +318,11 @@ def union_and_validate_polygons(
             f"Glyph ink area ratio {area_ratio:.4f} outside allowed [{min_area_ratio}, {max_area_ratio}]"
         )
 
-    validated_contours: list[list[tuple[float, float]]] = []
-    for idx, contour in enumerate(contours):
+    if len(contours) > 1 and locals().get("all_verified_simple", False):
+        validated_contours = contours
+    else:
+        validated_contours = []
+    for idx, contour in ([] if (len(contours) > 1 and locals().get("all_verified_simple", False)) else enumerate(contours)):
         if _clean_simple_poly_native is not None:
             chk = _clean_simple_poly_native(contour, cleanup_radius=0.0, min_area=1.0, force_ccw=False)
             if chk is not None and chk[0] >= 3:
