@@ -269,3 +269,20 @@ def test_morphology_full_run_stage3_aggregation_and_cli(tmp_path: Path):
     ms = summarize_morphology(db)
     assert ms["coverage"]["morphology_ok_rows"] == 3
     assert ms["metric_count"] == len(MORPHOLOGY_KEYS)
+
+def test_extract_stroke_morphology_nearest_distance_mean_is_symmetric_and_finite():
+    from mogu.corpus.morphology import extract_stroke_morphology
+
+    strokes = [
+        {"stroke_idx": 0, "stroke_class": "heng", "entry_pt": [100.0, 200.0], "exit_pt": [500.0, 200.0],
+         "body_samples": [[300.0, 200.0]], "pressure_envelope": [1.0] * 12, "chord_angle_deg": 0.0},
+        {"stroke_idx": 1, "stroke_class": "heng", "entry_pt": [100.0, 300.0], "exit_pt": [500.0, 300.0],
+         "body_samples": [[300.0, 300.0]], "pressure_envelope": [1.0] * 12, "chord_angle_deg": 0.0},
+        {"stroke_idx": 2, "stroke_class": "heng", "entry_pt": [100.0, 500.0], "exit_pt": [500.0, 500.0],
+         "body_samples": [[300.0, 500.0]], "pressure_envelope": [1.0] * 12, "chord_angle_deg": 0.0},
+    ]
+    res = extract_stroke_morphology(strokes)
+    # Pairwise nearest distances: s0->s1 = 100, s1->s0 = 100, s2->s1 = 200 => mean = 400/3 = 133.33
+    ndm = res["connection_topology"]["nearest_distance_mean"]
+    assert ndm is not None
+    assert abs(ndm - 133.33) < 0.05

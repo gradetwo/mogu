@@ -147,7 +147,7 @@ class StrokeAtomAcc:
 
     __slots__ = (
         "n", "sw", "sw_ang", "sw_ang2", "sw_arc", "sw_arc2",
-        "sw_len", "sw_len2", "sw_rad", "sw_rad2", "sw_p", "sw_p2", "p_n",
+        "sw_len", "sw_len2", "sw_rad", "sw_rad2", "sw_p", "sw_p2", "p_n", "p_sw",
     )
 
     def __init__(self) -> None:
@@ -164,9 +164,14 @@ class StrokeAtomAcc:
         self.sw_p = [0.0] * 12
         self.sw_p2 = [0.0] * 12
         self.p_n = 0
+        self.p_sw = 0.0
 
     def add(self, angle: float, arc: float, length: float, radius: float, pressure: list[float] | None, w: float) -> None:
-        if w <= 0.0:
+        if (
+            not math.isfinite(w)
+            or w <= 0.0
+            or not (math.isfinite(angle) and math.isfinite(arc) and math.isfinite(length) and math.isfinite(radius))
+        ):
             return
         self.n += 1
         self.sw += w
@@ -180,12 +185,15 @@ class StrokeAtomAcc:
         self.sw_rad2 += w * radius * radius
         if pressure:
             p = [float(x) for x in pressure[:12]]
-            if len(p) < 12:
-                p.extend([p[-1] if p else 1.0] * (12 - len(p)))
-            for i in range(12):
-                self.sw_p[i] += w * p[i]
-                self.sw_p2[i] += w * p[i] * p[i]
-            self.p_n += 1
+            if p and all(math.isfinite(v) for v in p):
+                if len(p) < 12:
+                    p.extend([p[-1]] * (12 - len(p)))
+                for i in range(12):
+                    pi = p[i]
+                    self.sw_p[i] += w * pi
+                    self.sw_p2[i] += w * pi * pi
+                self.p_n += 1
+                self.p_sw += w
 
     def to_dict(self) -> dict[str, Any]:
         if self.n == 0 or self.sw <= 0.0:
@@ -208,8 +216,8 @@ class StrokeAtomAcc:
         len_m = self.sw_len / sw
         rad_m = self.sw_rad / sw
         p_mean, p_std = [], []
-        if self.p_n > 0:
-            psw = sw
+        if self.p_n > 0 and self.p_sw > 0.0:
+            psw = self.p_sw
             for i in range(12):
                 pm = self.sw_p[i] / psw
                 pv = max(0.0, self.sw_p2[i] / psw - pm * pm)
@@ -1345,7 +1353,10 @@ def _stage3_decode_row_tuple(
         )
         for i in range(len(comps_row))
     ]
-    all_geom = _stage3_radical_geometry(strokes, structural)
+    if len(comps_row) == 1 and slots_row[0] == "single" and len(assigned_strokes[0]) == len(strokes):
+        all_geom = comp_geoms[0]
+    else:
+        all_geom = _stage3_radical_geometry(strokes, structural)
     exemplar_strokes = list((all_geom or {}).get("strokes") or [])
     return (
         record_id, cat, src, callig, ch, int(sc or 0),

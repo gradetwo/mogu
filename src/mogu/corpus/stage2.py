@@ -194,7 +194,7 @@ def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
 
 def canonicalize_stroke_direction(stroke: dict[str, Any]) -> tuple[dict[str, Any], bool, dict[str, Any]]:
     """Orient one stroke into the conventional writing direction when unambiguous."""
-    out = {k: (list(v) if isinstance(v, list) else v) for k, v in stroke.items()}
+    out = dict(stroke)
     pts = _stroke_points(out)
     if len(pts) < 2:
         return out, False, {"direction_changed": False}
@@ -242,30 +242,41 @@ def _rotate_xy(points: list[list[float]], cx: float, cy: float, delta_deg: float
 def _apply_axis_rotation(stroke: dict[str, Any], delta_deg: float) -> dict[str, Any]:
     out = dict(stroke)
     pts = _stroke_points(out)
-    if len(pts) < 2:
+    n_pts = len(pts)
+    if n_pts < 2:
         return out
-    cx = sum(p[0] for p in pts) / len(pts)
-    cy = sum(p[1] for p in pts) / len(pts)
+    cx = sum(p[0] for p in pts) / n_pts
+    cy = sum(p[1] for p in pts) / n_pts
+    rad = math.radians(delta_deg)
+    c, sn = math.cos(rad), math.sin(rad)
+    do_rot = abs(delta_deg) >= 1e-6
+
+    def _rot_list_r1(arr: list[list[float]]) -> list[list[float]]:
+        if not arr:
+            return []
+        if not do_rot:
+            return [[round(float(p[0]), 1), round(float(p[1]), 1)] for p in arr]
+        res = []
+        for p in arr:
+            vx = float(p[0]) - cx
+            vy = float(p[1]) - cy
+            res.append([round(cx + vx * c - vy * sn, 1), round(cy + vx * sn + vy * c, 1)])
+        return res
+
     rpts = _rotate_xy(pts, cx, cy, delta_deg)
-    out["entry_pt"] = [_round1(rpts[0][0]), _round1(rpts[0][1])]
-    out["body_samples"] = [[_round1(p[0]), _round1(p[1])] for p in rpts[1:-1]]
-    out["exit_pt"] = [_round1(rpts[-1][0]), _round1(rpts[-1][1])]
+    out["entry_pt"] = [round(rpts[0][0], 1), round(rpts[0][1], 1)]
+    out["body_samples"] = [[round(p[0], 1), round(p[1], 1)] for p in rpts[1:-1]]
+    out["exit_pt"] = [round(rpts[-1][0], 1), round(rpts[-1][1], 1)]
     _, _, chord, ang = _chord_and_angle(rpts)
     out["chord_angle_deg"] = round(ang, 2)
     out["stage2_axis_correction_deg"] = round(delta_deg, 2)
     if isinstance(out.get("centerline_simplified"), list):
-        out["centerline_simplified"] = [
-            [_round1(q[0]), _round1(q[1])] for q in _rotate_xy(out["centerline_simplified"], cx, cy, delta_deg)
-        ]
+        out["centerline_simplified"] = _rot_list_r1(out["centerline_simplified"])
     # bridge._stroke_ir prefers centerline_fine; rotate it with the same pivot/angle.
     if isinstance(out.get("centerline_fine"), list):
-        out["centerline_fine"] = [
-            [_round1(q[0]), _round1(q[1])] for q in _rotate_xy(out["centerline_fine"], cx, cy, delta_deg)
-        ]
+        out["centerline_fine"] = _rot_list_r1(out["centerline_fine"])
     if isinstance(out.get("turn_pts"), list):
-        out["turn_pts"] = [
-            [_round1(q[0]), _round1(q[1])] for q in _rotate_xy(out["turn_pts"], cx, cy, delta_deg)
-        ]
+        out["turn_pts"] = _rot_list_r1(out["turn_pts"])
     bez = out.get("centerline_bezier")
     if isinstance(bez, list):
         new_bez = []
@@ -274,17 +285,20 @@ def _apply_axis_rotation(stroke: dict[str, Any], delta_deg: float) -> dict[str, 
                 continue
             ns = dict(seg)
             for key in ("p0", "c1", "c2", "p1"):
-                if isinstance(seg.get(key), list) and len(seg[key]) >= 2:
-                    nx, ny = _rotate_xy([seg[key]], cx, cy, delta_deg)[0]
-                    ns[key] = [_round1(nx), _round1(ny)]
+                pt_v = seg.get(key)
+                if isinstance(pt_v, list) and len(pt_v) >= 2:
+                    if do_rot:
+                        vx = float(pt_v[0]) - cx
+                        vy = float(pt_v[1]) - cy
+                        ns[key] = [round(cx + vx * c - vy * sn, 1), round(cy + vx * sn + vy * c, 1)]
+                    else:
+                        ns[key] = [round(float(pt_v[0]), 1), round(float(pt_v[1]), 1)]
             new_bez.append(ns)
         out["centerline_bezier"] = new_bez
     # corner_pivots.outer_ridge_offset_em is a world-space offset vector, so it must
     # rotate with the stroke; leaving it unrotated shifts the ridge to the wrong side.
     pivots = out.get("corner_pivots")
     if isinstance(pivots, list) and pivots and abs(delta_deg) > 1e-9:
-        rad = math.radians(delta_deg)
-        c, sn = math.cos(rad), math.sin(rad)
         rot_pivots = []
         for pv in pivots:
             if not isinstance(pv, dict):
@@ -484,8 +498,10 @@ def optimize_stage1_features(
     points_out = 0
     for i, st in enumerate(working):
         points_in += len(_stroke_points(st))
-        update_samples = bool(changed_flags[i] or st.get("centerline_fit") or st.get("centerline_simplified"))
-        st = _refit_stroke_geometry(st, eff, update_samples=update_samples)
+        has_fit = bool(st.get("centerline_fit") and st.get("centerline_simplified") and st.get("centerline_bezier"))
+        if changed_flags[i] or not has_fit:
+            update_samples = bool(changed_flags[i] or st.get("centerline_fit") or st.get("centerline_simplified"))
+            st = _refit_stroke_geometry(st, eff, update_samples=update_samples)
         if st.get("centerline_bezier"):
             beziers_fitted += 1
             cubic_segments += len(st["centerline_bezier"])

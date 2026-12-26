@@ -129,6 +129,13 @@ def _json_compact(obj: Any) -> str:
 
 
 def _f(v: Any) -> float | None:
+    tv = type(v)
+    if tv is float:
+        return v if math.isfinite(v) else None
+    if tv is int:
+        return float(v)
+    if v is None:
+        return None
     try:
         x = float(v)
         return x if math.isfinite(x) else None
@@ -137,7 +144,11 @@ def _f(v: Any) -> float | None:
 
 
 def _round(v: float | None, nd: int = 4) -> float | None:
-    if v is None or not math.isfinite(v):
+    if v is None:
+        return None
+    if type(v) is float:
+        return round(v, nd) if math.isfinite(v) else None
+    if not math.isfinite(v):
         return None
     return round(float(v), nd)
 
@@ -446,22 +457,29 @@ def extract_stroke_morphology(
         main_stroke["mid_y_norm"] = _round(((entry[1] + exit_[1]) / 2.0) / 1000.0, 4)
 
     # Endpoint proximity graph (entry, midpoint, exit per stroke; threshold 4% canvas).
-    nodes: list[tuple[int, list[list[float]]]] = []
+    n_clean = len(clean)
+    nodes: list[list[list[float]]] = []
+    chord_angs: list[float] = []
+    stroke_idxs: list[int] = []
     for i, st in enumerate(clean):
         entry = _pt(st.get("entry_pt")) or [0.0, 0.0]
         exit_ = _pt(st.get("exit_pt")) or entry
-        mid = [(entry[0] + exit_[0]) / 2.0, (entry[1] + exit_[1]) / 2.0]
-        nodes.append((i, [entry, mid, exit_]))
+        mid = [(entry[0] + exit_[0]) * 0.5, (entry[1] + exit_[1]) * 0.5]
+        nodes.append([entry, mid, exit_])
+        chord_angs.append(_f(st.get("chord_angle_deg")) or 0.0)
+        stroke_idxs.append(int(st.get("stroke_idx") or i))
     THRESH = 40.0
-    degrees = [0] * len(clean)
+    THRESH_SQ = THRESH * THRESH
+    degrees = [0] * n_clean
     edges: list[dict[str, Any]] = []
-    min_dists: list[float] = []
+    best_dists = [float("inf")] * n_clean
     _sqrt = math.sqrt
-    for i in range(len(clean)):
-        best_i = float("inf")
-        ni = nodes[i][1]
-        for j in range(i + 1, len(clean)):
-            nj = nodes[j][1]
+    for i in range(n_clean):
+        ni = nodes[i]
+        ang_i = chord_angs[i]
+        idx_i = stroke_idxs[i]
+        for j in range(i + 1, n_clean):
+            nj = nodes[j]
             best_d2 = float("inf")
             for px, py in ni:
                 for qx, qy in nj:
@@ -471,23 +489,22 @@ def extract_stroke_morphology(
                     if d2 < best_d2:
                         best_d2 = d2
             d = _sqrt(best_d2)
-            if d < best_i:
-                best_i = d
-            if d <= THRESH:
+            if d < best_dists[i]:
+                best_dists[i] = d
+            if d < best_dists[j]:
+                best_dists[j] = d
+            if best_d2 <= THRESH_SQ:
                 degrees[i] += 1
                 degrees[j] += 1
-                ang_i = _f(clean[i].get("chord_angle_deg")) or 0.0
-                ang_j = _f(clean[j].get("chord_angle_deg")) or 0.0
                 edges.append(
                     {
-                        "a": int(clean[i].get("stroke_idx") or i),
-                        "b": int(clean[j].get("stroke_idx") or j),
-                        "dist": _round(d, 2),
-                        "turn_angle_deg": _round(_abs_ang_diff_180(ang_i, ang_j), 2),
+                        "a": idx_i,
+                        "b": stroke_idxs[j],
+                        "dist": round(d, 2),
+                        "turn_angle_deg": round(_abs_ang_diff_180(ang_i, chord_angs[j]), 2),
                     }
                 )
-        if len(clean) > 1:
-            min_dists.append(best_i)
+    min_dists = [d for d in best_dists if math.isfinite(d)] if n_clean > 1 else []
     isolated = sum(1 for d in degrees if d == 0)
     topology = {
         "available": True,

@@ -320,3 +320,18 @@ def test_load_chassis_components_and_gb2312(tmp_path: Path):
     assert rows[2]["ids_operator"] == "⿰"
     assert all(r["in_gb2312"] for r in rows)
     assert CANONICAL_SCRIPT_5 == ("kai", "running", "cursive", "clerical", "seal")
+
+def test_stroke_atom_acc_pressure_denominator_and_nan_guard():
+    import math
+    from mogu.corpus.stage3 import StrokeAtomAcc
+
+    acc = StrokeAtomAcc()
+    acc.add(0.0, 1.0, 200.0, 5.0, [1.2] * 12, 2.0)
+    acc.add(10.0, 1.1, 220.0, 6.0, None, 2.0)  # missing pressure must not dilute pressure mean
+    acc.add(float("nan"), 1.0, 200.0, 5.0, [0.5] * 12, 1.0)  # NaN must be ignored
+    acc.add(5.0, 1.0, 200.0, 5.0, [float("nan")] * 12, 1.0)  # NaN pressure must not poison pressure
+    d = acc.to_dict()
+    assert d["sample_count"] == 3
+    assert math.isfinite(d["angle_mean_deg"])
+    assert abs(d["pressure_envelope_mean"][0] - 1.2) < 1e-4
+    assert d["pressure_envelope_std"][0] == 0.0
