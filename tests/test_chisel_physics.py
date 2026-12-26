@@ -1,0 +1,239 @@
+"""Tests for single-blade stone carving (单刀刻石) physics module and outlines.py integration."""
+
+from __future__ import annotations
+
+import copy
+
+import pytest
+
+from mogu.font import (
+    ChiselMaterialProfile,
+    DecarveBrushProfile,
+    apply_chisel_physics_to_glyph_ir,
+    decarve_glyph_ir,
+    decarve_stroke_ir,
+    apply_chisel_physics_to_stroke_ir,
+    glyph_ir_to_stroke_polygons,
+    measure_chisel_edge_metrics,
+    resolve_chisel_profile,
+    stroke_ir_to_polygon,
+    union_and_validate_polygons,
+)
+from mogu.font.outlines import fit_quadratic_bezier_contours
+
+
+def _make_heng_zhe_stroke() -> dict:
+    """Typical Kai 横折 (horizontal + 90-degree vertical fold) in em-square [0, 1000]."""
+    return {
+        "centerline_em": [
+            [200.0, 760.0],
+            [450.0, 770.0],
+            [720.0, 780.0],  # hard fold corner
+            [710.0, 520.0],
+            [700.0, 220.0],
+        ],
+        "widths_em": [54.0, 48.0, 62.0, 52.0, 46.0],
+        "entry_style": "cang_feng",
+        "exit_style": "chui_lu",
+        "corner_style": "round",
+    }
+
+
+def _make_yong_glyph_ir() -> dict:
+    """Classic 永 character GlyphIR in em-square [0, 1000] (5 canonical strokes)."""
+    return {
+        "char": "永",
+        "glyph_id": "test_kai_yong",
+        "script": "kai",
+        "strokes": [
+            {
+                "centerline_em": [[460.0, 895.0], [515.0, 845.0], [555.0, 795.0]],
+                "widths_em": [28.0, 52.0, 44.0],
+                "entry_style": "lu_feng",
+                "exit_style": "hui_feng",
+            },
+            {
+                "centerline_em": [
+                    [310.0, 700.0],
+                    [420.0, 718.0],
+                    [525.0, 735.0],
+                    [522.0, 520.0],
+                    [518.0, 260.0],
+                    [505.0, 125.0],
+                    [420.0, 178.0],
+                ],
+                "widths_em": [46.0, 42.0, 58.0, 54.0, 52.0, 56.0, 24.0],
+                "entry_style": "cang_feng",
+                "exit_style": "chu_feng",
+            },
+            {
+                "centerline_em": [
+                    [195.0, 560.0],
+                    [305.0, 576.0],
+                    [388.0, 590.0],
+                    [320.0, 445.0],
+                    [235.0, 315.0],
+                    [145.0, 210.0],
+                ],
+                "widths_em": [44.0, 42.0, 54.0, 48.0, 38.0, 18.0],
+                "entry_style": "cang_feng",
+                "exit_style": "xuan_zhen",
+            },
+            {
+                "centerline_em": [[785.0, 650.0], [670.0, 565.0], [560.0, 485.0]],
+                "widths_em": [48.0, 38.0, 20.0],
+                "entry_style": "lu_feng",
+                "exit_style": "tapered",
+            },
+            {
+                "centerline_em": [
+                    [535.0, 520.0],
+                    [635.0, 405.0],
+                    [745.0, 285.0],
+                    [865.0, 215.0],
+                ],
+                "widths_em": [34.0, 48.0, 66.0, 24.0],
+                "entry_style": "cang_feng",
+                "exit_style": "yan_wei",
+            },
+        ],
+    }
+
+
+def test_chisel_presets_and_non_mutating_transform() -> None:
+    for preset_name in ("jiuchenggong_stele", "qingtian_biankuan", "shoushan_soft"):
+        prof = ChiselMaterialProfile.preset(preset_name)
+        assert prof.name == preset_name
+        assert resolve_chisel_profile(preset_name) == prof
+        assert resolve_chisel_profile({"preset": preset_name, "brittleness": 0.5}).brittleness == 0.5
+
+    with pytest.raises(ValueError):
+        ChiselMaterialProfile.preset("nonexistent_stone")
+
+    orig = _make_heng_zhe_stroke()
+    snap = copy.deepcopy(orig)
+    carved = apply_chisel_physics_to_stroke_ir(orig, ChiselMaterialProfile.preset("jiuchenggong_stele"))
+    assert orig == snap, "apply_chisel_physics_to_stroke_ir must not mutate input"
+    assert carved["corner_style"] == "square_chisel"
+    assert len(carved.get("corner_pivots") or []) >= 1
+    assert carved["tips"]["entry_micro"]["bevel_flatness"] > 0.5
+
+
+def test_single_blade_steep_vs_bevel_asymmetry_and_chipping_direction() -> None:
+    """Positive roll_bias must produce a crisp steep right wall and chipped wider left bevel wall."""
+    st = _make_heng_zhe_stroke()
+    prof = ChiselMaterialProfile.preset("qingtian_biankuan")
+    carved = apply_chisel_physics_to_stroke_ir(st, prof)
+    metrics = measure_chisel_edge_metrics(carved)
+
+    assert metrics["width_asymmetry_ratio"] > 1.35, f"expected asymmetric blade wedge: {metrics}"
+    assert metrics["left_roughness_em"] > metrics["right_roughness_em"] * 3.0, (
+        f"bevel (left) side must carry stone chipping while steep (right) wall stays clean: {metrics}"
+    )
+    assert metrics["corner_pivot_count"] >= 1.0
+
+    # Negative roll_bias flips steep and bevel sides symmetrically
+    flipped_prof = ChiselMaterialProfile(
+        name="flipped",
+        roll_bias=-prof.roll_bias,
+        brittleness=prof.brittleness,
+        steep_edge_smoothness=prof.steep_edge_smoothness,
+    )
+    carved_flip = apply_chisel_physics_to_stroke_ir(st, flipped_prof)
+    metrics_flip = measure_chisel_edge_metrics(carved_flip)
+    assert metrics_flip["right_roughness_em"] > metrics_flip["left_roughness_em"] * 3.0
+
+
+def test_chisel_supports_bezier_only_stroke_and_outlines_integration() -> None:
+    bez_stroke = {
+        "centerline_bezier": [
+            {"p0": [180.0, 740.0], "c1": [360.0, 745.0], "c2": [540.0, 755.0], "p1": [740.0, 760.0]},
+            {"p0": [740.0, 760.0], "c1": [735.0, 560.0], "c2": [725.0, 380.0], "p1": [715.0, 200.0]},
+        ],
+        "widths_em": [52.0, 58.0, 48.0],
+        "entry_style": "cang_feng",
+        "exit_style": "chui_lu",
+    }
+    poly = stroke_ir_to_polygon(bez_stroke, chisel="jiuchenggong_stele")
+    assert len(poly) >= 20
+
+
+def test_chisel_yong_glyph_passes_union_and_stays_within_ttf_node_budget() -> None:
+    """Carved glyph must produce valid non-self-intersecting TTF contours without node explosion."""
+    ir = _make_yong_glyph_ir()
+
+    brush_polys = glyph_ir_to_stroke_polygons(ir)
+    carved_polys = glyph_ir_to_stroke_polygons(ir, chisel="jiuchenggong_stele")
+    biankuan_polys = glyph_ir_to_stroke_polygons(ir, chisel="qingtian_biankuan")
+
+    assert len(brush_polys) == len(carved_polys) == len(biankuan_polys) == 5
+
+    brush_contours, brush_meta = union_and_validate_polygons(brush_polys)
+    carved_contours, carved_meta = union_and_validate_polygons(carved_polys)
+    biankuan_contours, biankuan_meta = union_and_validate_polygons(biankuan_polys)
+
+    assert len(carved_contours) >= 1 and len(biankuan_contours) >= 1
+    # Optical stroke weight must stay within ±20% of original brush area_ratio
+    assert 0.80 * brush_meta["area_ratio"] <= carved_meta["area_ratio"] <= 1.20 * brush_meta["area_ratio"]
+    assert 0.80 * brush_meta["area_ratio"] <= biankuan_meta["area_ratio"] <= 1.20 * brush_meta["area_ratio"]
+
+    brush_q = fit_quadratic_bezier_contours(brush_contours)
+    carved_q = fit_quadratic_bezier_contours(carved_contours)
+    brush_nodes = sum(len(r) for r in brush_q)
+    carved_nodes = sum(len(r) for r in carved_q)
+    # Band-pass chipping must keep TTF quadratic contour node count reasonable (< 3.5x brush)
+    assert carved_nodes < max(450, int(brush_nodes * 3.5)), (
+        f"TTF node count exploded: carved={carved_nodes} vs brush={brush_nodes}"
+    )
+
+    # Full GlyphIR helper preserves metadata and attaches chisel_profile
+    carved_doc = apply_chisel_physics_to_glyph_ir(ir, "jiuchenggong_stele")
+    assert carved_doc["char"] == "永"
+    assert carved_doc["chisel_profile"]["name"] == "jiuchenggong_stele"
+
+
+def test_decarve_closed_loop_recovers_brush_contour_and_reduces_chipping() -> None:
+    """Analytical inverse decarving must strip bevel chipping, relax bevels, and shrink TTF nodes."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    def _mask(contours, sz: int = 256) -> np.ndarray:
+        img = Image.new("L", (sz, sz), 0)
+        dr = ImageDraw.Draw(img)
+        for ring in contours:
+            area = 0.5 * sum(
+                ring[i][0] * ring[(i + 1) % len(ring)][1] - ring[(i + 1) % len(ring)][0] * ring[i][1]
+                for i in range(len(ring))
+            )
+            pts = [(x / 1000.0 * sz, (1.0 - y / 1000.0) * sz) for x, y in ring]
+            dr.polygon(pts, fill=255 if area >= 0 else 0)
+        return np.asarray(img) > 127
+
+    ir = _make_yong_glyph_ir()
+    carved = apply_chisel_physics_to_glyph_ir(ir, "qingtian_biankuan")
+    snap = copy.deepcopy(carved)
+    decarved = decarve_glyph_ir(carved, "decarve_stele")
+    assert carved == snap, "decarve_glyph_ir must not mutate input"
+    assert decarved["decarve_profile"]["name"] == "decarve_stele"
+
+    # Roughness on beveled main stroke must drop sharply
+    m_carved = measure_chisel_edge_metrics(carved["strokes"][1])
+    m_decarved = measure_chisel_edge_metrics(decarved["strokes"][1])
+    assert m_decarved["left_roughness_em"] < m_carved["left_roughness_em"] * 0.45
+
+    # Closed-loop raster IoU against GT brush must jump substantially
+    c_gt, _ = union_and_validate_polygons(glyph_ir_to_stroke_polygons(ir))
+    c_carved, _ = union_and_validate_polygons(glyph_ir_to_stroke_polygons(carved))
+    c_dec, _ = union_and_validate_polygons(glyph_ir_to_stroke_polygons(decarved))
+    m_gt, m_c, m_d = _mask(c_gt), _mask(c_carved), _mask(c_dec)
+    iou_before = float(np.count_nonzero(m_gt & m_c)) / max(int(np.count_nonzero(m_gt | m_c)), 1)
+    iou_after = float(np.count_nonzero(m_gt & m_d)) / max(int(np.count_nonzero(m_gt | m_d)), 1)
+    assert iou_after > iou_before + 0.15, f"expected strong IoU recovery: {iou_before:.3f} -> {iou_after:.3f}"
+
+    # TTF node count must shrink back toward original brush count
+    n_carved = sum(len(r) for r in fit_quadratic_bezier_contours(c_carved))
+    n_dec = sum(len(r) for r in fit_quadratic_bezier_contours(c_dec))
+    assert n_dec < n_carved
+
+    with pytest.raises(ValueError):
+        DecarveBrushProfile.preset("unknown_decarve")

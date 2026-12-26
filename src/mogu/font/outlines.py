@@ -306,12 +306,21 @@ def stroke_ir_to_polygon(
     *,
     max_chord_em: float = 8.0,
     corner_dwell_gain: float = 0.0,
+    chisel: Any = None,
+    stroke_index: int = 0,
 ) -> list[tuple[float, float]]:
     """Convert a single StrokeIR dictionary to a closed polygon in em-square coordinates.
 
     Honors asymmetric brushwork fields `width_left_em` / `width_right_em` (falling back
     to legacy `width_left` / `width_right`, then symmetric `widths_em / 2`).
     """
+    if chisel is not None:
+        from .chisel import apply_chisel_physics_to_stroke_ir, resolve_chisel_profile
+
+        resolved_chisel = resolve_chisel_profile(chisel)
+        if resolved_chisel is not None:
+            stroke = apply_chisel_physics_to_stroke_ir(stroke, resolved_chisel, stroke_index=stroke_index)
+
     raw_pts = np.asarray(stroke.get("centerline_em") or stroke.get("centerline") or [], dtype=np.float64)
     if len(raw_pts) < 2:
         return []
@@ -473,15 +482,22 @@ def glyph_ir_to_stroke_polygons(
     *,
     max_chord_em: float = 8.0,
     corner_dwell_gain: float = 0.0,
+    chisel: Any = None,
 ) -> list[list[tuple[float, float]]]:
-    """Convert all strokes in a GlyphIR to closed ribbon polygons."""
+    """Convert all strokes in a GlyphIR to closed ribbon polygons.
+
+    When ``chisel`` is provided (a ``ChiselMaterialProfile``, preset name, or dict),
+    applies single-blade stone carving physics before ribbon sweeping.
+    """
     gain = effective_corner_dwell_gain(ir_doc, corner_dwell_gain)
     polys: list[list[tuple[float, float]]] = []
-    for stroke in ir_doc.get("strokes", []):
+    for idx, stroke in enumerate(ir_doc.get("strokes", [])):
         poly = stroke_ir_to_polygon(
             stroke,
             max_chord_em=max_chord_em,
             corner_dwell_gain=gain,
+            chisel=chisel,
+            stroke_index=idx,
         )
         if len(poly) >= 3:
             polys.append(poly)
