@@ -203,6 +203,9 @@ def test_category_skeleton_parallel_exact_parity(tmp_cfg, tmp_repo):
                 obj = json.loads(txt)
                 obj.pop("built_at", None)
                 obj.pop("generated_at", None)
+                # Wall-clock phase timings are observability metadata and naturally
+                # differ between serial/parallel runs; all semantic outputs must match.
+                obj.pop("timings_sec", None)
                 out[p.name] = obj
             else:
                 out[p.name] = txt

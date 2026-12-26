@@ -7,6 +7,7 @@ import json
 import math
 import os
 import tempfile
+import time
 from array import array
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from collections import defaultdict
@@ -232,14 +233,211 @@ def _category_extract_one(
     )
 
 
-def _category_process_chunk(chunk: list[tuple[str, str, str]]) -> list[tuple[Any, ...]]:
+def _new_pass1_state(n_rows: int) -> dict[str, Any]:
+    """Columnar accumulators for pass-1 extraction (plain containers: picklable)."""
+    return {
+        "n_rows": int(n_rows),
+        "by_char_rows": {},
+        "stroke_vals": {},
+        "stroke_wts": {},
+        "stroke_groups": {},
+        "adv_scalar_vals": {k: array("d") for k in ADVANCED_FEATURE_KEYS},
+        "adv_scalar_wts": {k: array("d") for k in ADVANCED_FEATURE_KEYS},
+        "adv_kind_vals": {},
+        "adv_kind_wts": {},
+        "comp_flat": {},
+        "comp_any_flat": {},
+        "template_best": {},
+        "adv_mat": np.full((int(n_rows), len(ADVANCED_FEATURE_KEYS)), np.nan, dtype=np.float64),
+        "adv_wts": array("d"),
+    }
+
+
+def _accumulate_pass1_item(state: dict[str, Any], row_idx: int, item: tuple[Any, ...]) -> None:
+    (
+        glyph_id, ir_path, char_str, w, group_key,
+        geom_scale, width_scale, adv_doc, stroke_tok_rows, comp_boxes, templates,
+    ) = item
+    adv_row = state["adv_mat"][row_idx]
+    scalars = adv_doc.get("scalars") or {}
+    adv_scalar_vals = state["adv_scalar_vals"]
+    adv_scalar_wts = state["adv_scalar_wts"]
+    for j, key in enumerate(ADVANCED_FEATURE_KEYS):
+        v = scalars.get(key)
+        if v is None:
+            continue
+        fv = float(v)
+        if not math.isfinite(fv):
+            continue
+        adv_row[j] = fv
+        adv_scalar_vals[key].append(fv)
+        scale = width_scale if key in _ADV_WIDTH_KEYS else geom_scale
+        adv_scalar_wts[key].append(max(1e-6, w / scale))
+    for kind_key, entry in (adv_doc.get("by_stroke_kind") or {}).items():
+        kind_vals = state["adv_kind_vals"].get(kind_key)
+        kind_wts = state["adv_kind_wts"].get(kind_key)
+        if kind_vals is None:
+            kind_vals = {}
+            kind_wts = {}
+            state["adv_kind_vals"][kind_key] = kind_vals
+            state["adv_kind_wts"][kind_key] = kind_wts
+        for entry_key, arr in entry.items():
+            if entry_key.endswith("_n") or not isinstance(arr, (list, tuple)):
+                continue
+            is_width_dim = entry_key.startswith("log_width") or entry_key.startswith("asymmetry")
+            eff_w = max(1e-6, w / (width_scale if is_width_dim else geom_scale))
+            val_slots = kind_vals.get(entry_key)
+            wt_slots = kind_wts.get(entry_key)
+            if val_slots is None:
+                val_slots = [array("d") for _ in range(5)]
+                wt_slots = [array("d") for _ in range(5)]
+                kind_vals[entry_key] = val_slots
+                kind_wts[entry_key] = wt_slots
+            for ci, val in enumerate(arr[:5]):
+                if val is None:
+                    continue
+                fv = float(val)
+                if not math.isfinite(fv):
+                    continue
+                val_slots[ci].append(fv)
+                wt_slots[ci].append(eff_w)
+    state["adv_wts"].append(w)
+
+    stroke_vals = state["stroke_vals"]
+    for kind, vals_t in stroke_tok_rows:
+        s_vals = stroke_vals.get(kind)
+        if s_vals is None:
+            s_vals = {f: array("d") for f in _STROKE_FIELDS}
+            stroke_vals[kind] = s_vals
+            state["stroke_wts"][kind] = array("d")
+            state["stroke_groups"][kind] = {f: {} for f in _STROKE_FIELDS}
+        state["stroke_wts"][kind].append(w)
+        s_grps = state["stroke_groups"][kind]
+        for field_name, fv in zip(_STROKE_FIELDS, vals_t):
+            if fv is None:
+                continue
+            s_vals[field_name].append(fv)
+            grp = s_grps[field_name].get(group_key)
+            if grp is None:
+                grp = array("d")
+                s_grps[field_name][group_key] = grp
+            grp.append(fv)
+
+    comp_flat = state["comp_flat"]
+    comp_any_flat = state["comp_any_flat"]
+    for cid, cslot, box in comp_boxes:
+        key = (cid, cslot)
+        flat = comp_flat.get(key)
+        if flat is None:
+            flat = array("d")
+            comp_flat[key] = flat
+        flat.extend(box)
+        any_flat = comp_any_flat.get(cid)
+        if any_flat is None:
+            any_flat = array("d")
+            comp_any_flat[cid] = any_flat
+        any_flat.extend(box)
+
+    template_best = state["template_best"]
+    for tpl in templates:
+        tkey = (
+            str(tpl.get("radical") or ""),
+            str(tpl.get("component_slot_name") or "single"),
+            str(tpl.get("structure_op") or "single"),
+        )
+        tscore = (
+            float(tpl.get("weight", 1.0)) * float(tpl.get("confidence", 0.8)),
+            int(tpl.get("stroke_count", 0)),
+        )
+        prev_tpl = template_best.get(tkey)
+        if prev_tpl is None or tscore > prev_tpl[0]:
+            template_best[tkey] = (tscore, tpl)
+
+    by_char_rows = state["by_char_rows"]
+    rows = by_char_rows.get(char_str)
+    if rows is None:
+        rows = []
+        by_char_rows[char_str] = rows
+    rows.append((glyph_id, ir_path, w))
+
+
+def _merge_pass1_state(dst: dict[str, Any], src: dict[str, Any], row_offset: int) -> None:
+    """Merge a worker's partial pass-1 accumulator into the parent state in bulk."""
+    for char, rows in src["by_char_rows"].items():
+        dst["by_char_rows"].setdefault(char, []).extend(rows)
+    for kind, fmap in src["stroke_vals"].items():
+        dk = dst["stroke_vals"].get(kind)
+        if dk is None:
+            dk = {f: array("d") for f in _STROKE_FIELDS}
+            dst["stroke_vals"][kind] = dk
+        for f, arr in fmap.items():
+            dk[f].extend(arr)
+    for kind, arr in src["stroke_wts"].items():
+        dst["stroke_wts"].setdefault(kind, array("d")).extend(arr)
+    for kind, fmap in src["stroke_groups"].items():
+        dg = dst["stroke_groups"].get(kind)
+        if dg is None:
+            dg = {f: {} for f in _STROKE_FIELDS}
+            dst["stroke_groups"][kind] = dg
+        for f, groups in fmap.items():
+            df = dg.setdefault(f, {})
+            for g, arr in groups.items():
+                da = df.get(g)
+                if da is None:
+                    da = array("d")
+                    df[g] = da
+                da.extend(arr)
+    for key in ADVANCED_FEATURE_KEYS:
+        dst["adv_scalar_vals"][key].extend(src["adv_scalar_vals"][key])
+        dst["adv_scalar_wts"][key].extend(src["adv_scalar_wts"][key])
+    for kind_key, fmap in src["adv_kind_vals"].items():
+        dk = dst["adv_kind_vals"].get(kind_key)
+        if dk is None:
+            dk = {}
+            dst["adv_kind_vals"][kind_key] = dk
+        for entry_key, slots in fmap.items():
+            ds = dk.get(entry_key)
+            if ds is None:
+                ds = [array("d") for _ in range(5)]
+                dk[entry_key] = ds
+            for i, arr in enumerate(slots):
+                ds[i].extend(arr)
+    for kind_key, fmap in src["adv_kind_wts"].items():
+        dk = dst["adv_kind_wts"].get(kind_key)
+        if dk is None:
+            dk = {}
+            dst["adv_kind_wts"][kind_key] = dk
+        for entry_key, slots in fmap.items():
+            ds = dk.get(entry_key)
+            if ds is None:
+                ds = [array("d") for _ in range(5)]
+                dk[entry_key] = ds
+            for i, arr in enumerate(slots):
+                ds[i].extend(arr)
+    for key, arr in src["comp_flat"].items():
+        dst["comp_flat"].setdefault(key, array("d")).extend(arr)
+    for key, arr in src["comp_any_flat"].items():
+        dst["comp_any_flat"].setdefault(key, array("d")).extend(arr)
+    for key, (score, tpl) in src["template_best"].items():
+        prev = dst["template_best"].get(key)
+        if prev is None or score > prev[0]:
+            dst["template_best"][key] = (score, tpl)
+    n = int(src.get("n_rows") or len(src["adv_wts"]))
+    if n:
+        dst["adv_mat"][row_offset:row_offset + n] = src["adv_mat"][:n]
+    dst["adv_wts"].extend(src["adv_wts"])
+    dst["n_rows"] = max(int(dst.get("n_rows") or 0), row_offset + n)
+
+
+def _category_process_chunk(chunk: list[tuple[str, str, str]]) -> dict[str, Any]:
     cmap = _CAT_WORKER_CHASSIS
     pw = _CAT_WORKER_PROV_WEIGHTS
-    out: list[tuple[Any, ...]] = []
-    for glyph_id, ir_path, prov_grade in chunk:
+    state = _new_pass1_state(len(chunk))
+    for i, (glyph_id, ir_path, prov_grade) in enumerate(chunk):
         ir = fast_json.loads_file(ir_path)
-        out.append(_category_extract_one(glyph_id, ir_path, prov_grade, ir, cmap, pw, _CAT_WORKER_WHOLE_NEEDED))
-    return out
+        item = _category_extract_one(glyph_id, ir_path, prov_grade, ir, cmap, pw, _CAT_WORKER_WHOLE_NEEDED)
+        _accumulate_pass1_item(state, i, item)
+    return state
 
 
 
@@ -331,6 +529,18 @@ def _synthesize_component_template(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
     """Resolve a component from the template bank, falling back to recursive IDS assembly."""
     candidates = template_bank.get(radical) or []
+    # Prefer candidates whose stroke count matches the chassis expectation for this
+    # radical.  A partial observation cropped from another compound (e.g. 员 observed
+    # only as the left half of 勋, 4 strokes) can win the slot/op match against the
+    # complete radical template (员 as a whole char, 7 strokes) and silently drop
+    # strokes.  Restrict to exact-count candidates when any exist, then fall back to
+    # the previous ranking so missing/variant templates keep working.
+    if candidates:
+        expected_n = int((chassis_map.get(radical) or {}).get("stroke_count") or 0)
+        if expected_n > 0:
+            exact = [t for t in candidates if int(t.get("stroke_count") or 0) == expected_n]
+            if exact:
+                candidates = exact
     tpl = select_component_template(candidates, slot_name=slot_name, op=op) if candidates else None
     if tpl is not None:
         eff_tpl = tpl
@@ -964,7 +1174,11 @@ def _category_build_char_record(
     # stroke widths by up to 1.21x, which could push a clamped mixed/observed
     # glyph back over the width ceiling (e.g. clerical 续 118 -> 143em).  Apply
     # the per-kind ceiling once more after grammar so final widths stay bounded.
-    if source in ("mixed", "observed") and rec.get("strokes"):
+    # Assembled glyphs also inherit individual sample widths through component
+    # templates (e.g. kai 迶 got a 166em template stroke from a thick 有 sample;
+    # clerical had 278 assembled rows >120em), so the same ceiling applies to all
+    # three sources to keep template outliers from becoming brush blobs.
+    if source in ("mixed", "observed", "assembled") and rec.get("strokes"):
         km_post, overall_post = _kind_width_medians(stroke_stats)
         n_post_clamped = 0
         for st_post in rec["strokes"]:
@@ -982,6 +1196,7 @@ def _category_build_char_record(
                 n_post_clamped += 1
         if n_post_clamped:
             rec.setdefault("evidence", {})["post_grammar_width_clamp"] = {
+                "source": source,
                 "n_strokes_clamped": n_post_clamped,
                 "ceiling_em": 120.0,
                 "ratio_ceiling": 1.45,
@@ -1067,6 +1282,8 @@ def _augment_template_bank_from_other_scripts(
                 width_scale = {}
         with sk_path.open("r", encoding="utf-8") as f:
             for line in f:
+                if not needed:
+                    break
                 if not line.strip():
                     continue
                 try:
@@ -1196,69 +1413,9 @@ def build_category_skeleton(
             old_meta["skipped_fresh"] = True
             return old_meta
 
-    adv_mat = np.full((n_eligible, len(ADVANCED_FEATURE_KEYS)), np.nan, dtype=np.float64)
-    adv_wts = array("d")
-    def _accumulate_extracted(row_idx: int, item: tuple[Any, ...]) -> None:
-        (
-            glyph_id, ir_path, char_str, w, group_key,
-            geom_scale, width_scale, adv_doc, stroke_tok_rows, comp_boxes, templates,
-        ) = item
-        adv_row = adv_mat[row_idx]
-        scalars = adv_doc.get("scalars") or {}
-        for j, key in enumerate(ADVANCED_FEATURE_KEYS):
-            v = scalars.get(key)
-            if v is None or not math.isfinite(float(v)):
-                continue
-            fv = float(v)
-            adv_row[j] = fv
-            adv_scalar_vals[key].append(fv)
-            scale = width_scale if key in _ADV_WIDTH_KEYS else geom_scale
-            adv_scalar_wts[key].append(max(1e-6, w / scale))
-        for kind_key, entry in (adv_doc.get("by_stroke_kind") or {}).items():
-            for entry_key, arr in entry.items():
-                if entry_key.endswith("_n") or not isinstance(arr, (list, tuple)):
-                    continue
-                is_width_dim = entry_key.startswith("log_width") or entry_key.startswith("asymmetry")
-                eff_w = max(1e-6, w / (width_scale if is_width_dim else geom_scale))
-                val_slots = adv_kind_vals[kind_key][entry_key]
-                wt_slots = adv_kind_wts[kind_key][entry_key]
-                for ci, val in enumerate(arr[:5]):
-                    if val is not None and math.isfinite(float(val)):
-                        val_slots[ci].append(float(val))
-                        wt_slots[ci].append(eff_w)
-        adv_wts.append(w)
-
-        for kind, vals_t in stroke_tok_rows:
-            if kind not in stroke_vals:
-                stroke_vals[kind] = {f: array("d") for f in _STROKE_FIELDS}
-                stroke_wts[kind] = array("d")
-            stroke_wts[kind].append(w)
-            s_vals = stroke_vals[kind]
-            s_grps = stroke_groups[kind]
-            for field_name, fv in zip(_STROKE_FIELDS, vals_t):
-                if fv is not None:
-                    s_vals[field_name].append(fv)
-                    s_grps[field_name][group_key].append(fv)
-
-        for cid, cslot, box in comp_boxes:
-            comp_flat[(cid, cslot)].extend(box)
-            comp_any_flat[cid].extend(box)
-
-        for tpl in templates:
-            tkey = (
-                str(tpl.get("radical") or ""),
-                str(tpl.get("component_slot_name") or "single"),
-                str(tpl.get("structure_op") or "single"),
-            )
-            tscore = (
-                float(tpl.get("weight", 1.0)) * float(tpl.get("confidence", 0.8)),
-                int(tpl.get("stroke_count", 0)),
-            )
-            prev_tpl = template_best.get(tkey)
-            if prev_tpl is None or tscore > prev_tpl[0]:
-                template_best[tkey] = (tscore, tpl)
-
-        by_char_rows[char_str].append((glyph_id, ir_path, w))
+    t_start = time.perf_counter()
+    t_marks: dict[str, float] = {}
+    state = _new_pass1_state(n_eligible)
 
     n_proc_workers = max(1, min(8, os.cpu_count() or 1)) if workers is None else max(1, int(workers))
     min_parallel = 64 if workers is None else 2
@@ -1270,7 +1427,7 @@ def build_category_skeleton(
     used_proc = False
     if can_use_proc:
         n_proc_workers = min(n_proc_workers, n_eligible)
-        chunk_size = max(1, min(128, (n_eligible + n_proc_workers * 4 - 1) // (n_proc_workers * 4)))
+        chunk_size = max(1, min(512, (n_eligible + n_proc_workers * 4 - 1) // (n_proc_workers * 4)))
         row_specs = [
             (str(r["glyph_id"]), str(r["ir_path"]), str(r["provenance_grade"]))
             for r in eligible_rows
@@ -1283,12 +1440,12 @@ def build_category_skeleton(
                 initializer=_category_worker_init,
                 initargs=(chassis_map, dict(cfg.provenance_weights)),
             ) as pool:
-                for extracted_chunk in pool.map(_category_process_chunk, chunks):
-                    for item in extracted_chunk:
-                        _accumulate_extracted(row_idx, item)
-                        row_idx += 1
+                for partial in pool.map(_category_process_chunk, chunks):
+                    _merge_pass1_state(state, partial, row_idx)
+                    row_idx += int(partial.get("n_rows") or len(partial["adv_wts"]))
             used_proc = True
         except Exception:
+            state = _new_pass1_state(n_eligible)
             used_proc = False
 
     if not used_proc:
@@ -1300,7 +1457,22 @@ def build_category_skeleton(
                 str(r["glyph_id"]), str(r["ir_path"]), str(r["provenance_grade"]),
                 ir, chassis_map, prov_w, whole_needed,
             )
-            _accumulate_extracted(row_idx, item)
+            _accumulate_pass1_item(state, row_idx, item)
+    t_marks["pass1_sec"] = round(time.perf_counter() - t_start, 3)
+    by_char_rows = state["by_char_rows"]
+    stroke_vals = state["stroke_vals"]
+    stroke_wts = state["stroke_wts"]
+    stroke_groups = state["stroke_groups"]
+    adv_scalar_vals = state["adv_scalar_vals"]
+    adv_scalar_wts = state["adv_scalar_wts"]
+    adv_kind_vals = state["adv_kind_vals"]
+    adv_kind_wts = state["adv_kind_wts"]
+    comp_flat = state["comp_flat"]
+    comp_any_flat = state["comp_any_flat"]
+    template_best = state["template_best"]
+    adv_mat = state["adv_mat"]
+    adv_wts = state["adv_wts"]
+    del state
     del eligible_rows
 
     # One best template per (radical, slot, structure_op) is sufficient: select_component_template()
@@ -1317,9 +1489,12 @@ def build_category_skeleton(
                 target_width_medians[str(_kind_w)] = float(np.median(np.asarray(_arr_w, dtype=np.float64)))
         except Exception:
             continue
+    t_before_aug = time.perf_counter()
     cross_script_template_stats = _augment_template_bank_from_other_scripts(
         template_bank, cfg, cat, chassis_map, target_width_medians=target_width_medians
     )
+    t_marks["template_augment_sec"] = round(time.perf_counter() - t_before_aug, 3)
+    t_before_stats = time.perf_counter()
 
     # 2. Aggregate stroke_stats.json & component_stats.json
     stroke_stats: dict[str, Any] = {}
@@ -1365,8 +1540,10 @@ def build_category_skeleton(
         med = np.median(arr, axis=0)
         learned_comp_any_box[cid] = [round(float(v), 2) for v in med]
     del comp_flat, comp_any_flat, stroke_groups, stroke_vals, stroke_wts
+    t_marks["stats_sec"] = round(time.perf_counter() - t_before_stats, 3)
 
     # 3. Build per-char records over L0 chassis (or observed-only)
+    t_p2_start = time.perf_counter()
     if full_charset:
         chassis_rows = _load_l0_chassis(cfg)
     else:
@@ -1463,6 +1640,7 @@ def build_category_skeleton(
                 _write_p2_result(res)
 
     tmp_jsonl.replace(skel_jsonl)
+    t_marks["pass2_sec"] = round(time.perf_counter() - t_p2_start, 3)
 
     # Save compact .npz for observed mean curves + width & PCA std summaries
     npz_path = out_dir / "skeleton.npz"
@@ -1562,6 +1740,10 @@ def build_category_skeleton(
         "n_eligible_inputs": n_eligible,
         "cross_script_templates": cross_script_template_stats,
         "skipped_fresh": False,
+        "timings_sec": {
+            **t_marks,
+            "wall_sec": round(time.perf_counter() - t_start, 3),
+        },
     }
     atomic_write_json(out_dir / "meta.json", meta)
     return meta

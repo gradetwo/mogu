@@ -9,7 +9,6 @@ those templates when assembling unseen characters in L1.
 
 from __future__ import annotations
 
-import copy
 import json
 from functools import lru_cache
 import math
@@ -202,8 +201,13 @@ def assign_component_indices(strokes: list[dict[str, Any]], comps: list[dict[str
 
 def normalize_ir_for_components(ir: dict[str, Any], chassis_row: dict[str, Any] | None) -> dict[str, Any]:
     """Return a stats-safe shallow copy of ``ir`` with repaired kinds and real component ids."""
-    out = copy.deepcopy(ir)
-    strokes = list(out.get("strokes") or [])
+    # Shallow-copy the envelope and each stroke dict: this function only writes
+    # scalar fields on strokes and private metadata keys on the envelope; nested
+    # geometry lists are read-only downstream.  Deep-copying the full IR was a major
+    # per-glyph cost on L1's 176k-glyph running-script pass (large nested evidence).
+    out = dict(ir)
+    strokes = [dict(st) for st in (ir.get("strokes") or [])]
+    out["strokes"] = strokes
     if not strokes:
         return out
     kinds = [str(st.get("kind") or "") for st in strokes]
