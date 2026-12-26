@@ -273,6 +273,68 @@ def _select_ink_mask(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, f
     return mg, m, blur, contrast, pol
 
 
+def _strip_isolated_border_fragments(mask: np.ndarray) -> tuple[np.ndarray, dict[str, Any]]:
+    """Remove small ink components clipped by the crop border and far from the main glyph.
+
+    OCR character boxes occasionally include a sliver of the neighbouring glyph or
+    the adjacent line (e.g. a stray bottom dot under ``火``).  The main glyph stays
+    one dominant connected component; such a sliver is a small border-touching
+    component separated from the main body by a clear ink-free gap.  Real detached
+    strokes (``主``/``心``/``灬``) normally live inside the glyph body and are not
+    clipped at the crop edge; requiring all three conditions keeps them intact.
+
+    Returns ``(cleaned_mask, info)`` where ``info`` reports removed component count,
+    removed ink fraction and maximum gap (fraction of the crop's shorter side).
+    """
+    total_px = int(mask.sum())
+    if total_px <= 0:
+        return mask, {"removed": 0, "area_ratio": 0.0, "max_gap_frac": 0.0}
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
+    if n <= 2:
+        return mask, {"removed": 0, "area_ratio": 0.0, "max_gap_frac": 0.0}
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    main_idx = int(np.argmax(areas)) + 1
+    main_area = int(areas[main_idx - 1])
+    # Multi-component glyphs (三/川/心 with top/bottom balance) are left untouched.
+    if main_area / max(1, total_px) < 0.55:
+        return mask, {"removed": 0, "area_ratio": 0.0, "max_gap_frac": 0.0}
+    h, w = mask.shape[:2]
+    shorter = max(1, min(h, w))
+    gap_min = max(2.0, 0.06 * shorter)
+    dist_to_main = cv2.distanceTransform((labels != main_idx).astype(np.uint8), cv2.DIST_L2, 3)
+    max_area = 0.12 * total_px
+    remove_idx: list[int] = []
+    removed_px = 0
+    max_gap_frac = 0.0
+    for idx in range(1, n):
+        if idx == main_idx:
+            continue
+        x, y, ww, hh, area = [int(v) for v in stats[idx]]
+        if area > max_area:
+            continue
+        touches_border = x <= 0 or y <= 0 or x + ww >= w or y + hh >= h
+        if not touches_border:
+            continue
+        gap = float(dist_to_main[labels == idx].min())
+        if gap < gap_min:
+            continue
+        remove_idx.append(idx)
+        removed_px += area
+        max_gap_frac = max(max_gap_frac, gap / shorter)
+    if not remove_idx:
+        return mask, {"removed": 0, "area_ratio": 0.0, "max_gap_frac": 0.0}
+    lut = np.ones(n, dtype=bool)
+    lut[0] = False
+    for idx in remove_idx:
+        lut[idx] = False
+    cleaned = lut[labels]
+    return cleaned, {
+        "removed": int(len(remove_idx)),
+        "area_ratio": round(float(removed_px) / max(1, total_px), 5),
+        "max_gap_frac": round(float(max_gap_frac), 4),
+    }
+
+
 def _cleanup_mask(mask: np.ndarray) -> tuple[np.ndarray, int, int, float]:
     """Remove specks and boundary fragments; return mask, total, significant, largest ratio."""
     u = mask.astype(np.uint8) * 255
@@ -380,6 +442,7 @@ def compute_stage0_from_crop(
     h, w = crop.shape[:2]
     metrics_gray, mask_sel, blur, contrast, polarity, mask_meta = _select_ink_mask_details(crop)
     mask, total_comps, sig_comps, largest_ratio = _cleanup_mask(mask_sel)
+    mask, border_fragment_info = _strip_isolated_border_fragments(mask)
     final_comps, final_sig, final_lr, _final_px = _mask_component_stats(mask)
     if final_comps > 0:
         sig_comps = final_sig
@@ -489,6 +552,9 @@ def compute_stage0_from_crop(
                 "raw_ink_components": int(mask_meta.get("raw_components", 0)),
                 "raw_ink_components_significant": int(mask_meta.get("raw_significant_components", 0)),
                 "raw_largest_component_ratio": float(mask_meta.get("raw_largest_component_ratio", 0.0)),
+                "border_fragments_removed": int(border_fragment_info.get("removed", 0)),
+                "border_fragment_area_ratio": float(border_fragment_info.get("area_ratio", 0.0)),
+                "border_fragment_max_gap_frac": float(border_fragment_info.get("max_gap_frac", 0.0)),
                 "min_side": int(min_side),
                 "blur_score": round(blur, 3),
                 "contrast": round(contrast, 3),

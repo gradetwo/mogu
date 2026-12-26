@@ -12,6 +12,7 @@ from mogu.corpus.bridge import stage2_row_to_glyph_ir
 from mogu.corpus.stage01 import (
     _cleanup_mask,
     _select_ink_mask_details,
+    _strip_isolated_border_fragments,
     compute_stage0_from_crop,
     extract_stage1_from_mask,
 )
@@ -93,6 +94,32 @@ def test_clean_mask_keeps_small_detached_dot() -> None:
     mask[80:86, 86:92] = True  # genuine small dot (~2.5% of ink)
     cleaned, _total, _sig, _lr = _cleanup_mask(mask)
     assert int(cleaned.sum()) == int(mask.sum())
+
+
+def test_border_fragment_stripped_but_genuine_inner_dot_kept() -> None:
+    mask = np.zeros((96, 96), dtype=bool)
+    mask[10:60, 10:50] = True  # dominant glyph body
+    mask[34:40, 68:74] = True  # genuine detached dot inside body bounds (not on border)
+    mask[91:96, 30:37] = True  # tiny neighbour sliver clipped at bottom border, clear gap
+    cleaned, info = _strip_isolated_border_fragments(mask)
+    assert info["removed"] == 1
+    assert not cleaned[91:96, 30:36].any()
+    assert cleaned[34:40, 68:74].all()
+    assert cleaned[10:60, 10:50].all()
+
+
+def test_stage0_mask_drops_clipped_border_sliver_before_stage1() -> None:
+    crop = np.full((48, 52), 240, dtype=np.uint8)
+    # Synthetic main stroke cluster (dark ink) plus bottom-edge neighbour sliver.
+    cv2.line(crop, (16, 8), (36, 34), 20, 5)
+    cv2.line(crop, (36, 8), (16, 34), 20, 5)
+    cv2.line(crop, (12, 26), (40, 26), 20, 4)
+    crop[44:48, 24:30] = 18  # clipped neighbour fragment at bottom border
+    fields, _mg, cleaned = compute_stage0_from_crop(crop, 0.0, {}, "test/dataset", 52, 48)
+    metrics = json.loads(fields["metrics_json"])
+    assert metrics["border_fragments_removed"] >= 1
+    assert not cleaned[44:48, 24:30].any()
+    assert fields["quality_grade"] in ("A", "B")
 
 
 def test_geometry_confidence_gates_bridge_and_rank() -> None:
