@@ -3,7 +3,10 @@
 from .builder import FontBuildResult, build_ttf_font
 from .chisel import (
     ChiselMaterialProfile,
+    DecarveBrushProfile,
     apply_chisel_physics_to_glyph_ir,
+    decarve_glyph_ir,
+    decarve_stroke_ir,
     apply_chisel_physics_to_stroke_ir,
     measure_chisel_edge_metrics,
     resolve_chisel_profile,
@@ -25,6 +28,9 @@ from .union import OutlineValidationError, union_and_validate_polygons
 
 __all__ = [
     "ChiselMaterialProfile",
+    "DecarveBrushProfile",
+    "decarve_glyph_ir",
+    "decarve_stroke_ir",
     "FontBuildResult",
     "apply_chisel_physics_to_glyph_ir",
     "apply_chisel_physics_to_stroke_ir",

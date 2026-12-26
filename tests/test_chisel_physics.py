@@ -8,7 +8,10 @@ import pytest
 
 from mogu.font import (
     ChiselMaterialProfile,
+    DecarveBrushProfile,
     apply_chisel_physics_to_glyph_ir,
+    decarve_glyph_ir,
+    decarve_stroke_ir,
     apply_chisel_physics_to_stroke_ir,
     glyph_ir_to_stroke_polygons,
     measure_chisel_edge_metrics,
@@ -187,3 +190,50 @@ def test_chisel_yong_glyph_passes_union_and_stays_within_ttf_node_budget() -> No
     carved_doc = apply_chisel_physics_to_glyph_ir(ir, "jiuchenggong_stele")
     assert carved_doc["char"] == "永"
     assert carved_doc["chisel_profile"]["name"] == "jiuchenggong_stele"
+
+
+def test_decarve_closed_loop_recovers_brush_contour_and_reduces_chipping() -> None:
+    """Analytical inverse decarving must strip bevel chipping, relax bevels, and shrink TTF nodes."""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    def _mask(contours, sz: int = 256) -> np.ndarray:
+        img = Image.new("L", (sz, sz), 0)
+        dr = ImageDraw.Draw(img)
+        for ring in contours:
+            area = 0.5 * sum(
+                ring[i][0] * ring[(i + 1) % len(ring)][1] - ring[(i + 1) % len(ring)][0] * ring[i][1]
+                for i in range(len(ring))
+            )
+            pts = [(x / 1000.0 * sz, (1.0 - y / 1000.0) * sz) for x, y in ring]
+            dr.polygon(pts, fill=255 if area >= 0 else 0)
+        return np.asarray(img) > 127
+
+    ir = _make_yong_glyph_ir()
+    carved = apply_chisel_physics_to_glyph_ir(ir, "qingtian_biankuan")
+    snap = copy.deepcopy(carved)
+    decarved = decarve_glyph_ir(carved, "decarve_stele")
+    assert carved == snap, "decarve_glyph_ir must not mutate input"
+    assert decarved["decarve_profile"]["name"] == "decarve_stele"
+
+    # Roughness on beveled main stroke must drop sharply
+    m_carved = measure_chisel_edge_metrics(carved["strokes"][1])
+    m_decarved = measure_chisel_edge_metrics(decarved["strokes"][1])
+    assert m_decarved["left_roughness_em"] < m_carved["left_roughness_em"] * 0.45
+
+    # Closed-loop raster IoU against GT brush must jump substantially
+    c_gt, _ = union_and_validate_polygons(glyph_ir_to_stroke_polygons(ir))
+    c_carved, _ = union_and_validate_polygons(glyph_ir_to_stroke_polygons(carved))
+    c_dec, _ = union_and_validate_polygons(glyph_ir_to_stroke_polygons(decarved))
+    m_gt, m_c, m_d = _mask(c_gt), _mask(c_carved), _mask(c_dec)
+    iou_before = float(np.count_nonzero(m_gt & m_c)) / max(int(np.count_nonzero(m_gt | m_c)), 1)
+    iou_after = float(np.count_nonzero(m_gt & m_d)) / max(int(np.count_nonzero(m_gt | m_d)), 1)
+    assert iou_after > iou_before + 0.15, f"expected strong IoU recovery: {iou_before:.3f} -> {iou_after:.3f}"
+
+    # TTF node count must shrink back toward original brush count
+    n_carved = sum(len(r) for r in fit_quadratic_bezier_contours(c_carved))
+    n_dec = sum(len(r) for r in fit_quadratic_bezier_contours(c_dec))
+    assert n_dec < n_carved
+
+    with pytest.raises(ValueError):
+        DecarveBrushProfile.preset("unknown_decarve")

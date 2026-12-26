@@ -511,3 +511,197 @@ def measure_chisel_edge_metrics(stroke_ir: dict[str, Any]) -> dict[str, float]:
         "width_asymmetry_ratio": round(w_ratio, 3),
         "corner_pivot_count": float(len(stroke_ir.get("corner_pivots") or [])),
     }
+
+
+@dataclass(frozen=True)
+class DecarveBrushProfile:
+    """Analytical inverse parameters for recovering brush characteristics from carved/rubbing GlyphIR."""
+
+    name: str = "decarve_standard"
+    dechip_sigma_em: float = 24.0
+    bevel_smooth_strength: float = 0.88
+    steep_smooth_strength: float = 0.28
+    recenter_strength: float = 0.80
+    ink_meat_gain: float = 0.03
+    bevel_relax: float = 0.90
+    corner_relax: float = 0.72
+    restore_corner_style: str = "round"
+
+    @classmethod
+    def preset(cls, name: str) -> DecarveBrushProfile:
+        key = name.strip().lower().replace("-", "_")
+        if key in {"decarve_stele", "stele_to_brush", "standard"}:
+            return cls(
+                name="decarve_stele",
+                dechip_sigma_em=24.0,
+                bevel_smooth_strength=0.90,
+                steep_smooth_strength=0.25,
+                recenter_strength=0.82,
+                ink_meat_gain=0.02,
+                bevel_relax=0.92,
+                corner_relax=0.75,
+                restore_corner_style="round",
+            )
+        if key in {"decarve_weathered_rubbing", "weathered_rubbing", "rubbing"}:
+            return cls(
+                name="decarve_weathered_rubbing",
+                dechip_sigma_em=28.0,
+                bevel_smooth_strength=0.94,
+                steep_smooth_strength=0.45,
+                recenter_strength=0.78,
+                ink_meat_gain=0.07,
+                bevel_relax=0.94,
+                corner_relax=0.78,
+                restore_corner_style="round",
+            )
+        raise ValueError(
+            f"Unknown decarve profile preset {name!r}; "
+            "expected 'decarve_stele' or 'decarve_weathered_rubbing'."
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _arc_gaussian_smooth_1d(arc: np.ndarray, values: np.ndarray, sigma: float) -> np.ndarray:
+    """Arc-length-aware Gaussian low-pass filter preserving endpoints and low-frequency taper."""
+    n = len(values)
+    if n < 3 or sigma <= 1e-5:
+        return values.copy()
+    # Subtract linear endpoint trend before smoothing so global stroke taper is preserved verbatim
+    s_norm = (arc - arc[0]) / max(float(arc[-1] - arc[0]), 1e-5)
+    trend = values[0] * (1.0 - s_norm) + values[-1] * s_norm
+    resid = values - trend
+
+    diff = arc[:, None] - arc[None, :]
+    w = np.exp(-0.5 * (diff / sigma) ** 2)
+    w_sum = np.maximum(np.sum(w, axis=1), 1e-9)
+    smoothed_resid = (w @ resid) / w_sum
+    out = trend + smoothed_resid
+    out[0] = values[0]
+    out[-1] = values[-1]
+    return out
+
+
+def decarve_stroke_ir(
+    stroke: dict[str, Any],
+    profile: DecarveBrushProfile | str = "decarve_stele",
+) -> dict[str, Any]:
+    """Analytical inverse operator ("透过刀锋看笔锋"): strip carving artifacts from a StrokeIR.
+
+    1. Auto-detects the rougher bevel/chipped side vs cleaner steep side and applies
+       asymmetric arc-length Gaussian de-chipping while preserving low-frequency taper.
+    2. Re-centers rigid-body wedge asymmetry back toward elastic brush hair symmetry.
+    3. Applies optional rubbing-thinning ink-meat compensation.
+    4. Relaxes flat chisel entry/exit bevels and hard corner ridges back to brush curves.
+    """
+    prof = DecarveBrushProfile.preset(profile) if isinstance(profile, str) else profile
+    pts = _extract_centerline_pts(stroke)
+    if len(pts) < 2:
+        return copy.deepcopy(stroke)
+
+    coord_unit = 0.001 if float(np.max(np.abs(pts))) <= 2.5 else 1.0
+    n = len(pts)
+
+    raw_w = stroke.get("widths_em")
+    half_default = 28.0 * coord_unit
+    half_w_src = np.asarray(raw_w, dtype=np.float64) * 0.5 if (raw_w is not None and len(raw_w) > 0) else None
+    left_src = stroke.get("width_left_em") or stroke.get("width_left") or half_w_src
+    right_src = stroke.get("width_right_em") or stroke.get("width_right") or half_w_src
+    wl = np.maximum(2.0 * coord_unit, _interp_1d(left_src, n, half_default))
+    wr = np.maximum(2.0 * coord_unit, _interp_1d(right_src, n, half_default))
+
+    seg_vecs = np.diff(pts, axis=0)
+    seg_lens = np.hypot(seg_vecs[:, 0], seg_vecs[:, 1])
+    arc = np.concatenate([[0.0], np.cumsum(seg_lens)])
+
+    # 1. Detect rougher bevel side vs cleaner steep side
+    r_left = float(np.sqrt(np.mean(np.diff(wl, n=2) ** 2))) if n >= 3 else 0.0
+    r_right = float(np.sqrt(np.mean(np.diff(wr, n=2) ** 2))) if n >= 3 else 0.0
+    sigma = max(4.0, float(prof.dechip_sigma_em)) * coord_unit
+
+    wl_smooth = _arc_gaussian_smooth_1d(arc, wl, sigma)
+    wr_smooth = _arc_gaussian_smooth_1d(arc, wr, sigma)
+
+    b_str = float(np.clip(prof.bevel_smooth_strength, 0.0, 1.0))
+    s_str = float(np.clip(prof.steep_smooth_strength, 0.0, 1.0))
+    if r_left >= r_right:
+        wl_clean = wl * (1.0 - b_str) + wl_smooth * b_str
+        wr_clean = wr * (1.0 - s_str) + wr_smooth * s_str
+    else:
+        wl_clean = wl * (1.0 - s_str) + wl_smooth * s_str
+        wr_clean = wr * (1.0 - b_str) + wr_smooth * b_str
+
+    # 2. Re-center rigid single-blade wedge asymmetry back toward elastic brush distribution
+    w_tot = wl_clean + wr_clean
+    half_sym = 0.5 * w_tot
+    rec = float(np.clip(prof.recenter_strength, 0.0, 1.0))
+    wl_bal = wl_clean * (1.0 - rec) + half_sym * rec
+    wr_bal = wr_clean * (1.0 - rec) + half_sym * rec
+
+    # 3. Rubbing thinning / V-trough ink-meat compensation
+    meat_mul = max(0.85, 1.0 + float(prof.ink_meat_gain))
+    min_half = 2.0 * coord_unit
+    wl_out = np.maximum(min_half, wl_bal * meat_mul)
+    wr_out = np.maximum(min_half, wr_bal * meat_mul)
+
+    out_stroke = copy.deepcopy(stroke)
+    out_stroke["centerline_em"] = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in pts]
+    out_stroke.pop("centerline_bezier", None)
+    out_stroke["width_left_em"] = [round(float(v), 3) for v in wl_out]
+    out_stroke["width_right_em"] = [round(float(v), 3) for v in wr_out]
+    out_stroke["widths_em"] = [round(float(wl_out[i] + wr_out[i]), 3) for i in range(n)]
+    out_stroke["corner_style"] = prof.restore_corner_style
+
+    # 4. Relax rigid chisel TipMicroContourIr back to elastic brush tip curves
+    bevel_relax = float(np.clip(prof.bevel_relax, 0.0, 1.0))
+    tips = out_stroke.get("tips")
+    if isinstance(tips, dict):
+        for tip_key in ("entry_micro", "exit_micro"):
+            tm = tips.get(tip_key)
+            if not isinstance(tm, dict):
+                continue
+            orig_bevel = float(tm.get("bevel_flatness", 0.0))
+            if orig_bevel > 0.12:
+                # Dissolve flat knife-edge bevel into rounded brush cangfeng/huifeng contour
+                new_bevel = orig_bevel * (1.0 - bevel_relax)
+                tm["bevel_flatness"] = 0.0 if new_bevel < 0.12 else round(new_bevel, 3)
+                tm["apex_sharpness"] = round(min(float(tm.get("apex_sharpness", 0.5)), 0.35), 3)
+                tm["cut_angle_deg"] = round(float(tm.get("cut_angle_deg", 0.0)) * (1.0 - bevel_relax), 2)
+                tm["apex_lateral_offset"] = round(float(tm.get("apex_lateral_offset", 0.0)) * (1.0 - rec), 3)
+                tm["shoulder_bulge_left"] = round(float(tm.get("shoulder_bulge_left", 0.0)) * 0.35, 3)
+                tm["shoulder_bulge_right"] = round(float(tm.get("shoulder_bulge_right", 0.0)) * 0.35, 3)
+
+    # 5. Relax hard chisel corner_pivots into elastic brush shoulder folds
+    corner_relax = float(np.clip(prof.corner_relax, 0.0, 1.0))
+    pivots = out_stroke.get("corner_pivots")
+    if isinstance(pivots, list) and pivots:
+        relaxed_pivots = []
+        keep_scale = max(0.0, 1.0 - corner_relax)
+        for pv in pivots:
+            if not isinstance(pv, dict):
+                continue
+            npv = copy.deepcopy(pv)
+            ridge = npv.get("outer_ridge_offset_em")
+            if isinstance(ridge, (list, tuple)) and len(ridge) >= 2:
+                npv["outer_ridge_offset_em"] = [
+                    round(float(ridge[0]) * keep_scale, 3),
+                    round(float(ridge[1]) * keep_scale, 3),
+                ]
+            npv["inner_fillet_radius_em"] = round(max(float(npv.get("inner_fillet_radius_em", 1.5)), 4.5 * coord_unit), 3)
+            relaxed_pivots.append(npv)
+        out_stroke["corner_pivots"] = relaxed_pivots
+
+    return out_stroke
+
+
+def decarve_glyph_ir(
+    ir_doc: dict[str, Any],
+    profile: DecarveBrushProfile | str = "decarve_stele",
+) -> dict[str, Any]:
+    """Apply analytical inverse de-carving across every stroke in a GlyphIR document."""
+    prof = DecarveBrushProfile.preset(profile) if isinstance(profile, str) else profile
+    out = copy.deepcopy(ir_doc)
+    out["strokes"] = [decarve_stroke_ir(st, prof) for st in (out.get("strokes") or [])]
+    out["decarve_profile"] = prof.to_dict()
+    return out
