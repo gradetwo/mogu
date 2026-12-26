@@ -665,7 +665,7 @@ def _normalize_mask(mask_raw: np.ndarray) -> tuple[np.ndarray, int, int, int, in
         return None
     x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
     tw, th = x1 - x0, y1 - y0
-    tight = mask_raw[y0:y1, x0:x1].astype(np.uint8) * 255
+    tight = (mask_raw[y0:y1, x0:x1] > 0).astype(np.uint8) * 255
     scale = INNER / float(max(tw, th))
     nw = max(2, int(round(tw * scale)))
     nh = max(2, int(round(th * scale)))
@@ -859,15 +859,10 @@ def _extract_skeleton_strokes(
     piecewise cubic Béziers.  The Hough-only fallback below is retained for degenerate
     masks where graph tracing cannot yield a stroke.
     """
-    p = np.pad(canvas, 1)
-    n8 = (
-        p[:-2, :-2] + p[:-2, 1:-1] + p[:-2, 2:]
-        + p[1:-1, :-2] + p[1:-1, 2:]
-        + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
-    )
-    deg = n8 * (canvas > 0)
-    n_end = int(np.count_nonzero((deg == 1) & (canvas > 0)))
-    junction_px = ((deg >= 3) & (canvas > 0)).astype(np.uint8)
+    skel_u8 = (skeleton > 0).astype(np.uint8)
+    cn = _skeleton_crossing_number(skel_u8)
+    n_end = int(np.count_nonzero(cn == 1))
+    junction_px = (cn >= 3).astype(np.uint8)
     n_junc = int(cv2.connectedComponents(junction_px, 8)[0] - 1) if int(junction_px.sum()) else 0
 
     eff_script = (script or "kai").strip().lower()
@@ -919,44 +914,60 @@ def _extract_skeleton_strokes(
         first, last = simp[0], simp[-1]
         dx, dy = last[0] - first[0], last[1] - first[1]
         chord = math.hypot(dx, dy)
+        arc_len = _path_length(simp)
         if chord < 1e-3:
-            continue
+            if len(simp) >= 3 and arc_len >= 5.0:
+                # Preserve closed loops (e.g., seal rings / cursive loops) using loop diameter.
+                far = max(simp[1:], key=lambda q: (q[0] - first[0]) ** 2 + (q[1] - first[1]) ** 2)
+                dx, dy = far[0] - first[0], far[1] - first[1]
+                chord = math.hypot(dx, dy)
+            if chord < 1e-3:
+                continue
         ang = math.degrees(math.atan2(dy, dx))
-        arc_ratio = max(1.0, _path_length(simp) / chord)
+        arc_ratio = max(1.0, arc_len / chord)
         scls = _classify_stroke(ang, chord, dy, dx)
 
         # Sample brush radius along the original skeleton-trace centreline, then
         # resample to 12 pressure stops (legacy feature contract) and per-point widths.
+        max_c = float(CANVAS - 1)
+        em_per_px = 1000.0 / INNER
+        px_per_em = INNER / 1000.0
         sample_px = _resample_polyline(pts_px, 12)
         rs = []
         for sx, sy in sample_px:
-            xi = int(round(float(np.clip(sx, 0, CANVAS - 1))))
-            yi = int(round(float(np.clip(sy, 0, CANVAS - 1))))
-            rs.append(float(dist[yi, xi]))
+            c_x = 0.0 if sx < 0.0 else (max_c if sx > max_c else sx)
+            c_y = 0.0 if sy < 0.0 else (max_c if sy > max_c else sy)
+            rs.append(float(dist[int(round(c_y)), int(round(c_x))]))
         # 保真稠密中心线：RDP 简化版(centerline_simplified)保留给上游契约，
         # 另输出 20 点平滑轨迹供桥接生成轮廓，避免弯折/弧线被压成直线段。
         fine = _resample_polyline(pts_em, 20)
-        rmean = float(np.mean(rs)) if rs else 1.0
-        press = [round(float(v / max(1.0, rmean)), 3) for v in rs] if rs else [1.0] * 12
+        rmean = (sum(rs) / len(rs)) if rs else 1.0
+        inv_rmean = 1.0 / max(1.0, rmean)
+        press = [round(v * inv_rmean, 3) for v in rs] if rs else [1.0] * 12
         # 沿笔画法线分别测量左右墨迹半径，保留侧锋/提按/钩挑的非对称宽度。
-        em_per_px = 1000.0 / INNER
         rl12, rr12 = _normal_radii_px(canvas, sample_px, dist=dist)
-        rl_mean = max(0.5, float(np.mean(rl12)) if rl12 else rmean)
-        rr_mean = max(0.5, float(np.mean(rr12)) if rr12 else rmean)
-        simp_px = [
-            (float(np.clip(ex / 1000.0 * INNER + PAD, 0, CANVAS - 1)),
-             float(np.clip(ey / 1000.0 * INNER + PAD, 0, CANVAS - 1)))
-            for ex, ey in fine
-        ]
+        rl_mean = max(0.5, (sum(rl12) / len(rl12)) if rl12 else rmean)
+        rr_mean = max(0.5, (sum(rr12) / len(rr12)) if rr12 else rmean)
+        simp_px = []
+        for ex, ey in fine:
+            vx = ex * px_per_em + PAD
+            vy = ey * px_per_em + PAD
+            simp_px.append((
+                0.0 if vx < 0.0 else (max_c if vx > max_c else vx),
+                0.0 if vy < 0.0 else (max_c if vy > max_c else vy),
+            ))
         rl_s, rr_s = _normal_radii_px(canvas, simp_px, dist=dist)
         width_left_samples_em = [round(max(1.5, r * em_per_px), 2) for r in rl_s]
         width_right_samples_em = [round(max(1.5, r * em_per_px), 2) for r in rr_s]
         width_samples_em = []
+        two_em_per_px = 2.0 * em_per_px
         for ex, ey in simp:
-            px = float(np.clip(ex / 1000.0 * INNER + PAD, 0, CANVAS - 1))
-            py = float(np.clip(ey / 1000.0 * INNER + PAD, 0, CANVAS - 1))
+            vx = ex * px_per_em + PAD
+            vy = ey * px_per_em + PAD
+            px = 0.0 if vx < 0.0 else (max_c if vx > max_c else vx)
+            py = 0.0 if vy < 0.0 else (max_c if vy > max_c else vy)
             r = float(dist[int(round(py)), int(round(px))])
-            width_samples_em.append(round(max(3.0, 2.0 * r / INNER * 1000.0), 2))
+            width_samples_em.append(round(max(3.0, r * two_em_per_px), 2))
 
         if scls == "heng" and chord >= 110.0 and arc_ratio < 1.12:
             heng_angles.append(ang)
@@ -1129,7 +1140,8 @@ def extract_stage1_from_mask(
     thick_thin = max(1.0, min(4.0, thick_thin))
 
     if n_junc > 0:
-        jr = dist[(canvas > 0) & (n8_for_canvas(canvas) >= 3)]
+        skel_u8 = (skeleton > 0).astype(np.uint8)
+        jr = dist[_skeleton_crossing_number(skel_u8) >= 3]
         rmed = float(np.median(sr)) if sr.size else 1.0
         corner_pause = float(np.mean(jr) / max(1e-3, rmed)) if jr.size else 1.0
         corner_pause = max(0.5, min(2.5, corner_pause))
@@ -1201,6 +1213,28 @@ def n8_for_canvas(canvas: np.ndarray) -> np.ndarray:
         + p[1:-1, :-2] + p[1:-1, 2:]
         + p[2:, :-2] + p[2:, 1:-1] + p[2:, 2:]
     )
+
+
+def _skeleton_crossing_number(skel_u8: np.ndarray) -> np.ndarray:
+    """Rutovitz 8-neighborhood crossing number (0->1 transitions around clockwise ring).
+
+    Unlike raw 8-neighbor degree, crossing number avoids counting 4-connected diagonal
+    staircase L-corners on curved strokes as false topological junctions.
+    """
+    p = np.pad(skel_u8, 1)
+    r0, r1, r2, r3 = p[:-2, 1:-1], p[:-2, 2:], p[1:-1, 2:], p[2:, 2:]
+    r4, r5, r6, r7 = p[2:, 1:-1], p[2:, :-2], p[1:-1, :-2], p[:-2, :-2]
+    cn = (
+        ((r0 == 0) & (r1 > 0)).astype(np.uint8)
+        + ((r1 == 0) & (r2 > 0)).astype(np.uint8)
+        + ((r2 == 0) & (r3 > 0)).astype(np.uint8)
+        + ((r3 == 0) & (r4 > 0)).astype(np.uint8)
+        + ((r4 == 0) & (r5 > 0)).astype(np.uint8)
+        + ((r5 == 0) & (r6 > 0)).astype(np.uint8)
+        + ((r6 == 0) & (r7 > 0)).astype(np.uint8)
+        + ((r7 == 0) & (r0 > 0)).astype(np.uint8)
+    )
+    return cn * skel_u8
 
 
 # ---------------------------------------------------------------------------

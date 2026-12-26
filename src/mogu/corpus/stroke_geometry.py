@@ -805,18 +805,22 @@ def _merge_chain_pair(
     junction_angle: float = 95.0,
 ) -> tuple[dict[str, Any] | None, float]:
     """Merge chains ``a`` and ``b`` if end ``da`` of a meets end ``db`` of b."""
-    pa = list(a["points"]) if da == 1 else list(reversed(a["points"]))
-    pb = list(b["points"]) if db == 0 else list(reversed(b["points"]))
-    gap = _dist(pa[-1], pb[0])
+    a_pts = a["points"]
+    b_pts = b["points"]
+    end_a = a_pts[-1] if da == 1 else a_pts[0]
+    end_b = b_pts[0] if db == 0 else b_pts[-1]
+    gap = math.hypot(end_a[0] - end_b[0], end_a[1] - end_b[1])
     if gap > max_gap:
         return None, float("inf")
-    dir_a = _end_direction(pa, 1)
-    dir_b = _end_direction(pb, 0)
+    dir_a = _end_direction(a_pts, da)
+    dir_b = _end_direction(b_pts, db)
     cosang = max(-1.0, min(1.0, -(dir_a[0] * dir_b[0] + dir_a[1] * dir_b[1])))
     angle = math.degrees(math.acos(cosang))
     threshold = junction_angle if gap <= 1.5 else max_angle
     if angle > threshold:
         return None, float("inf")
+    pa = list(a_pts) if da == 1 else list(reversed(a_pts))
+    pb = list(b_pts) if db == 0 else list(reversed(b_pts))
     merged_pts = pa + (pb[1:] if gap < 1e-4 else pb)
     merged_pts = _dedupe_points(merged_pts)
     return {
@@ -931,37 +935,66 @@ def _enforce_stroke_count(
     # Only orthodox scripts get this treatment; running/cursive ligatures are legitimate.
     target = expected if strict else len(work)
     if len(work) < target:
+        _hypot = math.hypot
+        _acos = math.acos
+        _deg = math.degrees
         for _ in range(target - len(work)):
-            best_split: tuple[float, int, int, list[Point], list[Point]] | None = None
+            best_split: tuple[float, int, int, float, float] | None = None
             for ci, ch in enumerate(work):
                 pts = ch["points"]
-                if len(pts) < 3 or ch["length"] < 16.0:
+                m = len(pts)
+                if m < 3 or ch["length"] < 16.0:
+                    continue
+                # Precompute cumulative arc lengths in O(M) instead of O(M^2) per split.
+                cum = [0.0] * m
+                acc = 0.0
+                px0, py0 = pts[0]
+                for idx in range(1, m):
+                    px1, py1 = pts[idx]
+                    acc += _hypot(px1 - px0, py1 - py0)
+                    cum[idx] = acc
+                    px0, py0 = px1, py1
+                total_len = acc
+                if total_len < 14.0:
                     continue
                 # Find the sharpest turn among interior points with enough leg length.
-                for k in range(1, len(pts) - 1):
-                    left = pts[: k + 1]
-                    right = pts[k:]
-                    ll, rl = _path_length(left), _path_length(right)
-                    if ll < 7.0 or rl < 7.0:
+                for k in range(1, m - 1):
+                    ll = cum[k]
+                    if ll < 7.0:
                         continue
-                    v1 = (pts[k][0] - pts[k - 1][0], pts[k][1] - pts[k - 1][1])
-                    v2 = (pts[k + 1][0] - pts[k][0], pts[k + 1][1] - pts[k][1])
-                    u1, u2 = _unit(v1), _unit(v2)
-                    cosang = max(-1.0, min(1.0, u1[0] * u2[0] + u1[1] * u2[1]))
-                    turn = math.degrees(math.acos(cosang))
+                    rl = total_len - ll
+                    if rl < 7.0:
+                        break
+                    pk = pts[k]
+                    v1x = pk[0] - pts[k - 1][0]
+                    v1y = pk[1] - pts[k - 1][1]
+                    v2x = pts[k + 1][0] - pk[0]
+                    v2y = pts[k + 1][1] - pk[1]
+                    n1 = _hypot(v1x, v1y)
+                    n2 = _hypot(v2x, v2y)
+                    u1x, u1y = (v1x / n1, v1y / n1) if n1 > 1e-9 else (1.0, 0.0)
+                    u2x, u2y = (v2x / n2, v2y / n2) if n2 > 1e-9 else (1.0, 0.0)
+                    dot = u1x * u2x + u1y * u2y
+                    if dot > 0.7071067811865476:  # cos(45 deg) fast-reject
+                        continue
+                    cosang = -1.0 if dot < -1.0 else (1.0 if dot > 1.0 else dot)
+                    turn = _deg(_acos(cosang))
                     if turn < 45.0:
                         continue
-                    score = turn + min(ll, rl) * 0.1
+                    score = turn + (ll if ll < rl else rl) * 0.1
                     if best_split is None or score > best_split[0]:
-                        best_split = (score, ci, k, left, right)
+                        best_split = (score, ci, k, ll, rl)
             if best_split is None:
                 break
-            _, ci, _k, left, right = best_split
+            _, ci, split_k, ll, rl = best_split
+            pts_ci = work[ci]["points"]
+            left = pts_ci[: split_k + 1]
+            right = pts_ci[split_k:]
             src_from = list(work[ci].get("merged_from") or [])
             work = [c for idx, c in enumerate(work) if idx != ci]
-            work.append({"points": left, "length": _path_length(left),
+            work.append({"points": left, "length": ll,
                          "merged_from": src_from, "closed": False})
-            work.append({"points": right, "length": _path_length(right),
+            work.append({"points": right, "length": rl,
                          "merged_from": src_from, "closed": False})
             meta["splits"] += 1
 
@@ -1096,21 +1129,33 @@ def disentangle_junction_graph(
         rad = max(2, int(round(float(edt_map[jy, jx]) * junction_radius_scale)))
         cv2.circle(clean_mask, (jx, jy), rad, 0, -1)
 
-    num_labels, labels = cv2.connectedComponents(clean_mask, connectivity=8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(clean_mask, connectivity=8)
     segments: list[dict[str, Any]] = []
     for lbl in range(1, num_labels):
-        ys, xs = np.where(labels == lbl)
-        if len(xs) < 3:
+        if int(stats[lbl, cv2.CC_STAT_AREA]) < 3:
             continue
-        pts = np.stack([xs.astype(np.float64), ys.astype(np.float64)], axis=1)
-        # Order pixels along principal axis
-        mean = pts.mean(axis=0)
-        centered = pts - mean
-        _, _, vh = np.linalg.svd(centered, full_matrices=False)
-        proj = centered @ vh[0]
+        bx = int(stats[lbl, cv2.CC_STAT_LEFT])
+        by = int(stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        ly, lx = np.nonzero(labels[by : by + bh, bx : bx + bw] == lbl)
+        if len(lx) < 3:
+            continue
+        xs = (lx + bx).astype(np.float64)
+        ys = (ly + by).astype(np.float64)
+        # Order pixels along 2D covariance principal axis (closed-form 2x2 eigendecomposition).
+        cx = xs - xs.mean()
+        cy = ys - ys.mean()
+        cxx = float(np.dot(cx, cx))
+        cyy = float(np.dot(cy, cy))
+        cxy = float(np.dot(cx, cy))
+        theta = 0.5 * math.atan2(2.0 * cxy, cxx - cyy)
+        proj = cx * math.cos(theta) + cy * math.sin(theta)
         order = np.argsort(proj)
-        ordered = pts[order]
-        radii = [float(edt_map[int(p[1]), int(p[0])]) for p in ordered]
+        ox = xs[order]
+        oy = ys[order]
+        ordered = np.stack([ox, oy], axis=1)
+        radii = edt_map[oy.astype(np.intp), ox.astype(np.intp)].astype(np.float64).tolist()
         mean_r = max(1.0, float(np.median(radii)))
 
         # Compute entry and exit unit tangents pointing OUTWARD from segment ends

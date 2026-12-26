@@ -211,3 +211,70 @@ def test_native_c99_geometry_parity():
     assert sf_c["bezier"] == sf_py["bezier"]
     assert sf_c["turn_pts"] == sf_py["turn_pts"]
     assert abs(sf_c["fit"]["max_error_em"] - sf_py["fit"]["max_error_em"]) <= 0.002
+
+
+def test_extract_stage1_handles_uint8_255_mask_without_overflow():
+    import cv2
+    import numpy as np
+
+    mask_01 = np.zeros((128, 128), dtype=np.uint8)
+    cv2.line(mask_01, (20, 64), (108, 64), 1, 8)
+    cv2.line(mask_01, (64, 20), (64, 108), 1, 8)
+    mask_255 = (mask_01 * 255).astype(np.uint8)
+
+    r01 = extract_stage1_from_mask(mask_01, "十", "kai", {"stroke_count": 2})
+    r255 = extract_stage1_from_mask(mask_255, "十", "kai", {"stroke_count": 2})
+    assert r01 is not None and r255 is not None
+    assert len(r255["stroke_keypoints"]) == len(r01["stroke_keypoints"])
+    assert r255["skeleton_stats"]["endpoints"] == r01["skeleton_stats"]["endpoints"]
+    assert r255["skeleton_stats"]["junctions"] == r01["skeleton_stats"]["junctions"]
+
+
+def test_stage1_skeleton_topology_endpoints_junctions_and_corner_pause():
+    import cv2
+    import numpy as np
+
+    # "二": 2 disconnected bars -> 4 endpoints, 0 junctions, ligature_rate == 0.0, corner_pause == 1.0
+    er = np.zeros((128, 128), dtype=np.uint8)
+    cv2.line(er, (28, 36), (100, 36), 1, 8)
+    cv2.line(er, (18, 88), (110, 88), 1, 8)
+    r_er = extract_stage1_from_mask(er, "二", "kai", {"stroke_count": 2})
+    assert r_er is not None
+    assert r_er["skeleton_stats"]["endpoints"] == 4
+    assert r_er["skeleton_stats"]["junctions"] == 0
+    assert r_er["style_keypoints"]["ligature_rate"] == 0.0
+    assert r_er["style_keypoints"]["corner_pause_index"] == 1.0
+
+    # "十": 1 crossing -> 4 endpoints, 1 junction, corner_pause > 1.0 (junction thicker than stroke body)
+    shi = np.zeros((128, 128), dtype=np.uint8)
+    cv2.line(shi, (20, 64), (108, 64), 1, 8)
+    cv2.line(shi, (64, 20), (64, 108), 1, 8)
+    r_shi = extract_stage1_from_mask(shi, "十", "kai", {"stroke_count": 2})
+    assert r_shi is not None
+    assert r_shi["skeleton_stats"]["endpoints"] == 4
+    assert r_shi["skeleton_stats"]["junctions"] >= 1
+    assert r_shi["style_keypoints"]["corner_pause_index"] > 1.0
+
+    # "田": 5+ junctions, 0 endpoints, ligature_rate > er's ligature_rate
+    tian = np.zeros((128, 128), dtype=np.uint8)
+    cv2.rectangle(tian, (20, 20), (108, 108), 1, 8)
+    cv2.line(tian, (64, 20), (64, 108), 1, 8)
+    cv2.line(tian, (20, 64), (108, 64), 1, 8)
+    r_tian = extract_stage1_from_mask(tian, "田", "kai", {"stroke_count": 5})
+    assert r_tian is not None
+    assert r_tian["skeleton_stats"]["endpoints"] == 0
+    assert r_tian["skeleton_stats"]["junctions"] >= 5
+    assert r_tian["style_keypoints"]["corner_pause_index"] > 1.0
+    assert r_tian["style_keypoints"]["ligature_rate"] > r_er["style_keypoints"]["ligature_rate"]
+
+
+def test_stage1_preserves_closed_loop_strokes():
+    import cv2
+    import numpy as np
+
+    ring = np.zeros((128, 128), dtype=np.uint8)
+    cv2.circle(ring, (64, 64), 38, 1, 8)
+    res = extract_stage1_from_mask(ring, "口", "seal", {"stroke_count": 1})
+    assert res is not None
+    assert len(res["stroke_keypoints"]) >= 1
+    assert res["skeleton_stats"]["junctions"] == 0
