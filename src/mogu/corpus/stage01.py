@@ -210,6 +210,36 @@ def _background_normalized_ink_mask(mg: np.ndarray, polarity: str) -> np.ndarray
     return lut[labels]
 
 
+
+def _ink_candidate_quality(m: np.ndarray) -> float:
+    """Rank candidate ink masks by glyph coherence, not border contact.
+
+    Textured paper scattered around a dark glyph can make the anti-polarity
+    mask look attractive to the legacy border-penalty score even though it is
+    hundreds of tiny paper-grain flecks.  Prefer masks with one/few coherent
+    components, plausible coverage and low border dominance.
+    """
+    ir = float(m.mean())
+    if ir < 0.004:
+        return 10.0 + (0.004 - ir) * 100.0
+    _n, sig, lr, _ink = _mask_component_stats(m)
+    er = float(m[:2].mean() + m[-2:].mean() + m[:, :2].mean() + m[:, -2:].mean()) / 4.0
+    score = (
+        (1.0 - min(1.0, lr)) * 1.4
+        + min(sig, 12) * 0.045
+        + max(0.0, er - 0.45) * 1.2
+        + er * 0.15
+        + abs(ir - 0.22) * 0.8
+    )
+    if ir > 0.62:
+        score += 2.5 + (ir - 0.62) * 4.0
+    elif ir > 0.52:
+        score += 0.7
+    if er > 0.65 and ir > 0.38:
+        score += 0.8
+    return float(score)
+
+
 def _select_ink_mask_details(
     gray: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, float, float, str, dict[str, Any]]:
@@ -247,11 +277,39 @@ def _select_ink_mask_details(
     n0, sig0, lr0, ink0 = _mask_component_stats(m)
     mode = "otsu"
     n1 = n0
+    polarity_guard: dict[str, Any] | None = None
     # Switch to background-normalized binarisation only when global Otsu looks
     # fragmented/noisy, and accept the candidate only when it preserves the main ink
     # mass.  Clean crops keep byte-identical masks to previous pipeline revisions.
     noisy = (n0 > 12) or (sig0 > 6) or (lr0 < 0.55) or (ink0 > 0.50 * mg.size)
-    if noisy and pol != "flat":
+    if noisy and pol == "light_ink":
+        # Legacy border-penalty scoring can invert tightly cropped dark glyphs on
+        # textured paper (it selects the paper-grain as "light_ink").  For noisy
+        # light-ink candidates compare both polarities and both binarisers by
+        # glyph coherence before committing to a mask.
+        candidates: dict[str, tuple[np.ndarray, str]] = {
+            "otsu_dark": (dark, "dark_ink"),
+            "otsu_light": (light, "light_ink"),
+            "bg_dark": (_background_normalized_ink_mask(mg, "dark_ink"), "dark_ink"),
+            "bg_light": (_background_normalized_ink_mask(mg, "light_ink"), "light_ink"),
+        }
+        scores = {name: round(_ink_candidate_quality(cm), 4) for name, (cm, _cp) in candidates.items()}
+        best_name = min(scores, key=lambda name: (scores[name], 0 if name == "bg_" + pol else 1))
+        best_m, best_pol = candidates[best_name]
+        orig_score = _ink_candidate_quality(m)
+        switched = bool(scores[best_name] + 1e-6 < orig_score)
+        if switched:
+            m, pol = best_m, best_pol
+            n1, _sig1, _lr1, _ink1 = _mask_component_stats(m)
+            mode = "background_normalized" if best_name.startswith("bg_") else "otsu"
+        polarity_guard = {
+            "decided": best_name if switched else ("otsu_" + pol),
+            "chosen": best_name if switched else ("otsu_" + pol),
+            "switched": switched,
+            "candidate_scores": scores,
+            "original_polarity": "light_ink",
+        }
+    elif noisy and pol != "flat":
         cand = _background_normalized_ink_mask(mg, pol)
         n1, sig1, lr1, ink1 = _mask_component_stats(cand)
         if (
@@ -264,13 +322,16 @@ def _select_ink_mask_details(
         ):
             m = cand
             mode = "background_normalized"
-    return mg, m, blur, contrast, pol, {
+    meta = {
         "binarization": mode,
         "raw_components": n0,
         "raw_significant_components": sig0,
         "raw_largest_component_ratio": round(float(lr0), 4),
-        "selected_components": n1 if mode == "background_normalized" else n0,
+        "selected_components": _mask_component_stats(m)[0],
     }
+    if polarity_guard is not None:
+        meta["polarity_guard"] = polarity_guard
+    return mg, m, blur, contrast, pol, meta
 
 
 def _select_ink_mask(gray: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, float, str]:

@@ -523,3 +523,33 @@ def test_build_char_prior_snapshot_supports_jsonl_stage3_and_respects_limit(tmp_
     assert res["rows_stage3"] == 1
     assert res["rows_chassis_only"] == 2
     assert len(lines) == 3
+
+
+def test_noisy_light_polarity_trap_is_guarded_by_coherent_dark_candidate() -> None:
+    """Tight dark glyphs on laid-paper texture must not flip to paper-grain ink."""
+    rng = np.random.default_rng(0)
+    crop = np.clip(rng.normal(110, 22, (128, 128)), 0, 255).astype(np.uint8)
+    for y in range(2, 128, 5):
+        crop[y:y + 1, :] = np.clip(crop[y:y + 1, :].astype(np.int16) - 80, 0, 255)
+    for x0, y0, x1, y1 in [
+        (12, 6, 116, 26), (34, 20, 58, 116), (72, 20, 96, 116),
+        (30, 48, 100, 68), (0, 92, 42, 122), (96, 0, 127, 72),
+    ]:
+        cv2.rectangle(crop, (x0, y0), (x1, y1), 25, -1)
+    truth = crop < 75
+    _mg, mask, _blur, _contrast, polarity, meta = _select_ink_mask_details(crop)
+    assert polarity == "dark_ink"
+    assert meta.get("polarity_guard", {}).get("switched") is True
+    assert meta["binarization"] == "background_normalized"
+    assert int(mask.sum()) > 0
+    assert float((mask & truth).sum()) / max(1, int(mask.sum())) >= 0.9
+
+
+def test_genuine_light_ink_on_dark_background_stays_light() -> None:
+    rng = np.random.default_rng(4)
+    crop = np.clip(rng.normal(45, 18, (128, 128)), 0, 255).astype(np.uint8)
+    for x0, y0, x1, y1 in [(30, 20, 44, 108), (44, 56, 100, 70), (78, 20, 92, 108)]:
+        cv2.rectangle(crop, (x0, y0), (x1, y1), 230, -1)
+    _mg, mask, _blur, _contrast, polarity, _meta = _select_ink_mask_details(crop)
+    assert polarity == "light_ink"
+    assert float(mask.mean()) > 0.1
