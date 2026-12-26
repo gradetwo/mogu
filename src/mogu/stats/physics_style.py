@@ -276,7 +276,7 @@ def extract_physics_observation(ir_doc: dict[str, Any], *, char: str = "", recor
         if vals:
             q_out[key] = float(np.mean(vals))
     if quality_metrics:
-        topo = [1.0 if bool(m.get("topology_ok")) else 0.0 for m in quality_metrics]
+        topo = [1.0 if m.get("topology_ok") is True else 0.0 for m in quality_metrics]
         q_out["topology_ok_ratio"] = float(np.mean(topo))
     obs["quality"] = q_out
     return obs

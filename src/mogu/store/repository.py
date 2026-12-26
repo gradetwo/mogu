@@ -55,6 +55,8 @@ class Repository:
                 self.conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
                 self.conn.execute(f"RELEASE SAVEPOINT {sp_name}")
             for path, old_bytes in reversed(self._tx_backups[-1]):
+                if old_bytes is None:
+                    continue
                 try:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(old_bytes)
@@ -221,7 +223,7 @@ class Repository:
             raise KeyError(f"Unknown glyph_id: {glyph_id}")
         ir_path = Path(row["ir_path"])
         old_bytes = ir_path.read_bytes() if ir_path.exists() else None
-        if self._tx_backups:
+        if self._tx_backups and old_bytes is not None:
             self._tx_backups[-1].append((ir_path, old_bytes))
         ir = json.loads(old_bytes.decode("utf-8")) if old_bytes is not None else json.loads(ir_path.read_text(encoding="utf-8"))
         ir.setdefault("quality", {})["accepted"] = bool(accepted)
@@ -308,7 +310,7 @@ class Repository:
                     )
             except Exception:
                 cached = {}
-        if len(cached) == len(glyph_rows):
+        if all(str(r["glyph_id"]) in cached for r in glyph_rows):
             return [cached[str(r["glyph_id"])] for r in glyph_rows]
         missing_idx = [i for i, r in enumerate(glyph_rows) if str(r["glyph_id"]) not in cached]
         if len(missing_idx) >= 16 and workers > 1:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +27,12 @@ class CandidateRecord:
     duplicate_of: str | None = None
 
 
+def _finite_number(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
 
 def extract_energy_fields(meta: Any) -> tuple[float, dict[str, float]]:
     """Extract (total, breakdown) from legacy mogu or real yanshi energy.json payloads.
@@ -37,24 +44,36 @@ def extract_energy_fields(meta: Any) -> tuple[float, dict[str, float]]:
         return 0.0, {}
     raw_energy = meta.get("energy")
     if isinstance(raw_energy, dict):
-        total = float(raw_energy.get("total", 0.0) or 0.0)
-        breakdown = {
-            str(k): float(v)
-            for k, v in raw_energy.items()
-            if k != "total" and isinstance(v, (int, float))
-        }
+        t = _finite_number(raw_energy.get("total"))
+        total = t if t is not None else 0.0
+        breakdown: dict[str, float] = {}
+        for k, v in raw_energy.items():
+            if k == "total":
+                continue
+            fv = _finite_number(v)
+            if fv is not None:
+                breakdown[str(k)] = fv
         return total, breakdown
-    if isinstance(raw_energy, (int, float)):
-        total = float(raw_energy)
+    t = _finite_number(raw_energy)
+    if t is not None:
+        total = t
     else:
-        total = float(meta.get("total_energy", meta.get("total", 0.0)) or 0.0)
+        t2 = _finite_number(meta.get("total_energy"))
+        if t2 is None:
+            t2 = _finite_number(meta.get("total"))
+        total = t2 if t2 is not None else 0.0
     raw_bd = meta.get("breakdown")
     if not isinstance(raw_bd, dict):
         raw_bd = {}
         for k in ("struct_e", "layout", "stroke", "radical", "smooth", "layout_e"):
-            if isinstance(meta.get(k), (int, float)):
-                raw_bd[k] = meta[k]
-    breakdown = {str(k): float(v) for k, v in raw_bd.items() if isinstance(v, (int, float))}
+            fv = _finite_number(meta.get(k))
+            if fv is not None:
+                raw_bd[k] = fv
+    breakdown = {}
+    for k, v in raw_bd.items():
+        fv = _finite_number(v)
+        if fv is not None:
+            breakdown[str(k)] = fv
     return total, breakdown
 
 
@@ -89,9 +108,11 @@ def canonicalize_candidate_ir(
     atomic_write_json(dst, chosen)
     return dst
 
+
 def compute_dhash(image_path: Path, hash_size: int = 8) -> int:
     """Compute a deterministic 64-bit difference hash (dHash) of an image."""
-    img = Image.open(image_path).convert("L").resize((hash_size + 1, hash_size), Image.Resampling.BILINEAR)
+    with Image.open(image_path) as im:
+        img = im.convert("L").resize((hash_size + 1, hash_size), Image.Resampling.BILINEAR)
     arr = np.asarray(img, dtype=np.int16)
     diff = arr[:, 1:] > arr[:, :-1]
     bits = 0
@@ -105,9 +126,14 @@ def dhash_similarity(h1: int, h2: int, bits: int = 64) -> float:
     return 1.0 - (dist / float(bits))
 
 
+def _load_pixel_array(path: Path, size: int = 64) -> np.ndarray:
+    with Image.open(path) as im:
+        return np.asarray(im.convert("L").resize((size, size)), dtype=np.float32) / 255.0
+
+
 def pixel_similarity(path1: Path, path2: Path, size: int = 64) -> float:
-    a = np.asarray(Image.open(path1).convert("L").resize((size, size)), dtype=np.float32) / 255.0
-    b = np.asarray(Image.open(path2).convert("L").resize((size, size)), dtype=np.float32) / 255.0
+    a = _load_pixel_array(path1, size=size)
+    b = _load_pixel_array(path2, size=size)
     return float(1.0 - np.mean(np.abs(a - b)))
 
 
@@ -153,16 +179,23 @@ def collect_and_deduplicate_candidates(
     raw_records.sort(key=lambda r: (r.energy, r.candidate_id))
     kept: list[CandidateRecord] = []
     duplicates: list[CandidateRecord] = []
+    pixel_cache: dict[Path, np.ndarray] = {}
+
+    def _get_pixels(p: Path) -> np.ndarray:
+        arr = pixel_cache.get(p)
+        if arr is None:
+            arr = _load_pixel_array(p, size=64)
+            pixel_cache[p] = arr
+        return arr
 
     for rec in raw_records:
         dup_of: str | None = None
         for existing in kept:
-            if (
-                dhash_similarity(rec.dhash, existing.dhash) >= similarity_threshold
-                and pixel_similarity(rec.render_path, existing.render_path) >= similarity_threshold
-            ):
-                dup_of = existing.candidate_id
-                break
+            if dhash_similarity(rec.dhash, existing.dhash) >= similarity_threshold:
+                sim = float(1.0 - np.mean(np.abs(_get_pixels(rec.render_path) - _get_pixels(existing.render_path))))
+                if sim >= similarity_threshold:
+                    dup_of = existing.candidate_id
+                    break
         if dup_of is not None:
             rec.duplicate_of = dup_of
             duplicates.append(rec)
@@ -172,13 +205,25 @@ def collect_and_deduplicate_candidates(
     return kept, duplicates
 
 
+def _alpha_label(index: int) -> str:
+    """Convert 0-based index to Excel-style alphabetical label: A..Z, AA..AZ, BA..."""
+    chars: list[str] = []
+    n = index
+    while True:
+        chars.append(chr(ord("A") + (n % 26)))
+        n = n // 26 - 1
+        if n < 0:
+            break
+    return "".join(reversed(chars))
+
+
 def anonymize_candidates_for_blind_rank(
     candidates: list[CandidateRecord],
     *,
     seed: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Randomly assign anonymous labels (A, B, C...) and strip energy scores."""
-    labels = [chr(ord("A") + i) for i in range(len(candidates))]
+    labels = [_alpha_label(i) for i in range(len(candidates))]
     rng = random.Random(seed)
     order = list(candidates)
     rng.shuffle(order)

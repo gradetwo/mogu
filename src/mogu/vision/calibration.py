@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from scipy.stats import kendalltau
@@ -40,9 +41,20 @@ def compute_calibration_metrics(
         av = str(row.get("agent_verdict", ""))
         if (hv == "pass") == (av == "pass"):
             agree += 1
-        if row.get("human_score") is not None and row.get("agent_score") is not None:
-            human_scores.append(float(row["human_score"]))
-            agent_scores.append(float(row["agent_score"]))
+        hs_raw, as_raw = row.get("human_score"), row.get("agent_score")
+        if (
+            hs_raw is not None
+            and as_raw is not None
+            and not isinstance(hs_raw, bool)
+            and not isinstance(as_raw, bool)
+        ):
+            try:
+                hs_f, as_f = float(hs_raw), float(as_raw)
+                if math.isfinite(hs_f) and math.isfinite(as_f):
+                    human_scores.append(hs_f)
+                    agent_scores.append(as_f)
+            except (TypeError, ValueError):
+                pass
         h_veto = set(row.get("human_vetoes") or [])
         a_veto = set(row.get("agent_vetoes") or [])
         tp += len(h_veto & a_veto)
@@ -53,7 +65,7 @@ def compute_calibration_metrics(
     tau_val: float | None = None
     if len(human_scores) >= 3:
         tau, _ = kendalltau(human_scores, agent_scores)
-        if tau == tau:  # not NaN
+        if math.isfinite(tau):
             tau_val = round(float(tau), 4)
 
     recall = tp / float(tp + fn) if (tp + fn) > 0 else None

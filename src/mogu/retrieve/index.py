@@ -27,11 +27,23 @@ _SLOT_NAMES: dict[str, list[str]] = {
     "single": ["single"],
 }
 
+_RADICAL_BANK_CACHE: dict[Path, tuple[int, int, list[dict[str, Any]]]] = {}
+
 
 def _load_radical_bank(bank_path: Path) -> list[dict[str, Any]]:
-    if not bank_path.exists():
+    try:
+        st = bank_path.stat()
+    except OSError:
         return []
-    return [json.loads(line) for line in bank_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    cached = _RADICAL_BANK_CACHE.get(bank_path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        items = [json.loads(line) for line in bank_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    except (OSError, json.JSONDecodeError):
+        return []
+    _RADICAL_BANK_CACHE[bank_path] = (st.st_mtime_ns, st.st_size, items)
+    return items
 
 
 def _normalize_target_components(chassis_rec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -151,6 +163,39 @@ def _stage3_bank_prototypes(cfg: MoguConfig, master_id: str, script: str | None)
     return prototypes
 
 
+def _build_prototype_geometry(proto: dict[str, Any]) -> dict[str, Any]:
+    """Resample stroke geometry only for selected top-k prototypes."""
+    geom_strokes: list[dict[str, Any]] = []
+    for st in proto.get("strokes") or []:
+        cl = st.get("centerline_em") or []
+        if not isinstance(cl, list) or len(cl) < 2:
+            continue
+        widths = st.get("widths_em") if isinstance(st.get("widths_em"), list) else None
+        try:
+            pts_k, ws_k = resample_centerline(cl, widths, k=12)
+        except Exception:  # noqa: BLE001
+            continue
+        geom_strokes.append({
+            "kind": str(st.get("kind") or "heng"),
+            "component_slot": st.get("component_slot", proto.get("slot", 0)),
+            "centerline_em": [[round(float(x), 2), round(float(y), 2)] for x, y in pts_k],
+            "widths_em": [round(float(w), 2) for w in ws_k],
+        })
+    shared_slot = str(proto.get("slot", "single"))
+    shared_cid = str(proto.get("component_id", ""))
+    if shared_cid:
+        for gs in geom_strokes:
+            gs.setdefault("component_id", shared_cid)
+    return {
+        "bbox_em": proto.get("bbox_em"),
+        "width_ratio": proto.get("width_ratio"),
+        "height_ratio": proto.get("height_ratio"),
+        "aspect_ratio": proto.get("aspect_ratio"),
+        "source_slot": shared_slot,
+        "strokes": geom_strokes,
+    }
+
+
 def retrieve_for_char(
     cfg: MoguConfig,
     master_id: str,
@@ -173,7 +218,7 @@ def retrieve_for_char(
     target_comps = _normalize_target_components(chassis_rec)
     target_sig = chassis_rec.get("stroke_order_priors") or []
 
-    scored: list[dict[str, Any]] = []
+    scored: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
     morphology_active = bool(
         isinstance(morphology_prior, dict)
         and isinstance(morphology_prior.get("metrics"), dict)
@@ -218,29 +263,6 @@ def retrieve_for_char(
             raw_score *= 0.5  # Section 5.4 hard penalty for imitation materials
         if raw_score <= 0.05:
             continue
-        # Preserve topological geometry (resampled centerline + width profile) for the target
-        # composer; scalar scores alone cannot drive master-faithful radical substitution.
-        geom_strokes: list[dict[str, Any]] = []
-        for st in proto.get("strokes") or []:
-            cl = st.get("centerline_em") or []
-            if not isinstance(cl, list) or len(cl) < 2:
-                continue
-            widths = st.get("widths_em") if isinstance(st.get("widths_em"), list) else None
-            try:
-                pts_k, ws_k = resample_centerline(cl, widths, k=12)
-            except Exception:  # noqa: BLE001
-                continue
-            geom_strokes.append({
-                "kind": str(st.get("kind") or "heng"),
-                "component_slot": st.get("component_slot", proto.get("slot", 0)),
-                "centerline_em": [[round(float(x), 2), round(float(y), 2)] for x, y in pts_k],
-                "widths_em": [round(float(w), 2) for w in ws_k],
-            })
-        shared_slot = str(proto.get("slot", "single"))
-        shared_cid = str(proto.get("component_id", ""))
-        if shared_cid:
-            for gs in geom_strokes:
-                gs.setdefault("component_id", shared_cid)
         breakdown = {
             "component_hit": round(comp_hit, 3),
             "signature_similarity": round(sig_sim, 3),
@@ -249,28 +271,27 @@ def retrieve_for_char(
         }
         if morphology_active:
             breakdown["morphology_similarity"] = round(morph_sim, 4)
-        scored.append({
+        score_rounded = round(raw_score, 4)
+        entry = {
             "source_glyph_id": proto["source_glyph_id"],
             "component_id": proto["component_id"],
             "slot": proto["slot"],
             "matched_slot": matched_slot,
             "migrated": migrated,
             "provenance_grade": grade,
-            "score": round(raw_score, 4),
+            "score": score_rounded,
             "breakdown": breakdown,
             "morphology_residuals": morph_residuals if morphology_active else {},
-            "geometry": {
-                "bbox_em": proto.get("bbox_em"),
-                "width_ratio": proto.get("width_ratio"),
-                "height_ratio": proto.get("height_ratio"),
-                "aspect_ratio": proto.get("aspect_ratio"),
-                "source_slot": shared_slot,
-                "strokes": geom_strokes,
-            },
-        })
+        }
+        scored.append((score_rounded, entry, proto))
 
-    scored.sort(key=lambda x: -x["score"])
-    top = scored[:top_k]
+    scored.sort(key=lambda x: -x[0])
+    top: list[dict[str, Any]] = []
+    for _score, entry, proto in scored[:top_k]:
+        # Preserve topological geometry (resampled centerline + width profile) only for top-k
+        # candidates instead of resampling every rejected prototype in the bank.
+        entry["geometry"] = _build_prototype_geometry(proto)
+        top.append(entry)
     radical_available = any(item["breakdown"]["component_hit"] > 0.0 for item in top)
     return {
         "char": chassis_rec["char"],

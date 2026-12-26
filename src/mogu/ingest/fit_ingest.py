@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -313,7 +314,7 @@ def ingest_fit_run(
                             qual = ir.setdefault("quality", {})
                             metrics_src = qual.get("metrics") or ir.get("metrics")
                             prev_conf = qual.get("confidence")
-                            fit_conf = float(prev_conf) if isinstance(prev_conf, (int, float)) else None
+                            fit_conf = float(prev_conf) if (isinstance(prev_conf, (int, float)) and not isinstance(prev_conf, bool) and math.isfinite(float(prev_conf))) else None
                             conf = compute_ingest_confidence(metrics_src, fit_confidence=fit_conf)
                             qual["confidence"] = conf
                             qual["accepted"] = None  # Pending Vision Fit Critic review (NEVER auto-accepted!)

@@ -29,10 +29,12 @@ def effective_sample_size(weights: Sequence[float]) -> float:
     w = np.asarray(weights, dtype=np.float64)
     if w.size == 0:
         return 0.0
-    w = np.maximum(0.0, w)
+    w = w[np.isfinite(w) & (w > 0.0)]
+    if w.size == 0:
+        return 0.0
     s1 = float(np.sum(w))
     s2 = float(np.dot(w, w))
-    if s1 <= 0.0 or s2 <= 0.0:
+    if not (math.isfinite(s1) and math.isfinite(s2)) or s1 <= 0.0 or s2 <= 0.0:
         return 0.0
     return (s1 * s1) / s2
 
@@ -89,10 +91,7 @@ def robust_summary(values: Sequence[float], weights: Sequence[float] | None = No
         return native
     v, w = _clean_vw(values, weights)
     if v.size == 0:
-        w_raw = np.ones(n_raw, dtype=np.float64) if weights is None else np.maximum(0.0, np.asarray(weights, dtype=np.float64))
-        s1 = float(np.sum(w_raw))
-        s2 = float(np.dot(w_raw, w_raw))
-        n_eff = (s1 * s1) / s2 if (s1 > 0.0 and s2 > 0.0) else 0.0
+        n_eff = float(n_raw) if weights is None else effective_sample_size(weights)
         return {"median": 0.0, "mad": 0.0, "q10": 0.0, "q90": 0.0, "n": n_raw, "n_eff": round(n_eff, 3)}
 
     order = np.argsort(v)
@@ -109,10 +108,7 @@ def robust_summary(values: Sequence[float], weights: Sequence[float] | None = No
     if weights is None:
         n_eff = float(n_raw)
     else:
-        w_pos = np.maximum(0.0, np.asarray(weights, dtype=np.float64))
-        s1 = float(np.sum(w_pos))
-        s2 = float(np.dot(w_pos, w_pos))
-        n_eff = (s1 * s1) / s2 if (s1 > 0.0 and s2 > 0.0) else 0.0
+        n_eff = effective_sample_size(weights)
 
     return {
         "median": round(float(med), 4),

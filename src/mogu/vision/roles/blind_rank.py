@@ -11,7 +11,7 @@ from typing import Any
 from mogu.compose.candidates import CandidateRecord, anonymize_candidates_for_blind_rank
 from mogu.vision.panels import generate_blind_rank_sheet
 from mogu.vision.provider import VLMProvider
-from mogu.vision.verdicts import validate_verdict_consistency
+from mogu.vision.verdicts import HARD_VETO_CODES, validate_verdict_consistency
 
 RUBRIC_PATH = Path(__file__).resolve().parent.parent / "rubrics" / "blind_rank_1.0.md"
 PROMPT_VERSION = "blind_rank_1.0"
@@ -115,8 +115,12 @@ def run_blind_rank(
         )
         rev_verdict = dict(rev_resp.parsed_json)
         rev_winner_label = rev_verdict.get("winner")
-        rev_hard_veto = rev_verdict.get("hard_veto") or []
-        rev_needs_human = bool(rev_verdict.get("needs_human", False))
+        rev_checklist = rev_verdict.get("checklist") or {}
+        rev_hard_veto = sorted(
+            set(rev_verdict.get("hard_veto") or [])
+            | {c for c in HARD_VETO_CODES if isinstance(rev_checklist, dict) and rev_checklist.get(c) is True}
+        )
+        rev_needs_human = rev_verdict.get("needs_human") is True
         consistent = (
             not rev_hard_veto
             and not rev_needs_human
