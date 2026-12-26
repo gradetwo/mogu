@@ -14,6 +14,7 @@ the source GlyphIR (bad boolean union, missing contour, wrong metrics, etc.).
 
 from __future__ import annotations
 
+from functools import lru_cache
 import json
 from mogu.ir.canonical import atomic_write_json
 import math
@@ -33,11 +34,21 @@ DEFAULT_MIN_CONFIDENCE = 0.62
 DEFAULT_MAX_WIDTH_ERR = 0.45
 
 
+@lru_cache(maxsize=32)
+def _load_truetype_font(ttf_path_str: str, size: int, mtime_ns: int) -> ImageFont.FreeTypeFont:
+    return ImageFont.truetype(ttf_path_str, size=size)
+
+
 def render_ttf_glyph_image(ttf_path: str | Path, char: str, out_path: str | Path, *, size: int = 192, pad: int = 24) -> Path:
     """Render one glyph from the compiled TTF as black ink on white background."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    font = ImageFont.truetype(str(ttf_path), size=int(size))
+    ttf_p = Path(ttf_path)
+    try:
+        mtime_ns = ttf_p.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    font = _load_truetype_font(str(ttf_p), int(size), mtime_ns)
     canvas = Image.new("L", (int(size) + 2 * int(pad), int(size) + 2 * int(pad)), 255)
     draw = ImageDraw.Draw(canvas)
     try:
@@ -49,7 +60,7 @@ def render_ttf_glyph_image(ttf_path: str | Path, char: str, out_path: str | Path
     target = int(size)
     if w > target or h > target:
         scale = min(target / w, target / h)
-        font = ImageFont.truetype(str(ttf_path), size=max(8, int(size * scale)))
+        font = _load_truetype_font(str(ttf_p), max(8, int(size * scale)), mtime_ns)
         bbox = draw.textbbox((0, 0), char, font=font)
         w, h = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
     x = (canvas.width - w) // 2 - bbox[0]
@@ -61,7 +72,7 @@ def render_ttf_glyph_image(ttf_path: str | Path, char: str, out_path: str | Path
 
 def _select_chars(ttf_path: Path, chars: Iterable[str] | None, limit: int) -> list[str]:
     if chars:
-        return [c for c in chars if str(c)][: max(1, int(limit))]
+        return [str(c) for c in chars if c is not None and len(str(c)) == 1][: max(1, int(limit))]
     tt = TTFont(str(ttf_path))
     try:
         cmap = tt.getBestCmap() or {}
@@ -78,6 +89,15 @@ def _select_chars(ttf_path: Path, chars: Iterable[str] | None, limit: int) -> li
     # Even deterministic coverage across the compiled charset.
     idxs = sorted({int(round(i * (len(all_chars) - 1) / max(1, n - 1))) for i in range(n)})
     return [all_chars[i] for i in idxs]
+
+
+def _safe_int(raw: Any, default: int = 0) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return default
 
 
 def _evaluate_quality(
@@ -98,6 +118,9 @@ def _evaluate_quality(
         if raw is None:
             flags.append(f"missing_metric:{key}")
             return fail_default
+        if isinstance(raw, bool):
+            flags.append(f"invalid_metric:{key}")
+            return fail_default
         try:
             v = float(raw)
         except (TypeError, ValueError):
@@ -113,7 +136,10 @@ def _evaluate_quality(
         if raw is None:
             flags.append(f"missing_metric:{key}")
             return False
-        return bool(raw)
+        if not isinstance(raw, bool):
+            flags.append(f"invalid_metric:{key}")
+            return False
+        return raw
 
     loss = _req_float(metrics, "total_loss", 1.5)
     iou = _req_float(metrics, "soft_iou", 0.0)
@@ -162,8 +188,8 @@ def _evaluate_quality(
     struct_term = 1.0 if topo_ok and count_ok else 0.5
     score = max(0.0, min(1.0, 0.45 * iou + 0.25 * energy_term + 0.20 * conf + 0.10 * struct_term))
     hints: list[str] = []
-    exp_s = int(metrics.get("expected_strokes") or 0)
-    act_s = int(metrics.get("actual_strokes") or 0)
+    exp_s = _safe_int(metrics.get("expected_strokes"), 0)
+    act_s = _safe_int(metrics.get("actual_strokes"), 0)
     if not count_ok and exp_s and act_s:
         hints.append("stroke_count_mismatch: rebuild glyph from source IR or constrain stroke count")
     if not topo_ok:

@@ -6,6 +6,7 @@ rhythm without flattening calligraphic personality.
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 import math
 from typing import Any
@@ -14,9 +15,43 @@ import cv2
 import numpy as np
 
 
+@lru_cache(maxsize=8)
+def _coord_ramp(grid_size: int) -> np.ndarray:
+    return np.arange(grid_size, dtype=np.float32)
+
+
+def _signed_area_np(arr: np.ndarray) -> float:
+    """Compute signed shoelace area (>0 CCW outer contour, <0 CW interior hole)."""
+    x = arr[:, 0]
+    y = arr[:, 1]
+    return 0.5 * float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
+
+
+def _prepare_contours(
+    contours: list[list[list[float]]],
+) -> tuple[list[np.ndarray], np.ndarray]:
+    """Convert contours into 2D float64 arrays and a single stacked point matrix."""
+    arrs: list[np.ndarray] = []
+    valid_parts: list[np.ndarray] = []
+    for c in contours:
+        if not c:
+            arrs.append(np.empty((0, 2), dtype=np.float64))
+            continue
+        pts_c = [p[:2] for p in c if len(p) >= 2]
+        if not pts_c:
+            arrs.append(np.empty((0, 2), dtype=np.float64))
+            continue
+        arr = np.asarray(pts_c, dtype=np.float64)
+        arrs.append(arr)
+        valid_parts.append(arr)
+    if not valid_parts:
+        return arrs, np.empty((0, 2), dtype=np.float64)
+    return arrs, np.vstack(valid_parts)
+
+
 def compute_enclosure_ratio(contours: list[list[list[float]]]) -> float:
     """Estimate how closely the glyph outer boundary hugs its bounding box (high for 口/日/国)."""
-    pts = np.asarray([p for c in contours for p in c if len(p) >= 2], dtype=np.float64)
+    _, pts = _prepare_contours(contours)
     if len(pts) < 3:
         return 0.0
     x0, y0 = float(np.min(pts[:, 0])), float(np.min(pts[:, 1]))
@@ -45,19 +80,15 @@ def optical_face_scale(
     return float(max(0.88, min(1.08, raw)))
 
 
-def compute_hybrid_optical_gravity(
-    contours: list[list[list[float]]],
+def _compute_hybrid_optical_gravity_prepared(
+    arrs: list[np.ndarray],
+    pts: np.ndarray,
+    hull: np.ndarray,
     *,
     upm: float = 1000.0,
     grid_size: int = 64,
 ) -> tuple[float, float]:
-    """Compute hybrid optical gravity center: 0.45 * g_convex_hull + 0.55 * g_(G_sigma * I)."""
-    pts = np.asarray([p for c in contours for p in c if len(p) >= 2], dtype=np.float64)
-    if len(pts) < 3:
-        return (upm * 0.5, upm * 0.5)
-
     # 1. Convex hull centroid
-    hull = cv2.convexHull(pts.astype(np.float32))
     m_hull = cv2.moments(hull)
     if abs(m_hull["m00"]) > 1e-6:
         hx = float(m_hull["m10"] / m_hull["m00"])
@@ -65,25 +96,54 @@ def compute_hybrid_optical_gravity(
     else:
         hx, hy = float(np.mean(pts[:, 0])), float(np.mean(pts[:, 1]))
 
-    # 2. Gaussian-blurred ink mass centroid
+    # 2. Hole-aware Gaussian-blurred ink mass centroid
+    # Outer contours have signed area > 0 (CCW in IR space) and interior holes have area < 0 (CW).
+    # Drawing largest |area| first ensures outer contours, holes, and nested islands (e.g. 回/国)
+    # composite cleanly. If all contours have negative area (unoriented/reversed input), treat all as ink.
     scale = grid_size / max(1.0, float(upm))
     canvas = np.zeros((grid_size, grid_size), dtype=np.float32)
-    for c in contours:
-        if len(c) < 3:
+    polys: list[tuple[float, np.ndarray]] = []
+    for arr in arrs:
+        if len(arr) < 3:
             continue
-        arr = np.round(np.asarray(c, dtype=np.float32) * scale).astype(np.int32)
-        arr = np.clip(arr, 0, grid_size - 1)
-        cv2.fillPoly(canvas, [arr], 1.0)
+        polys.append((_signed_area_np(arr), arr))
+
+    has_positive = any(area > 0.0 for area, _ in polys)
+    polys.sort(key=lambda item: abs(item[0]), reverse=True)
+    for area, arr in polys:
+        poly_px = np.rint(arr * scale).astype(np.int32)
+        np.clip(poly_px, 0, grid_size - 1, out=poly_px)
+        fill_val = 0.0 if (has_positive and area < 0.0) else 1.0
+        cv2.fillPoly(canvas, [poly_px], fill_val)
+
     blurred = cv2.GaussianBlur(canvas, (7, 7), 1.8)
-    total_mass = float(np.sum(blurred))
+    col_mass = blurred.sum(axis=0)
+    total_mass = float(col_mass.sum())
     if total_mass > 1e-6:
-        ys, xs = np.indices(blurred.shape, dtype=np.float32)
-        ix = float(np.sum(xs * blurred) / total_mass) / scale
-        iy = float(np.sum(ys * blurred) / total_mass) / scale
+        ramp = _coord_ramp(grid_size)
+        row_mass = blurred.sum(axis=1)
+        ix = float(np.dot(col_mass, ramp) / total_mass) / scale
+        iy = float(np.dot(row_mass, ramp) / total_mass) / scale
     else:
         ix, iy = hx, hy
 
     return (0.45 * hx + 0.55 * ix, 0.45 * hy + 0.55 * iy)
+
+
+def compute_hybrid_optical_gravity(
+    contours: list[list[list[float]]],
+    *,
+    upm: float = 1000.0,
+    grid_size: int = 64,
+) -> tuple[float, float]:
+    """Compute hybrid optical gravity center: 0.45 * g_convex_hull + 0.55 * g_(G_sigma * I)."""
+    arrs, pts = _prepare_contours(contours)
+    if len(pts) < 3:
+        return (upm * 0.5, upm * 0.5)
+    hull = cv2.convexHull(pts.astype(np.float32))
+    return _compute_hybrid_optical_gravity_prepared(
+        arrs, pts, hull, upm=upm, grid_size=grid_size
+    )
 
 
 def homogenize_glyph_contours(
@@ -101,7 +161,7 @@ def homogenize_glyph_contours(
     """Apply optical face equalization, hybrid gravity alignment, and bidirectional homogenization."""
     if not contours:
         return contours
-    pts = np.asarray([p for c in contours for p in c if len(p) >= 2], dtype=np.float64)
+    arrs, pts = _prepare_contours(contours)
     if len(pts) < 3:
         return contours
 
@@ -123,8 +183,11 @@ def homogenize_glyph_contours(
             sx = math.sqrt(target_ar / ar)
             sy = 1.0 / sx
 
-    # 2. Optical face-size equalization
-    enc = compute_enclosure_ratio(contours)
+    # 2. Optical face-size equalization (reuse single convex hull for enclosure & gravity)
+    hull = cv2.convexHull(pts.astype(np.float32))
+    bbox_area = max(1.0, (x1 - x0) * (y1 - y0))
+    hull_area = float(cv2.contourArea(hull)) if len(hull) >= 3 else 0.0
+    enc = float(max(0.0, min(1.0, hull_area / bbox_area)))
     face_s = optical_face_scale(stroke_count, enc)
     strength = exemplar_taming if is_authentic else 1.0
     eff_s = 1.0 + (face_s - 1.0) * strength
@@ -140,7 +203,7 @@ def homogenize_glyph_contours(
         rhythm_dy = u2 * 12.0 * synth_rhythm
         rhythm_s = 1.0 + u3 * 0.025 * synth_rhythm
 
-    gx, gy = compute_hybrid_optical_gravity(contours, upm=upm)
+    gx, gy = _compute_hybrid_optical_gravity_prepared(arrs, pts, hull, upm=upm)
     tx, ty = float(target_centroid[0]) + rhythm_dx, float(target_centroid[1]) + rhythm_dy
     align_w = exemplar_taming if is_authentic else 0.75
     dx = (tx - gx) * align_w
@@ -148,13 +211,20 @@ def homogenize_glyph_contours(
 
     scale_x = sx * eff_s * rhythm_s
     scale_y = sy * eff_s * rhythm_s
+    off_x = gx * (1.0 - scale_x) + dx
+    off_y = gy * (1.0 - scale_y) + dy
 
     out: list[list[list[float]]] = []
-    for c in contours:
-        new_c: list[list[float]] = []
-        for p in c:
-            nx = gx + (float(p[0]) - gx) * scale_x + dx
-            ny = gy + (float(p[1]) - gy) * scale_y + dy
-            new_c.append([round(nx, 2), round(ny, 2)])
-        out.append(new_c)
+    for arr in arrs:
+        if len(arr) == 0:
+            out.append([])
+            continue
+        scaled = np.empty_like(arr)
+        np.multiply(arr[:, 0], scale_x, out=scaled[:, 0])
+        scaled[:, 0] += off_x
+        np.round(scaled[:, 0], 2, out=scaled[:, 0])
+        np.multiply(arr[:, 1], scale_y, out=scaled[:, 1])
+        scaled[:, 1] += off_y
+        np.round(scaled[:, 1], 2, out=scaled[:, 1])
+        out.append(scaled.tolist())
     return out

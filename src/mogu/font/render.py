@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tempfile
 from pathlib import Path
@@ -43,14 +44,16 @@ def _cell_topology(
         try:
             n_ink, _ = _cv2.connectedComponents(ink, connectivity=8)
             ink_comps = max(0, int(n_ink) - 1)
+            if ink_comps == 0:
+                return 0, 0
             bg = np.subtract(1, ink, dtype=np.uint8)
             n_bg, labels = _cv2.connectedComponents(bg, connectivity=4)
-            if n_bg <= 2:
+            if n_bg <= 1:
                 return ink_comps, 0
-            border = set(np.unique(labels[0, :]).tolist())
-            border.update(np.unique(labels[-1, :]).tolist())
-            border.update(np.unique(labels[:, 0]).tolist())
-            border.update(np.unique(labels[:, -1]).tolist())
+            border = set(labels[0, :].tolist())
+            border.update(labels[-1, :].tolist())
+            border.update(labels[:, 0].tolist())
+            border.update(labels[:, -1].tolist())
             holes = sum(1 for lab in range(1, int(n_bg)) if lab not in border)
             return ink_comps, int(holes)
         except Exception:  # noqa: BLE001
@@ -59,12 +62,16 @@ def _cell_topology(
         try:
             _, n_ink = _ndimage.label(ink, structure=np.ones((3, 3), dtype=int))
             ink_comps = max(0, int(n_ink))
+            if ink_comps == 0:
+                return 0, 0
             bg = 1 - ink
             bg_lab, n_bg = _ndimage.label(bg)
-            border = set(np.unique(bg_lab[0, :]).tolist())
-            border.update(np.unique(bg_lab[-1, :]).tolist())
-            border.update(np.unique(bg_lab[:, 0]).tolist())
-            border.update(np.unique(bg_lab[:, -1]).tolist())
+            if n_bg <= 0:
+                return ink_comps, 0
+            border = set(bg_lab[0, :].tolist())
+            border.update(bg_lab[-1, :].tolist())
+            border.update(bg_lab[:, 0].tolist())
+            border.update(bg_lab[:, -1].tolist())
             holes = sum(1 for lab in range(1, int(n_bg) + 1) if lab not in border)
             return ink_comps, int(holes)
         except Exception:  # noqa: BLE001
@@ -146,11 +153,18 @@ def verify_ttf_raster_ink(
                 blank_chars.append(ch)
                 issues.append("blank")
             else:
-                ink_comps, holes = _cell_topology(sub, ink_mask=ink_mask)
                 row_has = np.flatnonzero(ink_mask.any(axis=1))
                 col_has = np.flatnonzero(ink_mask.any(axis=0))
-                bbox_h = int(row_has[-1] - row_has[0] + 1) if row_has.size else 1
-                bbox_w = int(col_has[-1] - col_has[0] + 1) if col_has.size else 1
+                r0, r1 = int(row_has[0]), int(row_has[-1])
+                c0, c1 = int(col_has[0]), int(col_has[-1])
+                bbox_h = r1 - r0 + 1
+                bbox_w = c1 - c0 + 1
+                r_lo = r0 - 1 if r0 > 0 else 0
+                r_hi = r1 + 2 if r1 + 1 < cell else cell
+                c_lo = c0 - 1 if c0 > 0 else 0
+                c_hi = c1 + 2 if c1 + 1 < cell else cell
+                crop_mask = np.ascontiguousarray(ink_mask[r_lo:r_hi, c_lo:c_hi])
+                ink_comps, holes = _cell_topology(sub[r_lo:r_hi, c_lo:c_hi], ink_mask=crop_mask)
                 bbox_area = max(1, bbox_h * bbox_w)
                 bbox_ink_ratio = ink_px / float(bbox_area)
                 em_ink_ratio = ink_px / float(max(1, size * size))
@@ -302,16 +316,24 @@ def render_font_qa_sheets(
                 layout_hints = raw_hints
     except Exception:
         layout_hints = {}
+
     def _hint_float(key: str, default: float) -> float:
+        raw = layout_hints.get(key, default)
+        if isinstance(raw, bool):
+            return default
         try:
-            v = float(layout_hints.get(key, default))
-            return v if v == v and v > 0 else default
+            v = float(raw)
+            return v if math.isfinite(v) and v > 0 else default
         except (TypeError, ValueError):
             return default
+
     def _hint_opt(key: str) -> float | None:
+        raw = layout_hints.get(key)
+        if raw is None or isinstance(raw, bool):
+            return None
         try:
-            v = float(layout_hints.get(key))
-            return v if v == v and v >= 0 else None
+            v = float(raw)
+            return v if math.isfinite(v) and v >= 0 else None
         except (TypeError, ValueError):
             return None
 
