@@ -832,16 +832,9 @@ def register_lake_views(
                 pass
     if include_sqlite and db_path is not None and Path(db_path).exists():
         _load_sqlite_extension(con)
-        db = str(Path(db_path).resolve())
-        con_r = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        try:
-            sqlite_tables = [
-                str(r[0]) for r in con_r.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            ]
-        finally:
-            con_r.close()
+        db_p = Path(db_path).resolve()
+        db = str(db_p)
+        sqlite_tables = _cached_sqlite_tables(db_p)
         for t in sqlite_tables:
             if t in exported or t in native_names:
                 continue
@@ -1115,16 +1108,9 @@ def open_query_connection(
         register_lake_views(con, lake, db_path=db_path, include_sqlite=False)
     if include_sqlite and db_path is not None and Path(db_path).exists():
         _load_sqlite_extension(con)
-        db = str(Path(db_path).resolve())
-        con_r = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        try:
-            sqlite_tables = [
-                str(r[0]) for r in con_r.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            ]
-        finally:
-            con_r.close()
+        db_p = Path(db_path).resolve()
+        db = str(db_p)
+        sqlite_tables = _cached_sqlite_tables(db_p)
         native = set(native_table_names(lake)) if lake else set()
         for t in sqlite_tables:
             if t in native:
@@ -1141,6 +1127,40 @@ def open_query_connection(
 
 _QUERY_CACHE = threading.local()
 _QUERY_CACHE_MAX = 4
+_QUERY_CACHE_LOCK = threading.Lock()
+_QUERY_CACHE_GEN: dict[str, int] = {"*": 0}
+_SQLITE_TABLES_CACHE: dict[tuple[str, int, int, int, int], list[str]] = {}
+
+
+def _sqlite_stat_key(db_p: Path) -> tuple[str, int, int, int, int]:
+    st = db_p.stat()
+    wal = Path(f"{db_p}-wal")
+    if wal.exists():
+        wst = wal.stat()
+        return (str(db_p), st.st_mtime_ns, st.st_size, wst.st_mtime_ns, wst.st_size)
+    return (str(db_p), st.st_mtime_ns, st.st_size, 0, 0)
+
+
+def _cached_sqlite_tables(db_p: Path) -> list[str]:
+    key = _sqlite_stat_key(db_p)
+    with _QUERY_CACHE_LOCK:
+        cached = _SQLITE_TABLES_CACHE.get(key)
+        if cached is not None:
+            return list(cached)
+    con_r = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
+    try:
+        tables = [
+            str(r[0]) for r in con_r.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+        ]
+    finally:
+        con_r.close()
+    with _QUERY_CACHE_LOCK:
+        if len(_SQLITE_TABLES_CACHE) > 32:
+            _SQLITE_TABLES_CACHE.clear()
+        _SQLITE_TABLES_CACHE[key] = list(tables)
+    return tables
 
 
 def _lake_cache_signature(
@@ -1167,7 +1187,15 @@ def _lake_cache_signature(
                     items.append((child.name, st.st_mtime_ns, st.st_size))
     if include_sqlite and db_path is not None and db_path.exists():
         st = db_path.stat()
-        items.append(("sqlite", st.st_mtime_ns, st.st_size))
+        wal = Path(f"{db_path}-wal")
+        if wal.exists():
+            wst = wal.stat()
+            items.append(("sqlite", st.st_mtime_ns, st.st_size, wst.st_mtime_ns, wst.st_size))
+        else:
+            items.append(("sqlite", st.st_mtime_ns, st.st_size, 0, 0))
+    lake_key = str(lake) if lake is not None else ""
+    with _QUERY_CACHE_LOCK:
+        items.append(("gen", _QUERY_CACHE_GEN.get("*", 0), _QUERY_CACHE_GEN.get(lake_key, 0)))
     return tuple(items)
 
 
@@ -1208,11 +1236,16 @@ def _get_cached_query_connection(
 
 
 def close_cached_query_connections(lake_dir: str | Path | None = None) -> None:
-    """Close thread-local cached DuckDB query connections (all or for one lake)."""
+    """Close thread-local cached DuckDB query connections and bump cross-thread generation."""
+    target = str(Path(lake_dir).resolve()) if lake_dir is not None else None
+    with _QUERY_CACHE_LOCK:
+        if target is None:
+            _QUERY_CACHE_GEN["*"] = _QUERY_CACHE_GEN.get("*", 0) + 1
+        else:
+            _QUERY_CACHE_GEN[target] = _QUERY_CACHE_GEN.get(target, 0) + 1
     cache: dict[tuple[str, str, bool], tuple[tuple[Any, ...], Any]] | None = getattr(_QUERY_CACHE, "conns", None)
     if not cache:
         return
-    target = str(Path(lake_dir).resolve()) if lake_dir is not None else None
     for k in list(cache.keys()):
         if target is None or k[0] == target:
             _, con = cache.pop(k, (None, None))

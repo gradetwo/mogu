@@ -337,6 +337,14 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
     return out
 
 
+def build_stage2_glyph_id(master_id: str, source_id: Any, char: str, record_id: Any) -> str:
+    """Build deterministic canonical glyph_id shared by converter and ingest pruning."""
+    src_clean = str(source_id or "").strip() or "unknown_source"
+    rec_clean = str(record_id or "").strip()
+    rec_key = hashlib.sha1(rec_clean.encode("utf-8")).hexdigest()[:16]
+    return f"{master_id}/{src_clean}/{char}/{rec_key}"
+
+
 def stage2_row_to_glyph_ir(
     row: dict[str, Any],
     *,
@@ -421,8 +429,7 @@ def stage2_row_to_glyph_ir(
             and conf >= float(min_confidence)
         )
 
-    rec_key = hashlib.sha1(record_id.encode("utf-8")).hexdigest()[:16]
-    glyph_id = f"{master_id}/{source_id}/{ch}/{rec_key}"
+    glyph_id = build_stage2_glyph_id(master_id, source_id, ch, record_id)
     ir: dict[str, Any] = {
         "schema_version": "callig-ir/2.0",
         "glyph_id": glyph_id,
@@ -736,9 +743,10 @@ def ingest_stage2_glyphs(
     sample_glyphs: list[dict[str, str]] = []
     seen = 0
     persisted = 0
+    master_clean = str(master or "").strip() or None
     full_refresh = bool(
         force
-        and master is None
+        and master_clean is None
         and limit is None
         and (not script_list or set(script_list) == set(CANONICAL_SCRIPTS))
     )
@@ -777,10 +785,7 @@ def ingest_stage2_glyphs(
                 master_id = master_key_for(callig, script) if callig else f"unattributed_{script}"
                 source_sha = _stage2_source_sha256(row)
                 if len(ch) == 1:
-                    _rk = hashlib.sha1(str(row.get('record_id') or '').encode('utf-8')).hexdigest()[:16]
-                    gid = f"{master_id}/{str(row.get('source_id') or 'unknown_source')}/{ch}/{_rk}"
-                    if full_refresh:
-                        candidate_gids.add(gid)
+                    gid = build_stage2_glyph_id(master_id, row.get("source_id"), ch, row.get("record_id"))
                     if not force and gid in existing_hashes:
                         if existing_hashes[gid] == source_sha:
                             counts["skipped_existing"] += 1
@@ -802,6 +807,8 @@ def ingest_stage2_glyphs(
                     counts["failed"] += 1
                     failed_reasons[str(reason or "unknown")] += 1
                     continue
+                if full_refresh:
+                    candidate_gids.add(str(ir["glyph_id"]))
                 script = str(ir["script"])
                 ir_path = cfg.paths.glyphs_dir / "corpus" / script / f"{safe_filename(str(row['record_id']))}.json"
                 pending.append((ir, ir_path, source_sha))
@@ -900,9 +907,11 @@ def ingest_stage2_glyphs(
                 pass
 
     pruned_stale = 0
-    if full_refresh:
-        # A full forced rebuild must not leave GlyphIR rows from older runs whose
-        # source records are now below the Stage 0 production-eligibility gate.
+    if full_refresh and candidate_gids:
+        # A full forced rebuild must not leave corpus-bridge GlyphIR rows from older
+        # runs whose source records are now below the Stage 0 production-eligibility
+        # gate, while never touching non-corpus (fit_ingest/curated) rows or wiping
+        # the table on an unexpectedly empty query.
         with repo.transaction():
             repo.conn.execute("DROP TABLE IF EXISTS temp._ingest_keep_glyphs")
             repo.conn.execute(
@@ -915,7 +924,8 @@ def ingest_stage2_glyphs(
                     [(g,) for g in batch[i:i + 5000]],
                 )
             cur = repo.conn.execute(
-                "DELETE FROM glyphs WHERE glyph_id NOT IN (SELECT glyph_id FROM temp._ingest_keep_glyphs)"
+                "DELETE FROM glyphs WHERE fit_run_id = ? AND glyph_id NOT IN (SELECT glyph_id FROM temp._ingest_keep_glyphs)",
+                (BRIDGE_RUN_ID,),
             )
             pruned_stale = int(cur.rowcount if cur.rowcount is not None else 0)
             repo.conn.execute("DROP TABLE temp._ingest_keep_glyphs")

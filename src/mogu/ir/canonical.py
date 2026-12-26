@@ -58,7 +58,7 @@ def validate_affine_invertible(matrix: list[list[float]]) -> float:
         if not isinstance(row, list) or len(row) != 3:
             raise ValueError("Each row of source_to_em must have length 3")
         for v in row:
-            if not isinstance(v, (int, float)) or not math.isfinite(float(v)):
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(float(v)):
                 raise ValueError(f"Non-finite entry in source_to_em: {v}")
     a, b = float(matrix[0][0]), float(matrix[0][1])
     c, d = float(matrix[1][0]), float(matrix[1][1])

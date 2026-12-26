@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -53,7 +54,11 @@ def normalize_nib_ar(val: float) -> tuple[float, bool]:
     Values > 1.0 (major/minor aspect ratio, e.g. 2.2) are inverted to 1.0 / val so flat nibs
     are never silently clipped to a circular 1.0 brush by yanshi.
     """
+    if isinstance(val, bool):
+        return 1.0, True
     v = float(val)
+    if not math.isfinite(v) or v <= 0.0:
+        return 1.0, True
     changed = False
     if v > 1.0:
         v = 1.0 / v
@@ -76,6 +81,8 @@ def rasterize_weight_map(
     scale = size / 1000.0
     for bbox in bboxes_em:
         if len(bbox) != 4:
+            continue
+        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)) for v in bbox):
             continue
         x0 = max(0, min(size - 1, int(round(bbox[0] * scale))))
         y0 = max(0, min(size - 1, int(round(bbox[1] * scale))))

@@ -694,7 +694,9 @@ def map_template_to_box(
         try:
             src_w = max(40.0, float(src_bbox[2]) - float(src_bbox[0]))
             src_h = max(40.0, float(src_bbox[3]) - float(src_bbox[1]))
-            width_scale = min(1.0, max(0.25, min(bw, bh) / min(src_w, src_h)))
+            area_scale = math.sqrt((bw * bh) / max(1.0, src_w * src_h))
+            axis_scale = min(bw / src_w, bh / src_h)
+            width_scale = min(1.0, max(0.25, min(area_scale, max(axis_scale, 0.5 * area_scale))))
         except (TypeError, ValueError):
             width_scale = 1.0
     max_w_em = max(12.0, 0.18 * min(bw, bh))
@@ -715,10 +717,24 @@ def map_template_to_box(
         if len(pts) < 2:
             continue
         # Radius conservation: prefer original observed em width instead of scaling by box Jacobian
-        if idx < len(widths_em_raw) and float(widths_em_raw[idx]) > 0.0:
-            base_w = float(widths_em_raw[idx]) * width_scale * width_mul
-        elif idx < len(widths_norm_raw):
-            base_w = float(widths_norm_raw[idx]) * span * width_mul
+        raw_wem = widths_em_raw[idx] if idx < len(widths_em_raw) else None
+        raw_wnorm = widths_norm_raw[idx] if idx < len(widths_norm_raw) else None
+        if (
+            raw_wem is not None
+            and not isinstance(raw_wem, bool)
+            and isinstance(raw_wem, (int, float))
+            and math.isfinite(float(raw_wem))
+            and float(raw_wem) > 0.0
+        ):
+            base_w = float(raw_wem) * width_scale * width_mul
+        elif (
+            raw_wnorm is not None
+            and not isinstance(raw_wnorm, bool)
+            and isinstance(raw_wnorm, (int, float))
+            and math.isfinite(float(raw_wnorm))
+            and float(raw_wnorm) > 0.0
+        ):
+            base_w = float(raw_wnorm) * span * width_mul
         else:
             base_w = 32.0 * width_mul
         w_em = max(8.0, min(180.0, max_w_em, base_w))

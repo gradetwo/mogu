@@ -526,8 +526,13 @@ def _category_build_char_record(
         def _width_ratios(ir: dict[str, Any]) -> tuple[float, float]:
             ratios: list[float] = []
             for st in ir.get("strokes") or []:
-                ws = [float(w) for w in (st.get("widths_em") or []) if isinstance(w, (int, float))]
-                wmean = float(np.mean(ws)) if ws else float(st.get("width_mean_em") or 24.0)
+                ws = [
+                    float(w) for w in (st.get("widths_em") or [])
+                    if not isinstance(w, bool) and isinstance(w, (int, float)) and math.isfinite(float(w))
+                ]
+                raw_wm = st.get("width_mean_em")
+                fallback_wm = float(raw_wm) if (not isinstance(raw_wm, bool) and isinstance(raw_wm, (int, float)) and math.isfinite(float(raw_wm))) else 24.0
+                wmean = float(np.mean(ws)) if ws else fallback_wm
                 km = kind_width_med.get(str(st.get("kind") or ""), overall_width)
                 ratios.append(wmean / max(8.0, km))
             if not ratios:
@@ -586,22 +591,21 @@ def _category_build_char_record(
             cand_curves = [c for c, _ in cand_resampled]
             cand_kinds = [st["kind"] for st in cand_strokes]
             cand_widths = [float(np.mean(w)) for _, w in cand_resampled]
-            # Allow reversed stroke direction: some fitted skeletons store a stroke
-            # backwards; without reversal both endpoints pull the mean into a loop.
-            cand_curves_aug = cand_curves + [c[::-1].copy() for c in cand_curves]
-            cand_kinds_aug = cand_kinds + list(cand_kinds)
-            cand_widths_aug = cand_widths + list(cand_widths)
+            # Allow reversed stroke direction inside the n x m matrix so rel_j
+            # order weights stay exact and no physical stroke can double-match.
             matches = match_strokes_hungarian(
                 ref_curves,
-                cand_curves_aug,
+                cand_curves,
                 ref_kinds=ref_kinds,
-                cand_kinds=cand_kinds_aug,
+                cand_kinds=cand_kinds,
+                allow_reverse=True,
             )
-            for r_idx, c_idx, cost in matches:
+            for r_idx, c_idx, cost, is_rev in matches:
                 if cost > max_match_cost:
                     continue
-                aligned_curves[r_idx].append(cand_curves_aug[c_idx])
-                aligned_widths[r_idx].append(cand_widths_aug[c_idx])
+                curve_sel = cand_curves[c_idx][::-1].copy() if is_rev else cand_curves[c_idx]
+                aligned_curves[r_idx].append(curve_sel)
+                aligned_widths[r_idx].append(cand_widths[c_idx])
                 aligned_weights[r_idx].append(ir_w)
 
         out_strokes = []
@@ -613,14 +617,15 @@ def _category_build_char_record(
             widths = aligned_widths[s_idx]
             swts = np.asarray(aligned_weights[s_idx], dtype=np.float64)
             swts_norm = swts / max(1e-9, float(np.sum(swts)))
-            pca = compute_pca_modes(curves, max_modes=4, weights=swts)
             # Coordinate-wise median across compatible aligned curves: resistant to
             # the occasional outlier skeleton that still slips under the cost gate.
+            # Center PCA on the same median centerline so basis and emitted mean match.
             curve_arr = np.stack(curves, axis=0)
             median_cl = np.median(curve_arr, axis=0)
+            pca = compute_pca_modes(curves, max_modes=4, weights=swts, center=median_cl)
             cl_mean_out = [[round(float(x), 2), round(float(y), 2)] for x, y in median_cl]
             diff = curve_arr - median_cl[None, :, :]
-            robust_std = float(np.sqrt(np.mean(np.sum(diff * diff, axis=2)))) if len(curves) > 1 else 0.0
+            robust_std = float(np.sqrt(np.sum(swts_norm[:, None] * np.sum(diff * diff, axis=2)) / max(1, median_cl.shape[0]))) if len(curves) > 1 else 0.0
             kind = str(ref_st.get("kind") or "")
             km = kind_width_med.get(kind, overall_width)
             w_med = float(np.median(np.asarray(widths, dtype=np.float64))) if widths else 24.0
@@ -670,9 +675,28 @@ def _category_build_char_record(
         source = "mixed"
         backoff_levels = [1] * len(comps)
         ir0 = obs_irs[0]
+        kind_width_med_1: dict[str, float] = {}
+        for k_name, k_rec in (stroke_stats or {}).items():
+            if not isinstance(k_rec, dict):
+                continue
+            wm = k_rec.get("width_mean_em")
+            if isinstance(wm, dict) and wm.get("median") is not None:
+                try:
+                    val = float(wm["median"])
+                    if math.isfinite(val) and val > 0.0:
+                        kind_width_med_1[str(k_name)] = val
+                except (TypeError, ValueError):
+                    continue
+        overall_w_1 = float(np.median(np.asarray(list(kind_width_med_1.values()), dtype=np.float64))) if kind_width_med_1 else 70.0
         out_strokes = []
         for s_idx, st in enumerate(ir0["strokes"]):
             c_k, w_k = resample_centerline(st["centerline_em"], st["widths_em"], k=16)
+            kind = str(st.get("kind") or "")
+            km = kind_width_med_1.get(kind, overall_w_1)
+            raw_w = float(np.mean(w_k)) if len(w_k) else 24.0
+            if not math.isfinite(raw_w):
+                raw_w = 24.0
+            clamped_w = round(min(min(2.0 * km, 160.0), max(max(8.0, 0.30 * km), raw_w)), 2)
             out_strokes.append({
                 "index": s_idx + 1,
                 "kind": st["kind"],
@@ -680,7 +704,7 @@ def _category_build_char_record(
                 "n": 1,
                 "centerline_mean_em": c_k.round(2).tolist(),
                 "centerline_std_em": 0.0,
-                "width_mean_em": round(float(np.mean(w_k)), 2),
+                "width_mean_em": clamped_w,
                 "pca_modes": [],
             })
         c0 = float(ir0.get("quality", {}).get("confidence", 0.70))

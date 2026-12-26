@@ -827,18 +827,30 @@ def run_plate_pipeline(
                         res_summary = _lookup_residual_summary(
                             current_res_index, gid, g_idx, single_glyph=(r_num > 1 or len(glyph_rows) == 1)
                         )
-                        v, decision, _panel_info = run_fit_critic(
-                            critic,
-                            glyph_id=gid,
-                            ir_doc=ir_doc,
-                            target_path=t_path,
-                            render_path=r_path,
-                            out_dir=run_dir / "critic" / safe_gid / f"r{r_num}",
-                            gates=cfg.gates,
-                            round_num=r_num,
-                            residual_summary=res_summary,
-                            prev_overall=prev_overall,
-                        )
+                        try:
+                            v, decision, _panel_info = run_fit_critic(
+                                critic,
+                                glyph_id=gid,
+                                ir_doc=ir_doc,
+                                target_path=t_path,
+                                render_path=r_path,
+                                out_dir=run_dir / "critic" / safe_gid / f"r{r_num}",
+                                gates=cfg.gates,
+                                round_num=r_num,
+                                residual_summary=res_summary,
+                                prev_overall=prev_overall,
+                            )
+                        except Exception as critic_exc:  # noqa: BLE001
+                            repo.mark_accepted(gid, False, agent_review=None)
+                            repo.record_event(run_id, gid, "fit_critic_runtime_error", {"round": r_num, "error": str(critic_exc)})
+                            queue.enqueue(
+                                glyph_id=gid,
+                                reason=f"fit_critic_runtime_error_r{r_num}: {critic_exc}",
+                                evidence_paths=[str(run_dir / "critic" / safe_gid / f"r{r_num}")],
+                                agent_verdict_id=None,
+                                metadata={"item_type": "fit_critic_runtime_error", "round": r_num},
+                            )
+                            break
                     v.setdefault("inputs", {})["render_source"] = current_render_source
                     prev_overall = float((v.get("scores") or {}).get("overall", 0.0))
                     verdicts.append(v)
@@ -984,6 +996,7 @@ def evaluate_three_tier_funnel(
     master_id: str = "",
     script: str = "kai",
     max_energy_tier1: float = 0.28,
+    allow_unverified_fast_pass: bool = False,
 ) -> dict[str, Any]:
     """Stage 5 Three-Tier Funnel:
     - Tier 1: Zero-cost deterministic geometry gate (topology ok + low style energy) -> fast-pass to Tier 2.
@@ -1026,8 +1039,11 @@ def evaluate_three_tier_funnel(
                     tier3_queue.append(ch)
                 else:
                     tier2_accepted.append((ch, rec))
-    else:
+    elif allow_unverified_fast_pass:
         tier2_accepted = list(tier1_fast)
+    else:
+        # Fail-closed: never silently auto-accept Tier 1 candidates without a Tier 2 auditor.
+        tier3_queue.extend(ch for ch, _ in tier1_fast)
 
     return {
         "tier1_fast_count": len(tier1_fast),
@@ -1912,6 +1928,10 @@ def run_font_pipeline(
                     atomic_write_json(res.manifest_path, manifest_err)
             else:
                 yanshi_qa_status = "skipped_no_binary"
+                manifest_skip = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+                manifest_skip["yanshi_qa_status"] = "skipped_no_binary"
+                manifest_skip["yanshi_qa"] = {"status": "skipped_no_binary"}
+                atomic_write_json(res.manifest_path, manifest_skip)
 
         if blank_count > 0 or structural_count > 0:
             qa_status = "failed"
@@ -1942,6 +1962,8 @@ def run_font_pipeline(
                 f"blank_or_structural_glyph_defects:blank={raster_check.get('blank_chars', [])[:10]} "
                 f"structural={list(structural_issues.items())[:10]}"
             )
+            if quarantined_glyphs:
+                manifest_data["quarantined_glyphs"] = quarantined_glyphs
             atomic_write_json(res.manifest_path, manifest_data)
             repo.update_font_qa_status(res.build_id, qa_status)
             sm.transition("failed", payload={"qa_status": qa_status, "blank_count": raster_check.get("blank_count")})

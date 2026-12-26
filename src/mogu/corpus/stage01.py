@@ -178,7 +178,8 @@ def _background_normalized_ink_mask(mg: np.ndarray, polarity: str) -> np.ndarray
         return np.zeros(mg.shape, dtype=bool)
     k = int(max(9, min(h, w) * 0.22)) | 1
     k = max(3, min(k, (min(h, w) // 2) * 2 - 1))
-    med_k = max(3, min(9, (min(h, w) // 2) * 2 - 1))
+    med_cap = 5 if min(h, w) < 64 else 7
+    med_k = max(3, min(med_cap, (min(h, w) // 2) * 2 - 1))
     med = cv2.medianBlur(mg, int(med_k))
     # A wide Gaussian is the robust local paper/stone baseline.  Morphological
     # dilation/closing was too easily saturated by bright speckles on rough paper
@@ -208,7 +209,7 @@ def _background_normalized_ink_mask(mg: np.ndarray, polarity: str) -> np.ndarray
     min_area = max(5, int(total * 0.0025))
     keep_idx = [i for i in range(1, n) if int(stats[i, cv2.CC_STAT_AREA]) >= min_area]
     if not keep_idx:
-        return m
+        return np.zeros(mg.shape, dtype=bool)
     lut = np.zeros(n, dtype=bool)
     lut[keep_idx] = True
     return lut[labels]
@@ -233,7 +234,7 @@ def _ink_candidate_quality(m: np.ndarray) -> float:
         + max(0.0, er - 0.45) * 1.2
         + er * 0.15
         + abs(ir - 0.22) * 0.8
-        + max(0.0, 0.05 - ir) * 60.0
+        + max(0.0, 0.05 - ir) * (21.0 if (sig <= 4 and lr >= 0.70) else 60.0)
         + min(int(n_comp), 60) * 0.005
     )
     if ir > 0.62:
@@ -287,22 +288,25 @@ def _select_ink_mask_details(
     # fragmented/noisy, and accept the candidate only when it preserves the main ink
     # mass.  Clean crops keep byte-identical masks to previous pipeline revisions.
     noisy = (n0 > 12) or (sig0 > 6) or (lr0 < 0.55) or (ink0 > 0.50 * mg.size)
-    if pol == "light_ink":
+    er0 = float(m[:2].mean() + m[-2:].mean() + m[:, :2].mean() + m[:, -2:].mean()) / 4.0
+    ir0 = float(ink0) / max(1, mg.size)
+    if pol == "light_ink" and (noisy or er0 > 0.35 or ir0 < 0.06):
         # Legacy border-penalty scoring can invert tightly cropped dark glyphs on
         # textured paper (it selects the paper-grain as "light_ink").  For noisy
-        # light-ink candidates compare both polarities and both binarisers by
-        # glyph coherence before committing to a mask.
+        # or border-heavy light-ink candidates compare both polarities and both
+        # binarisers by glyph coherence before committing to a mask.
         candidates: dict[str, tuple[np.ndarray, str]] = {
             "otsu_dark": (dark, "dark_ink"),
             "otsu_light": (light, "light_ink"),
             "bg_dark": (_background_normalized_ink_mask(mg, "dark_ink"), "dark_ink"),
             "bg_light": (_background_normalized_ink_mask(mg, "light_ink"), "light_ink"),
         }
-        scores = {name: round(_ink_candidate_quality(cm), 4) for name, (cm, _cp) in candidates.items()}
-        best_name = min(scores, key=lambda name: (scores[name], 0 if name == "bg_" + pol else 1))
+        raw_scores = {name: _ink_candidate_quality(cm) for name, (cm, _cp) in candidates.items()}
+        scores = {name: round(val, 4) for name, val in raw_scores.items()}
+        best_name = min(raw_scores, key=lambda name: (raw_scores[name], 0 if name == "bg_" + pol else 1))
         best_m, best_pol = candidates[best_name]
-        orig_score = _ink_candidate_quality(m)
-        switched = bool(scores[best_name] + 1e-6 < orig_score)
+        orig_score = raw_scores["otsu_light"]
+        switched = bool(best_name != "otsu_light" and raw_scores[best_name] + 1e-6 < orig_score)
         if switched:
             m, pol = best_m, best_pol
             n1, _sig1, _lr1, _ink1 = _mask_component_stats(m)
@@ -316,23 +320,24 @@ def _select_ink_mask_details(
         }
     elif noisy and pol != "flat":
         cand = _background_normalized_ink_mask(mg, pol)
-        n1, sig1, lr1, ink1 = _mask_component_stats(cand)
+        cn1, sig1, lr1, ink1 = _mask_component_stats(cand)
         if (
             ink1 > 0
             and 0.004 <= (ink1 / max(1, mg.size)) <= 0.60
             and (ink0 <= 0 or float(lr1) >= 0.55 * max(float(lr0), 1e-6))
             and ink1 >= 0.25 * max(1, ink0)
-            and (n1 < n0 or sig1 < sig0)
+            and (cn1 < n0 or sig1 < sig0)
             and lr1 >= 0.55
         ):
             m = cand
+            n1 = cn1
             mode = "background_normalized"
     meta = {
         "binarization": mode,
         "raw_components": n0,
         "raw_significant_components": sig0,
         "raw_largest_component_ratio": round(float(lr0), 4),
-        "selected_components": _mask_component_stats(m)[0],
+        "selected_components": n1,
     }
     if polarity_guard is not None:
         meta["polarity_guard"] = polarity_guard
@@ -878,37 +883,52 @@ def _normal_radii_px(
         pass
     h, w = canvas.shape
     n = len(pts_px)
-    r_left: list[float] = []
-    r_right: list[float] = []
-    for i, (x, y) in enumerate(pts_px):
-        j0 = max(0, i - 1)
-        j1 = min(n - 1, i + 1)
-        tx = pts_px[j1][0] - pts_px[j0][0]
-        ty = pts_px[j1][1] - pts_px[j0][1]
-        tlen = math.hypot(tx, ty)
-        if tlen < 1e-6:
-            tx, ty, tlen = 1.0, 0.0, 1.0
-        nx, ny = -ty / tlen, tx / tlen
+    if n == 0:
+        return [], []
+    pts_arr = np.asarray(pts_px, dtype=np.float64)
+    idx_prev = np.maximum(0, np.arange(n) - 1)
+    idx_next = np.minimum(n - 1, np.arange(n) + 1)
+    t_vec = pts_arr[idx_next] - pts_arr[idx_prev]
+    tlen = np.hypot(t_vec[:, 0], t_vec[:, 1])
+    deg = tlen < 1e-6
+    t_vec[deg] = [1.0, 0.0]
+    tlen[deg] = 1.0
+    nx = -t_vec[:, 1] / tlen
+    ny = t_vec[:, 0] / tlen
 
-        cap = max_r
-        if dist is not None:
-            xi0 = int(round(min(max(x, 0.0), w - 1)))
-            yi0 = int(round(min(max(y, 0.0), h - 1)))
-            cap = min(max_r, max(step, max_dist_factor * float(dist[yi0, xi0])))
+    caps = np.full(n, float(max_r), dtype=np.float64)
+    if dist is not None:
+        xi0 = np.rint(np.clip(pts_arr[:, 0], 0.0, w - 1)).astype(np.int64)
+        yi0 = np.rint(np.clip(pts_arr[:, 1], 0.0, h - 1)).astype(np.int64)
+        caps = np.minimum(float(max_r), np.maximum(float(step), float(max_dist_factor) * dist[yi0, xi0].astype(np.float64)))
 
-        def _ray(sign: float) -> float:
-            d = 0.0
-            while d < cap:
-                d += step
-                px = int(round(x + sign * nx * d))
-                py = int(round(y + sign * ny * d))
-                if px < 0 or px >= w or py < 0 or py >= h or canvas[py, px] == 0:
-                    return max(step, d - 0.5 * step)
-            return cap
+    max_cap = float(caps.max()) if n > 0 else float(max_r)
+    steps = np.arange(float(step), max_cap + float(step) * 0.5, float(step), dtype=np.float64)
+    if steps.size == 0:
+        vals = [float(c) for c in caps]
+        return vals, list(vals)
 
-        r_left.append(_ray(+1.0))
-        r_right.append(_ray(-1.0))
-    return r_left, r_right
+    def _ray_batch(sign: float) -> list[float]:
+        px = np.rint(pts_arr[:, 0:1] + sign * nx[:, None] * steps[None, :]).astype(np.int64)
+        py = np.rint(pts_arr[:, 1:2] + sign * ny[:, None] * steps[None, :]).astype(np.int64)
+        oob = (px < 0) | (px >= w) | (py < 0) | (py >= h)
+        px_safe = np.clip(px, 0, w - 1)
+        py_safe = np.clip(py, 0, h - 1)
+        hit = oob | (canvas[py_safe, px_safe] == 0)
+        past_cap = steps[None, :] >= caps[:, None]
+        stop = hit | past_cap
+        has_stop = stop.any(axis=1)
+        first_idx = np.argmax(stop, axis=1)
+        hit_at_first = hit[np.arange(n), first_idx]
+        d_first = steps[first_idx]
+        out = np.where(
+            has_stop & hit_at_first,
+            np.maximum(float(step), d_first - 0.5 * float(step)),
+            caps,
+        )
+        return [float(v) for v in out]
+
+    return _ray_batch(+1.0), _ray_batch(-1.0)
 
 
 def _extract_skeleton_strokes(
@@ -941,7 +961,7 @@ def _extract_skeleton_strokes(
         expected_strokes=expected_strokes,
         script=eff_script,
     )
-    if n_junc > 0:
+    if n_junc > 0 and os.environ.get("MOGU_STAGE1_JUNCTION_DIAG") == "1":
         try:
             _junc_segs = disentangle_junction_graph(skeleton.astype(np.uint8), dist)
             merge_meta["junction_disentangled_count"] = sum(1 for s in _junc_segs if s.get("bridged"))

@@ -53,14 +53,23 @@ def _affine_to_2x3(raw: Any) -> list[list[float]]:
     return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
 
 
+def _finite_float(v: Any) -> float | None:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    f = float(v)
+    return f if math.isfinite(f) else None
+
+
 def _parse_confidence(raw_conf: Any, default: float = 0.8) -> float:
     """Parse confidence as float or yanshi dict {geometry, width, kinematics}."""
-    if isinstance(raw_conf, (int, float)):
-        return max(0.0, min(1.0, float(raw_conf)))
+    f = _finite_float(raw_conf)
+    if f is not None:
+        return max(0.0, min(1.0, f))
     if isinstance(raw_conf, dict):
-        if isinstance(raw_conf.get("geometry"), (int, float)):
-            return max(0.0, min(1.0, float(raw_conf["geometry"])))
-        vals = [float(v) for v in raw_conf.values() if isinstance(v, (int, float))]
+        fg = _finite_float(raw_conf.get("geometry"))
+        if fg is not None:
+            return max(0.0, min(1.0, fg))
+        vals = [fv for v in raw_conf.values() if (fv := _finite_float(v)) is not None]
         if vals:
             return max(0.0, min(1.0, sum(vals) / len(vals)))
     return default
@@ -117,7 +126,7 @@ def _extract_stroke(
     raw_stroke: dict[str, Any],
     idx: int,
     slot_lookup: dict[str, str],
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     """Convert a yanshi-fit StrokeIR object into canonical single-glyph StrokeIR."""
     centerline = raw_stroke.get("centerline_em")
     knot_wl: list[float] = []
@@ -158,7 +167,7 @@ def _extract_stroke(
         elif isinstance(cl_obj, list):
             centerline = [[float(p[0]), float(p[1])] for p in cl_obj if len(p) >= 2]
     if not centerline or len(centerline) < 2:
-        centerline = [[200.0, 500.0], [800.0, 500.0]]
+        return None
 
     n_pts = len(centerline)
     widths = raw_stroke.get("widths_em")
@@ -247,15 +256,17 @@ def _extract_stroke(
     nib_angle = raw_stroke.get("nib_angle_deg")
     if nib_angle is None and knot_nib_angles:
         nib_angle = float(np.median(knot_nib_angles))
-    if isinstance(nib_angle, (int, float)):
-        out["nib_angle_deg"] = round(float(nib_angle), 3)
+    nib_angle_f = _finite_float(nib_angle)
+    if nib_angle_f is not None:
+        out["nib_angle_deg"] = round(nib_angle_f, 3)
 
     nib_ar = raw_stroke.get("nib_ar")
     if nib_ar is None and knot_nib_ars:
         nib_ar = float(np.median(knot_nib_ars))
-    if isinstance(nib_ar, (int, float)):
+    nib_ar_f = _finite_float(nib_ar)
+    if nib_ar_f is not None:
         from mogu.compose.constraints import normalize_nib_ar
-        out["nib_ar"] = normalize_nib_ar(float(nib_ar))[0]
+        out["nib_ar"] = normalize_nib_ar(nib_ar_f)[0]
 
     if knot_tilts:
         out["tilt_angle_deg"] = round(float(np.median(knot_tilts)), 3)
@@ -399,7 +410,13 @@ def split_plate_ir_to_glyph_irs(
                     }
                 )[:32]
 
-        strokes = [_extract_stroke(st, s_i, slot_lookup) for s_i, st in enumerate(g.get("strokes") or [])]
+        strokes = [
+            extracted
+            for s_i, st in enumerate(g.get("strokes") or [])
+            if (extracted := _extract_stroke(st, s_i, slot_lookup)) is not None
+        ]
+        for new_i, st in enumerate(strokes, start=1):
+            st["stroke_index"] = new_i
 
         # Read em_size & source_to_em from glyph.geometry first (real yanshi layout), then top-level
         em_size = int(g_geom.get("em_size", g.get("em_size", 1000)) or 1000)

@@ -205,13 +205,15 @@ def ingest_fit_run(
                         # Shift 2x3 source_to_em affine from ROI-local to full-plate pixel coordinates:
                         # x_em = a*(x_plate - ox) + b*(y_plate - oy) + tx = a*x_plate + b*y_plate + (tx - a*ox - b*oy)
                         affine = ir.get("source_to_em") if ir.get("source_to_em") is not None else src.get("source_to_em")
-                        if isinstance(affine, list) and len(affine) == 2 and all(isinstance(r, list) and len(r) == 3 for r in affine):
+                        if isinstance(affine, list) and len(affine) in (2, 3) and all(isinstance(r, list) and len(r) == 3 for r in affine):
                             a, b, tx = float(affine[0][0]), float(affine[0][1]), float(affine[0][2])
                             c, d, ty = float(affine[1][0]), float(affine[1][1]), float(affine[1][2])
                             shifted_affine = [
                                 [round(a, 6), round(b, 6), round(tx - a * ox - b * oy, 4)],
                                 [round(c, 6), round(d, 6), round(ty - c * ox - d * oy, 4)],
                             ]
+                            if len(affine) == 3:
+                                shifted_affine.append([float(v) for v in affine[2]])
                             if "source_to_em" in ir:
                                 ir["source_to_em"] = shifted_affine
                             else:
@@ -224,13 +226,20 @@ def ingest_fit_run(
                             elif isinstance(sc.get("crop_box"), dict) and all(k in sc["crop_box"] for k in ("x", "y", "w", "h")):
                                 sc["crop_box"]["x"] = int(round(float(sc["crop_box"]["x"]))) + ox
                                 sc["crop_box"]["y"] = int(round(float(sc["crop_box"]["y"]))) + oy
-                            elif isinstance(sc.get("bbox_px"), list) and len(sc["bbox_px"]) == 4:
-                                sc["bbox_px"] = [
-                                    int(round(float(sc["bbox_px"][0]))) + ox,
-                                    int(round(float(sc["bbox_px"][1]))) + oy,
-                                    int(round(float(sc["bbox_px"][2]))),
-                                    int(round(float(sc["bbox_px"][3]))),
+                            elif isinstance(sc.get("crop_box"), list) and len(sc["crop_box"]) == 4:
+                                sc["crop_box"] = [
+                                    int(round(float(sc["crop_box"][0]))) + ox,
+                                    int(round(float(sc["crop_box"][1]))) + oy,
+                                    int(round(float(sc["crop_box"][2]))),
+                                    int(round(float(sc["crop_box"][3]))),
                                 ]
+                            elif isinstance(sc.get("bbox_px"), list) and len(sc["bbox_px"]) == 4:
+                                # Preserve xywh convention; if explicit bbox_format == "xyxy" shift x1/y1 too
+                                b0, b1, b2, b3 = [int(round(float(v))) for v in sc["bbox_px"]]
+                                if sc.get("bbox_format") == "xyxy":
+                                    sc["bbox_px"] = [b0 + ox, b1 + oy, b2 + ox, b3 + oy]
+                                else:
+                                    sc["bbox_px"] = [b0 + ox, b1 + oy, b2, b3]
                             elif original_crop_box is not None:
                                 src["source_crop"] = dict(original_crop_box)
                         elif original_crop_box is not None:

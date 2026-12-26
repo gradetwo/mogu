@@ -427,6 +427,10 @@ def run_refine_low_confidence(
         )
         results: list[dict[str, Any]] = []
         native_updates: list[dict[str, Any]] = []
+        page_cache: dict[str, Any] = {}
+        page_order: list[str] = []
+        # Group rows by source image path to maximize full-page decode reuse
+        rows = sorted(rows, key=lambda r: str(r.get("local_relpath") or ""))
         for row in rows:
             rec = row["record_id"]
             entry: dict[str, Any] = {
@@ -445,7 +449,16 @@ def run_refine_low_confidence(
                 entry["error"] = "image_missing"
                 results.append(entry)
                 continue
-            gray = load_gray_image(cache / relpath)
+            rel_key = str(relpath)
+            if rel_key in page_cache:
+                gray = page_cache[rel_key]
+            else:
+                gray = load_gray_image(cache / relpath)
+                page_cache[rel_key] = gray
+                page_order.append(rel_key)
+                if len(page_order) > 4:
+                    evict = page_order.pop(0)
+                    page_cache.pop(evict, None)
             if gray is None:
                 entry["error"] = "image_missing"
                 results.append(entry)

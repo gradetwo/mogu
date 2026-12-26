@@ -285,8 +285,26 @@ def validate_ir(ir: dict[str, Any]) -> None:
                 if len(st[side_key]) != len(cl):
                     raise ValidationError(f"Stroke {st['stroke_index']}: {side_key} length mismatch")
                 for w in st[side_key]:
-                    if not math.isfinite(float(w)) or float(w) < 0.0:
+                    if isinstance(w, bool) or not math.isfinite(float(w)) or float(w) < 0.0:
                         raise ValidationError(f"Stroke {st['stroke_index']}: invalid {side_key} value {w}")
+        for scalar_key in ("nib_angle_deg", "tilt_roll"):
+            if scalar_key in st and st[scalar_key] is not None:
+                val = st[scalar_key]
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(float(val)):
+                    raise ValidationError(f"Stroke {st['stroke_index']}: non-finite {scalar_key} {val}")
+        if isinstance(st.get("turn_points_em"), list):
+            for tp in st["turn_points_em"]:
+                if isinstance(tp, (list, tuple)) and len(tp) >= 2:
+                    if not (math.isfinite(float(tp[0])) and math.isfinite(float(tp[1]))):
+                        raise ValidationError(f"Stroke {st['stroke_index']}: non-finite turn_point {tp}")
+        if isinstance(st.get("centerline_bezier"), list):
+            for seg in st["centerline_bezier"]:
+                if isinstance(seg, dict):
+                    for pt_k in ("p0", "c1", "c2", "p1"):
+                        pt_v = seg.get(pt_k)
+                        if isinstance(pt_v, (list, tuple)) and len(pt_v) >= 2:
+                            if not (math.isfinite(float(pt_v[0])) and math.isfinite(float(pt_v[1]))):
+                                raise ValidationError(f"Stroke {st['stroke_index']}: non-finite bezier {pt_k} {pt_v}")
 
 
 def validate_style_pack(pack: dict[str, Any]) -> None:

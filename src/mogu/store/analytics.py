@@ -513,7 +513,8 @@ def export_sqlite_to_parquet(
                 elif not overwrite:
                     reuse = True
             elif out_path.exists() and incremental and not old_meta:
-                reuse = True
+                # Never blindly bless an untracked Parquet file with the current SQLite signature
+                reuse = False
             if reuse:
                 row_count = _parquet_row_count(out_path)
                 size = int(out_path.stat().st_size)
@@ -625,7 +626,8 @@ def export_sqlite_to_parquet(
         summary["native_manifest_version"] = old_manifest.get("native_manifest_version") or "mogu-lakehouse/1.0"
     if view_error:
         summary["view_error"] = view_error
-    _atomic_write_json(manifest_path(lake), summary)
+    with _lakehouse._manifest_lock(lake):
+        _atomic_write_json(manifest_path(lake), summary)
     return summary
 
 
@@ -847,33 +849,38 @@ def export_glyph_irs_parquet(
         ("ir_json", pa.large_string()),
     ])
 
-    def _read_one(ir_path_str: str) -> str:
+    def _read_one(ir_path_str: str) -> str | None:
         try:
             return Path(ir_path_str).read_text(encoding="utf-8")
         except OSError:
-            return ""
+            return None
 
     written = 0
+    read_errors = 0
     with pq.ParquetWriter(str(tmp_p), schema, compression="zstd") as writer:
         with ThreadPoolExecutor(max_workers=4) as pool:
             for start in range(0, len(rows), batch_size):
                 chunk = rows[start : start + batch_size]
-                jsons = list(pool.map(_read_one, [str(r["ir_path"] or "") for r in chunk]))
+                raw_jsons = list(pool.map(_read_one, [str(r["ir_path"] or "") for r in chunk]))
+                valid_pairs = [(r, js) for r, js in zip(chunk, raw_jsons) if js is not None]
+                read_errors += len(chunk) - len(valid_pairs)
+                if not valid_pairs:
+                    continue
                 table = pa.table(
                     {
-                        "glyph_id": [str(r["glyph_id"] or "") for r in chunk],
-                        "master_id": [str(r["master_id"] or "") for r in chunk],
-                        "script": [str(r["script"] or "") for r in chunk],
-                        "char": [str(r["char"] or "") for r in chunk],
-                        "provenance_grade": [str(r["provenance_grade"] or "") for r in chunk],
-                        "accepted": [int(r["accepted"]) if r["accepted"] is not None else -1 for r in chunk],
-                        "ir_sha256": [str(r["ir_sha256"] or "") for r in chunk],
-                        "ir_json": jsons,
+                        "glyph_id": [str(r["glyph_id"] or "") for r, _ in valid_pairs],
+                        "master_id": [str(r["master_id"] or "") for r, _ in valid_pairs],
+                        "script": [str(r["script"] or "") for r, _ in valid_pairs],
+                        "char": [str(r["char"] or "") for r, _ in valid_pairs],
+                        "provenance_grade": [str(r["provenance_grade"] or "") for r, _ in valid_pairs],
+                        "accepted": [int(r["accepted"]) if r["accepted"] is not None else -1 for r, _ in valid_pairs],
+                        "ir_sha256": [str(r["ir_sha256"] or "") for r, _ in valid_pairs],
+                        "ir_json": [js for _, js in valid_pairs],
                     },
                     schema=schema,
                 )
                 writer.write_table(table)
-                written += len(chunk)
+                written += len(valid_pairs)
     tmp_p.replace(out_p)
     return {
         "table": "glyph_irs",

@@ -270,6 +270,10 @@ def _apply_axis_rotation(stroke: dict[str, Any], delta_deg: float) -> dict[str, 
     _, _, chord, ang = _chord_and_angle(rpts)
     out["chord_angle_deg"] = round(ang, 2)
     out["stage2_axis_correction_deg"] = round(delta_deg, 2)
+    raw_nib = out.get("nib_angle_deg")
+    if do_rot and not isinstance(raw_nib, bool) and isinstance(raw_nib, (int, float)) and math.isfinite(float(raw_nib)):
+        rot_nib = ((float(raw_nib) + delta_deg + 90.0) % 180.0) - 90.0
+        out["nib_angle_deg"] = round(rot_nib, 2)
     if isinstance(out.get("centerline_simplified"), list):
         out["centerline_simplified"] = _rot_list_r1(out["centerline_simplified"])
     # bridge._stroke_ir prefers centerline_fine; rotate it with the same pivot/angle.
@@ -325,7 +329,11 @@ def _refit_stroke_geometry(
 ) -> dict[str, Any]:
     """Recompute simplified centreline + cubic Béziers after orientation/axis changes."""
     out = dict(stroke)
-    pts = _stroke_points(out)
+    fine = out.get("centerline_fine")
+    if isinstance(fine, list) and len(fine) >= 2 and all(isinstance(p, (list, tuple)) and len(p) >= 2 for p in fine):
+        pts = [(float(p[0]), float(p[1])) for p in fine]
+    else:
+        pts = _stroke_points(out)
     if len(pts) < 2:
         return out
     eff = canonical_script(script)

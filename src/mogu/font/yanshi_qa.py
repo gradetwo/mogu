@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import json
+import os
 from mogu.ir.canonical import atomic_write_json
 import math
 from concurrent.futures import ThreadPoolExecutor
@@ -159,6 +160,7 @@ def _evaluate_quality(
         (not strict_count)
         and sc in ("running", "xingshu", "cursive", "caoshu", "cao")
         and (not raw_count_ok)
+        and (metrics.get("geometry_ok") is not False)
         and iou >= min_iou
         and loss <= max_loss
         and conf >= min_confidence
@@ -235,7 +237,7 @@ def run_yanshi_font_qa(
     min_confidence: float = DEFAULT_MIN_CONFIDENCE,
     max_width_err: float = DEFAULT_MAX_WIDTH_ERR,
     progress: bool = True,
-    workers: int = 1,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """Score sampled compiled TTF glyphs with yanshi-fit and return a QA report."""
     fit_bin = fit_bin or "yanshi-fit"
@@ -287,7 +289,7 @@ def run_yanshi_font_qa(
             rec.update({"status": "error", "error": f"{type(exc).__name__}: {exc}"[:300]})
         return rec
 
-    n_workers = max(1, int(workers or 1))
+    n_workers = max(1, int(workers)) if workers is not None else min(4, os.cpu_count() or 1)
     if n_workers > 1 and len(selected) > 1:
         with ThreadPoolExecutor(max_workers=min(n_workers, len(selected))) as pool:
             results = list(pool.map(_eval_one, selected))
@@ -368,7 +370,7 @@ def attach_yanshi_qa_to_manifest(
     }
     manifest["yanshi_qa_status"] = qa_status
     manifest["overall_qa_status"] = qa_status
-    if qa_status in ("passed", "passed_structural", "flagged"):
+    if qa_status in ("passed", "passed_structural", "flagged", "error", "no_mapped_glyphs"):
         manifest["qa_status"] = qa_status
         manifest["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
     atomic_write_json(mp, manifest)

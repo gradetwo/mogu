@@ -203,7 +203,8 @@ def extract_organ_bank(
             ])
             med_wl.append(round(max(0.25, min(2.5, float(robust_summary(wls, sample_w)["median"]))), 4))
             med_wr.append(round(max(0.25, min(2.5, float(robust_summary(wrs, sample_w)["median"]))), 4))
-        nib_med = float(robust_summary([s[3] for s in samples], sample_w)["median"])
+        nib_summary = robust_summary([s[3] for s in samples], sample_w)
+        nib_med = float(nib_summary["median"])
         prototypes.append({
             "schema_version": ORGAN_BANK_SCHEMA_VERSION,
             "organ_class": organ_class,
@@ -214,7 +215,7 @@ def extract_organ_bank(
             "width_right_ratio": med_wr,
             "nib_angle_deg": round(nib_med, 2),
             "sample_count": len(samples),
-            "n_eff": round(float(robust_summary([s[3] for s in samples], sample_w).get("n_eff", len(samples))), 3),
+            "n_eff": round(float(nib_summary.get("n_eff", len(samples))), 3),
         })
 
     prototypes.sort(key=lambda p: (-int(p["sample_count"]), p["organ_class"], p["stroke_kind"], p["style_label"]))

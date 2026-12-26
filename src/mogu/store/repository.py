@@ -59,7 +59,9 @@ class Repository:
                     continue
                 try:
                     path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_bytes(old_bytes)
+                    tmp_restore = path.with_name(f".{path.name}.restore.tmp")
+                    tmp_restore.write_bytes(old_bytes)
+                    tmp_restore.replace(path)
                 except OSError:
                     pass
             for orphan in self._tx_created_files[-1]:
@@ -230,11 +232,21 @@ class Repository:
         if agent_review is not None:
             ir["quality"]["agent_review"] = agent_review
         ir_sha = atomic_write_json(ir_path, ir)
-        with self._write_scope():
-            self.conn.execute(
-                "UPDATE glyphs SET accepted = ?, ir_sha256 = ? WHERE glyph_id = ?",
-                (1 if accepted else 0, ir_sha, glyph_id),
-            )
+        try:
+            with self._write_scope():
+                self.conn.execute(
+                    "UPDATE glyphs SET accepted = ?, ir_sha256 = ? WHERE glyph_id = ?",
+                    (1 if accepted else 0, ir_sha, glyph_id),
+                )
+        except Exception:
+            if self._tx_depth == 0 and old_bytes is not None:
+                try:
+                    tmp_r = ir_path.with_name(f".{ir_path.name}.restore.tmp")
+                    tmp_r.write_bytes(old_bytes)
+                    tmp_r.replace(ir_path)
+                except OSError:
+                    pass
+            raise
 
     def query_glyphs(
         self,

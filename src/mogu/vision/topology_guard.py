@@ -28,38 +28,43 @@ SEVERE_CODES = {
 }
 
 
+def _otsu_mask_from_gray(gray: np.ndarray) -> np.ndarray:
+    """Otsu dark-ink mask directly from a grayscale uint8 array."""
+    if gray.size == 0 or float(np.std(gray)) < 2.0:
+        return np.zeros(gray.shape, dtype=bool)
+    hist = np.bincount(gray.ravel(), minlength=256).astype(np.float64)
+    total = float(hist.sum())
+    if total <= 0:
+        return np.zeros(gray.shape, dtype=bool)
+    bins = np.arange(256, dtype=np.float64)
+    w_b = np.cumsum(hist)
+    w_f = total - w_b
+    sum_b = np.cumsum(hist * bins)
+    sum_all = float(sum_b[-1])
+    valid = (w_b > 0) & (w_f > 0)
+    if not np.any(valid):
+        return gray < 128.0
+    m_b = np.divide(sum_b, w_b, out=np.zeros_like(sum_b), where=valid)
+    m_f = np.divide(sum_all - sum_b, w_f, out=np.zeros_like(sum_b), where=valid)
+    var = np.where(valid, w_b * w_f * (m_b - m_f) ** 2, -1.0)
+    best_t = float(int(np.argmax(var)))
+    return gray <= min(220.0, max(20.0, best_t))
+
+
 def _mask_from_path(path: Path, *, allow_inverted_rubbing: bool = False) -> np.ndarray:
     """Ink mask for topology analysis.
 
     Render outputs are always ink-on-light-paper; only target plate crops may be inverted
     rubbings. Near-uniform images carry no reliable topology and return an empty mask.
     """
-    img = Image.open(path).convert("RGB")
-    gray = np.asarray(img.convert("L"), dtype=np.uint8)
-    if gray.size == 0 or float(np.std(gray)) < 2.0:
-        return np.zeros(gray.shape, dtype=bool)
     if allow_inverted_rubbing:
+        img = Image.open(path).convert("RGB")
+        gray = np.asarray(img.convert("L"), dtype=np.uint8)
+        if gray.size == 0 or float(np.std(gray)) < 2.0:
+            return np.zeros(gray.shape, dtype=bool)
         return np.asarray(_ink_mask(img), dtype=bool)
-    # Otsu threshold on grayscale; ink is darker than paper.
-    hist, _ = np.histogram(gray.ravel(), bins=256, range=(0, 256))
-    total = float(hist.sum())
-    if total <= 0:
-        return np.zeros(gray.shape, dtype=bool)
-    bins = np.arange(256, dtype=np.float64)
-    sum_all = float(np.dot(hist, bins))
-    w_b = sum_b = 0.0
-    best_t, max_var = 128.0, -1.0
-    for t in range(256):
-        w_b += float(hist[t])
-        if w_b <= 0 or w_b >= total:
-            continue
-        sum_b += t * float(hist[t])
-        m_b = sum_b / w_b
-        m_f = (sum_all - sum_b) / (total - w_b)
-        v = w_b * (total - w_b) * (m_b - m_f) ** 2
-        if v > max_var:
-            max_var, best_t = v, float(t)
-    return gray < min(220.0, max(20.0, best_t))
+    gray = np.asarray(Image.open(path).convert("L"), dtype=np.uint8)
+    return _otsu_mask_from_gray(gray)
 
 
 def _target_mask_from_path(path: Path) -> np.ndarray:
@@ -102,11 +107,9 @@ def _target_mask_from_path(path: Path) -> np.ndarray:
         return mask.astype(bool)
     areas = np.bincount(labels.ravel())[1:]
     keep_min = max(8, int(round(float(areas.max()) * 0.035)))
-    keep = np.zeros_like(mask, dtype=bool)
-    for cid in range(1, n + 1):
-        if int(areas[cid - 1]) >= keep_min:
-            keep[labels == cid] = True
-    return keep
+    lut = np.zeros(int(n) + 1, dtype=bool)
+    lut[1:] = areas >= keep_min
+    return lut[labels]
 
 
 def _normalize_mask_for_topology(mask: np.ndarray, *, canvas: int = 160, fit: int = 120) -> np.ndarray:
@@ -154,14 +157,16 @@ def analyze_binary_topology(
         }
     fg_struct = np.ones((3, 3), dtype=bool) if connectivity == 8 else np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], dtype=bool)
     fg_labels, fg_n = label(m, structure=fg_struct)
-    comp_areas: list[int] = []
-    clean_mask = np.zeros_like(m, dtype=bool)
-    for cid in range(1, int(fg_n) + 1):
-        ys, xs = np.where(fg_labels == cid)
-        if ys.size < min_component_px:
-            continue
-        comp_areas.append(int(ys.size))
-        clean_mask[ys, xs] = True
+    if int(fg_n) > 0:
+        fg_areas = np.bincount(fg_labels.ravel())[1:]
+        keep_flags = fg_areas >= min_component_px
+        comp_areas = [int(a) for a in fg_areas[keep_flags]]
+        fg_lut = np.zeros(int(fg_n) + 1, dtype=bool)
+        fg_lut[1:] = keep_flags
+        clean_mask = fg_lut[fg_labels]
+    else:
+        comp_areas = []
+        clean_mask = np.zeros_like(m, dtype=bool)
     if not np.any(clean_mask):
         return {
             "beta0": 0, "beta1": 0, "euler": 0,
@@ -308,10 +313,10 @@ def evaluate_topology_guard(
     target_topo: dict[str, Any] | None = None
 
     if render_path is not None and Path(render_path).exists():
-        r_img = Image.open(render_path).convert("L")
-        r_gray = np.asarray(r_img, dtype=np.uint8)
+        with Image.open(render_path) as r_raw:
+            r_gray = np.asarray(r_raw.convert("L"), dtype=np.uint8)
         r_uniform = r_gray.size == 0 or float(np.std(r_gray)) < 2.0
-        rm = _mask_from_path(Path(render_path), allow_inverted_rubbing=False)
+        rm = _otsu_mask_from_gray(r_gray)
         rm_norm = _normalize_mask_for_topology(rm)
         r_min_comp = min_component_px if min_component_px is not None else 10
         r_min_hole = min_hole_px if min_hole_px is not None else 12

@@ -337,11 +337,13 @@ def migrate_stage_tables(
                   f"({'schema-unlink+VACUUM fast path' if vacuum else 'DROP TABLE'})...", flush=True)
         lh.close_cached_query_connections(lake)
         use_fast_unlink = bool(vacuum)
+        vacuum_skipped_reason: str | None = None
         if use_fast_unlink:
             try:
                 free_bytes = int(shutil.disk_usage(db.parent).free)
                 if free_bytes < int(sqlite_size_before * 1.15):
                     use_fast_unlink = False
+                    vacuum_skipped_reason = "low_disk_space"
                     if progress:
                         print(
                             f"[migrate] WARN low disk space ({free_bytes} bytes free vs "
@@ -422,7 +424,8 @@ def migrate_stage_tables(
         "verification": verification,
         "sqlite_dropped_tables": dropped,
         "sqlite_drop_sqlite": bool(drop_sqlite),
-        "sqlite_vacuum": bool(vacuum and drop_sqlite),
+        "sqlite_vacuum": bool(sqlite_size_after_vacuum is not None),
+        "sqlite_vacuum_skipped_reason": locals().get("vacuum_skipped_reason"),
         "sqlite_size_bytes_before": sqlite_size_before,
         "sqlite_size_bytes_after_drop": sqlite_size_after_drop,
         "sqlite_size_bytes_after_vacuum": sqlite_size_after_vacuum,

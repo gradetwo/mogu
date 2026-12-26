@@ -122,6 +122,9 @@ def evaluate_fit_verdict(
             )
         return GateDecision(action="pass", reason="visual_pass_all_dimensions")
 
+    if raw_verdict == "reject":
+        return GateDecision(action="reject", reason=f"explicit_vlm_reject:{overall:.1f}")
+
     if overall >= 70.0 and (raw_verdict == "revise" or defects):
         if prev_overall is not None and overall <= prev_overall:
             return GateDecision(

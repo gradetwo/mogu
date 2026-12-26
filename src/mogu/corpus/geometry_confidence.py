@@ -8,6 +8,7 @@ single-glyph refinement instead of replacing the corpus-scale main path.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Sequence
 
 
@@ -16,9 +17,11 @@ def _clamp(x: float, lo: float = 0.0, hi: float = 1.0) -> float:
 
 
 def _num(v: Any, default: float = 0.0) -> float:
+    if isinstance(v, bool):
+        return default
     try:
         x = float(v)
-        return x if x == x else default
+        return x if math.isfinite(x) else default
     except (TypeError, ValueError):
         return default
 

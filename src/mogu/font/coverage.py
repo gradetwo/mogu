@@ -34,31 +34,33 @@ def _is_cjk(cp: int) -> bool:
 def analyze_ttf_coverage(ttf_path: Path) -> dict[str, Any]:
     """Inspect a compiled TTF for cmap coverage, GB2312 gaps, empty glyphs, and duplicate outlines."""
     font = TTFont(str(ttf_path))
-    cmap = font.getBestCmap() or {}
-    glyf = font["glyf"] if "glyf" in font else None
+    try:
+        cmap = font.getBestCmap() or {}
+        glyf = font["glyf"] if "glyf" in font else None
 
-    gb2312 = gb2312_hanzi_set()
-    present_chars = {chr(cp) for cp in cmap}
-    cjk_chars = {chr(cp) for cp in cmap if _is_cjk(cp)}
-    gb2312_covered = gb2312 & present_chars
-    gb2312_missing = sorted(gb2312 - present_chars)
+        gb2312 = gb2312_hanzi_set()
+        present_chars = {chr(cp) for cp in cmap}
+        cjk_chars = {chr(cp) for cp in cmap if _is_cjk(cp)}
+        gb2312_covered = gb2312 & present_chars
+        gb2312_missing = sorted(gb2312 - present_chars)
 
-    empty_glyphs: list[str] = []
-    outline_hashes: dict[str, list[str]] = {}
-    if glyf is not None:
-        for cp, gname in cmap.items():
-            if cp == 0x20:
-                continue
-            g = glyf[gname]
-            if g.numberOfContours == 0:
-                empty_glyphs.append(chr(cp))
-                continue
-            coords = list(g.getCoordinates(glyf)[0])
-            h = hashlib.sha256(str(coords).encode("ascii")).hexdigest()[:16]
-            outline_hashes.setdefault(h, []).append(chr(cp))
+        empty_glyphs: list[str] = []
+        outline_hashes: dict[str, list[str]] = {}
+        if glyf is not None:
+            for cp, gname in cmap.items():
+                if cp == 0x20:
+                    continue
+                g = glyf[gname]
+                if g.numberOfContours == 0:
+                    empty_glyphs.append(chr(cp))
+                    continue
+                coords = list(g.getCoordinates(glyf)[0])
+                h = hashlib.sha256(str(coords).encode("ascii")).hexdigest()[:16]
+                outline_hashes.setdefault(h, []).append(chr(cp))
 
-    duplicate_groups = [chars for chars in outline_hashes.values() if len(chars) > 1]
-    font.close()
+        duplicate_groups = [chars for chars in outline_hashes.values() if len(chars) > 1]
+    finally:
+        font.close()
 
     return {
         "ttf_path": str(ttf_path),

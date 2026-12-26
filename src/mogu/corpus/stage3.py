@@ -1594,7 +1594,8 @@ def run_stage3(
                                 _merge_decoded_row(decoded)
                                 decoded_rows += 1
                         done_window = True
-                    except Exception:
+                    except Exception as exc:
+                        print(f"[Stage 3] worker pool failed ({exc}); falling back to single-threaded decode", file=sys.stderr, flush=True)
                         try:
                             pool.shutdown(wait=False)
                         except Exception:
@@ -1646,10 +1647,11 @@ def run_stage3(
                 ),
             }
         else:
+            # Keep delete + rebuild in a single SQLite transaction so a failure
+            # mid-rebuild never leaves the three Stage 3 tables truncated.
             conn.execute("DELETE FROM corpus_stage3")
             conn.execute("DELETE FROM corpus_stage3_category_masters")
             conn.execute("DELETE FROM corpus_stage3_master_assets")
-            conn.commit()
 
         def _write_stage_rows(table: str, cols: list[str], rows: list[dict[str, Any]], conflict: tuple[str, ...]) -> None:
             if native_writers is not None:
@@ -1788,7 +1790,8 @@ def run_stage3(
                         bank_rows.clear()
             if bank_rows:
                 _write_stage_rows("corpus_stage3", _STAGE3_COLS, bank_rows, ("script_category", "char"))
-            conn.commit()
+            if native_writers is not None:
+                conn.commit()
             total_bank_rows += len(chassis_rows)
             bank_summary[cat] = {
                 "total_chars": len(chassis_rows),

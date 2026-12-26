@@ -727,10 +727,29 @@ def _arc_gaussian_smooth_1d(arc: np.ndarray, values: np.ndarray, sigma: float) -
     trend = values[0] * (1.0 - s_norm) + values[-1] * s_norm
     resid = values - trend
 
-    diff = arc[:, None] - arc[None, :]
-    w = np.exp(-0.5 * (diff / sigma) ** 2)
-    w_sum = np.maximum(np.sum(w, axis=1), 1e-9)
-    smoothed_resid = (w @ resid) / w_sum
+    radius = 4.0 * sigma
+    if n > 64:
+        lo_idx = np.searchsorted(arc, arc - radius, side="left")
+        hi_idx = np.searchsorted(arc, arc + radius, side="right")
+        max_span = int(np.max(hi_idx - lo_idx)) if n else 0
+    else:
+        max_span = n
+
+    if n > 64 and 0 < max_span < n // 2:
+        # Vectorized banded gather: O(n * max_span) time & memory instead of O(n^2)
+        offsets = np.arange(max_span, dtype=np.intp)[None, :]
+        idx = lo_idx[:, None] + offsets
+        valid = idx < hi_idx[:, None]
+        safe_idx = np.minimum(idx, n - 1)
+        d = arc[safe_idx] - arc[:, None]
+        w = np.where(valid, np.exp(-0.5 * (d / sigma) ** 2), 0.0)
+        w_sum = np.maximum(np.sum(w, axis=1), 1e-9)
+        smoothed_resid = np.sum(w * resid[safe_idx], axis=1) / w_sum
+    else:
+        diff = arc[:, None] - arc[None, :]
+        w = np.exp(-0.5 * (diff / sigma) ** 2)
+        w_sum = np.maximum(np.sum(w, axis=1), 1e-9)
+        smoothed_resid = (w @ resid) / w_sum
     out = trend + smoothed_resid
     out[0] = values[0]
     out[-1] = values[-1]

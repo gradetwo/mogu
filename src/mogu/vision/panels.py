@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 from PIL import Image, ImageDraw
-from scipy.ndimage import binary_dilation, binary_opening, label
+from scipy.ndimage import binary_dilation, binary_opening, find_objects, label
 
 STROKE_PALETTE = [
     (220, 38, 38),
@@ -335,12 +335,14 @@ def detect_auto_crop_boxes(
     min_dim = max(12.0, min(ww, wh) * max(min_box_ratio, 0.025))
     min_ink_px = max(25, int(ww * wh * 0.00025))
     work_boxes: list[tuple[int, int, int, int]] = []
-    for comp_id in range(1, num_features + 1):
-        ys, xs = np.where(labeled == comp_id)
-        if ys.size < 16:
+    comp_areas = np.bincount(labeled.ravel())[1:]
+    slices = find_objects(labeled)
+    for comp_id, sl in enumerate(slices, start=1):
+        if sl is None or int(comp_areas[comp_id - 1]) < 16:
             continue
-        x0, x1 = int(xs.min()), int(xs.max()) + 1
-        y0, y1 = int(ys.min()), int(ys.max()) + 1
+        y_sl, x_sl = sl
+        x0, x1 = int(x_sl.start), int(x_sl.stop)
+        y0, y1 = int(y_sl.start), int(y_sl.stop)
         bw, bh = x1 - x0, y1 - y0
         if bw < min_dim and bh < min_dim:
             continue

@@ -164,8 +164,9 @@ class HumanReviewQueue:
                 "created_at": now_iso,
                 "resolved_at": None,
             }
-            items.append(item)
-            self._write_all(items)
+            self.queue_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.queue_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(item, ensure_ascii=False) + "\n")
             return item
 
     def list_items(self, *, status: str | None = "pending") -> list[dict[str, Any]]:
@@ -304,40 +305,47 @@ class HumanReviewQueue:
                     "item_ids": [x.get("item_id") for x in selected[:100]],
                 }
             resolved_at = datetime.now(timezone.utc).isoformat()
-            for target in selected:
-                verdict_doc = None
-                if repo is not None:
-                    verdict_doc = {
-                        "schema_version": "agent-verdict/1.0",
-                        "verdict_id": f"vh_{uuid.uuid4().hex[:12]}",
-                        "role": "human",
-                        "task": {"glyph_id": target["glyph_id"], "round": 1, "review_item_id": target.get("item_id")},
-                        "inputs": {"panel_sha256": "human_review_batch", "evidence_paths": target.get("evidence_paths", []), "model": "human", "prompt_version": "human_batch_1.0"},
-                        "checklist": {},
-                        "hard_veto": [] if verdict == "pass" else ["human_rejected"],
-                        "verdict": verdict,
-                        "scores": {"overall": 100.0 if verdict == "pass" else 0.0},
-                        "defects": [],
-                        "needs_human": False,
-                        "confidence": 1.0,
-                        "rationale": note or f"Human batch review decision: {verdict}",
-                    }
-                    repo.set_verdict(verdict_doc)
-                    meta_type = str((target.get("metadata") or {}).get("item_type") or "")
-                    if not meta_type.startswith("font_"):
-                        try:
-                            if verdict == "pass":
-                                repo.mark_accepted(target["glyph_id"], True, agent_review=verdict_doc)
-                            elif verdict == "reject":
-                                repo.mark_accepted(target["glyph_id"], False, agent_review=verdict_doc)
-                        except KeyError:
-                            pass
-                target["status"] = "resolved"
-                target["human_verdict"] = verdict
-                target["human_note"] = note
-                target["resolved_at"] = resolved_at
-                if verdict_doc is not None:
-                    target["verdict_id"] = verdict_doc["verdict_id"]
+            def _apply_targets() -> None:
+                for target in selected:
+                    verdict_doc = None
+                    if repo is not None:
+                        verdict_doc = {
+                            "schema_version": "agent-verdict/1.0",
+                            "verdict_id": f"vh_{uuid.uuid4().hex[:12]}",
+                            "role": "human",
+                            "task": {"glyph_id": target["glyph_id"], "round": 1, "review_item_id": target.get("item_id")},
+                            "inputs": {"panel_sha256": "human_review_batch", "evidence_paths": target.get("evidence_paths", []), "model": "human", "prompt_version": "human_batch_1.0"},
+                            "checklist": {},
+                            "hard_veto": [] if verdict == "pass" else ["human_rejected"],
+                            "verdict": verdict,
+                            "scores": {"overall": 100.0 if verdict == "pass" else 0.0},
+                            "defects": [],
+                            "needs_human": False,
+                            "confidence": 1.0,
+                            "rationale": note or f"Human batch review decision: {verdict}",
+                        }
+                        repo.set_verdict(verdict_doc)
+                        meta_type = str((target.get("metadata") or {}).get("item_type") or "")
+                        if not meta_type.startswith("font_"):
+                            try:
+                                if verdict == "pass":
+                                    repo.mark_accepted(target["glyph_id"], True, agent_review=verdict_doc)
+                                elif verdict == "reject":
+                                    repo.mark_accepted(target["glyph_id"], False, agent_review=verdict_doc)
+                            except KeyError:
+                                pass
+                    target["status"] = "resolved"
+                    target["human_verdict"] = verdict
+                    target["human_note"] = note
+                    target["resolved_at"] = resolved_at
+                    if verdict_doc is not None:
+                        target["verdict_id"] = verdict_doc["verdict_id"]
+
+            if repo is not None and hasattr(repo, "transaction"):
+                with repo.transaction():
+                    _apply_targets()
+            else:
+                _apply_targets()
             if selected:
                 self._write_all(items)
         return {"dry_run": False, "verdict": verdict, "resolved": len(selected), "item_ids": [x.get("item_id") for x in selected[:100]]}

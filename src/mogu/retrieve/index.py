@@ -126,13 +126,19 @@ def _stage3_bank_prototypes(cfg: MoguConfig, master_id: str, script: str | None)
     # absent from the (top-30) master bank, so a small master asset does not silence
     # common radicals (e.g. 木/氵) that the category skeleton has already observed.
     covered = {
-        str(e.get("component_id") or e.get("component") or "")
+        (str(e.get("component_id") or e.get("component") or ""), str(e.get("slot", "single")))
         for _cat, bank in master_banks
         for e in bank
         if isinstance(e, dict) and e.get("strokes")
     }
     banks = master_banks + [
-        (f"{cat}:category_fallback", [e for e in bank if str(e.get("component_id") or e.get("component") or "") not in covered])
+        (
+            f"{cat}:category_fallback",
+            [
+                e for e in bank
+                if (str(e.get("component_id") or e.get("component") or ""), str(e.get("slot", "single"))) not in covered
+            ],
+        )
         for cat, bank in category_banks
     ]
     prototypes: list[dict[str, Any]] = []
@@ -240,7 +246,7 @@ def retrieve_for_char(
         migrated = False
         for tc in target_comps:
             if tc["radical"] == proto["component_id"]:
-                if tc["slot"] == proto["slot"]:
+                if str(tc["slot"]) == str(proto["slot"]):
                     comp_hit = 1.0
                     matched_slot = tc["slot"]
                     migrated = False

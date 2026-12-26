@@ -264,14 +264,22 @@ def test_full_force_ingest_prunes_stale_glyph_rows(tmp_cfg, tmp_repo) -> None:
             ir_path, ir_sha256, crop_sha256, confidence, accepted, source_plate_id,
             fit_run_id, created_at, source_sha256)
            VALUES ('stale/row/火/kai', 'm_x', 'w', '火', 'kai', 'traditional', 'authentic',
-                   '/tmp/nonexistent.json', 'x', 'x', 0.9, 1, '', 'old', '2025-01-01T00:00:00Z', 'old')"""
+                   '/tmp/nonexistent.json', 'x', 'x', 0.9, 1, '', 'corpus_bridge_v1', '2025-01-01T00:00:00Z', 'old')"""
+    )
+    repo_iface.conn.execute(
+        """INSERT INTO glyphs
+           (glyph_id, master_id, work_id, char, script, variant, provenance_grade,
+            ir_path, ir_sha256, crop_sha256, confidence, accepted, source_plate_id,
+            fit_run_id, created_at, source_sha256)
+           VALUES ('curated/plate1/永/0', 'm_curated', 'w_plate', '永', 'kai', 'traditional', 'authentic',
+                   '/tmp/curated.json', 'c', 'c', 0.95, 1, 'plate1', 'fit_plate_run_1', '2025-01-01T00:00:00Z', '')"""
     )
     repo_iface.conn.commit()
-    assert repo_iface.conn.execute("SELECT COUNT(*) FROM glyphs").fetchone()[0] == 2
+    assert repo_iface.conn.execute("SELECT COUNT(*) FROM glyphs").fetchone()[0] == 3
     res2 = ingest_stage2_glyphs(
         tmp_cfg, repo_iface, scripts=["kai", "running", "cursive", "clerical", "seal"],
         force=True, progress=False,
     )
     assert res2["pruned_stale"] == 1
-    assert res2["glyphs_table_total"] == 1
+    assert res2["glyphs_table_total"] == 2
     assert repo_iface.conn.execute("SELECT COUNT(*) FROM glyphs WHERE glyph_id='stale/row/火/kai'").fetchone()[0] == 0

@@ -85,6 +85,7 @@ CREATE INDEX IF NOT EXISTS idx_glyphs_dedup ON glyphs(master_id, work_id, char, 
 CREATE INDEX IF NOT EXISTS idx_verdicts_glyph ON verdicts(glyph_id);
 CREATE INDEX IF NOT EXISTS idx_verdicts_role_created ON verdicts(role, created_at);
 CREATE INDEX IF NOT EXISTS idx_glyphs_master_script_acc ON glyphs(master_id, script, accepted);
+CREATE INDEX IF NOT EXISTS idx_glyphs_acc_script_conf ON glyphs(accepted, script, confidence);
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id);
 
 -- External corpus metadata registry (images are referenced by URL/path, never stored in-repo).

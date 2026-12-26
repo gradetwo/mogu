@@ -9,6 +9,7 @@ skeleton noise cannot silently enter L1 skeletons or compiled fonts.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 DEFAULT_MIN_GEOMETRY_SCORE = 0.62
@@ -17,11 +18,13 @@ STRICT_COUNT_SCRIPTS = ("kai", "kaishu", "clerical", "lishu", "seal", "zhuanshu"
 
 
 def _finite(value: Any, default: float | None = None) -> float | None:
+    if isinstance(value, bool):
+        return default
     try:
         f = float(value)
     except (TypeError, ValueError):
         return default
-    if f != f:  # NaN
+    if not math.isfinite(f):
         return default
     return f
 

@@ -279,10 +279,14 @@ def _fit_cubic_recursive(
     if err <= max_error * 4.0 and depth < 5:
         for _ in range(3):
             u2 = _reparameterize(points, ctrl, u)
-            ctrl = _generate_bezier(points, u2, t1, t2)
-            err, split_i = _max_bezier_error(points, ctrl, u2)
-            if err <= max_error:
-                return [ctrl]
+            ctrl2 = _generate_bezier(points, u2, t1, t2)
+            err2, split_i2 = _max_bezier_error(points, ctrl2, u2)
+            if err2 <= max_error:
+                return [ctrl2]
+            if err2 < err:
+                u, ctrl, err, split_i = u2, ctrl2, err2, split_i2
+            else:
+                break
     if depth >= 12 or len(points) < 3:
         return [ctrl]
     split_i = max(1, min(len(points) - 2, split_i))
@@ -1208,30 +1212,67 @@ def disentangle_junction_graph(
 
     candidates.sort(key=lambda x: x[0])
     used_ends: set[tuple[int, int]] = set()
-    merged_flags = [False] * len(segments)
-    output: list[dict[str, Any]] = []
+    # Allow multi-junction bridging per segment by tracking chain membership and
+    # active open ends (avoiding cycles while bridging both ends of a segment).
+    chains: dict[int, dict[str, Any]] = {
+        idx: {
+            "points": list(seg["points"]),
+            "radii": list(seg["radii"]),
+            "ends": [seg["ends"][0], seg["ends"][1]],
+            "members": {idx},
+            "bridged": False,
+        }
+        for idx, seg in enumerate(segments)
+    }
+    # Map original (seg_idx, end_idx) -> (chain_id, chain_end_idx)
+    end_owner: dict[tuple[int, int], tuple[int, int]] = {
+        (idx, 0): (idx, 0) for idx in range(len(segments))
+    }
+    for idx in range(len(segments)):
+        end_owner[(idx, 1)] = (idx, 1)
 
-    for cost, i, ei, j, ej in candidates:
-        if (i, ei) in used_ends or (j, ej) in used_ends or merged_flags[i] or merged_flags[j]:
+    for _cost, i, ei, j, ej in candidates:
+        if (i, ei) in used_ends or (j, ej) in used_ends:
             continue
+        owner_i = end_owner.get((i, ei))
+        owner_j = end_owner.get((j, ej))
+        if owner_i is None or owner_j is None:
+            continue
+        ci, cei = owner_i
+        cj, cej = owner_j
+        if ci == cj:
+            continue  # prevent self-loop
         used_ends.add((i, ei))
         used_ends.add((j, ej))
-        merged_flags[i] = True
-        merged_flags[j] = True
 
-        pts_i = segments[i]["points"] if ei == 1 else list(reversed(segments[i]["points"]))
-        rad_i = segments[i]["radii"] if ei == 1 else list(reversed(segments[i]["radii"]))
-        pts_j = segments[j]["points"] if ej == 0 else list(reversed(segments[j]["points"]))
-        rad_j = segments[j]["radii"] if ej == 0 else list(reversed(segments[j]["radii"]))
+        ch_i = chains[ci]
+        ch_j = chains[cj]
+        # Orient ch_i so cei is at the tail (index 1) and ch_j so cej is at the head (index 0)
+        if cei == 1:
+            pts_i, rad_i = ch_i["points"], ch_i["radii"]
+            new_start_end = ch_i["ends"][0]
+            end_i_info = ch_i["ends"][1]
+        else:
+            pts_i, rad_i = list(reversed(ch_i["points"])), list(reversed(ch_i["radii"]))
+            new_start_end = ch_i["ends"][1]
+            end_i_info = ch_i["ends"][0]
 
-        # Cubic Hermite bridge across the masked junction zone with linearly interpolated radius
+        if cej == 0:
+            pts_j, rad_j = ch_j["points"], ch_j["radii"]
+            end_j_info = ch_j["ends"][0]
+            new_end_end = ch_j["ends"][1]
+        else:
+            pts_j, rad_j = list(reversed(ch_j["points"])), list(reversed(ch_j["radii"]))
+            end_j_info = ch_j["ends"][1]
+            new_end_end = ch_j["ends"][0]
+
         p0 = np.asarray(pts_i[-1], dtype=np.float64)
         p1 = np.asarray(pts_j[0], dtype=np.float64)
         chord = float(math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
-        m0 = segments[i]["ends"][ei][1] * chord
-        m1 = -segments[j]["ends"][ej][1] * chord
-        r0 = segments[i]["ends"][ei][2]
-        r1 = segments[j]["ends"][ej][2]
+        m0 = end_i_info[1] * chord
+        m1 = -end_j_info[1] * chord
+        r0 = end_i_info[2]
+        r1 = end_j_info[2]
         bridge_pts: list[list[float]] = []
         bridge_rad: list[float] = []
         steps = max(3, int(round(chord / 2.0)))
@@ -1245,13 +1286,27 @@ def disentangle_junction_graph(
             bridge_pts.append([round(float(bp[0]), 2), round(float(bp[1]), 2)])
             bridge_rad.append(round(float(r0 * (1.0 - t) + r1 * t), 3))
 
-        output.append({
-            "points": pts_i + bridge_pts + pts_j,
-            "radii": rad_i + bridge_rad + rad_j,
-            "bridged": True,
-        })
+        # Update open-end ownership before merging cj into ci
+        for k, (cid, cend) in list(end_owner.items()):
+            if cid == ci:
+                if cend == cei:
+                    end_owner.pop(k, None)
+                else:
+                    end_owner[k] = (ci, 0)
+            elif cid == cj:
+                if cend == cej:
+                    end_owner.pop(k, None)
+                else:
+                    end_owner[k] = (ci, 1)
 
-    for idx, seg in enumerate(segments):
-        if not merged_flags[idx]:
-            output.append({"points": seg["points"], "radii": seg["radii"], "bridged": False})
-    return output
+        ch_i["points"] = pts_i + bridge_pts + pts_j
+        ch_i["radii"] = rad_i + bridge_rad + rad_j
+        ch_i["ends"] = [new_start_end, new_end_end]
+        ch_i["members"] |= ch_j["members"]
+        ch_i["bridged"] = True
+        del chains[cj]
+
+    return [
+        {"points": ch["points"], "radii": ch["radii"], "bridged": bool(ch["bridged"])}
+        for ch in chains.values()
+    ]

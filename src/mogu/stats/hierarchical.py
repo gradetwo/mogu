@@ -96,14 +96,27 @@ def weighted_mean_covariance(
             ww = w_norm[m]
             means[j] = float(np.sum(X[m, j] * ww) / max(1e-12, float(np.sum(ww))))
     Xc = np.where(valid, X - means[None, :], 0.0)
-    denom = max(1e-9, 1.0 - float(np.sum(w_norm * w_norm)))
-    cov = np.zeros((p, p), dtype=np.float64)
-    for j in range(p):
-        for k in range(p):
-            m = valid[:, j] & valid[:, k]
-            if np.any(m):
-                ww = w_norm[m]
-                cov[j, k] = float(np.sum(ww * Xc[m, j] * Xc[m, k]) / max(1e-9, float(np.sum(ww)) * denom))
+    if bool(valid.all()):
+        denom = max(1e-9, 1.0 - float(np.sum(w_norm * w_norm)))
+        cov = ((Xc.T * w_norm) @ Xc) / denom
+    else:
+        cov = np.zeros((p, p), dtype=np.float64)
+        for j in range(p):
+            vj = valid[:, j]
+            if not np.any(vj):
+                continue
+            for k in range(j, p):
+                m = vj & valid[:, k]
+                if np.any(m):
+                    ww = w_norm[m]
+                    w_sum = float(np.sum(ww))
+                    if w_sum > 1e-12:
+                        ww_n = ww / w_sum
+                        pair_denom = 1.0 - float(np.sum(ww_n * ww_n))
+                        if pair_denom > 1e-9:
+                            val = float(np.sum(ww_n * Xc[m, j] * Xc[m, k]) / pair_denom)
+                            cov[j, k] = val
+                            cov[k, j] = val
     cov = 0.5 * (cov + cov.T)
     return means, cov, n_eff
 
@@ -195,12 +208,10 @@ def gaussian_posterior_with_missing(
             continue
         idx = np.flatnonzero(mask)
         observed[idx] = True
-        # Diagonal likelihood precision per observed dimension; broaden for uncertain/high-noise obs.
-        prec_i = np.diag(w[i] / nv[idx])
-        H = np.zeros((p, idx.size), dtype=np.float64)
-        H[idx, np.arange(idx.size)] = 1.0
-        precision += H @ prec_i @ H.T
-        rhs += H @ prec_i @ Y[i, idx]
+        # Diagonal likelihood precision per observed dimension (direct O(|idx|) scatter).
+        inv_var = w[i] / nv[idx]
+        precision[idx, idx] += inv_var
+        rhs[idx] += inv_var * Y[i, idx]
     precision = 0.5 * (precision + precision.T)
     try:
         post_cov = np.linalg.inv(precision)

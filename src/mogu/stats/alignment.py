@@ -68,22 +68,45 @@ def match_strokes_hungarian(
     cand_kinds: Sequence[str] | None = None,
     kind_penalty: float = 250.0,
     order_weight: float = 80.0,
-) -> list[tuple[int, int, float]]:
-    """Optimal 1-to-1 stroke correspondence via Hungarian algorithm weighted by kind, order, and centerline distance."""
+    allow_reverse: bool = False,
+) -> list[tuple[int, int, float]] | list[tuple[int, int, float, bool]]:
+    """Optimal 1-to-1 stroke correspondence via Hungarian algorithm weighted by kind, order, and centerline distance.
+
+    When ``allow_reverse=True``, evaluates both forward and reversed candidate orientations
+    per ``(i, j)`` cell inside the original ``n x m`` matrix (preserving true ``rel_j``
+    order weights and strict 1-to-1 physical stroke assignment) and returns
+    ``(r_idx, c_idx, cost, is_reversed)`` tuples.
+    """
     n, m = len(ref_strokes), len(cand_strokes)
     if n == 0 or m == 0:
         return []
     ref_arr = np.asarray(ref_strokes, dtype=np.float64)
     cand_arr = np.asarray(cand_strokes, dtype=np.float64)
+    rev_mask = np.zeros((n, m), dtype=bool)
     if ref_arr.ndim == 3 and cand_arr.ndim == 3 and ref_arr.shape[1] == cand_arr.shape[1]:
         diff = ref_arr[:, None, :, :] - cand_arr[None, :, :, :]
         cost = np.mean(np.hypot(diff[..., 0], diff[..., 1]), axis=-1)
+        if allow_reverse:
+            diff_rev = ref_arr[:, None, :, :] - cand_arr[None, :, ::-1, :]
+            cost_rev = np.mean(np.hypot(diff_rev[..., 0], diff_rev[..., 1]), axis=-1)
+            rev_mask = cost_rev < cost
+            cost = np.minimum(cost, cost_rev)
     else:
         cost = np.zeros((n, m), dtype=np.float64)
         for i in range(n):
             for j in range(m):
                 diff = ref_strokes[i] - cand_strokes[j]
-                cost[i, j] = float(np.mean(np.hypot(diff[:, 0], diff[:, 1])))
+                c_fwd = float(np.mean(np.hypot(diff[:, 0], diff[:, 1])))
+                if allow_reverse:
+                    diff_r = ref_strokes[i] - cand_strokes[j][::-1]
+                    c_rev = float(np.mean(np.hypot(diff_r[:, 0], diff_r[:, 1])))
+                    if c_rev < c_fwd:
+                        cost[i, j] = c_rev
+                        rev_mask[i, j] = True
+                    else:
+                        cost[i, j] = c_fwd
+                else:
+                    cost[i, j] = c_fwd
     if order_weight > 0.0:
         rel_i = np.arange(n, dtype=np.float64) / float(max(1, n - 1))
         rel_j = np.arange(m, dtype=np.float64) / float(max(1, m - 1))
@@ -93,6 +116,8 @@ def match_strokes_hungarian(
         ck = np.asarray([str(k) for k in cand_kinds])
         cost = cost + np.where(rk[:, None] != ck[None, :], kind_penalty, 0.0)
     r_ind, c_ind = linear_sum_assignment(cost)
+    if allow_reverse:
+        return [(int(r), int(c), float(cost[r, c]), bool(rev_mask[r, c])) for r, c in zip(r_ind, c_ind)]
     return [(int(r), int(c), float(cost[r, c])) for r, c in zip(r_ind, c_ind)]
 
 
@@ -101,6 +126,7 @@ def compute_pca_modes(
     max_modes: int = 4,
     var_target: float = 0.90,
     weights: Sequence[float] | None = None,
+    center: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Compute (optionally provenance-weighted) mean centerline + top PCA modes explaining >= var_target variance."""
     if not curves:
@@ -113,7 +139,7 @@ def compute_pca_modes(
     else:
         w_norm = np.full(mat.shape[0], 1.0 / mat.shape[0], dtype=np.float64)
 
-    mean_vec = np.sum(mat * w_norm[:, None], axis=0)
+    mean_vec = np.asarray(center, dtype=np.float64).reshape(-1) if center is not None else np.sum(mat * w_norm[:, None], axis=0)
     centered = mat - mean_vec[None, :]
     per_sample_mse = np.sum(centered * centered, axis=1) / max(1, mat.shape[1] // 2)
     std_em = float(np.sqrt(np.sum(w_norm * per_sample_mse)))
@@ -155,8 +181,18 @@ def _linear_percentile_sorted(srt: list[float], q: float) -> float:
 
 def stroke_geometry_tokens(stroke: dict[str, Any]) -> dict[str, float]:
     """Extract geometric tokens (chord angle, arc/chord ratio, thick/thin, entry/exit width ratios)."""
-    pts = stroke["centerline_em"]
-    ws_raw = stroke["widths_em"]
+    pts = stroke.get("centerline_em") or []
+    ws_raw = stroke.get("widths_em") or []
+    n_check = int(pts.shape[0]) if isinstance(pts, np.ndarray) else len(pts)
+    if n_check == 0:
+        return {
+            "chord_angle_deg": 0.0,
+            "arc_chord_ratio": 1.0,
+            "thick_thin_ratio": 1.0,
+            "entry_width_ratio": 1.0,
+            "exit_width_ratio": 1.0,
+            "width_mean_em": 0.0,
+        }
     if isinstance(pts, np.ndarray):
         n_pts = int(pts.shape[0])
         dx = float(pts[-1, 0] - pts[0, 0])
@@ -183,8 +219,11 @@ def stroke_geometry_tokens(stroke: dict[str, Any]) -> dict[str, float]:
                 px, py = qx, qy
     chord = math.hypot(dx, dy)
     ang = math.degrees(math.atan2(dy, dx)) if chord > 1e-3 else 0.0
-    ws = [float(v) for v in ws_raw]
+    ws = [float(v) for v in ws_raw if not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))]
     n_w = len(ws)
+    if n_w == 0:
+        ws = [1.0]
+        n_w = 1
     mean_w = max(1.0, sum(ws) / n_w)
     srt = sorted(ws)
     p90 = _linear_percentile_sorted(srt, 0.90)

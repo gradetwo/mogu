@@ -183,14 +183,15 @@ void robust_summary_c(
     double s1 = 0.0, s2 = 0.0;
     for (int i = 0; i < n; ++i) {
         double rw = wts ? wts[i] : 1.0;
-        double pw = rw > 0.0 ? rw : 0.0;
-        s1 += pw;
-        s2 += pw * pw;
-        if (isfinite(vals[i]) && isfinite(rw) && rw > 0.0) {
-            buf[m].v = vals[i];
-            buf[m].w = rw;
-            w_sum += rw;
-            m++;
+        if (isfinite(rw) && rw > 0.0) {
+            s1 += rw;
+            s2 += rw * rw;
+            if (isfinite(vals[i])) {
+                buf[m].v = vals[i];
+                buf[m].w = rw;
+                w_sum += rw;
+                m++;
+            }
         }
     }
     *out_neff = (s1 > 0.0 && s2 > 0.0) ? ((s1 * s1) / s2) : 0.0;
@@ -922,11 +923,21 @@ static void fit_cubic_rec_c(
     if (err <= max_error * 4.0 && depth < 5) {
         for (int iter = 0; iter < 3; ++iter) {
             reparameterize_cubic_c(pts, n, &ctrl, u_buf, u2_buf);
-            generate_cubic_c(pts, n, u2_buf, t1x, t1y, t2x, t2y, &ctrl);
-            err = max_cubic_err_c(pts, n, &ctrl, u2_buf, &split_i);
-            if (err <= max_error) {
-                emit_cubic_seg_c(&ctrl, out_segs, n_segs, max_segs);
+            CubicSegC ctrl2;
+            generate_cubic_c(pts, n, u2_buf, t1x, t1y, t2x, t2y, &ctrl2);
+            int split_i2 = split_i;
+            double err2 = max_cubic_err_c(pts, n, &ctrl2, u2_buf, &split_i2);
+            if (err2 <= max_error) {
+                emit_cubic_seg_c(&ctrl2, out_segs, n_segs, max_segs);
                 return;
+            }
+            if (err2 < err) {
+                memcpy(u_buf, u2_buf, (size_t)n * sizeof(double));
+                ctrl = ctrl2;
+                err = err2;
+                split_i = split_i2;
+            } else {
+                break;
             }
         }
     }

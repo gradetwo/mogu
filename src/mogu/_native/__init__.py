@@ -217,7 +217,11 @@ def curve_dtw_native(
     ma_c = np.ascontiguousarray(ma, dtype=np.float64)
     gb_c = np.ascontiguousarray(gb, dtype=np.float64)
     mb_c = np.ascontiguousarray(mb, dtype=np.float64)
+    if ga_c.ndim != 2 or gb_c.ndim != 2 or ga_c.shape[1] != 2 or gb_c.shape[1] != 2:
+        return None
     na, nb = int(ga_c.shape[0]), int(gb_c.shape[0])
+    if na <= 0 or nb <= 0 or ma_c.size != na or mb_c.size != nb:
+        return None
     max_path = na + nb + 2
     out_i = np.empty(max_path, dtype=np.int32)
     out_j = np.empty(max_path, dtype=np.int32)
@@ -248,6 +252,10 @@ def tps_eval_native(pts: np.ndarray, ctrl: np.ndarray, W: np.ndarray) -> np.ndar
     pts_c = np.ascontiguousarray(pts, dtype=np.float64)
     ctrl_c = np.ascontiguousarray(ctrl, dtype=np.float64)
     W_c = np.ascontiguousarray(W, dtype=np.float64)
+    if pts_c.ndim != 2 or pts_c.shape[1] != 2 or ctrl_c.ndim != 2 or ctrl_c.shape[1] != 2:
+        return None
+    if W_c.ndim != 2 or W_c.shape != (int(ctrl_c.shape[0]) + 3, 2):
+        return None
     out = np.empty_like(pts_c)
     lib.tps_eval_c(
         pts_c.ctypes.data,
@@ -273,6 +281,8 @@ def robust_summary_native(
         return {"median": 0.0, "mad": 0.0, "q10": 0.0, "q90": 0.0, "n": 0, "n_eff": 0.0}
     if weights is not None:
         w_c = np.ascontiguousarray(weights, dtype=np.float64)
+        if int(w_c.size) != n:
+            return None
         w_ptr = w_c.ctypes.data
     else:
         w_ptr = 0
