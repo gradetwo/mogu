@@ -1,11 +1,13 @@
-"""Boolean union via skia-pathops (OpBuilder) and strict contour validation."""
+"""Boolean union via vectorized GEOS (Shapely 2.x) with skia-pathops fallback and strict contour validation."""
 
 from __future__ import annotations
 
 import math
 from typing import Any
 
+import numpy as np
 import pathops
+import shapely
 from shapely.geometry import MultiPolygon, Polygon
 from shapely.geometry.polygon import orient as orient_polygon
 
@@ -50,145 +52,184 @@ def _simplify_contour(pts: list[tuple[float, float]], tol: float = 0.4) -> list[
     return pts
 
 
-def union_and_validate_polygons(
+def _extract_polygon_geoms(geom: Any) -> list[Polygon]:
+    if geom is None or geom.is_empty:
+        return []
+    if isinstance(geom, Polygon):
+        return [geom]
+    if isinstance(geom, MultiPolygon):
+        return [g for g in geom.geoms if isinstance(g, Polygon) and not g.is_empty]
+    geoms_attr = getattr(geom, "geoms", None)
+    if geoms_attr is not None:
+        out: list[Polygon] = []
+        for g in geoms_attr:
+            out.extend(_extract_polygon_geoms(g))
+        return out
+    return []
+
+
+def _extract_coords_rounded(ring: Any) -> list[tuple[float, float]]:
+    coords = shapely.get_coordinates(ring)
+    n = len(coords)
+    if n < 4:
+        return []
+    # Drop closing duplicate vertex; round to 0.01 UPM and drop consecutive duplicates.
+    xs = np.round(coords[:-1, 0], 2).tolist()
+    ys = np.round(coords[:-1, 1], 2).tolist()
+    out: list[tuple[float, float]] = []
+    last_x = None
+    last_y = None
+    for x, y in zip(xs, ys):
+        if x != last_x or y != last_y:
+            out.append((x, y))
+            last_x = x
+            last_y = y
+    if len(out) > 1 and out[0] == out[-1]:
+        out.pop()
+    return out
+
+
+def _union_via_shapely(
     polygons: list[list[tuple[float, float]]],
     *,
-    min_area_ratio: float = 0.01,
-    max_area_ratio: float = 0.95,
-    margin_em: float = 250.0,
-    simplify_tol: float = 0.4,
-    upm: float = 1000.0,
-    cleanup_radius: float = 0.6,
-    min_ring_area: float = 0.0,
-) -> tuple[list[list[tuple[float, float]]], dict[str, Any]]:
-    """Union stroke polygons via skia-pathops OpBuilder (non-zero winding) and validate geometry."""
-    if not polygons:
-        raise OutlineValidationError("No stroke polygons provided")
+    cleanup_radius: float,
+    simplify_tol: float,
+    ring_min: float,
+) -> list[list[tuple[float, float]]]:
+    """Vectorized GEOS C++ boolean union + morphological opening + topology-preserving simplify."""
+    raw_polys: list[Any] = []
+    for pts in polygons:
+        if len(pts) < 3:
+            continue
+        arr = np.asarray(pts, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] < 2 or arr.shape[0] < 3:
+            continue
+        if not np.all(np.isfinite(arr[:, :2])):
+            raise OutlineValidationError("Non-finite coordinate in stroke polygon")
+        raw_polys.append(shapely.polygons(arr[:, :2]))
 
-    try:
-        from mogu._native import clean_simple_polygon_native as _clean_simple_poly_native
-    except Exception:
-        _clean_simple_poly_native = None
+    if not raw_polys:
+        raise OutlineValidationError("No valid stroke polygons (>= 3 points) provided")
 
+    geom_arr = np.array(raw_polys, dtype=object)
+    valid_mask = shapely.is_valid(geom_arr)
+    if not np.all(valid_mask):
+        geom_arr[~valid_mask] = shapely.buffer(geom_arr[~valid_mask], 0.0)
+
+    areas = shapely.area(geom_arr)
+    keep_mask = (~shapely.is_empty(geom_arr)) & (areas >= 1.0)
+    if not np.any(keep_mask):
+        raise OutlineValidationError("No valid stroke polygons (>= 3 points) provided")
+
+    merged = shapely.union_all(geom_arr[keep_mask])
+    geoms = _extract_polygon_geoms(merged)
+    if not geoms:
+        raise OutlineValidationError("Boolean union produced zero non-degenerate contours")
+
+    # Apply morphological opening (erode then dilate) per merged component to strip
+    # hairline spurs / paper-fibre spikes while preserving thin valid strokes.
+    opened_geoms: list[Polygon] = []
+    if cleanup_radius > 0.0:
+        for pg in geoms:
+            if pg.area < 1.0:
+                continue
+            try:
+                cleaned = shapely.buffer(
+                    shapely.buffer(pg, -cleanup_radius, join_style="mitre"),
+                    cleanup_radius,
+                    join_style="mitre",
+                )
+                if not cleaned.is_empty and cleaned.area >= max(1.0, pg.area * 0.55):
+                    opened_geoms.extend(_extract_polygon_geoms(cleaned))
+                    continue
+            except Exception:  # noqa: BLE001
+                pass
+            opened_geoms.append(pg)
+    else:
+        opened_geoms = [pg for pg in geoms if pg.area >= 1.0]
+
+    if not opened_geoms:
+        raise OutlineValidationError("Boolean union produced zero non-degenerate contours")
+
+    contours: list[list[tuple[float, float]]] = []
+    tol = float(simplify_tol) if simplify_tol and simplify_tol > 0.0 else 0.0
+    for pg in opened_geoms:
+        if pg.area < ring_min:
+            continue
+        if tol > 0.0:
+            try:
+                simp = shapely.simplify(pg, tol, preserve_topology=True)
+                simp_geoms = _extract_polygon_geoms(simp)
+                if simp_geoms:
+                    pg_list = simp_geoms
+                else:
+                    pg_list = [pg]
+            except Exception:  # noqa: BLE001
+                pg_list = [pg]
+        else:
+            pg_list = [pg]
+
+        for spg in pg_list:
+            if spg.area < ring_min:
+                continue
+            # GEOS MultiPolygon guarantees disjoint/properly nested components;
+            # orient_polygon(sign=1.0) sets exterior CCW (+) and interiors CW (-).
+            spg = orient_polygon(spg, sign=1.0)
+            ext = _extract_coords_rounded(spg.exterior)
+            if len(ext) < 3 or abs(_polygon_area(ext)) < ring_min:
+                continue
+            if _polygon_area(ext) < 0.0:
+                ext.reverse()
+            contours.append(ext)
+            for interior in spg.interiors:
+                h_pts = _extract_coords_rounded(interior)
+                if len(h_pts) < 3:
+                    continue
+                ha = _polygon_area(h_pts)
+                if abs(ha) < ring_min:
+                    continue
+                if ha > 0.0:
+                    h_pts.reverse()
+                contours.append(h_pts)
+
+    if not contours:
+        raise OutlineValidationError("All union contours were below minimum ring area")
+    return contours
+
+
+def _union_via_pathops(
+    polygons: list[list[tuple[float, float]]],
+    *,
+    simplify_tol: float,
+    ring_min: float,
+) -> list[list[tuple[float, float]]]:
+    """Fallback boolean union via Skia pathops OpBuilder."""
     builder = pathops.OpBuilder()
     added = 0
-    r_clean = float(cleanup_radius) if cleanup_radius and cleanup_radius > 0 else 0.0
-
-    def _iter_valid_polys(
-        pts_in: list[tuple[float, float]],
-    ) -> list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]]:
-        if len(pts_in) < 3:
-            return []
-        if _clean_simple_poly_native is not None:
-            fast = _clean_simple_poly_native(pts_in, cleanup_radius=r_clean, min_area=1.0, force_ccw=True)
-            if fast is not None:
-                m_cnt, ring = fast
-                return [(ring, [])] if m_cnt >= 3 else []
-        try:
-            g = Polygon(pts_in)
-            if not g.is_valid:
-                g = g.buffer(0)
-            if g.is_empty:
-                return []
-            polys = list(g.geoms) if isinstance(g, MultiPolygon) else ([g] if isinstance(g, Polygon) else [])
-            out_polys: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
-            for pg in polys:
-                if pg.is_empty or pg.area < 1.0:
-                    continue
-                # Morphological opening (erode then dilate by the same tiny radius) removes
-                # hairline spurs / paper-fibre spikes attached to the stroke boundary while
-                # preserving the overall stroke body and enclosed counters.
-                if cleanup_radius and cleanup_radius > 0:
-                    try:
-                        cleaned = pg.buffer(-cleanup_radius, join_style=2).buffer(cleanup_radius, join_style=2)
-                        if not cleaned.is_empty and cleaned.area >= max(1.0, pg.area * 0.55):
-                            pg = cleaned if isinstance(cleaned, Polygon) else max(
-                                (g for g in getattr(cleaned, "geoms", []) if isinstance(g, Polygon) and not g.is_empty),
-                                key=lambda g: g.area,
-                                default=pg,
-                            )
-                    except Exception:  # noqa: BLE001
-                        pass
-                # Orient exterior CCW (+1) and interior holes CW (-1) so WINDING fill preserves closed-loop counters
-                pg = orient_polygon(pg, sign=1.0)
-                ext = [(float(x), float(y)) for x, y in list(pg.exterior.coords)[:-1]]
-                if len(ext) < 3:
-                    continue
-                holes: list[list[tuple[float, float]]] = []
-                for interior in pg.interiors:
-                    h_pts = [(float(x), float(y)) for x, y in list(interior.coords)[:-1]]
-                    if len(h_pts) >= 3 and abs(_polygon_area(h_pts)) >= 1.0:
-                        holes.append(h_pts)
-                out_polys.append((ext, holes))
-            return out_polys
-        except Exception:  # noqa: BLE001
-            return []
-
-    valid_rings: list[tuple[list[tuple[float, float]], list[list[tuple[float, float]]]]] = []
-    for poly in polygons:
-        for ext_ring, hole_rings in _iter_valid_polys(poly):
-            valid_rings.append((ext_ring, hole_rings))
-            sp = pathops.Path()
-            sp.fillType = pathops.FillType.WINDING
-            sp.moveTo(ext_ring[0][0], ext_ring[0][1])
-            for x, y in ext_ring[1:]:
-                sp.lineTo(x, y)
-            sp.close()
-            for hole in hole_rings:
-                sp.moveTo(hole[0][0], hole[0][1])
-                for x, y in hole[1:]:
-                    sp.lineTo(x, y)
-                sp.close()
-            builder.add(sp, pathops.PathOp.UNION)
-            added += 1
-
+    for pts in polygons:
+        if len(pts) < 3:
+            continue
+        sp = pathops.Path()
+        sp.fillType = pathops.FillType.WINDING
+        sp.moveTo(float(pts[0][0]), float(pts[0][1]))
+        for x, y in pts[1:]:
+            sp.lineTo(float(x), float(y))
+        sp.close()
+        builder.add(sp, pathops.PathOp.UNION)
+        added += 1
     if added == 0:
         raise OutlineValidationError("No valid stroke polygons (>= 3 points) provided")
 
-    contours: list[list[tuple[float, float]]] = []
     try:
-        # OpBuilder.resolve() already resolves and simplifies the unioned SkPath;
-        # nesting orientation is enforced deterministically below.
         combined = builder.resolve()
     except Exception as exc:  # noqa: BLE001
-        # Deterministic Shapely unary_union fallback when Skia pathops hits
-        # collinear/nearly-tangent loops (e.g. dense seal-script strokes).
-        try:
-            from shapely.ops import unary_union
-            sh_polys = []
-            for ext_ring, hole_rings in valid_rings:
-                pg = Polygon(ext_ring, hole_rings) if hole_rings else Polygon(ext_ring)
-                if not pg.is_valid:
-                    pg = pg.buffer(0)
-                if not pg.is_empty:
-                    sh_polys.append(pg)
-            merged = unary_union(sh_polys)
-            if merged.is_empty:
-                raise OutlineValidationError(f"pathops union failed: {exc}") from exc
-            geoms = list(merged.geoms) if isinstance(merged, MultiPolygon) else ([merged] if isinstance(merged, Polygon) else [])
-            for pg in geoms:
-                if pg.is_empty or pg.area < 1.0:
-                    continue
-                pg = orient_polygon(pg, sign=1.0)
-                ext = [(round(float(x), 2), round(float(y), 2)) for x, y in list(pg.exterior.coords)[:-1]]
-                if len(ext) >= 3 and abs(_polygon_area(ext)) > 1.0:
-                    contours.append(_simplify_contour(ext, tol=simplify_tol))
-                for interior in pg.interiors:
-                    h_pts = [(round(float(x), 2), round(float(y), 2)) for x, y in list(interior.coords)[:-1]]
-                    if len(h_pts) >= 3 and abs(_polygon_area(h_pts)) > 1.0:
-                        contours.append(_simplify_contour(h_pts, tol=simplify_tol))
-            combined = None
-        except OutlineValidationError:
-            raise
-        except Exception:  # noqa: BLE001
-            raise OutlineValidationError(f"pathops union failed: {exc}") from exc
+        raise OutlineValidationError(f"pathops union failed: {exc}") from exc
 
-    for sub in (combined.contours if combined is not None else ()):
+    contours: list[list[tuple[float, float]]] = []
+    for sub in combined.contours:
         pts: list[tuple[float, float]] = []
         for verb, coords in sub:
-            if verb == pathops.PathVerb.MOVE:
-                pts.append((float(coords[0][0]), float(coords[0][1])))
-            elif verb == pathops.PathVerb.LINE:
+            if verb in (pathops.PathVerb.MOVE, pathops.PathVerb.LINE):
                 pts.append((float(coords[0][0]), float(coords[0][1])))
             elif verb == pathops.PathVerb.QUAD and pts:
                 p0 = pts[-1]
@@ -197,8 +238,10 @@ def union_and_validate_polygons(
                 for step in range(1, 5):
                     t = step / 4.0
                     u = 1.0 - t
-                    pts.append((u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
-                                u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]))
+                    pts.append((
+                        u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+                        u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1],
+                    ))
             elif verb == pathops.PathVerb.CUBIC and pts:
                 p0 = pts[-1]
                 p1 = (float(coords[0][0]), float(coords[0][1]))
@@ -223,85 +266,48 @@ def union_and_validate_polygons(
                 dedup.append((rx, ry))
                 last_x = rx
                 last_y = ry
-        if len(dedup) >= 3 and abs(_polygon_area(dedup)) > 1.0:
+        if len(dedup) >= 3 and abs(_polygon_area(dedup)) >= ring_min:
             contours.append(_simplify_contour(dedup, tol=simplify_tol))
-
     if not contours:
         raise OutlineValidationError("Boolean union produced zero non-degenerate contours")
+    return contours
+
+
+def union_and_validate_polygons(
+    polygons: list[list[tuple[float, float]]],
+    *,
+    min_area_ratio: float = 0.01,
+    max_area_ratio: float = 0.95,
+    margin_em: float = 250.0,
+    simplify_tol: float = 0.4,
+    upm: float = 1000.0,
+    cleanup_radius: float = 0.6,
+    min_ring_area: float = 0.0,
+) -> tuple[list[list[tuple[float, float]]], dict[str, Any]]:
+    """Union stroke polygons via vectorized GEOS (Shapely 2.x) and validate geometry."""
+    if not polygons:
+        raise OutlineValidationError("No stroke polygons provided")
 
     upm_val = max(1.0, float(upm))
-    # Remove tiny noise islands/specks and enforce a consistent nesting orientation:
-    # even-depth rings (outer boundaries) are CCW (+), odd-depth rings (counters) are CW (-).
+    r_clean = float(cleanup_radius) if cleanup_radius and cleanup_radius > 0 else 0.0
     ring_min = float(min_ring_area) if min_ring_area and min_ring_area > 0 else upm_val * upm_val * 0.00003
-    if len(contours) == 1:
-        c0 = contours[0]
-        a0 = _polygon_area(c0)
-        if abs(a0) < ring_min:
-            raise OutlineValidationError("All union contours were below minimum ring area")
-        contours = [list(reversed(c0)) if a0 < 0 else c0]
-    else:
-        filtered = [c for c in contours if abs(_polygon_area(c)) >= ring_min]
-        if not filtered:
-            raise OutlineValidationError("All union contours were below minimum ring area")
-        nat_depths = None
-        all_verified_simple = False
-        if _clean_simple_poly_native is not None:
-            try:
-                from mogu._native import contour_nesting_depths_native
-                # Use C99 ray-casting nesting depths when every contour is strictly simple
-                all_simple = all(
-                    (chk := _clean_simple_poly_native(c, cleanup_radius=0.0, min_area=ring_min, force_ccw=False)) is not None
-                    and chk[0] >= 3
-                    for c in filtered
-                )
-                if all_simple:
-                    all_verified_simple = True
-                    nat_depths = contour_nesting_depths_native(filtered)
-            except Exception:  # noqa: BLE001
-                nat_depths = None
-        if nat_depths is not None and len(nat_depths) == len(filtered):
-            normalised: list[list[tuple[float, float]]] = []
-            for ring, depth in zip(filtered, nat_depths):
-                want_positive = (depth % 2 == 0)
-                area = _polygon_area(ring)
-                if (area >= 0) != want_positive:
-                    ring = list(reversed(ring))
-                normalised.append(ring)
-            contours = normalised
-        else:
-            kept: list[tuple[list[tuple[float, float]], Polygon]] = []
-            for c in filtered:
-                try:
-                    pg = Polygon(c)
-                    if pg.is_empty or pg.area < ring_min:
-                        continue
-                    kept.append((c, pg))
-                except Exception:  # noqa: BLE001
-                    continue
-            if not kept:
-                raise OutlineValidationError("All union contours were below minimum ring area")
-            normalised = []
-            for i, (ring, pg) in enumerate(kept):
-                try:
-                    probe = pg.representative_point()
-                except Exception:  # noqa: BLE001
-                    probe = None
-                depth = 0
-                if probe is not None:
-                    for j, (_other_ring, other_pg) in enumerate(kept):
-                        if i == j:
-                            continue
-                        try:
-                            if other_pg.contains(probe):
-                                depth += 1
-                        except Exception:  # noqa: BLE001
-                            continue
-                want_positive = (depth % 2 == 0)
-                area = _polygon_area(ring)
-                if (area >= 0) != want_positive:
-                    ring = list(reversed(ring))
-                normalised.append(ring)
-            contours = normalised
+
+    try:
+        contours = _union_via_shapely(
+            polygons,
+            cleanup_radius=r_clean,
+            simplify_tol=simplify_tol,
+            ring_min=ring_min,
+        )
+    except OutlineValidationError:
+        raise
+    except Exception:  # noqa: BLE001
+        contours = _union_via_pathops(
+            polygons,
+            simplify_tol=simplify_tol,
+            ring_min=ring_min,
+        )
+
     lo, hi = -margin_em, upm_val + margin_em
     for contour in contours:
         for x, y in contour:
@@ -318,53 +324,9 @@ def union_and_validate_polygons(
             f"Glyph ink area ratio {area_ratio:.4f} outside allowed [{min_area_ratio}, {max_area_ratio}]"
         )
 
-    if len(contours) > 1 and locals().get("all_verified_simple", False):
-        validated_contours = contours
-    else:
-        validated_contours = []
-    for idx, contour in ([] if (len(contours) > 1 and locals().get("all_verified_simple", False)) else enumerate(contours)):
-        if _clean_simple_poly_native is not None:
-            chk = _clean_simple_poly_native(contour, cleanup_radius=0.0, min_area=1.0, force_ccw=False)
-            if chk is not None and chk[0] >= 3:
-                validated_contours.append(contour)
-                continue
-        poly = Polygon(contour)
-        if not poly.is_valid:
-            repaired = poly.buffer(0)
-            orig_sign = 1.0 if _polygon_area(contour) >= 0 else -1.0
-            rep_polys = (
-                list(repaired.geoms)
-                if isinstance(repaired, MultiPolygon)
-                else ([repaired] if isinstance(repaired, Polygon) else [])
-            )
-            valid_added = False
-            for rp in rep_polys:
-                if rp.is_empty or rp.area < 1.0 or not rp.is_valid:
-                    continue
-                coords = [(round(float(x), 2), round(float(y), 2)) for x, y in list(rp.exterior.coords)[:-1]]
-                if len(coords) < 3:
-                    continue
-                if (_polygon_area(coords) >= 0) != (orig_sign >= 0):
-                    coords.reverse()
-                validated_contours.append(coords)
-                valid_added = True
-                for interior in rp.interiors:
-                    h_coords = [(round(float(x), 2), round(float(y), 2)) for x, y in list(interior.coords)[:-1]]
-                    if len(h_coords) < 3 or abs(_polygon_area(h_coords)) < 1.0:
-                        continue
-                    if (_polygon_area(h_coords) >= 0) == (orig_sign >= 0):
-                        h_coords.reverse()
-                    validated_contours.append(h_coords)
-            if not valid_added:
-                raise OutlineValidationError(f"Contour {idx} failed Shapely validity / self-intersection check")
-        else:
-            validated_contours.append(contour)
-    contours = validated_contours
-
-    final_areas = [_polygon_area(c) for c in contours]
     stats = {
         "contour_count": len(contours),
-        "hole_count": sum(1 for a in final_areas if a < 0),
+        "hole_count": sum(1 for a in signed_areas if a < 0),
         "area_ratio": round(area_ratio, 5),
         "point_count": sum(len(c) for c in contours),
     }

@@ -180,3 +180,64 @@ def test_fit_quadratic_bezier_fallback_preserves_self_touching_anchor() -> None:
     assert len(fitted) == 1
     on_curve = [(x, y) for x, y, is_on in fitted[0] if is_on]
     assert len(on_curve) >= 4
+
+
+def test_union_nested_island_in_hole_orientation() -> None:
+    """Nested 回-style contours must get exact CCW (outer), CW (hole), CCW (inner island) winding."""
+    from mogu.font.union import _polygon_area, union_and_validate_polygons
+
+    outer_bar_l = [(100.0, 100.0), (180.0, 100.0), (180.0, 900.0), (100.0, 900.0)]
+    outer_bar_r = [(820.0, 100.0), (900.0, 100.0), (900.0, 900.0), (820.0, 900.0)]
+    outer_bar_t = [(100.0, 820.0), (900.0, 820.0), (900.0, 900.0), (100.0, 900.0)]
+    outer_bar_b = [(100.0, 100.0), (900.0, 100.0), (900.0, 180.0), (100.0, 180.0)]
+    inner_island = [(380.0, 380.0), (620.0, 380.0), (620.0, 620.0), (380.0, 620.0)]
+
+    contours, stats = union_and_validate_polygons(
+        [outer_bar_l, outer_bar_r, outer_bar_t, outer_bar_b, inner_island],
+        upm=1000.0,
+    )
+    assert stats["contour_count"] == 3
+    assert stats["hole_count"] == 1
+    areas = sorted(_polygon_area(c) for c in contours)
+    # 1 negative hole, 2 positive exteriors (inner island + outer frame)
+    assert areas[0] < 0.0
+    assert areas[1] > 0.0 and areas[2] > 0.0
+
+
+def test_union_falls_back_to_pathops_when_shapely_raises(monkeypatch) -> None:
+    """If Shapely vectorized union raises unexpectedly, union_and_validate_polygons falls back to pathops."""
+    from mogu.font import union as u_mod
+
+    monkeypatch.setattr(u_mod, "_union_via_shapely", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    sq = [(150.0, 150.0), (850.0, 150.0), (850.0, 850.0), (150.0, 850.0)]
+    contours, stats = u_mod.union_and_validate_polygons([sq], upm=1000.0)
+    assert stats["contour_count"] == 1
+    assert stats["hole_count"] == 0
+    assert len(contours) == 1
+
+
+def test_builder_passes_upm_2048_to_union_and_validate(tmp_cfg) -> None:
+    """build_ttf_font must forward cfg.fonts.units_per_em=2048 to union_and_validate_polygons."""
+    from mogu.font.builder import build_ttf_font
+
+    from dataclasses import replace
+    tmp_cfg = replace(tmp_cfg, fonts=replace(tmp_cfg.fonts, units_per_em=2048, ascender=1800, descender=-248))
+    ir_2048 = _sample_valid_ir()
+    ir_2048["glyph_id"] = "test_2048_glyph"
+    ir_2048["strokes"] = [
+        {
+            "stroke_index": 0,
+            "kind": "heng",
+            "centerline_em": [[260.0, 1400.0], [1000.0, 1420.0], [1780.0, 1400.0]],
+            "widths_em": [140.0, 130.0, 140.0],
+        }
+    ]
+    res = build_ttf_font(
+        tmp_cfg,
+        master_id="test_2048",
+        glyph_irs=[ir_2048],
+        charset=None,
+        homogenize=False,
+    )
+    assert res.compiled_count == 1
+    assert not res.failed_glyphs

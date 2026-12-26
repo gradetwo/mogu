@@ -494,10 +494,10 @@ def _compile_alt_glyph_worker(
 
 
 def _compile_outline_worker(
-    args: tuple[dict[str, Any], str, str, str, float, float, float, dict[str, Any] | None, dict[str, Any] | None],
+    args: tuple[dict[str, Any], str, str, str, float, float, float, float, dict[str, Any] | None, dict[str, Any] | None],
 ) -> tuple[list[list[tuple[float, float]]] | None, str | None]:
     """Top-level picklable worker for multi-process cold glyph outline compilation."""
-    ir_doc, gid_val, ir_hash_val, cfile_str, eff_min_area, max_area, corner_dwell_gain, chisel_cfg, decarve_cfg = args
+    ir_doc, gid_val, ir_hash_val, cfile_str, eff_min_area, max_area, upm_val, corner_dwell_gain, chisel_cfg, decarve_cfg = args
     cfile = Path(cfile_str)
     try:
         polys = glyph_ir_to_stroke_polygons(
@@ -510,6 +510,7 @@ def _compile_outline_worker(
             polys,
             min_area_ratio=eff_min_area,
             max_area_ratio=max_area,
+            upm=float(upm_val),
         )
         payload = json.dumps({"glyph_id": gid_val, "ir_sha256": ir_hash_val, "contours": ctrs})
         fd, tmp_name = tempfile.mkstemp(dir=str(cfile.parent), prefix=".tmp_", suffix=".json")
@@ -702,6 +703,7 @@ def build_ttf_font(
                 polys,
                 min_area_ratio=_effective_min_area(ch_val),
                 max_area_ratio=max_area_ratio,
+                upm=float(upm),
             )
             payload = json.dumps({"glyph_id": gid_val, "ir_sha256": ir_hash_val, "contours": ctrs})
             fd, tmp_name = tempfile.mkstemp(dir=str(cache_dir), prefix=".tmp_", suffix=".json")
@@ -724,11 +726,12 @@ def build_ttf_font(
         ir_hash_val = canonical_sha256(ir_doc)
         gid_val = str(ir_doc.get("glyph_id", gname_val))
         _cd_gain = float(corner_dwell_gain or 0.0)
+        _upm_tag = f":upm{int(upm)}" if int(upm) != 1000 else ""
         _ck_prefix = (
             f"v4:{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}:cd{_cd_gain:.4f}"
             if _cd_gain > 0.0
             else f"v2:{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}"
-        ) + _chisel_tag + _decarve_tag
+        ) + _upm_tag + _chisel_tag + _decarve_tag
         cache_key_val = hashlib.sha256(_ck_prefix.encode("utf-8")).hexdigest()[:24]
         desc = glyph_style_descriptor(ir_doc)
         rank = glyph_quality_rank(ir_doc)
@@ -820,7 +823,7 @@ def build_ttf_font(
     if len(cold_entries) >= 32:
         workers = min(4, os.cpu_count() or 2, max(1, len(cold_entries) // 16))
         worker_args = [
-            (e["ir"], e["gid"], e["ir_hash"], str(e["cache_file"]), _effective_min_area(e["char"]), max_area_ratio, float(corner_dwell_gain), chisel_cfg, decarve_cfg)
+            (e["ir"], e["gid"], e["ir_hash"], str(e["cache_file"]), _effective_min_area(e["char"]), max_area_ratio, float(upm), float(corner_dwell_gain), chisel_cfg, decarve_cfg)
             for e in cold_entries
         ]
         try:
