@@ -328,14 +328,26 @@ def stroke_ir_to_polygon(
         if resolved_decarve is not None:
             stroke = decarve_stroke_ir(stroke, resolved_decarve)
 
-    raw_pts = np.asarray(stroke.get("centerline_em") or stroke.get("centerline") or [], dtype=np.float64)
+    def _first_nonempty(*candidates: Any) -> Any:
+        for cand in candidates:
+            if cand is None:
+                continue
+            try:
+                if len(cand) > 0:
+                    return cand
+            except TypeError:
+                return cand
+        return None
+
+    cl_src = _first_nonempty(stroke.get("centerline_em"), stroke.get("centerline"))
+    raw_pts = np.asarray(cl_src if cl_src is not None else [], dtype=np.float64)
     if len(raw_pts) < 2:
         return []
 
-    raw_w = stroke.get("widths_em")
-    half_w = np.asarray(raw_w, dtype=np.float64) * 0.5 if raw_w else None
-    left_src = stroke.get("width_left_em") or stroke.get("width_left") or half_w
-    right_src = stroke.get("width_right_em") or stroke.get("width_right") or half_w
+    raw_w = _first_nonempty(stroke.get("widths_em"))
+    half_w = np.asarray(raw_w, dtype=np.float64) * 0.5 if raw_w is not None else None
+    left_src = _first_nonempty(stroke.get("width_left_em"), stroke.get("width_left"), half_w)
+    right_src = _first_nonempty(stroke.get("width_right_em"), stroke.get("width_right"), half_w)
     w_left_raw = _interpolate_widths(left_src, len(raw_pts))
     w_right_raw = _interpolate_widths(right_src, len(raw_pts))
     corner_style = str(stroke.get("corner_style", "none")).strip().lower().replace("-", "_")
@@ -609,10 +621,12 @@ def fit_quadratic_bezier_contours(
                 continue
 
             # Recursive midpoint quadratic fit
-            stack = [span]
+            stack = [(span, True)]
             while stack:
-                seg = stack.pop()
+                seg, is_last = stack.pop()
                 if len(seg) <= 2:
+                    if not is_last and len(seg) == 2:
+                        out_ring.append((round(seg[-1][0], 2), round(seg[-1][1], 2), True))
                     continue
                 p0, p2 = seg[0], seg[-1]
                 mid = seg[len(seg) // 2]
@@ -635,12 +649,12 @@ def fit_quadratic_bezier_contours(
                     # Emit off-curve control point (skip if collinear)
                     if _point_to_seg_dist((cx, cy), p0, p2) > 0.35:
                         out_ring.append((round(cx, 2), round(cy, 2), False))
-                    if p2 != span[-1]:
+                    if not is_last:
                         out_ring.append((round(p2[0], 2), round(p2[1], 2), True))
                 else:
                     # Subdivide at worst_k (push right half first so left half pops first)
-                    stack.append(seg[worst_k:])
-                    stack.append(seg[: worst_k + 1])
+                    stack.append((seg[worst_k:], is_last))
+                    stack.append((seg[: worst_k + 1], False))
 
         if len(out_ring) >= 3:
             fitted.append(out_ring)

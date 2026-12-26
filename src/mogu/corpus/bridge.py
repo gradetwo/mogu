@@ -192,9 +192,9 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
             width_em = width_em_raw
         else:
             # Resample width profile by arc fraction when point counts differ.
-            src = [i / max(1, len(width_em_raw) - 1) for i in range(len(width_em_raw))]
-            dst = [i / max(1, len(raw_pts) - 1) for i in range(len(raw_pts))]
-            width_em = [float(np.interp(t, src, width_em_raw)) for t in dst]
+            src = np.linspace(0.0, 1.0, len(width_em_raw))
+            dst = np.linspace(0.0, 1.0, len(raw_pts))
+            width_em = np.interp(dst, src, width_em_raw).tolist()
 
     def _pos_float(v: Any, default: float = 3.0) -> float:
         try:
@@ -231,9 +231,9 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
             return None
         if len(vals) == n:
             return vals
-        src = [i / max(1, len(vals) - 1) for i in range(len(vals))]
-        dst = [i / max(1, n - 1) for i in range(n)]
-        return [float(np.interp(t, src, vals)) for t in dst]
+        src = np.linspace(0.0, 1.0, len(vals))
+        dst = np.linspace(0.0, 1.0, n)
+        return np.interp(dst, src, vals).tolist()
 
     w_left_pts = _resample_widths(stroke.get("width_left_samples_em"), len(raw_pts))
     w_right_pts = _resample_widths(stroke.get("width_right_samples_em"), len(raw_pts))
@@ -311,6 +311,29 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
                 turns.append([round(xy[0], 1), round(xy[1], 1)])
         if turns:
             out["turn_points_em"] = turns
+
+    # Preserve brush-tip, corner-pivot, and nib metadata from Stage 1/2 so
+    # font/outlines.py reconstructs crisp calligraphic caps and outer ridges.
+    for style_key in ("entry_style", "exit_style", "corner_style", "edge_mode"):
+        val = stroke.get(style_key)
+        if isinstance(val, str) and val.strip():
+            out[style_key] = val.strip()
+    for num_key in ("nib_angle_deg", "tilt_roll"):
+        val = stroke.get(num_key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            out[num_key] = float(val)
+    nib_ar = stroke.get("nib_ar")
+    if isinstance(nib_ar, (int, float)) and not isinstance(nib_ar, bool) and math.isfinite(float(nib_ar)):
+        if 0.25 <= float(nib_ar) <= 1.0:
+            out["nib_ar"] = float(nib_ar)
+    tips = stroke.get("tips")
+    if isinstance(tips, dict) and tips:
+        out["tips"] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in tips.items()}
+    pivots = stroke.get("corner_pivots")
+    if isinstance(pivots, list) and pivots:
+        clean_pivots = [dict(pv) for pv in pivots if isinstance(pv, dict)]
+        if clean_pivots:
+            out["corner_pivots"] = clean_pivots
     return out
 
 
