@@ -31,9 +31,11 @@ def _is_cjk(cp: int) -> bool:
     return (0x4E00 <= cp <= 0x9FFF) or (0x3400 <= cp <= 0x4DBF) or (0x20000 <= cp <= 0x2A6DF)
 
 
-def analyze_ttf_coverage(ttf_path: Path) -> dict[str, Any]:
+def analyze_ttf_coverage(ttf_path: Path, *, font: TTFont | None = None) -> dict[str, Any]:
     """Inspect a compiled TTF for cmap coverage, GB2312 gaps, empty glyphs, and duplicate outlines."""
-    font = TTFont(str(ttf_path))
+    owns_font = font is None
+    if font is None:
+        font = TTFont(str(ttf_path))
     try:
         cmap = font.getBestCmap() or {}
         glyf = font["glyf"] if "glyf" in font else None
@@ -54,13 +56,26 @@ def analyze_ttf_coverage(ttf_path: Path) -> dict[str, Any]:
                 if g.numberOfContours == 0:
                     empty_glyphs.append(chr(cp))
                     continue
-                coords = list(g.getCoordinates(glyf)[0])
-                h = hashlib.sha256(str(coords).encode("ascii")).hexdigest()[:16]
+                coords, end_pts, flags = g.getCoordinates(glyf)
+                hasher = hashlib.sha256()
+                if hasattr(coords, "array"):
+                    hasher.update(coords.array.tobytes())
+                else:
+                    hasher.update(repr(list(coords)).encode("ascii"))
+                hasher.update(b"|")
+                if hasattr(flags, "tobytes"):
+                    hasher.update(flags.tobytes())
+                else:
+                    hasher.update(bytes(flags))
+                hasher.update(b"|")
+                hasher.update(repr(list(end_pts)).encode("ascii"))
+                h = hasher.hexdigest()[:16]
                 outline_hashes.setdefault(h, []).append(chr(cp))
 
         duplicate_groups = [chars for chars in outline_hashes.values() if len(chars) > 1]
     finally:
-        font.close()
+        if owns_font:
+            font.close()
 
     return {
         "ttf_path": str(ttf_path),

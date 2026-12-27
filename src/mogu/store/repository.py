@@ -105,6 +105,13 @@ class Repository:
                 (run_id, kind, status, yanshi_version, config_hash, seed, utc_now(), json.dumps(params or {}, ensure_ascii=False)),
             )
 
+    def update_run_status(self, run_id: str, status: str) -> None:
+        with self._write_scope():
+            self.conn.execute(
+                "UPDATE runs SET status = ? WHERE run_id = ?",
+                (status, run_id),
+            )
+
     def finish_run(self, run_id: str, status: str, error: str | None = None) -> None:
         with self._write_scope():
             self.conn.execute(

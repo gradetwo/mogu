@@ -10,6 +10,7 @@ from mogu.config import MoguConfig
 from mogu.ir.canonical import canonical_sha256
 from mogu.retrieve.index import retrieve_for_char
 from mogu.ir.canonical import canonical_script
+from mogu.compose.constraints import normalize_nib_ar
 from mogu.compose.morphology_prior import build_morphology_prior, load_char_row
 
 
@@ -56,11 +57,22 @@ def _find_skeleton_entry(cfg: MoguConfig, script: str, char: str) -> tuple[dict[
     return None, ver
 
 
+_STYLE_PACK_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
+
+
 def _load_style_pack(cfg: MoguConfig, master_id: str) -> dict[str, Any] | None:
     sp_path = cfg.paths.layer2_dir / master_id / "style_pack.json"
     if not sp_path.exists():
         return None
-    return json.loads(sp_path.read_text(encoding="utf-8"))
+    st = sp_path.stat()
+    cached = _STYLE_PACK_CACHE.get(sp_path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    doc = json.loads(sp_path.read_text(encoding="utf-8"))
+    if len(_STYLE_PACK_CACHE) >= 128:
+        _STYLE_PACK_CACHE.clear()
+    _STYLE_PACK_CACHE[sp_path] = (st.st_mtime_ns, st.st_size, doc)
+    return doc
 
 
 
@@ -202,7 +214,7 @@ def convert_mogu_style_pack_to_yanshi_ir(
         "fitted_nib_angle_deg": float(mat_med["fitted_nib_angle_deg"])
         if mat_med.get("fitted_nib_angle_deg") is not None
         else None,
-        "fitted_nib_ar": float(mat_med["fitted_nib_ar"])
+        "fitted_nib_ar": normalize_nib_ar(float(mat_med["fitted_nib_ar"]))[0]
         if mat_med.get("fitted_nib_ar") is not None
         else None,
         "side_brush_ratio": min(1.0, max(0.0, _mf("side_brush_ratio", 0.0))),
@@ -458,11 +470,27 @@ def build_style_fit_request(
 
     # Material bounds (median ± 2 * MAD, never locked)
     material_bounds: dict[str, Any] = {}
-    if style_pack:
-        for k, v in style_pack.get("material", {}).items():
-            if isinstance(v, dict) and "median" in v:
+    if style_pack and isinstance(style_pack.get("material"), dict):
+        mat_raw = style_pack["material"]
+        for k, v in mat_raw.items():
+            if isinstance(v, dict) and "median" in v and isinstance(v["median"], (int, float)) and not isinstance(v["median"], bool):
                 med = float(v["median"])
-                mad = max(0.05, float(v.get("mad", 0.1)))
+                raw_mad = v.get("mad", 0.1)
+                mad = max(0.05, float(raw_mad) if isinstance(raw_mad, (int, float)) and not isinstance(raw_mad, bool) else 0.1)
+                material_bounds[k] = {
+                    "median": med,
+                    "min": round(max(0.0, med - 2.0 * mad), 4),
+                    "max": round(med + 2.0 * mad, 4),
+                }
+        nested_med = mat_raw.get("median")
+        nested_mad = mat_raw.get("mad") if isinstance(mat_raw.get("mad"), dict) else {}
+        if isinstance(nested_med, dict):
+            for k, v in nested_med.items():
+                if k in material_bounds or isinstance(v, bool) or not isinstance(v, (int, float)):
+                    continue
+                med = float(v)
+                raw_mad = nested_mad.get(k, 0.1)
+                mad = max(0.05, float(raw_mad) if isinstance(raw_mad, (int, float)) and not isinstance(raw_mad, bool) else 0.1)
                 material_bounds[k] = {
                     "median": med,
                     "min": round(max(0.0, med - 2.0 * mad), 4),

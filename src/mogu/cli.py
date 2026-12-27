@@ -1041,7 +1041,7 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 yanshi_qa_workers=getattr(args, "yanshi_qa_workers", None),
                 yanshi_qa_apply=bool(getattr(args, "yanshi_qa_apply", True)),
                 include_skeletons=bool(getattr(args, "include_skeletons", True)),
-                corner_dwell_gain=float(getattr(args, "corner_dwell_gain", 0.0) or 0.0),
+                corner_dwell_gain=float(getattr(args, "corner_dwell_gain", 0.2) if getattr(args, "corner_dwell_gain", None) is not None else 0.2),
                 chisel=getattr(args, "chisel", None),
                 decarve=getattr(args, "decarve", None),
                 export_ink_recordings=bool(getattr(args, "export_ink_recordings", True)),
@@ -1718,7 +1718,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ncur.add_argument("--chassis", default=None, help="Path to chassis_10k.jsonl (auto-detected by default)")
     p_ncur.add_argument("--char-prior-snapshot", default=None)
     p_ncur.add_argument("--no-prior", dest="use_prior", action="store_false", default=True)
-    p_ncur.add_argument("--config", default=None)
+    p_ncur.add_argument("--config", default=argparse.SUPPRESS)
     p_ncur.set_defaults(func=_cmd_noise_curator)
 
     p_fit = sub.add_parser("fit", help="Fitting ingestion & visual critic operations")
@@ -2028,7 +2028,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cq.set_defaults(func=_cmd_corpus)
 
     p_ca = corpus_sub.add_parser("annotations", help="Query benchmark annotation records (VQA/region)")
-    p_ca.add_argument("--config", default=None)
+    p_ca.add_argument("--config", default=argparse.SUPPRESS)
     p_ca.add_argument("--page-id", default=None)
     p_ca.add_argument("--source-id", default=None)
     p_ca.add_argument("--dataset-id", default=None)
@@ -2090,7 +2090,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("--out", default=None, help="Output JSONL path (default: <layer0>/char_prior_snapshot.jsonl)")
     p_snap.add_argument("--out-json", default=None, help="Optional path for build summary JSON")
     p_snap.add_argument("--limit", type=int, default=None, help="Optional debug row limit on Stage 3 rows")
-    p_snap.add_argument("--config", default=None)
+    p_snap.add_argument("--config", default=argparse.SUPPRESS)
     p_snap.set_defaults(func=_cmd_corpus)
 
     p_cig = corpus_sub.add_parser(

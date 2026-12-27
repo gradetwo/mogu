@@ -74,27 +74,29 @@ def _target_mask_from_path(path: Path) -> np.ndarray:
     than 3.5% of the largest component; fixed thresholds fragment aged paper and create fake
     counters that trigger false severe topology blocks.
     """
-    gray = np.asarray(Image.open(path).convert("L"), dtype=np.uint8)
+    with Image.open(path) as img:
+        gray = np.asarray(img.convert("L"), dtype=np.uint8)
     if gray.size == 0 or float(np.std(gray)) < 2.0:
         return np.zeros(gray.shape, dtype=bool)
-    hist, _ = np.histogram(gray.ravel(), bins=256, range=(0, 256))
+    hist = np.bincount(gray.ravel(), minlength=256).astype(np.float64)
     total = float(hist.sum())
     if total <= 0:
         return np.zeros(gray.shape, dtype=bool)
     bins = np.arange(256, dtype=np.float64)
-    sum_all = float(np.dot(hist, bins))
-    w_b = sum_b = 0.0
-    otsu, max_var = 128.0, -1.0
-    for t in range(256):
-        w_b += float(hist[t])
-        if w_b <= 0 or w_b >= total:
-            continue
-        sum_b += t * float(hist[t])
-        m_b = sum_b / w_b
-        m_f = (sum_all - sum_b) / (total - w_b)
-        v = w_b * (total - w_b) * (m_b - m_f) ** 2
-        if v > max_var:
-            max_var, otsu = v, float(t)
+    w_b = np.cumsum(hist)
+    w_f = total - w_b
+    sum_b = np.cumsum(hist * bins)
+    sum_all = float(sum_b[-1])
+    valid = (w_b > 0.0) & (w_f > 0.0)
+    if np.any(valid):
+        m_b = np.zeros(256, dtype=np.float64)
+        m_f = np.zeros(256, dtype=np.float64)
+        m_b[valid] = sum_b[valid] / w_b[valid]
+        m_f[valid] = (sum_all - sum_b[valid]) / w_f[valid]
+        between = np.where(valid, w_b * w_f * (m_b - m_f) ** 2, -1.0)
+        otsu = float(int(np.argmax(between)))
+    else:
+        otsu = 128.0
     med = float(np.median(gray))
     if med < 110.0:
         mask = gray > max(otsu, med + 45.0)
@@ -185,12 +187,14 @@ def analyze_binary_topology(
     ink_total = int(clean_mask.sum())
     rel_floor = int(round(max(0.0, float(min_hole_rel_ink)) * max(1, ink_total)))
     hole_floor = max(int(min_hole_px), rel_floor)
-    for bid in range(1, int(bg_n) + 1):
-        if bid in border_labels:
-            continue
-        area = int(np.sum(bg_labels == bid))
-        if area >= hole_floor:
-            hole_areas.append(area)
+    if int(bg_n) > 0:
+        bg_areas = np.bincount(bg_labels.ravel())
+        for bid in range(1, int(bg_n) + 1):
+            if bid in border_labels:
+                continue
+            area = int(bg_areas[bid])
+            if area >= hole_floor:
+                hole_areas.append(area)
     beta0 = len(comp_areas)
     beta1 = len(hole_areas)
     return {

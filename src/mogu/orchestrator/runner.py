@@ -130,8 +130,13 @@ class YanshiFitRunner:
         self.max_retries = max_retries
         self._detected_protocol: str | None = None
         self._capabilities: dict[str, bool] | None = None
+        self._help_cache: dict[tuple[str, ...], tuple[int, str]] = {}
 
     def _run_help(self, args: list[str]) -> tuple[int, str]:
+        cache_key = (str(self.cfg.fit_bin), *(str(a) for a in args))
+        cached = self._help_cache.get(cache_key)
+        if cached is not None:
+            return cached
         try:
             proc = subprocess.run(
                 [self.cfg.fit_bin, *args],
@@ -140,9 +145,11 @@ class YanshiFitRunner:
                 timeout=10,
                 check=False,
             )
-            return proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or "")
+            res = (proc.returncode, (proc.stdout or "") + "\n" + (proc.stderr or ""))
         except Exception:  # noqa: BLE001
-            return -1, ""
+            res = (-1, "")
+        self._help_cache[cache_key] = res
+        return res
 
     def detect_protocol(self) -> str:
         proto = (self.cfg.cli_protocol or "auto").lower()

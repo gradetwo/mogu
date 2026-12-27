@@ -7,6 +7,7 @@ import json
 import math
 import multiprocessing
 import os
+import re
 import pickle
 import tempfile
 import time
@@ -469,6 +470,7 @@ def _compile_alt_glyph_worker(
             corner_dwell_gain=corner_dwell_gain,
             chisel=chisel_cfg,
             decarve=decarve_cfg,
+            upem=float(upm),
         )
         alt_contours, _ = union_and_validate_polygons(
             alt_polys,
@@ -505,6 +507,7 @@ def _compile_outline_worker(
             corner_dwell_gain=corner_dwell_gain,
             chisel=chisel_cfg,
             decarve=decarve_cfg,
+            upem=float(upm_val),
         )
         ctrs, _stats = union_and_validate_polygons(
             polys,
@@ -698,7 +701,7 @@ def build_ttf_font(
         ir_doc: dict[str, Any], ch_val: str, gid_val: str, ir_hash_val: str, cfile: Path
     ) -> tuple[list[list[tuple[float, float]]] | None, str | None]:
         try:
-            polys = glyph_ir_to_stroke_polygons(ir_doc, corner_dwell_gain=corner_dwell_gain, chisel=chisel_cfg, decarve=decarve_cfg)
+            polys = glyph_ir_to_stroke_polygons(ir_doc, corner_dwell_gain=corner_dwell_gain, chisel=chisel_cfg, decarve=decarve_cfg, upem=float(upm))
             ctrs, _stats = union_and_validate_polygons(
                 polys,
                 min_area_ratio=_effective_min_area(ch_val),
@@ -1026,7 +1029,7 @@ def build_ttf_font(
                 mp_ctx = multiprocessing.get_context("spawn")
                 with ProcessPoolExecutor(max_workers=min(alt_workers, len(alt_tasks)), mp_context=mp_ctx) as pool:
                     alt_compiled = list(pool.map(_compile_alt_glyph_worker, alt_tasks, chunksize=8))
-            except (BrokenProcessPool, OSError, RuntimeError):
+            except (BrokenProcessPool, OSError, RuntimeError, pickle.PicklingError, TypeError, AttributeError, PermissionError):
                 alt_compiled = [_compile_alt_glyph_worker(t) for t in alt_tasks]
         else:
             alt_compiled = [_compile_alt_glyph_worker(t) for t in alt_tasks]
@@ -1042,8 +1045,12 @@ def build_ttf_font(
                     if alt_gname not in glyf_table:
                         glyph_order.append(alt_gname)
                         glyf_table[alt_gname] = alt_tt
-                        hmtx[alt_gname] = hmtx.get(base_gname, (upm, 0))
-                        vmtx[alt_gname] = vmtx.get(base_gname, (upm, 0))
+                        base_adv_h = hmtx.get(base_gname, (upm, 0))[0]
+                        base_adv_v = vmtx.get(base_gname, (upm, 0))[0]
+                        alt_lsb = int(getattr(alt_tt, "xMin", 0) or 0)
+                        alt_tsb = int(ascender - int(getattr(alt_tt, "yMax", ascender) or ascender))
+                        hmtx[alt_gname] = (base_adv_h, alt_lsb)
+                        vmtx[alt_gname] = (base_adv_v, alt_tsb)
                         calt_pairs.append((base_gname, alt_gname))
             except Exception:
                 continue
@@ -1061,7 +1068,7 @@ def build_ttf_font(
             "uniqueFontIdentifier": f"Mogu-{master_id}-{weight}-{bid}",
             "fullName": f"Mogu {master_id} {weight}",
             "version": f"Version {MOGU_VERSION}",
-            "psName": f"Mogu-{master_id}-{weight}".replace(" ", ""),
+            "psName": (re.sub(r"[^A-Za-z0-9_-]+", "", f"Mogu-{master_id}-{weight}") or "MoguCalligraphy")[:63],
             "licenseDescription": "MITNC-1.0",
         }
     )
@@ -1109,26 +1116,26 @@ def build_ttf_font(
     woff2_sha: str | None = None
     woff_path = out_dir / f"{master_id}_{weight}.woff"
     woff_sha: str | None = None
+    web_font = fb.font
     try:
-        web_font = TTFont(str(ttf_path))
         web_font.flavor = "woff2"
         web_font.save(str(woff2_path))
-        web_font.close()
         woff2_sha = _sha256_file(woff2_path)
     except Exception:  # noqa: BLE001 - brotli may be absent; fall back to zlib WOFF
         woff2_path.unlink(missing_ok=True)
         woff2_path = None
         try:
-            web_font = TTFont(str(ttf_path))
             web_font.flavor = "woff"
             web_font.save(str(woff_path))
-            web_font.close()
             woff_sha = _sha256_file(woff_path)
         except Exception:  # noqa: BLE001 - optional web export must not break TTF builds
             woff_path.unlink(missing_ok=True)
             woff_path = None
+    finally:
+        web_font.flavor = None
 
-    coverage = analyze_ttf_coverage(ttf_path)
+    coverage = analyze_ttf_coverage(ttf_path, font=web_font)
+    web_font.close()
 
     # Stage 2B/3 page-layout priors (char gap, column pitch, glyph size) for downstream layout.
     layout_hints: dict[str, float] = {}

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlparse
+from datetime import datetime, timezone
 import json
 import os
 import tempfile
@@ -56,9 +59,18 @@ def _sha256_file(path: Path) -> str:
     return digest
 
 
+_IMAGE_MIME_MAP = {
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+}
+
+
 def _encode_image_b64(path: Path) -> tuple[str, str]:
     suffix = path.suffix.lower()
-    mime = "image/png" if suffix == ".png" else "image/jpeg"
+    mime = _IMAGE_MIME_MAP.get(suffix, "image/jpeg")
     data = base64.b64encode(path.read_bytes()).decode("ascii")
     return mime, data
 
@@ -228,10 +240,19 @@ class VLMProvider(ABC):
                 retry_after = 0.0
                 headers = getattr(getattr(exc, "response", None), "headers", None)
                 if headers is not None:
-                    try:
-                        retry_after = float(headers.get("Retry-After") or headers.get("retry-after") or 0.0)
-                    except (TypeError, ValueError):
-                        retry_after = 0.0
+                    raw_ra = headers.get("Retry-After") or headers.get("retry-after")
+                    if raw_ra is not None:
+                        try:
+                            retry_after = float(raw_ra)
+                        except (TypeError, ValueError):
+                            try:
+                                dt = parsedate_to_datetime(str(raw_ra))
+                                if dt.tzinfo is None:
+                                    dt = dt.replace(tzinfo=timezone.utc)
+                                retry_after = max(0.0, (dt - datetime.now(timezone.utc)).total_seconds())
+                            except Exception:  # noqa: BLE001
+                                retry_after = 0.0
+                retry_after = max(0.0, min(60.0, retry_after))
                 time.sleep(max(retry_after, min(2.0 ** attempt, 8.0)))
         assert parsed is not None
         elapsed_ms = int((time.monotonic() - t0) * 1000)
@@ -304,7 +325,8 @@ class OpenAICompatibleVLMProvider(VLMProvider):
         seed: int | None = None,
     ) -> str:
         api_key = os.environ.get(self.api_key_env, "")
-        if not api_key and "localhost" not in self.endpoint and "127.0.0.1" not in self.endpoint:
+        host = (urlparse(self.endpoint).hostname or "").lower()
+        if not api_key and host not in {"localhost", "127.0.0.1", "::1"}:
             raise RuntimeError(f"Missing API key in environment variable {self.api_key_env}")
 
         content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
@@ -328,7 +350,10 @@ class OpenAICompatibleVLMProvider(VLMProvider):
         resp = self._client.post(self.endpoint, headers=headers, json=body)
         resp.raise_for_status()
         data = resp.json()
-        return str(data["choices"][0]["message"]["content"])
+        msg_content = data["choices"][0]["message"].get("content")
+        if msg_content is None:
+            raise RuntimeError("VLM response message content is null")
+        return str(msg_content)
 
 
 class AnthropicVLMProvider(VLMProvider):
@@ -450,7 +475,8 @@ class CachedVLMProvider(VLMProvider):
             try:
                 cached = json.loads(read_path.read_text(encoding="utf-8"))
             except (json.JSONDecodeError, OSError):
-                read_path.unlink(missing_ok=True)
+                with self._io_lock:
+                    read_path.unlink(missing_ok=True)
                 cached = None
         else:
             cached = None
@@ -473,7 +499,8 @@ class CachedVLMProvider(VLMProvider):
                 input_image_sha256=img_hashes,
             )
         elif read_path is not None and cached is not None:
-            read_path.unlink(missing_ok=True)
+            with self._io_lock:
+                read_path.unlink(missing_ok=True)
 
         resp = self.inner.complete_json(
             role=role,

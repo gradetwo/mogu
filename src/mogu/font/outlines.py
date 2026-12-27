@@ -67,6 +67,7 @@ def _cap_points(
     *,
     is_exit: bool,
     tip_micro: dict[str, Any] | None = None,
+    upem: float = 1000.0,
 ) -> list[np.ndarray]:
     """Generate endcap vertices between p_left and p_right (or vice versa).
 
@@ -86,7 +87,7 @@ def _cap_points(
         try:
             raw_prot = float(tip_micro.get("protrusion_em", half_w * 0.8))
             if 0.0 < raw_prot <= 1.0:
-                raw_prot *= 1000.0
+                raw_prot *= float(upem)
             prot = max(0.15 * half_w, min(2.6 * half_w, raw_prot))
             lat_off = max(-1.2, min(1.2, float(tip_micro.get("apex_lateral_offset", 0.0))))
             sharp = max(0.0, min(1.0, float(tip_micro.get("apex_sharpness", 0.5))))
@@ -308,6 +309,7 @@ def stroke_ir_to_polygon(
     corner_dwell_gain: float = 0.0,
     chisel: Any = None,
     decarve: Any = None,
+    upem: float = 1000.0,
     stroke_index: int = 0,
 ) -> list[tuple[float, float]]:
     """Convert a single StrokeIR dictionary to a closed polygon in em-square coordinates.
@@ -432,11 +434,11 @@ def stroke_ir_to_polygon(
 
     exit_cap = _cap_points(
         pts[-1], tangents[-1], left_edge[-1], right_edge[-1], exit_style,
-        is_exit=True, tip_micro=exit_micro,
+        is_exit=True, tip_micro=exit_micro, upem=float(upem),
     )
     entry_cap = _cap_points(
         pts[0], tangents[0], left_edge[0], right_edge[0], entry_style,
-        is_exit=False, tip_micro=entry_micro,
+        is_exit=False, tip_micro=entry_micro, upem=float(upem),
     )
 
     parts = [left_edge]
@@ -503,6 +505,7 @@ def glyph_ir_to_stroke_polygons(
     corner_dwell_gain: float = 0.0,
     chisel: Any = None,
     decarve: Any = None,
+    upem: float = 1000.0,
 ) -> list[list[tuple[float, float]]]:
     """Convert all strokes in a GlyphIR to closed ribbon polygons.
 
@@ -526,6 +529,7 @@ def glyph_ir_to_stroke_polygons(
             stroke,
             max_chord_em=max_chord_em,
             corner_dwell_gain=gain,
+            upem=upem,
             stroke_index=idx,
         )
         if len(poly) >= 3:

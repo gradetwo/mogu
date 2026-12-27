@@ -552,7 +552,8 @@ def compact_table(lake_dir: str | Path, table: str, *, quiet: bool = True) -> di
                 con.close()
                 con = duckdb.connect()
                 try:
-                    con.execute("SET memory_limit='5GB'")
+                    mem_lim = os.environ.get("MOGU_DUCKDB_MEMORY_LIMIT", "").strip() or "4GB"
+                    con.execute(f"SET memory_limit='{mem_lim}'")
                     con.execute("SET threads=1")
                     con.execute("SET preserve_insertion_order=false")
                 except Exception:

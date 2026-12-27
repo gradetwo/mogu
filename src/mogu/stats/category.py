@@ -653,8 +653,9 @@ def _kind_width_medians(stroke_stats: dict[str, Any] | None) -> tuple[dict[str, 
     for kind, st in (stroke_stats or {}).items():
         try:
             wm = ((st or {}).get("width_mean_em") or {})
-            v = float(wm.get("median")) if isinstance(wm, dict) and wm.get("median") is not None else None
-            if v is not None and v > 0:
+            raw_m = wm.get("median") if isinstance(wm, dict) else None
+            v = float(raw_m) if (raw_m is not None and not isinstance(raw_m, bool)) else None
+            if v is not None and math.isfinite(v) and v > 0.0:
                 out[str(kind)] = v
         except (TypeError, ValueError, AttributeError):
             continue
@@ -666,8 +667,17 @@ def _ir_width_ratios(ir: dict[str, Any], km: dict[str, float], overall: float) -
     """Return (median, max) stroke-width ratio of an IR against corpus kind medians."""
     ratios: list[float] = []
     for st in ir.get("strokes") or []:
-        ws = [float(w) for w in (st.get("widths_em") or []) if isinstance(w, (int, float))]
-        wmean = float(np.mean(ws)) if ws else float(st.get("width_mean_em") or 24.0)
+        ws = [
+            float(w) for w in (st.get("widths_em") or [])
+            if not isinstance(w, bool) and isinstance(w, (int, float)) and math.isfinite(float(w)) and float(w) > 0.0
+        ]
+        raw_wm = st.get("width_mean_em")
+        fallback_wm = (
+            float(raw_wm)
+            if (not isinstance(raw_wm, bool) and isinstance(raw_wm, (int, float)) and math.isfinite(float(raw_wm)) and float(raw_wm) > 0.0)
+            else 24.0
+        )
+        wmean = float(np.mean(ws)) if ws else fallback_wm
         kind = str(st.get("kind") or "")
         ratios.append(wmean / max(8.0, km.get(kind, overall)))
     if not ratios:
@@ -766,9 +776,12 @@ def _category_build_char_record(
     # multi-observation path already filters width-implausible samples; apply the
     # same gate to n_obs == 1 so it falls back to clean template assembly instead
     # of becoming a solid black blob.
+    kind_width_med, overall_width = _kind_width_medians(stroke_stats)
+    ratio_by_id: dict[int, tuple[float, float]] = {}
+    width_filtered = 0
     if n_obs == 1:
-        km1, overall1 = _kind_width_medians(stroke_stats)
-        med1, max1 = _ir_width_ratios(obs_irs[0], km1, overall1)
+        med1, max1 = _ir_width_ratios(obs_irs[0], kind_width_med, overall_width)
+        ratio_by_id[id(obs_irs[0])] = (med1, max1)
         # Reject only when the glyph's overall median width is inflated (>1.55x
         # corpus median).  A single fat stroke in an otherwise normal glyph is
         # clamped below instead of discarding the whole observation.
@@ -786,12 +799,13 @@ def _category_build_char_record(
             n_obs = 0
             n_masters = 0
     elif n_obs >= 2:
-        km2, overall2 = _kind_width_medians(stroke_stats)
         plausible2 = []
         for ir in obs_irs:
-            med_i, max_i = _ir_width_ratios(ir, km2, overall2)
+            med_i, max_i = _ir_width_ratios(ir, kind_width_med, overall_width)
+            ratio_by_id[id(ir)] = (med_i, max_i)
             if med_i <= 1.65 and max_i <= 2.35:
                 plausible2.append(ir)
+        width_filtered = len(obs_irs) - len(plausible2)
         if not plausible2:
             # Every supporting observation is width-corrupt: assembling from
             # clean component templates is safer than averaging black blobs.
@@ -820,36 +834,7 @@ def _category_build_char_record(
     if n_obs >= 2:
         source = "observed"
         backoff_levels = [0] * len(comps)
-
-        # Robust per-kind width prior: observed IRs occasionally carry a corrupted
-        # 2-3x width (e.g. a 田 sample at ~200em vs the corpus median ~77em).  Keeping
-        # those samples in a plain mean turns enclosed characters into solid blobs.
-        kind_width_med, overall_width = _kind_width_medians(stroke_stats)
-
-        def _width_ratios(ir: dict[str, Any]) -> tuple[float, float]:
-            ratios: list[float] = []
-            for st in ir.get("strokes") or []:
-                ws = [
-                    float(w) for w in (st.get("widths_em") or [])
-                    if not isinstance(w, bool) and isinstance(w, (int, float)) and math.isfinite(float(w))
-                ]
-                raw_wm = st.get("width_mean_em")
-                fallback_wm = float(raw_wm) if (not isinstance(raw_wm, bool) and isinstance(raw_wm, (int, float)) and math.isfinite(float(raw_wm))) else 24.0
-                wmean = float(np.mean(ws)) if ws else fallback_wm
-                km = kind_width_med.get(str(st.get("kind") or ""), overall_width)
-                ratios.append(wmean / max(8.0, km))
-            if not ratios:
-                return 0.0, 0.0
-            return float(np.median(ratios)), float(np.max(ratios))
-
-        ratio_by_id = {id(ir): _width_ratios(ir) for ir in obs_irs}
-        plausible = [
-            ir for ir in obs_irs
-            if ratio_by_id[id(ir)][0] <= 1.65 and ratio_by_id[id(ir)][1] <= 2.35
-        ]
-        width_filtered = len(obs_irs) - len(plausible)
-        if not plausible:
-            plausible = list(obs_irs)
+        plausible = list(obs_irs)
 
         def _ref_rank(ir: dict[str, Any]) -> tuple[Any, ...]:
             gm = ((ir.get("quality") or {}).get("metrics") or {}) if isinstance(ir.get("quality"), dict) else {}
@@ -981,19 +966,7 @@ def _category_build_char_record(
         source = "mixed"
         backoff_levels = [1] * len(comps)
         ir0 = obs_irs[0]
-        kind_width_med_1: dict[str, float] = {}
-        for k_name, k_rec in (stroke_stats or {}).items():
-            if not isinstance(k_rec, dict):
-                continue
-            wm = k_rec.get("width_mean_em")
-            if isinstance(wm, dict) and wm.get("median") is not None:
-                try:
-                    val = float(wm["median"])
-                    if math.isfinite(val) and val > 0.0:
-                        kind_width_med_1[str(k_name)] = val
-                except (TypeError, ValueError):
-                    continue
-        overall_w_1 = float(np.median(np.asarray(list(kind_width_med_1.values()), dtype=np.float64))) if kind_width_med_1 else 70.0
+        kind_width_med_1, overall_w_1 = kind_width_med, overall_width
         # Single-observation glyphs previously copied raw fitted widths verbatim:
         # ~10% carried 1.6-2.8x corpus-median widths (e.g. kai 勋 up to 216em),
         # which rendered as solid black blobs.  Clamp them to a tight per-kind band.
@@ -1186,9 +1159,14 @@ def _category_build_char_record(
             km_post_k = km_post.get(kind_post, overall_post)
             hi_post = min(120.0, 1.45 * km_post_k)
             lo_post = max(8.0, 0.42 * km_post_k)
+            raw_w_post = st_post.get("width_mean_em")
+            if raw_w_post is None or isinstance(raw_w_post, bool):
+                continue
             try:
-                w_post = float(st_post.get("width_mean_em") or 0.0)
+                w_post = float(raw_w_post)
             except (TypeError, ValueError):
+                continue
+            if not math.isfinite(w_post) or w_post <= 0.0:
                 continue
             w_new = min(hi_post, max(lo_post, w_post))
             if abs(w_new - w_post) > 0.05:
@@ -1287,8 +1265,8 @@ def _augment_template_bank_from_other_scripts(
                 if not line.strip():
                     continue
                 try:
-                    rec = json.loads(line)
-                except json.JSONDecodeError:
+                    rec = fast_json.loads(line)
+                except Exception:
                     continue
                 ch = str(rec.get("char") or "")
                 if ch not in needed:
@@ -1341,26 +1319,6 @@ def build_category_skeleton(
         script=cat,
         min_confidence=cfg.gates.skeleton_min_confidence,
     )
-    # Compact columnar accumulators keep peak RSS bounded on the 350k+ glyph corpus.
-    # Python dicts per stroke/component previously drove RSS past 7 GB and OOM-killed
-    # the full-charset running-script build on an 8 GB host.
-    by_char_rows: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
-    stroke_vals: dict[str, dict[str, array]] = {}
-    stroke_wts: dict[str, array] = {}
-    stroke_groups: dict[str, dict[str, dict[str, array]]] = defaultdict(
-        lambda: defaultdict(lambda: defaultdict(lambda: array("d")))
-    )
-    adv_scalar_vals: dict[str, array] = {k: array("d") for k in ADVANCED_FEATURE_KEYS}
-    adv_scalar_wts: dict[str, array] = {k: array("d") for k in ADVANCED_FEATURE_KEYS}
-    adv_kind_vals: dict[str, dict[str, list[array]]] = defaultdict(
-        lambda: defaultdict(lambda: [array("d") for _ in range(5)])
-    )
-    adv_kind_wts: dict[str, dict[str, list[array]]] = defaultdict(
-        lambda: defaultdict(lambda: [array("d") for _ in range(5)])
-    )
-    comp_flat: dict[tuple[str, str], array] = defaultdict(lambda: array("d"))
-    comp_any_flat: dict[str, array] = defaultdict(lambda: array("d"))
-    template_best: dict[tuple[str, str, str], tuple[tuple[float, int], dict[str, Any]]] = {}
     chassis_map = load_chassis_map(cfg)
 
     eligible_rows = [
@@ -1481,19 +1439,6 @@ def build_category_skeleton(
     for (rad, _slot, _op), (_score, tpl) in template_best.items():
         template_bank[rad].append(tpl)
     del template_best
-    target_width_medians: dict[str, float] = {}
-    for _kind_w, _vals_w in stroke_vals.items():
-        try:
-            _arr_w = _vals_w.get("width_mean_em")
-            if _arr_w is not None and len(_arr_w):
-                target_width_medians[str(_kind_w)] = float(np.median(np.asarray(_arr_w, dtype=np.float64)))
-        except Exception:
-            continue
-    t_before_aug = time.perf_counter()
-    cross_script_template_stats = _augment_template_bank_from_other_scripts(
-        template_bank, cfg, cat, chassis_map, target_width_medians=target_width_medians
-    )
-    t_marks["template_augment_sec"] = round(time.perf_counter() - t_before_aug, 3)
     t_before_stats = time.perf_counter()
 
     # 2. Aggregate stroke_stats.json & component_stats.json
@@ -1516,6 +1461,13 @@ def build_category_skeleton(
                 "sigma2_within": vc["sigma2_within"],
             }
         stroke_stats[kind] = entry
+
+    target_width_medians, _ = _kind_width_medians(stroke_stats)
+    t_before_aug = time.perf_counter()
+    cross_script_template_stats = _augment_template_bank_from_other_scripts(
+        template_bank, cfg, cat, chassis_map, target_width_medians=target_width_medians
+    )
+    t_marks["template_augment_sec"] = round(time.perf_counter() - t_before_aug, 3)
 
     component_stats: dict[str, Any] = {}
     learned_comp_box: dict[tuple[str, str], list[float]] = {}
@@ -1545,7 +1497,7 @@ def build_category_skeleton(
     # 3. Build per-char records over L0 chassis (or observed-only)
     t_p2_start = time.perf_counter()
     if full_charset:
-        chassis_rows = _load_l0_chassis(cfg)
+        chassis_rows = list(chassis_map.values()) if chassis_map else _load_l0_chassis(cfg)
     else:
         chassis_rows = []
         for ch in sorted(by_char_rows):
@@ -1619,7 +1571,19 @@ def build_category_skeleton(
                         for res in res_chunk:
                             _write_p2_result(res)
                 p2_done = True
-            except Exception:
+            except Exception as exc:
+                import sys as _sys
+                print(f"[mogu.category] WARN pass2 worker pool failed ({type(exc).__name__}: {exc}); falling back to serial", file=_sys.stderr)
+                fout.seek(0)
+                fout.truncate(0)
+                counts = {"observed": 0, "mixed": 0, "assembled": 0}
+                chars_with_observed_support = 0
+                support_sum_n_obs = 0
+                support_max_n_obs = 0
+                npz_chars.clear()
+                npz_means.clear()
+                npz_widths.clear()
+                npz_stds.clear()
                 p2_done = False
 
         if not p2_done:
@@ -1761,6 +1725,9 @@ def audit_category_skeleton(skeleton_jsonl: Path) -> dict[str, Any]:
     chars_with_observed_support = 0
     sum_n_obs = 0
     max_n_obs = 0
+    max_width_em_gt_125 = 0
+    assembled_with_fallback_components = 0
+    width_outlier_rejected = 0
 
     with skeleton_jsonl.open("r", encoding="utf-8") as f:
         for line in f:
@@ -1785,6 +1752,18 @@ def audit_category_skeleton(skeleton_jsonl: Path) -> dict[str, Any]:
             max_n_obs = max(max_n_obs, n_obs)
             if n_obs > 0:
                 chars_with_observed_support += 1
+            ev = row.get("evidence") or {}
+            if isinstance(ev, dict):
+                cf = ev.get("count_filter") or {}
+                if isinstance(cf, dict) and str(cf.get("mode") or "").endswith("width_outlier_rejected"):
+                    width_outlier_rejected += 1
+                if str(row.get("source") or "") == "assembled" and ev.get("fallback_components"):
+                    assembled_with_fallback_components += 1
+            for st_a in row.get("strokes") or []:
+                w_a = st_a.get("width_mean_em")
+                if not isinstance(w_a, bool) and isinstance(w_a, (int, float)) and math.isfinite(float(w_a)) and float(w_a) > 125.0:
+                    max_width_em_gt_125 += 1
+                    break
 
     issues: list[str] = []
     if total == 0:
@@ -1822,6 +1801,9 @@ def audit_category_skeleton(skeleton_jsonl: Path) -> dict[str, Any]:
         "chars_with_observed_support": chars_with_observed_support,
         "mean_observed_glyphs": round(sum_n_obs / total, 4) if total else 0.0,
         "max_observed_glyphs": max_n_obs,
+        "max_width_em_gt_125": max_width_em_gt_125,
+        "assembled_with_fallback_components": assembled_with_fallback_components,
+        "width_outlier_rejected": width_outlier_rejected,
         "warnings": warnings,
         "passed": len(issues) == 0,
         "issues": issues,

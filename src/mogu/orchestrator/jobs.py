@@ -97,7 +97,10 @@ class JobStateMachine:
             )
         prev = self.state
         self.state = next_state
-        self.repo.finish_run(self.run_id, status=next_state)
+        if next_state in {"accepted", "rejected", "published", "failed"}:
+            self.repo.finish_run(self.run_id, status=next_state)
+        else:
+            self.repo.update_run_status(self.run_id, status=next_state)
         self.repo.record_event(
             self.run_id,
             entity_id=self.run_id,

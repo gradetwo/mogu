@@ -39,7 +39,7 @@ def dumps(obj: Any, *, sort_keys: bool = False) -> str:
             return _orjson.dumps(obj, option=opt).decode("utf-8")
         except TypeError:
             pass
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys)
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys, allow_nan=False)
 
 
 def dumps_bytes(obj: Any, *, sort_keys: bool = False) -> bytes:
@@ -50,4 +50,4 @@ def dumps_bytes(obj: Any, *, sort_keys: bool = False) -> bytes:
             return _orjson.dumps(obj, option=opt)
         except TypeError:
             pass
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys).encode("utf-8")
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys, allow_nan=False).encode("utf-8")

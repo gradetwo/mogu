@@ -87,6 +87,7 @@ def verify_ttf_raster_ink(
     max_check: int | None = None,
     glyph_irs: list[dict[str, Any]] | None = None,
     script: str | None = None,
+    font: ImageFont.FreeTypeFont | None = None,
 ) -> dict[str, Any]:
     """Rasterize compiled TTF glyphs via FreeType and verify ink/structure QA.
 
@@ -109,7 +110,7 @@ def verify_ttf_raster_ink(
         tt.close()
 
     checked = chars if max_check is None else chars[:max_check]
-    fnt = ImageFont.truetype(str(ttf_path), size=size)
+    fnt = font if font is not None else ImageFont.truetype(str(ttf_path), size=size)
     blank_chars: list[str] = []
     ink_ratios: list[float] = []
     bbox_ink_ratios: list[float] = []
@@ -404,7 +405,7 @@ def render_font_qa_sheets(
         overview_paths.append(str(ov_path))
 
     raster_check = verify_ttf_raster_ink(
-        ttf_path, chars=chars, glyph_irs=glyph_irs, script=script
+        ttf_path, chars=chars, glyph_irs=glyph_irs, script=script, font=ofnt
     )
 
     return {

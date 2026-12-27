@@ -429,8 +429,17 @@ def extract_whole_char_template(
             [round((p[0] - x0) / bw, 5), round((p[1] - y0) / bh, 5)]
             for p in rs
         ])
-        ws = [float(w) for w in (st.get("widths_em") or []) if isinstance(w, (int, float))]
-        wmean = float(np.mean(ws)) if ws else float(st.get("width_mean_em") or 32.0)
+        ws = [
+            float(w) for w in (st.get("widths_em") or [])
+            if not isinstance(w, bool) and isinstance(w, (int, float)) and math.isfinite(float(w)) and float(w) > 0.0
+        ]
+        raw_wm = st.get("width_mean_em")
+        fb_wm = (
+            float(raw_wm)
+            if (not isinstance(raw_wm, bool) and isinstance(raw_wm, (int, float)) and math.isfinite(float(raw_wm)) and float(raw_wm) > 0.0)
+            else 32.0
+        )
+        wmean = float(np.mean(ws)) if ws else fb_wm
         stroke_kinds.append(str(st.get("kind") or "heng"))
         widths_em.append(round(wmean, 2))
         widths_norm.append(round(float(max(6.0, wmean)) / span, 5))
@@ -477,14 +486,26 @@ def extract_skeleton_record_template(
         pts = st.get("centerline_mean_em") or st.get("centerline_em") or []
         if not isinstance(pts, (list, tuple)) or len(pts) < 2:
             continue
-        w = st.get("width_mean_em")
+        raw_w = st.get("width_mean_em")
+        w: float | None = None
+        if raw_w is not None and not isinstance(raw_w, bool):
+            try:
+                wv = float(raw_w)
+                if math.isfinite(wv) and wv > 0.0:
+                    w = wv
+            except (TypeError, ValueError):
+                w = None
         if w is None:
-            ws = [float(x) for x in (st.get("widths_em") or []) if isinstance(x, (int, float))]
+            ws = [
+                float(x) for x in (st.get("widths_em") or [])
+                if not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(float(x)) and float(x) > 0.0
+            ]
             w = float(np.mean(ws)) if ws else 32.0
         if width_scale_by_kind:
             try:
                 scale = float(width_scale_by_kind.get(str(st.get("kind") or "heng"), 1.0))
-                w = float(w) * max(0.35, min(1.60, scale))
+                if math.isfinite(scale) and scale > 0.0:
+                    w = w * max(0.35, min(1.60, scale))
             except (TypeError, ValueError):
                 pass
         strokes.append({

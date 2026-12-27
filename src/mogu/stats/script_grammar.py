@@ -51,10 +51,12 @@ def apply_script_geometry_grammar(rec: dict[str, Any]) -> dict[str, Any]:
             pts_all.append((si, pi, 0, 0))
             xs.append(x)
             ys.append(y)
-    if len(xs) < 2:
+    if len(xs) < 2 or len(strokes) < 2:
         return rec
     x0, x1 = min(xs), max(xs)
     y0, y1 = min(ys), max(ys)
+    if (x1 - x0) < 40.0 or (y1 - y0) < 40.0:
+        return rec
     w = max(1.0, x1 - x0)
     h = max(1.0, y1 - y0)
     lo, hi = SCRIPT_ASPECT_BOUNDS[script]

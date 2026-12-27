@@ -362,7 +362,13 @@ def raster_ribbon_native(
     pts_c = np.ascontiguousarray(pts_flat, dtype=np.float64)
     off_c = np.ascontiguousarray(offsets, dtype=np.int32)
     rad_c = np.ascontiguousarray(radii, dtype=np.int32)
-    grid = np.zeros((size, size), dtype=np.uint8)
+    if int(size) <= 0:
+        raise ValueError(f"raster_ribbon_native: size must be > 0, got {size}")
+    if pts_c.ndim != 2 or pts_c.shape[1] != 2:
+        raise ValueError(f"raster_ribbon_native: pts_flat must have shape (N, 2), got {pts_c.shape}")
+    if off_c.size < rad_c.size + 1:
+        raise ValueError(f"raster_ribbon_native: offsets length {off_c.size} < radii+1 ({rad_c.size + 1})")
+    grid = np.zeros((int(size), int(size)), dtype=np.uint8)
     lib.raster_ribbon_c(
         pts_c.ctypes.data,
         off_c.ctypes.data,
@@ -413,9 +419,13 @@ def stroke_ribbon_sweep_native(
     pts_c = np.ascontiguousarray(pts_in, dtype=np.float64)
     wl_c = np.ascontiguousarray(wl_in, dtype=np.float64)
     wr_c = np.ascontiguousarray(wr_in, dtype=np.float64)
+    if pts_c.ndim != 2 or pts_c.shape[1] != 2:
+        raise ValueError(f"stroke_ribbon_sweep_native: pts_in must have shape (N, 2), got {pts_c.shape}")
     n_in = int(pts_c.shape[0])
     if n_in < 2:
         return None
+    if wl_c.size < n_in or wr_c.size < n_in:
+        raise ValueError(f"stroke_ribbon_sweep_native: width arrays ({wl_c.size}, {wr_c.size}) shorter than n_in={n_in}")
     if do_densify:
         diffs = np.diff(pts_c, axis=0)
         dists = np.hypot(diffs[:, 0], diffs[:, 1])

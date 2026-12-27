@@ -1681,7 +1681,6 @@ def run_stage3(
                 if v.get("availability")
             }
         _write_stage_rows("corpus_stage3_category_masters", _CAT_MASTER_COLS, cat_master_rows, ("script_category",))
-        conn.commit()
 
         # Build the 5 x 10,200 full-charset statistical banks.
         bank_summary: dict[str, Any] = {}

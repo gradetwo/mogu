@@ -126,18 +126,25 @@ def _sql_literal(value: str | Path) -> str:
     return "'" + str(value).replace("'", "''") + "'"
 
 
-def _export_with_duckdb(db_path: Path, out_path: Path, table: str, *, timeout_sec: float = 3600.0) -> None:
-    """Fast path: let DuckDB's sqlite scanner stream the table straight into Parquet."""
+def _open_duckdb_sqlite_exporter():
     import duckdb
 
     con = duckdb.connect()
     _apply_duckdb_safe_limits(con)
     try:
-        try:
-            con.execute("LOAD sqlite")
-        except Exception:
-            con.execute("INSTALL sqlite")
-            con.execute("LOAD sqlite")
+        con.execute("LOAD sqlite")
+    except Exception:
+        con.execute("INSTALL sqlite")
+        con.execute("LOAD sqlite")
+    return con
+
+
+def _export_with_duckdb(db_path: Path, out_path: Path, table: str, *, timeout_sec: float = 3600.0, con=None) -> None:
+    """Fast path: let DuckDB's sqlite scanner stream the table straight into Parquet."""
+    owns_con = con is None
+    if owns_con:
+        con = _open_duckdb_sqlite_exporter()
+    try:
         # DuckDB rejects unbound parameters in COPY paths/table functions; values are
         # internal table/path names escaped as SQL string literals.
         con.execute(
@@ -145,7 +152,8 @@ def _export_with_duckdb(db_path: Path, out_path: Path, table: str, *, timeout_se
             f"TO {_sql_literal(str(out_path))} (FORMAT PARQUET, COMPRESSION ZSTD)"
         )
     finally:
-        con.close()
+        if owns_con:
+            con.close()
 
 
 def _arrow_type(sql_type: str):
@@ -489,6 +497,7 @@ def export_sqlite_to_parquet(
     exported_this_run: list[str] = []
     reused_tables: list[str] = []
     engines_used: dict[str, int] = {}
+    shared_duck_con = None
 
     for table in selected:
         out_path = table_parquet_path(lake, table)
@@ -539,7 +548,9 @@ def export_sqlite_to_parquet(
                         table_engine = "sqlite3:pyarrow"
                 if table_engine == "duckdb:sqlite_scan":
                     try:
-                        _export_with_duckdb(db, tmp_path, table)
+                        if shared_duck_con is None:
+                            shared_duck_con = _open_duckdb_sqlite_exporter()
+                        _export_with_duckdb(db, tmp_path, table, con=shared_duck_con)
                     except Exception:
                         # Common in air-gapped runs: extension download unavailable.
                         if tmp_path.exists():
@@ -573,6 +584,12 @@ def export_sqlite_to_parquet(
             errors[table] = f"{type(exc).__name__}: {exc}"
             if not quiet:
                 print(f"[lake] FAILED {table}: {errors[table]}", flush=True)
+
+    if shared_duck_con is not None:
+        try:
+            shared_duck_con.close()
+        except Exception:
+            pass
 
     # Register views over every Parquet table currently present, not just the
     # subset touched by this incremental run.
@@ -857,31 +874,35 @@ def export_glyph_irs_parquet(
 
     written = 0
     read_errors = 0
-    with pq.ParquetWriter(str(tmp_p), schema, compression="zstd") as writer:
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            for start in range(0, len(rows), batch_size):
-                chunk = rows[start : start + batch_size]
-                raw_jsons = list(pool.map(_read_one, [str(r["ir_path"] or "") for r in chunk]))
-                valid_pairs = [(r, js) for r, js in zip(chunk, raw_jsons) if js is not None]
-                read_errors += len(chunk) - len(valid_pairs)
-                if not valid_pairs:
-                    continue
-                table = pa.table(
-                    {
-                        "glyph_id": [str(r["glyph_id"] or "") for r, _ in valid_pairs],
-                        "master_id": [str(r["master_id"] or "") for r, _ in valid_pairs],
-                        "script": [str(r["script"] or "") for r, _ in valid_pairs],
-                        "char": [str(r["char"] or "") for r, _ in valid_pairs],
-                        "provenance_grade": [str(r["provenance_grade"] or "") for r, _ in valid_pairs],
-                        "accepted": [int(r["accepted"]) if r["accepted"] is not None else -1 for r, _ in valid_pairs],
-                        "ir_sha256": [str(r["ir_sha256"] or "") for r, _ in valid_pairs],
-                        "ir_json": [js for _, js in valid_pairs],
-                    },
-                    schema=schema,
-                )
-                writer.write_table(table)
-                written += len(valid_pairs)
-    tmp_p.replace(out_p)
+    try:
+        with pq.ParquetWriter(str(tmp_p), schema, compression="zstd") as writer:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for start in range(0, len(rows), batch_size):
+                    chunk = rows[start : start + batch_size]
+                    raw_jsons = list(pool.map(_read_one, [str(r["ir_path"] or "") for r in chunk]))
+                    valid_pairs = [(r, js) for r, js in zip(chunk, raw_jsons) if js is not None]
+                    read_errors += len(chunk) - len(valid_pairs)
+                    if not valid_pairs:
+                        continue
+                    table = pa.table(
+                        {
+                            "glyph_id": [str(r["glyph_id"] or "") for r, _ in valid_pairs],
+                            "master_id": [str(r["master_id"] or "") for r, _ in valid_pairs],
+                            "script": [str(r["script"] or "") for r, _ in valid_pairs],
+                            "char": [str(r["char"] or "") for r, _ in valid_pairs],
+                            "provenance_grade": [str(r["provenance_grade"] or "") for r, _ in valid_pairs],
+                            "accepted": [int(r["accepted"]) if r["accepted"] is not None else -1 for r, _ in valid_pairs],
+                            "ir_sha256": [str(r["ir_sha256"] or "") for r, _ in valid_pairs],
+                            "ir_json": [js for _, js in valid_pairs],
+                        },
+                        schema=schema,
+                    )
+                    writer.write_table(table)
+                    written += len(valid_pairs)
+        tmp_p.replace(out_p)
+    except Exception:
+        tmp_p.unlink(missing_ok=True)
+        raise
     return {
         "table": "glyph_irs",
         "path": str(out_p),

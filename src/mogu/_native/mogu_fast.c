@@ -7,6 +7,7 @@
  *   4. fit_quad_bezier_ring_c: Cusp-preserving quadratic Bezier contour fitting
  */
 #include <math.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -183,15 +184,13 @@ void robust_summary_c(
     double s1 = 0.0, s2 = 0.0;
     for (int i = 0; i < n; ++i) {
         double rw = wts ? wts[i] : 1.0;
-        if (isfinite(rw) && rw > 0.0) {
+        if (isfinite(rw) && rw > 0.0 && isfinite(vals[i])) {
             s1 += rw;
             s2 += rw * rw;
-            if (isfinite(vals[i])) {
-                buf[m].v = vals[i];
-                buf[m].w = rw;
-                w_sum += rw;
-                m++;
-            }
+            buf[m].v = vals[i];
+            buf[m].w = rw;
+            w_sum += rw;
+            m++;
         }
     }
     *out_neff = (s1 > 0.0 && s2 > 0.0) ? ((s1 * s1) / s2) : 0.0;
@@ -1277,12 +1276,16 @@ int trace_skeleton_branches_c(
     int max_branches, int *out_n_branches,
     double *out_pts_xy, int max_pts, int *out_n_pts
 ) {
-    if (!skel || h <= 0 || w <= 0) return -1;
-    int hw = h * w;
+    if (!skel || h <= 0 || w <= 0 || !out_n_nodes || !out_n_branches || !out_n_pts) return -1;
+    size_t hw_sz = (size_t)h * (size_t)w;
+    if (hw_sz > (size_t)INT_MAX / 2) return -1;
+    int hw = (int)hw_sz;
     /* Compact L1-friendly working set: only active pixel list + flat pix_to_node/visited */
-    int *active = (int *)malloc((size_t)(max_nodes + max_pts + 64) * sizeof(int));
-    int active_cap = max_nodes + max_pts + 64;
-    if (active_cap > hw) active_cap = hw;
+    long long req_cap = (long long)max_nodes + (long long)max_pts + 64LL;
+    if (req_cap < 64LL) req_cap = 64LL;
+    if (req_cap > (long long)hw) req_cap = (long long)hw;
+    int active_cap = (int)req_cap;
+    int *active = (int *)malloc((size_t)active_cap * sizeof(int));
     unsigned char *deg = (unsigned char *)calloc((size_t)hw, 1);
     int *pix_to_node = (int *)malloc((size_t)hw * sizeof(int));
     unsigned char *visited = (unsigned char *)calloc((size_t)hw, 1);
@@ -1392,6 +1395,12 @@ int trace_skeleton_branches_c(
 
     int n_br = 0, n_pts = 0;
     unsigned char *node_attached = (unsigned char *)calloc((size_t)(n_nodes > 0 ? n_nodes : 1), 1);
+    if (!node_attached) {
+        free(active); free(deg); free(pix_to_node); free(visited);
+        free(node_pix); free(stack); free(chain); free(node_pix_off); free(node_pix_buf);
+        free(tmp_x); free(tmp_y);
+        return -1;
+    }
 
     #define EMIT_BRANCH(ANODE, BNODE, BUF_X, BUF_Y, CNT) do { \
         if (n_br >= max_branches || n_pts + (CNT) > max_pts) { \
@@ -1531,6 +1540,8 @@ int trace_skeleton_branches_c(
 static int cmp_double_asc(const void *a, const void *b) {
     double da = *(const double *)a;
     double db = *(const double *)b;
+    int na = isnan(da), nb = isnan(db);
+    if (na || nb) return na - nb;
     return (da > db) - (da < db);
 }
 

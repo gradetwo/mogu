@@ -31,20 +31,30 @@ def compute_ingest_confidence(
     use realistic robust scales, and blend yanshi's own fit confidence when available.
     """
     m = metrics or {}
-    soft_iou = float(m.get("soft_iou", m.get("iou", 0.0)))
-    edge_chamfer = float(m.get("edge_chamfer_em", 18.0))
-    skel_dist = float(m.get("skeleton_dist_em", 8.0))
-    width_err = float(m.get("width_rel_err", 0.35))
-    kin_stab = m.get("kinematics_stability")
-    if kin_stab is None:
-        kin_stab = fit_confidence if fit_confidence is not None else 0.5
+    def _clean(v: Any, default: float) -> float:
+        if v is None or isinstance(v, bool):
+            return default
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            return default
+        return fv if math.isfinite(fv) else default
+
+    soft_iou = _clean(m.get("soft_iou", m.get("iou", 0.0)), 0.0)
+    edge_chamfer = _clean(m.get("edge_chamfer_em", 18.0), 45.0)
+    skel_dist = _clean(m.get("skeleton_dist_em", 8.0), 15.0)
+    width_err = _clean(m.get("width_rel_err", 0.35), 0.80)
+    kin_stab_raw = m.get("kinematics_stability")
+    if kin_stab_raw is None:
+        kin_stab_raw = fit_confidence if fit_confidence is not None else 0.5
+    kin_stab = _clean(kin_stab_raw, 0.0)
 
     raw = (
         0.40 * min(1.0, max(0.0, soft_iou) / 0.80)
         + 0.15 * (1.0 - min(1.0, max(0.0, edge_chamfer) / 45.0))
         + 0.15 * (1.0 - min(1.0, max(0.0, skel_dist) / 15.0))
         + 0.15 * (1.0 - min(1.0, max(0.0, width_err) / 0.80))
-        + 0.15 * min(1.0, max(0.0, float(kin_stab)))
+        + 0.15 * min(1.0, max(0.0, kin_stab))
     )
     return round(min(1.0, max(0.0, raw)), 4)
 

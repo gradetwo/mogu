@@ -820,6 +820,7 @@ def ingest_stage2_glyphs(
                 created = _utc_now()
                 db_rows: list[tuple[Any, ...]] = []
                 written_paths: list[Path] = []
+                existed_before_write = {ir_path for _ir, ir_path, _sha in pending if ir_path.exists()}
                 ensured_dirs: set[Path] = set()
                 for _ir, ir_path, _sha in pending:
                     if ir_path.parent not in ensured_dirs:
@@ -869,7 +870,8 @@ def ingest_stage2_glyphs(
                         )
                 except Exception:
                     for wp in written_paths:
-                        wp.unlink(missing_ok=True)
+                        if wp not in existed_before_write:
+                            wp.unlink(missing_ok=True)
                     raise
                 for ir, ir_path, _sha in pending:
                     persisted += 1
@@ -923,12 +925,25 @@ def ingest_stage2_glyphs(
                     "INSERT OR IGNORE INTO temp._ingest_keep_glyphs VALUES (?)",
                     [(g,) for g in batch[i:i + 5000]],
                 )
+            stale_paths = [
+                Path(str(r[0]))
+                for r in repo.conn.execute(
+                    "SELECT ir_path FROM glyphs WHERE fit_run_id = ? AND glyph_id NOT IN (SELECT glyph_id FROM temp._ingest_keep_glyphs)",
+                    (BRIDGE_RUN_ID,),
+                ).fetchall()
+                if r and r[0]
+            ]
             cur = repo.conn.execute(
                 "DELETE FROM glyphs WHERE fit_run_id = ? AND glyph_id NOT IN (SELECT glyph_id FROM temp._ingest_keep_glyphs)",
                 (BRIDGE_RUN_ID,),
             )
             pruned_stale = int(cur.rowcount if cur.rowcount is not None else 0)
             repo.conn.execute("DROP TABLE temp._ingest_keep_glyphs")
+        for sp in stale_paths:
+            try:
+                sp.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     return {
         "schema_version": SCHEMA_VERSION,

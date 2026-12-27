@@ -330,6 +330,7 @@ def migrate_stage_tables(
     dropped: list[str] = []
     sqlite_size_after_drop = sqlite_size_before
     sqlite_size_after_vacuum = sqlite_size_before
+    vacuum_ran = False
     if drop_sqlite:
         existing_to_drop = [t for t in selected if _sqlite_exists(db, t)]
         if progress:
@@ -393,6 +394,7 @@ def migrate_stage_tables(
                 con.execute("PRAGMA busy_timeout=300000")
                 con.execute("VACUUM")
                 con.execute("PRAGMA optimize")
+                vacuum_ran = True
             finally:
                 con.close()
             sqlite_size_after_vacuum = int(db.stat().st_size)
@@ -424,7 +426,7 @@ def migrate_stage_tables(
         "verification": verification,
         "sqlite_dropped_tables": dropped,
         "sqlite_drop_sqlite": bool(drop_sqlite),
-        "sqlite_vacuum": bool(sqlite_size_after_vacuum is not None),
+        "sqlite_vacuum": bool(vacuum_ran),
         "sqlite_vacuum_skipped_reason": locals().get("vacuum_skipped_reason"),
         "sqlite_size_bytes_before": sqlite_size_before,
         "sqlite_size_bytes_after_drop": sqlite_size_after_drop,
@@ -434,7 +436,9 @@ def migrate_stage_tables(
     }
     report_path = lake / "migration_report.json"
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_rep = report_path.with_suffix(".json.tmp")
+    tmp_rep.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp_rep, report_path)
     return report
 
 

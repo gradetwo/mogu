@@ -690,7 +690,7 @@ def run_plate_pipeline(
         ingested_ids = list(ingest_summary.get("ingested", []))
         ingested_set = set(ingested_ids)
         all_master_rows = repo.query_glyphs(master_id=master_id)
-        glyph_rows = [r for r in all_master_rows if not ingested_set or r["glyph_id"] in ingested_set]
+        glyph_rows = [r for r in all_master_rows if r["glyph_id"] in ingested_set] if ingested_set else []
 
         if critic is None:
             for row in glyph_rows:
@@ -1816,6 +1816,7 @@ def run_font_pipeline(
                     corner_dwell_gain=float(corner_dwell_gain or 0.0),
                     chisel=chisel,
                     decarve=decarve,
+                    physics_prior=physics_prior,
                 )
                 glyph_irs = kept_irs
                 res = rebuilt

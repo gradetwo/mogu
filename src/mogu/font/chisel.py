@@ -310,8 +310,19 @@ def apply_chisel_physics_to_stroke_ir(
         half_w_src = np.asarray(raw_w, dtype=np.float64) * 0.5
     else:
         half_w_src = None
-    left_src = stroke.get("width_left_em") or stroke.get("width_left") or half_w_src
-    right_src = stroke.get("width_right_em") or stroke.get("width_right") or half_w_src
+    def _first_nonempty(*vals: Any) -> Any:
+        for v in vals:
+            if v is None:
+                continue
+            try:
+                if len(v) > 0:
+                    return v
+            except TypeError:
+                return v
+        return None
+
+    left_src = _first_nonempty(stroke.get("width_left_em"), stroke.get("width_left"), half_w_src)
+    right_src = _first_nonempty(stroke.get("width_right_em"), stroke.get("width_right"), half_w_src)
     wl_raw = np.maximum(2.0 * coord_unit, _interp_1d(left_src, n_raw, half_default))
     wr_raw = np.maximum(2.0 * coord_unit, _interp_1d(right_src, n_raw, half_default))
 
@@ -836,8 +847,19 @@ def decarve_stroke_ir(
     raw_w = stroke.get("widths_em")
     half_default = 28.0 * coord_unit
     half_w_src = np.asarray(raw_w, dtype=np.float64) * 0.5 if (raw_w is not None and len(raw_w) > 0) else None
-    left_src = stroke.get("width_left_em") or stroke.get("width_left") or half_w_src
-    right_src = stroke.get("width_right_em") or stroke.get("width_right") or half_w_src
+    def _first_nonempty_dc(*vals: Any) -> Any:
+        for v in vals:
+            if v is None:
+                continue
+            try:
+                if len(v) > 0:
+                    return v
+            except TypeError:
+                return v
+        return None
+
+    left_src = _first_nonempty_dc(stroke.get("width_left_em"), stroke.get("width_left"), half_w_src)
+    right_src = _first_nonempty_dc(stroke.get("width_right_em"), stroke.get("width_right"), half_w_src)
     wl = np.maximum(2.0 * coord_unit, _interp_1d(left_src, n, half_default))
     wr = np.maximum(2.0 * coord_unit, _interp_1d(right_src, n, half_default))
 
