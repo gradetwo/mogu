@@ -8,7 +8,10 @@ verdict.  Any conflict downgrades the verdict to ``review`` and keeps the mask i
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
+import math
+import re
 import json
 from pathlib import Path
 from typing import Any
@@ -101,7 +104,8 @@ def generate_noise_curator_panel(
     precomputed_table: dict[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Render a side-by-side original crop + numbered mask overlay panel."""
-    src = Image.open(image_path).convert("RGB")
+    with Image.open(image_path) as _im:
+        src = _im.convert("RGB")
     h, w = mask.shape[:2]
     if src.size != (w, h):
         src = src.resize((w, h), Image.Resampling.BILINEAR)
@@ -141,36 +145,48 @@ def _normalize_verdict(raw: dict[str, Any]) -> dict[str, Any]:
     verdict = str(v.get("verdict") or "").strip().lower()
     if verdict not in ("clean", "erase", "review"):
         verdict = "review"
+    def _safe_int(x: Any, default: int | None = None) -> int | None:
+        if isinstance(x, bool) or x is None:
+            return default
+        try:
+            fv = float(x)
+            if not math.isfinite(fv):
+                return default
+            return int(fv)
+        except (TypeError, ValueError):
+            return default
+
+    def _safe_unit_float(x: Any) -> float:
+        if isinstance(x, bool) or x is None:
+            return 0.0
+        try:
+            fv = float(x)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(fv):
+            return 0.0
+        return round(max(0.0, min(1.0, fv)), 4)
+
     def _ints(key: str) -> list[int]:
         vals = v.get(key)
         out: list[int] = []
         if isinstance(vals, list):
             for x in vals:
-                try:
-                    out.append(int(x))
-                except (TypeError, ValueError):
-                    continue
+                iv = _safe_int(x)
+                if iv is not None:
+                    out.append(iv)
         return sorted(set(out))
     reasons: list[dict[str, Any]] = []
     for r in v.get("reasons") or []:
         if not isinstance(r, dict):
             continue
-        try:
-            comp = int(r.get("component", 0))
-        except (TypeError, ValueError):
-            comp = 0
+        comp = _safe_int(r.get("component", 0), 0)
+        assert comp is not None
         label = str(r.get("label") or "attached_noise")
         if label not in ALLOWED_LABELS:
             label = "attached_noise"
-        try:
-            conf = float(r.get("confidence", 0.0))
-        except (TypeError, ValueError):
-            conf = 0.0
-        reasons.append({"component": comp, "label": label, "confidence": round(max(0.0, min(1.0, conf)), 4)})
-    try:
-        confidence = float(v.get("confidence", 0.0))
-    except (TypeError, ValueError):
-        confidence = 0.0
+        reasons.append({"component": comp, "label": label, "confidence": _safe_unit_float(r.get("confidence", 0.0))})
+    confidence = _safe_unit_float(v.get("confidence", 0.0))
     return {
         "schema_version": SCHEMA_VERSION,
         "verdict": verdict,
@@ -179,7 +195,7 @@ def _normalize_verdict(raw: dict[str, Any]) -> dict[str, Any]:
         "erase_mask_hint": str(v.get("erase_mask_hint") or ""),
         "reasons": reasons,
         "protected_dots": _ints("protected_dots"),
-        "confidence": round(max(0.0, min(1.0, confidence)), 4),
+        "confidence": confidence,
     }
 
 
@@ -215,7 +231,8 @@ def run_noise_curator(
     mask_u = (mask > 0).astype(np.uint8)
     protected_ids = sorted(set(int(i) for i in protected_ids if 1 <= int(i) < n))
     protected_ids = sorted(set(protected_ids + ([main_idx] if main_idx else [])))
-    tag = glyph_id or f"{char}_{hashlib.sha256(f'{char}|{script}'.encode()).hexdigest()[:8]}"
+    raw_tag = glyph_id or f"{char}_{hashlib.sha256(f'{char}|{script}'.encode()).hexdigest()[:8]}"
+    tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(raw_tag)).strip("._")[:64] or hashlib.sha256(str(raw_tag).encode("utf-8", errors="replace")).hexdigest()[:12]
     panel = generate_noise_curator_panel(
         image_path, mask, out_dir / f"noise_curator_{tag}.png",
         char_prior=char_prior, protected_ids=protected_ids,
@@ -386,11 +403,15 @@ def needs_noise_review(
         reasons.append("ink_components_total_ge_20")
     if isinstance(geometry_confidence, dict):
         lvl = str(geometry_confidence.get("level") or "").lower()
-        try:
-            score = float(geometry_confidence.get("score", 1.0))
-        except (TypeError, ValueError):
-            score = 1.0
-        if lvl == "low" or score < 0.5:
+        raw_sc = geometry_confidence.get("score", 1.0)
+        if isinstance(raw_sc, bool) or raw_sc is None:
+            score = 0.0
+        else:
+            try:
+                score = float(raw_sc)
+            except (TypeError, ValueError):
+                score = 0.0
+        if lvl == "low" or (not math.isfinite(score)) or score < 0.5:
             reasons.append("stage1_geometry_low")
     pd = prior_decision or {}
     if str(pd.get("prior_decision") or "") == "protected_over_budget_conflict":

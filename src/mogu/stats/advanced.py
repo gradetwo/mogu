@@ -235,7 +235,7 @@ def _convex_hull_poly(points: np.ndarray) -> np.ndarray:
         hull = ConvexHull(points)
         return points[hull.vertices]
     except Exception:  # noqa: BLE001
-        return points
+        return np.zeros((0, 2), dtype=np.float64)
 
 
 def _clip_convex_polygon(subject: np.ndarray, clip: np.ndarray) -> np.ndarray:
@@ -670,8 +670,12 @@ def extract_glyph_advanced_features(ir: dict[str, Any]) -> dict[str, Any]:
             rows = data[dim]
             if rows:
                 mat = np.asarray(rows, dtype=np.float64)
-                meds = np.median(mat, axis=0)
-                entry[f"{dim}_legendre"] = [round(float(v), 5) for v in meds.tolist()]
+                meds = []
+                for ci in range(mat.shape[1]):
+                    col = mat[:, ci]
+                    col = col[np.isfinite(col)]
+                    meds.append(round(float(np.median(col)), 5) if col.size else float("nan"))
+                entry[f"{dim}_legendre"] = meds
             else:
                 entry[f"{dim}_legendre"] = [float("nan")] * 5
             entry[f"{dim}_n"] = len(rows)
@@ -767,7 +771,7 @@ def aggregate_advanced_features(
         "hierarchy_stroke_contrast_vh_log", "hierarchy_primary_dominance",
         "tip_entry_slope", "tip_exit_decay", "tip_corner_overshoot", "tip_max_turn_deg",
         "ns_bw_centroid_dx", "ns_bw_centroid_dy",
-    } | {f"kin_curv_legendre_{i}" for i in range(5)} | {f"kin_logw_legendre_{i}" for i in range(5)} | {f"kin_asym_legendre_{i}" for i in range(5)}
+    } | {f"kin_logw_legendre_{i}" for i in range(5)} | {f"kin_asym_legendre_{i}" for i in range(5)}
     per_key: dict[str, list[float]] = {k: [] for k in ADVANCED_FEATURE_KEYS}
     per_key_w: dict[str, list[float]] = {k: [] for k in ADVANCED_FEATURE_KEYS}
     for doc, w, (geom_scale, width_scale) in zip(feature_docs, w_base, scales):

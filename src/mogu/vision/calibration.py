@@ -12,6 +12,7 @@ def compute_calibration_metrics(
     pairs: list[dict[str, Any]],
     *,
     min_agreement: float = 0.85,
+    min_samples: int = 20,
 ) -> dict[str, Any]:
     """Compute pass/veto agreement, score correlation, and drift alert status.
 
@@ -55,8 +56,14 @@ def compute_calibration_metrics(
                     agent_scores.append(as_f)
             except (TypeError, ValueError):
                 pass
-        h_veto = set(row.get("human_vetoes") or [])
-        a_veto = set(row.get("agent_vetoes") or [])
+        def _veto_set(raw_v: Any) -> set[str]:
+            if isinstance(raw_v, str):
+                return {raw_v} if raw_v.strip() else set()
+            if isinstance(raw_v, (list, tuple, set)):
+                return {str(x) for x in raw_v if isinstance(x, str) and x.strip()}
+            return set()
+        h_veto = _veto_set(row.get("human_vetoes"))
+        a_veto = _veto_set(row.get("agent_vetoes"))
         tp += len(h_veto & a_veto)
         fp += len(a_veto - h_veto)
         fn += len(h_veto - a_veto)
@@ -70,7 +77,7 @@ def compute_calibration_metrics(
 
     recall = tp / float(tp + fn) if (tp + fn) > 0 else None
     precision = tp / float(tp + fp) if (tp + fp) > 0 else None
-    auto_pass_allowed = agreement >= min_agreement
+    auto_pass_allowed = (n >= max(1, int(min_samples))) and (agreement >= min_agreement)
 
     return {
         "sample_count": n,

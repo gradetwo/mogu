@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,8 @@ class IdempotencyCache:
     def __init__(self, cache_dir: Path) -> None:
         self.cache_dir = cache_dir
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._gc_lock = threading.Lock()
+        self._writes = 0
 
     def get(self, key: str) -> dict[str, Any] | None:
         path = self.cache_dir / f"{key}.json"
@@ -46,8 +49,10 @@ class IdempotencyCache:
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        except json.JSONDecodeError:
             path.unlink(missing_ok=True)
+            return None
+        except OSError:
             return None
         if not isinstance(data, dict):
             path.unlink(missing_ok=True)
@@ -59,7 +64,7 @@ class IdempotencyCache:
         fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(self.cache_dir))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(json.dumps(result, ensure_ascii=False, indent=2))
+                fh.write(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
             os.replace(tmp_name, path)
         except Exception:
             try:
@@ -67,9 +72,12 @@ class IdempotencyCache:
             except OSError:
                 pass
             raise
-        self._writes = getattr(self, "_writes", 0) + 1
-        if self._writes % 100 == 0:
-            self.gc(max_entries=max_entries)
+        with self._gc_lock:
+            self._writes = getattr(self, "_writes", 0) + 1
+            should_gc = (self._writes % 250 == 0)
+        if should_gc:
+            with self._gc_lock:
+                self.gc(max_entries=max_entries)
         return path
 
     def gc(self, *, max_entries: int = 10000, max_age_days: float = 30.0) -> dict[str, int]:

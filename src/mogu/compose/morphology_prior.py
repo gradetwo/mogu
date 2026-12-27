@@ -179,10 +179,29 @@ def _charset_path(cfg: MoguConfig, script: str) -> Path:
 
 
 def load_category_morphology(cfg: MoguConfig, script: str) -> dict[str, dict[str, float | str]]:
-    doc = _read_json(_category_stats_path(cfg, script))
+    doc = _read_json_cached(_category_stats_path(cfg, script))
     if not doc:
         return {}
     return _normalize_stats(doc.get("morphology_macro"), source="category_prior", default_n=0.0, force_source=True)
+
+
+_MORPH_JSON_CACHE: dict[Path, tuple[int, int, dict[str, Any] | None]] = {}
+_MASTER_DIR_INDEX_CACHE: dict[Path, tuple[int, dict[str, Path]]] = {}
+
+
+def _read_json_cached(path: Path) -> dict[str, Any] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    hit = _MORPH_JSON_CACHE.get(path)
+    if hit is not None and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return hit[2]
+    doc = _read_json(path)
+    if len(_MORPH_JSON_CACHE) >= 128:
+        _MORPH_JSON_CACHE.clear()
+    _MORPH_JSON_CACHE[path] = (st.st_mtime_ns, st.st_size, doc)
+    return doc
 
 
 def _find_master_asset(cfg: MoguConfig, script: str, master_id: str | None) -> tuple[Path | None, dict[str, Any] | None]:
@@ -193,13 +212,32 @@ def _find_master_asset(cfg: MoguConfig, script: str, master_id: str | None) -> t
         return None, None
     direct = d / f"{master_id}.json"
     if direct.is_file():
-        return direct, _read_json(direct)
-    for p in sorted(d.glob("*.json")):
-        doc = _read_json(p)
-        if not doc:
-            continue
-        if str(doc.get("master_key") or "") == master_id or str(doc.get("calligrapher") or "") == master_id:
-            return p, doc
+        return direct, _read_json_cached(direct)
+    try:
+        dir_mtime = d.stat().st_mtime_ns
+    except OSError:
+        dir_mtime = 0
+    idx_hit = _MASTER_DIR_INDEX_CACHE.get(d)
+    if idx_hit is None or idx_hit[0] != dir_mtime:
+        index: dict[str, Path] = {}
+        for p in sorted(d.glob("*.json")):
+            doc = _read_json_cached(p)
+            if not doc:
+                continue
+            mk = str(doc.get("master_key") or "")
+            cg = str(doc.get("calligrapher") or "")
+            if mk and mk not in index:
+                index[mk] = p
+            if cg and cg not in index:
+                index[cg] = p
+        if len(_MASTER_DIR_INDEX_CACHE) >= 32:
+            _MASTER_DIR_INDEX_CACHE.clear()
+        _MASTER_DIR_INDEX_CACHE[d] = (dir_mtime, index)
+    else:
+        index = idx_hit[1]
+    matched = index.get(master_id)
+    if matched is not None and matched.is_file():
+        return matched, _read_json_cached(matched)
     return None, None
 
 
@@ -660,7 +698,13 @@ def morphology_similarity(
     if not isinstance(prior, dict):
         return 0.0, {}
     metrics = prior.get("metrics") or {}
-    feats = extract_prototype_morphology(proto)
+    cached_feats = proto.get("_morph_feats") if isinstance(proto, dict) else None
+    if isinstance(cached_feats, dict):
+        feats = cached_feats
+    else:
+        feats = extract_prototype_morphology(proto)
+        if isinstance(proto, dict):
+            proto["_morph_feats"] = feats
     num = 0.0
     den = 0.0
     residuals: dict[str, float] = {}

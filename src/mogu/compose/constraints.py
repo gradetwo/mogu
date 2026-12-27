@@ -42,6 +42,8 @@ SCALE_MAX = 2.0
 
 
 def _clamp(val: float, lo: float, hi: float) -> tuple[float, bool]:
+    if not math.isfinite(val):
+        return lo, True
     if val < lo:
         return lo, True
     if val > hi:

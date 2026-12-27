@@ -13,7 +13,10 @@ Implements:
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +25,17 @@ from PIL import Image, ImageDraw
 from mogu.vision.provider import VLMProvider
 
 STYLE_ADJUSTMENT_SCHEMA_VERSION = "style-adjustment/1.0"
+
+_log = logging.getLogger(__name__)
+
+
+def _safe_file_tag(raw: str, fallback: str = "glyph") -> str:
+    clean = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(raw or "")).strip("._")
+    if not clean:
+        h = hashlib.sha256(str(raw or fallback).encode("utf-8", errors="replace")).hexdigest()[:8]
+        return f"{fallback}_{h}"
+    return clean[:48]
+
 
 _COMPONENT_PALETTE = [
     (28, 92, 196),   # slot 0: cobalt blue
@@ -39,7 +53,8 @@ def render_scaffolded_panel(
     size: int = 384,
 ) -> Path:
     """Overlay light nine-grid, mi-grid, zhonggong frame, and optional component-colored strokes."""
-    base = Image.open(render_path).convert("RGB").resize((size, size), Image.Resampling.LANCZOS)
+    with Image.open(render_path) as _im:
+        base = _im.convert("RGB").resize((size, size), Image.Resampling.LANCZOS)
     canvas = base.copy()
     draw = ImageDraw.Draw(canvas)
 
@@ -99,7 +114,8 @@ def build_batch_audit_grid(
         for idx, rp in enumerate(ref_images[:4]):
             if not rp.exists():
                 continue
-            im = Image.open(rp).convert("RGB").resize((cell_px, cell_px), Image.Resampling.LANCZOS)
+            with Image.open(rp) as _im:
+                im = _im.convert("RGB").resize((cell_px, cell_px), Image.Resampling.LANCZOS)
             x = pad + idx * (cell_px + pad)
             sheet.paste(im, (x, 22))
             draw.rectangle([x, 22, x + cell_px, 22 + cell_px], outline=(160, 60, 40), width=2)
@@ -115,7 +131,8 @@ def build_batch_audit_grid(
         y = ref_h + pad + r * (cell_px + 20 + pad)
         img_p = Path(item["render_path"])
         if img_p.exists():
-            im = Image.open(img_p).convert("RGB").resize((cell_px, cell_px), Image.Resampling.LANCZOS)
+            with Image.open(img_p) as _im:
+                im = _im.convert("RGB").resize((cell_px, cell_px), Image.Resampling.LANCZOS)
             sheet.paste(im, (x, y + 18))
         draw.rectangle([x, y + 18, x + cell_px, y + 18 + cell_px], outline=(180, 180, 180), width=1)
         draw.text((x + 4, y + 2), f"{coord} ({ch})", fill=(30, 30, 30))
@@ -140,7 +157,16 @@ def run_batch_style_auditor(
         "Only flag cells with clear structural distortion, choked counters, wrong gravity center, or "
         "obvious style drift from the references."
     )
-    resp = provider.generate_json(prompt=prompt, images=[grid_path], role="batch_style_auditor")
+    if hasattr(provider, "complete_json"):
+        vlm_resp = provider.complete_json(
+            role="batch_style_auditor",
+            prompt=prompt,
+            prompt_version="batch_style_auditor_1.0",
+            image_paths=[grid_path],
+        )
+    else:
+        vlm_resp = provider.generate_json(prompt=prompt, images=[grid_path], role="batch_style_auditor")
+    resp = vlm_resp.parsed_json if hasattr(vlm_resp, "parsed_json") else vlm_resp
     raw_flagged = resp.get("flagged_cells") if isinstance(resp, dict) else []
     flagged_coords = [str(c).upper() for c in (raw_flagged or []) if str(c).upper() in coord_map]
     flagged_chars = [coord_map[c] for c in flagged_coords]
@@ -165,7 +191,7 @@ def run_style_critic(
     ir_doc: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Diagnose an unseen style-transferred glyph and emit structured `style_adjustment_v1`."""
-    scaffold_path = render_scaffolded_panel(render_path, out_dir / f"{char}_scaffold.png", ir_doc=ir_doc)
+    scaffold_path = render_scaffolded_panel(render_path, out_dir / f"{_safe_file_tag(char)}_scaffold.png", ir_doc=ir_doc)
     prompt = (
         f"Inspect the scaffolded calligraphy glyph '{char}' (with 9-grid, zhonggong box, and component colors) "
         "against the authentic style references. Return strict JSON following style-adjustment/1.0:\n"
@@ -179,7 +205,16 @@ def run_style_critic(
         "}"
     )
     imgs = [scaffold_path] + [p for p in ref_images[:3] if p.exists()]
-    raw = provider.generate_json(prompt=prompt, images=imgs, role="style_critic")
+    if hasattr(provider, "complete_json"):
+        vlm_resp = provider.complete_json(
+            role="style_critic",
+            prompt=prompt,
+            prompt_version=STYLE_ADJUSTMENT_SCHEMA_VERSION,
+            image_paths=imgs,
+        )
+    else:
+        vlm_resp = provider.generate_json(prompt=prompt, images=imgs, role="style_critic")
+    raw = vlm_resp.parsed_json if hasattr(vlm_resp, "parsed_json") else vlm_resp
     if not isinstance(raw, dict):
         raw = {}
     return {
@@ -200,7 +235,8 @@ def translate_style_adjustment_to_request(
     """Deterministically translate `style_adjustment_v1` into `style_fit_request.json` overrides."""
     updated = copy.deepcopy(request_doc)
     weights = dict(updated.get("weights") or {})
-    style_strength = float(updated.get("style_strength", 0.5) or 0.5)
+    raw_ss = updated.get("style_strength")
+    style_strength = float(raw_ss) if raw_ss is not None and not isinstance(raw_ss, bool) else 0.5
     sp = updated.get("style_pack") if isinstance(updated.get("style_pack"), dict) else None
 
     for ca in adjustment.get("component_adjust") or []:
@@ -220,6 +256,11 @@ def translate_style_adjustment_to_request(
                 sp["zhonggong_ratio"]["median"] = min(
                     0.85, float(sp["zhonggong_ratio"].get("median", 0.55)) + 0.05 * sev
                 )
+        elif action in ("scale_down", "scale_up", "raise_up", "lower_down"):
+            weights["layout"] = round(float(weights.get("layout", 0.25)) + 0.05 * sev, 4)
+            updated.setdefault("component_adjust_hints", []).append(dict(ca))
+        elif action:
+            _log.debug("Unsupported component_adjust action: %s", action)
 
     for sra in adjustment.get("stroke_role_adjust") or []:
         if not isinstance(sra, dict):
@@ -237,6 +278,14 @@ def translate_style_adjustment_to_request(
             cur_s = float(mb.get("size_scale", 1.0) if isinstance(mb.get("size_scale"), (int, float)) else 1.0)
             mb["size_scale"] = round(min(1.6, cur_s * 1.12), 3)
             updated["material_bounds"] = mb
+        elif action in ("shorten", "decrease_tilt"):
+            style_strength = max(0.0, style_strength - 0.12)
+        elif action:
+            _log.debug("Unsupported stroke_role_adjust action: %s", action)
+
+    for os_item in adjustment.get("organ_swap") or []:
+        if isinstance(os_item, dict) and os_item.get("action"):
+            updated.setdefault("organ_swap_hints", []).append(dict(os_item))
 
     for wf in adjustment.get("whitespace_fix") or []:
         if not isinstance(wf, dict):

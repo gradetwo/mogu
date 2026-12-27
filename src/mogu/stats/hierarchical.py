@@ -100,23 +100,15 @@ def weighted_mean_covariance(
         denom = max(1e-9, 1.0 - float(np.sum(w_norm * w_norm)))
         cov = ((Xc.T * w_norm) @ Xc) / denom
     else:
-        cov = np.zeros((p, p), dtype=np.float64)
-        for j in range(p):
-            vj = valid[:, j]
-            if not np.any(vj):
-                continue
-            for k in range(j, p):
-                m = vj & valid[:, k]
-                if np.any(m):
-                    ww = w_norm[m]
-                    w_sum = float(np.sum(ww))
-                    if w_sum > 1e-12:
-                        ww_n = ww / w_sum
-                        pair_denom = 1.0 - float(np.sum(ww_n * ww_n))
-                        if pair_denom > 1e-9:
-                            val = float(np.sum(ww_n * Xc[m, j] * Xc[m, k]) / pair_denom)
-                            cov[j, k] = val
-                            cov[k, j] = val
+        V = valid.astype(np.float64)
+        W_mat = V * w_norm[:, None]
+        w_sum_mat = W_mat.T @ V
+        w_sq_mat = (V * (w_norm * w_norm)[:, None]).T @ V
+        num_mat = (Xc * w_norm[:, None]).T @ Xc
+        denom_mat = w_sum_mat - np.divide(w_sq_mat, w_sum_mat, out=np.zeros_like(w_sq_mat), where=w_sum_mat > 1e-12)
+        pair_denom = np.divide(denom_mat, w_sum_mat, out=np.zeros_like(denom_mat), where=w_sum_mat > 1e-12)
+        ok = (w_sum_mat > 1e-12) & (pair_denom > 1e-9)
+        cov = np.divide(num_mat, denom_mat, out=np.zeros((p, p), dtype=np.float64), where=ok)
     cov = 0.5 * (cov + cov.T)
     return means, cov, n_eff
 
@@ -201,17 +193,13 @@ def gaussian_posterior_with_missing(
 
     precision = Sigma0_inv.copy()
     rhs = Sigma0_inv @ mu0
-    observed = np.zeros(p, dtype=bool)
-    for i in range(n):
-        mask = np.isfinite(Y[i])
-        if not np.any(mask) or w[i] <= 0.0:
-            continue
-        idx = np.flatnonzero(mask)
-        observed[idx] = True
-        # Diagonal likelihood precision per observed dimension (direct O(|idx|) scatter).
-        inv_var = w[i] / nv[idx]
-        precision[idx, idx] += inv_var
-        rhs[idx] += inv_var * Y[i, idx]
+    obs_mask = np.isfinite(Y) & (w[:, None] > 0.0)
+    observed = np.any(obs_mask, axis=0)
+    if np.any(observed):
+        w_eff = np.where(obs_mask, w[:, None], 0.0)
+        diag_add = w_eff.sum(axis=0) / nv
+        precision[np.arange(p), np.arange(p)] += diag_add
+        rhs += (w_eff * np.where(obs_mask, Y, 0.0)).sum(axis=0) / nv
     precision = 0.5 * (precision + precision.T)
     try:
         post_cov = np.linalg.inv(precision)
@@ -278,7 +266,12 @@ def fit_bradley_terry_weights(
     D = np.asarray(energy_diffs, dtype=np.float64)
     if D.ndim == 1:
         D = D[:, None]
-    y = np.asarray(labels, dtype=np.float64)
+    y = np.asarray(labels, dtype=np.float64).reshape(-1)
+    if D.shape[0] != y.shape[0]:
+        raise ValueError(f"energy_diffs rows ({D.shape[0]}) != labels length ({y.shape[0]})")
+    valid_bt = np.all(np.isfinite(D), axis=1) & np.isfinite(y)
+    D = D[valid_bt]
+    y = y[valid_bt]
     if D.shape[0] == 0:
         p = D.shape[1] if D.ndim == 2 else 1
         w0 = np.ones(p) / max(1, p)

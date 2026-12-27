@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
+import math
 import json
 import uuid
 from pathlib import Path
@@ -98,14 +100,23 @@ def run_fit_critic(
         },
     }
 
+    def _finite_nonneg(val: Any) -> float:
+        if isinstance(val, bool) or val is None:
+            return 0.0
+        try:
+            fv = float(val)
+        except (TypeError, ValueError):
+            return 0.0
+        return fv if math.isfinite(fv) and fv > 0.0 else 0.0
+
     rs = residual_summary or {}
-    yanshi_hotspot = float(rs.get("max_hotspot_residual", 0.0))
+    yanshi_hotspot = _finite_nonneg(rs.get("max_hotspot_residual", 0.0))
     if yanshi_hotspot <= 0.0 and isinstance(rs.get("hotspots"), list):
-        scores = [float(h.get("score", 0.0)) for h in rs["hotspots"] if isinstance(h, dict) and h.get("score") is not None]
+        scores = [_finite_nonneg(h.get("score", 0.0)) for h in rs["hotspots"] if isinstance(h, dict) and h.get("score") is not None]
         if scores:
             yanshi_hotspot = max(scores)
     max_hotspot = max(
-        float(panel_info.get("max_hotspot_residual", 0.0)),
+        _finite_nonneg(panel_info.get("max_hotspot_residual", 0.0)),
         yanshi_hotspot,
     )
     decision = evaluate_fit_verdict(

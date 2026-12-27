@@ -20,7 +20,7 @@ def resample_centerline(
     if pts.ndim != 2 or pts.shape[0] < 2:
         p0 = pts[0] if pts.shape[0] >= 1 else np.array([500.0, 500.0])
         out_p = np.repeat(p0[None, :], k, axis=0)
-        w0 = float(widths[0]) if widths else 24.0
+        w0 = float(widths[0]) if (widths is not None and len(widths) > 0) else 24.0
         return out_p, np.full((k,), w0, dtype=np.float64)
 
     diffs = np.diff(pts, axis=0)
@@ -80,10 +80,17 @@ def match_strokes_hungarian(
     n, m = len(ref_strokes), len(cand_strokes)
     if n == 0 or m == 0:
         return []
-    ref_arr = np.asarray(ref_strokes, dtype=np.float64)
-    cand_arr = np.asarray(cand_strokes, dtype=np.float64)
     rev_mask = np.zeros((n, m), dtype=bool)
-    if ref_arr.ndim == 3 and cand_arr.ndim == 3 and ref_arr.shape[1] == cand_arr.shape[1]:
+    ref_lens = {len(s) for s in ref_strokes}
+    cand_lens = {len(s) for s in cand_strokes}
+    uniform = len(ref_lens) == 1 and len(cand_lens) == 1 and ref_lens == cand_lens and next(iter(ref_lens)) > 0
+    if uniform:
+        ref_arr = np.asarray(ref_strokes, dtype=np.float64)
+        cand_arr = np.asarray(cand_strokes, dtype=np.float64)
+    else:
+        ref_arr = np.empty((0,), dtype=np.float64)
+        cand_arr = np.empty((0,), dtype=np.float64)
+    if uniform and ref_arr.ndim == 3 and cand_arr.ndim == 3 and ref_arr.shape[1] == cand_arr.shape[1]:
         diff = ref_arr[:, None, :, :] - cand_arr[None, :, :, :]
         cost = np.mean(np.hypot(diff[..., 0], diff[..., 1]), axis=-1)
         if allow_reverse:
@@ -94,11 +101,19 @@ def match_strokes_hungarian(
     else:
         cost = np.zeros((n, m), dtype=np.float64)
         for i in range(n):
+            ri_raw = np.asarray(ref_strokes[i], dtype=np.float64)
             for j in range(m):
-                diff = ref_strokes[i] - cand_strokes[j]
+                cj_raw = np.asarray(cand_strokes[j], dtype=np.float64)
+                if ri_raw.shape != cj_raw.shape:
+                    k_pair = max(2, min(32, max(len(ri_raw), len(cj_raw))))
+                    ri, _ = resample_centerline(ri_raw, k=k_pair)
+                    cj, _ = resample_centerline(cj_raw, k=k_pair)
+                else:
+                    ri, cj = ri_raw, cj_raw
+                diff = ri - cj
                 c_fwd = float(np.mean(np.hypot(diff[:, 0], diff[:, 1])))
                 if allow_reverse:
-                    diff_r = ref_strokes[i] - cand_strokes[j][::-1]
+                    diff_r = ri - cj[::-1]
                     c_rev = float(np.mean(np.hypot(diff_r[:, 0], diff_r[:, 1])))
                     if c_rev < c_fwd:
                         cost[i, j] = c_rev
@@ -181,8 +196,12 @@ def _linear_percentile_sorted(srt: list[float], q: float) -> float:
 
 def stroke_geometry_tokens(stroke: dict[str, Any]) -> dict[str, float]:
     """Extract geometric tokens (chord angle, arc/chord ratio, thick/thin, entry/exit width ratios)."""
-    pts = stroke.get("centerline_em") or []
-    ws_raw = stroke.get("widths_em") or []
+    pts = stroke.get("centerline_em")
+    if pts is None:
+        pts = []
+    ws_raw = stroke.get("widths_em")
+    if ws_raw is None:
+        ws_raw = []
     n_check = int(pts.shape[0]) if isinstance(pts, np.ndarray) else len(pts)
     if n_check == 0:
         return {
@@ -264,7 +283,11 @@ def strokes_to_continuous_trajectory(
     """Concatenate strokes + airborne transitions into continuous Gamma(t) with pen-down mask m(t)."""
     resampled: list[np.ndarray] = []
     for st in strokes:
-        raw = st.get("centerline_em") or st.get("centerline_mean_em") or []
+        raw = st.get("centerline_em")
+        if raw is None or len(raw) == 0:
+            raw = st.get("centerline_mean_em")
+        if raw is None:
+            raw = []
         if len(raw) < 2:
             continue
         arr = np.asarray(raw, dtype=np.float64)

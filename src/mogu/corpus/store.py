@@ -112,7 +112,7 @@ class CorpusStore:
     def __init__(self, db_path: str | Path):
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        init_db(self.db_path)
+        init_db(self.db_path).close()
         self.conn = connect(self.db_path)
 
     def close(self) -> None:
@@ -284,7 +284,6 @@ class CorpusStore:
             self.conn.execute("DELETE FROM corpus_annotations")
             self.conn.execute("DELETE FROM corpus_characters")
             self.conn.execute("DELETE FROM corpus_sources")
-            self.conn.commit()
         src_sql = (
             f"INSERT OR REPLACE INTO corpus_sources ({','.join(SOURCE_COLUMNS)}) "
             f"VALUES ({','.join(['?'] * len(SOURCE_COLUMNS))})"
@@ -302,37 +301,40 @@ class CorpusStore:
         anns_batch: list[tuple[Any, ...]] = []
         n_src = n_char = n_ann = 0
         cur = self.conn.cursor()
-        for rec in records:
-            rtype = rec.get("record_type")
-            if rtype == "source" or (rtype is None and "source_id" in rec and "char" not in rec):
-                sources_batch.append(self._source_row_from_record(rec))
-                n_src += 1
-            elif rtype == "character" or (rtype is None and "char" in rec):
-                chars_batch.append(self._char_row(rec))
-                # Self-contained record import support: ensure source exists via derived row.
-                if rtype is None and not rec.get("_skip_source_derive"):
-                    sources_batch.append(self._source_row_from_char(rec))
-                n_char += 1
-            elif rtype == "annotation":
-                anns_batch.append(self._annotation_row(rec))
-                n_ann += 1
-            if len(chars_batch) >= batch_size or len(sources_batch) >= batch_size or len(anns_batch) >= batch_size:
-                if sources_batch:
+        try:
+            for rec in records:
+                rtype = rec.get("record_type")
+                if rtype == "source" or (rtype is None and "source_id" in rec and "char" not in rec):
+                    sources_batch.append(self._source_row_from_record(rec))
+                    n_src += 1
+                elif rtype == "character" or (rtype is None and "char" in rec):
+                    chars_batch.append(self._char_row(rec))
+                    # Self-contained record import support: ensure source exists via derived row.
+                    if rtype is None and not rec.get("_skip_source_derive"):
+                        sources_batch.append(self._source_row_from_char(rec))
+                    n_char += 1
+                elif rtype == "annotation":
+                    anns_batch.append(self._annotation_row(rec))
+                    n_ann += 1
+                if len(sources_batch) >= batch_size:
                     cur.executemany(src_sql, sources_batch)
                     sources_batch.clear()
-                if chars_batch:
+                if len(chars_batch) >= batch_size:
                     cur.executemany(char_sql, chars_batch)
                     chars_batch.clear()
-                if anns_batch:
+                if len(anns_batch) >= batch_size:
                     cur.executemany(ann_sql, anns_batch)
                     anns_batch.clear()
-        if sources_batch:
-            cur.executemany(src_sql, sources_batch)
-        if chars_batch:
-            cur.executemany(char_sql, chars_batch)
-        if anns_batch:
-            cur.executemany(ann_sql, anns_batch)
-        self.conn.commit()
+            if sources_batch:
+                cur.executemany(src_sql, sources_batch)
+            if chars_batch:
+                cur.executemany(char_sql, chars_batch)
+            if anns_batch:
+                cur.executemany(ann_sql, anns_batch)
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
         return {
             "sources_ingested": n_src,
             "characters_ingested": n_char,

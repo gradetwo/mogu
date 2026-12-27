@@ -314,15 +314,26 @@ def _precision_weighted_summary(
     wv_sum = 0.0
     conf_sum = 0.0
     vals: list[float] = []
-    for val, se, conf, gamma_rub in entries:
+    for raw_val, raw_se, raw_conf, raw_gamma in entries:
+        val_f = _finite(raw_val)
+        if val_f is None:
+            continue
+        se_f = _finite(raw_se)
+        se = se_f if se_f is not None else 0.25
+        conf_f = _finite(raw_conf)
+        conf = conf_f if conf_f is not None else 0.5
+        gamma_f = _finite(raw_gamma)
+        gamma_rub = gamma_f if gamma_f is not None else 0.0
         inv_var = 1.0 / max(se * se, 1e-4)
         c_weight = max(0.02, min(1.0, conf))
-        rub_factor = max(0.03, (1.0 - 0.90 * max(0.0, min(1.0, gamma_rub))) ** 2) if carrier_sensitive else max(0.20, 1.0 - 0.35 * gamma_rub)
+        rub_factor = max(0.03, (1.0 - 0.90 * max(0.0, min(1.0, gamma_rub))) ** 2) if carrier_sensitive else max(0.20, 1.0 - 0.35 * max(0.0, min(1.0, gamma_rub)))
         w = inv_var * c_weight * rub_factor
         w_sum += w
-        wv_sum += w * val
+        wv_sum += w * val_f
         conf_sum += c_weight * rub_factor
-        vals.append(val)
+        vals.append(val_f)
+    if not vals:
+        return {}
     if w_sum <= 1e-9:
         mean_v = float(np.mean(vals))
         post_se = float(np.std(vals)) if len(vals) > 1 else 0.25
@@ -347,7 +358,7 @@ def aggregate_physics_observations(
     """Aggregate observations into a compact robust physics prior payload."""
     obs = [o for o in obs_list if isinstance(o, dict)]
     material: dict[str, Any] = {}
-    for key in ("nib_angle_deg", "nib_ar", "side_brush_ratio", "water_load", "dry_edge_crispness", "tip_ink", "belly_ink", "size_scale"):
+    for key in ("nib_angle_deg", "nib_ar", "side_brush_ratio", "water_load", "dry_edge_crispness", "tip_ink", "belly_ink", "size_scale", "stroke_opacity", "stroke_water", "stroke_dry_brush"):
         vals = _collect_scalar(obs, "material", key)
         if vals:
             material[key] = robust_summary(vals)
@@ -433,13 +444,17 @@ def aggregate_physics_observations(
         for o in obs:
             g_rub = float(_finite((o.get("carrier_obs") or {}).get("degradation_score")) or 0.0)
             for e in ((o.get("bristle_physics") or {}).get(bkey) or []):
-                if isinstance(e, dict) and _finite(e.get("value")) is not None:
-                    entries.append((
-                        float(e["value"]),
-                        float(e.get("std_err", 0.25)),
-                        float(e.get("confidence", 0.5)),
-                        g_rub,
-                    ))
+                if isinstance(e, dict):
+                    val_f = _finite(e.get("value"))
+                    if val_f is not None:
+                        se_f = _finite(e.get("std_err"))
+                        cf_f = _finite(e.get("confidence"))
+                        entries.append((
+                            val_f,
+                            se_f if se_f is not None else 0.25,
+                            cf_f if cf_f is not None else 0.5,
+                            g_rub,
+                        ))
         if entries:
             bristle_agg[bkey] = _precision_weighted_summary(
                 entries, carrier_sensitive=(bkey in mat_sensitive)
@@ -792,7 +807,12 @@ def build_physics_prior_for_style_pack(
             entry["error"] = "image_missing"
             run_summaries.append(entry)
             continue
-        bbox = json.loads(r["bbox_norm_json"]) if r["bbox_norm_json"] else None
+        try:
+            bbox = json.loads(r["bbox_norm_json"]) if r["bbox_norm_json"] else None
+        except (json.JSONDecodeError, TypeError):
+            entry["error"] = "invalid_bbox"
+            run_summaries.append(entry)
+            continue
         crop, _clip, _meta = crop_with_bbox(gray, bbox)
         if crop is None or getattr(crop, "size", 0) == 0:
             entry["error"] = "crop_invalid"
@@ -843,7 +863,8 @@ def build_physics_prior_for_style_pack(
         run_summaries.append(entry)
     if not observations:
         raise ValueError(f"all yanshi-fit plate runs failed for master '{master_id}'")
-    script = str(style_pack.get("scripts", [style_pack.get("script", "kai")])[0] if isinstance(style_pack.get("scripts"), list) else style_pack.get("script", "kai"))
+    _scripts_list = style_pack.get("scripts") if isinstance(style_pack.get("scripts"), list) else []
+    script = str(_scripts_list[0] if _scripts_list else style_pack.get("script", "kai"))
     prior = aggregate_physics_observations(observations, master_id=master_id, script=script)
     prior["sources"]["runs"] = run_summaries
     prior["sources"]["input_fingerprint"] = fingerprint
@@ -1079,7 +1100,8 @@ def aggregate_continuous_bristle_priors(
             if val is None:
                 continue
             conf = float(_finite(item.get("confidence")) or 0.0)
-            post_std = float(_finite(item.get("post_std", item.get("std_err"))) or std0)
+            _pstd_f = _finite(item.get("post_std", item.get("std_err")))
+            post_std = float(_pstd_f) if _pstd_f is not None else float(std0)
             if conf <= 0.03:
                 continue
 

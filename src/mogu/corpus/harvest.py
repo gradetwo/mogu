@@ -412,9 +412,18 @@ def fetch_callitrain_pages(cache_dir: Path, *, offline: bool = False, workers: i
         )
     pages.sort(key=lambda p: p["row"])
     cache.parent.mkdir(parents=True, exist_ok=True)
-    with cache.open("w", encoding="utf-8") as f:
-        for p in pages:
-            f.write(json.dumps(p, ensure_ascii=False) + "\n")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{cache.name}.", suffix=".tmp", dir=str(cache.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for p in pages:
+                f.write(json.dumps(p, ensure_ascii=False) + "\n")
+        os.replace(tmp_name, cache)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return pages
 
 
@@ -529,8 +538,8 @@ def _valid_shape_count(page: dict[str, Any]) -> int:
         if not isinstance(pts, list) or len(pts) < 2:
             continue
         try:
-            xs = [float(p[0]) for p in pts]
-            ys = [float(p[1]) for p in pts]
+            xs = [max(0.0, min(1.0, float(p[0]))) for p in pts]
+            ys = [max(0.0, min(1.0, float(p[1]))) for p in pts]
         except (TypeError, ValueError, IndexError):
             continue
         if max(xs) > min(xs) and max(ys) > min(ys):

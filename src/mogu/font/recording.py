@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import math
-import struct
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -30,7 +29,7 @@ def decode_stroke_samples(encoded: str) -> np.ndarray:
     """Decode a Base64 little-endian float32 stroke buffer into an (N, 7) float32 ndarray."""
     if not encoded:
         return np.zeros((0, STROKE_STRIDE), dtype=np.float32)
-    raw = base64.b64decode(encoded.encode("ascii"))
+    raw = base64.b64decode(encoded.encode("ascii"), validate=True)
     item_bytes = STROKE_STRIDE * 4
     if len(raw) % item_bytes != 0:
         raise ValueError(
@@ -154,8 +153,10 @@ def _extract_stroke_widths(stroke: dict[str, Any], n_pts: int) -> np.ndarray:
 
 def _extract_stroke_centerline(stroke: dict[str, Any]) -> np.ndarray:
     """Return an (N, 2) float64 centerline from polyline or cubic Bézier segments."""
-    raw = stroke.get("centerline_em") or stroke.get("centerline")
-    if raw:
+    raw = stroke.get("centerline_em")
+    if raw is None or (hasattr(raw, "__len__") and len(raw) == 0):
+        raw = stroke.get("centerline")
+    if raw is not None and (not hasattr(raw, "__len__") or len(raw) > 0):
         pts = np.asarray(raw, dtype=np.float64)
         if pts.ndim == 2 and pts.shape[0] >= 2 and pts.shape[1] >= 2:
             return pts[:, :2]

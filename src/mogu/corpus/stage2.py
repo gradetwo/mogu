@@ -24,6 +24,8 @@ from __future__ import annotations
 import concurrent.futures
 import json
 import math
+
+import numpy as np
 import os
 import sqlite3
 import time
@@ -355,6 +357,13 @@ def _refit_stroke_geometry(
         out["body_samples"] = [
             [round(float(q[0]), 1), round(float(q[1]), 1)] for q in simp[1:-1]
         ]
+        target_n = len(simp)
+        for _arr_key in ("width_samples_em", "pressure_envelope"):
+            _orig = out.get(_arr_key)
+            if isinstance(_orig, list) and len(_orig) >= 2 and len(_orig) != target_n:
+                _xs = np.linspace(0.0, 1.0, len(_orig))
+                _xq = np.linspace(0.0, 1.0, target_n)
+                out[_arr_key] = [round(float(v), 3) for v in np.interp(_xq, _xs, np.asarray(_orig, dtype=np.float64)).tolist()]
         _, _, chord, ang = _chord_and_angle(simp)
         if chord > 1e-6:
             out["chord_angle_deg"] = round(ang, 2)
@@ -813,79 +822,80 @@ def summarize_stage2(
     from mogu.store import lakehouse as _lh
     lake = _lh.resolve_stage_lake_dir(db, lake_dir, stage_store=stage_store)
     if lake is not None:
-        def scalar(sql: str) -> int:
-            row = _lh.query_lake_one(db, lake, sql)
-            return int(row[0]) if row is not None and row[0] is not None else 0
-
-        def rows(sql: str) -> list[tuple[Any, ...]]:
-            _cols, vals = _lh.query_lake_tuples(db, lake, sql)
-            return vals
-
-        total_chars = scalar("SELECT COUNT(*) FROM corpus_characters")
-        s1_rows = scalar("SELECT COUNT(*) FROM corpus_stage1")
-        s2_rows = scalar("SELECT COUNT(*) FROM corpus_stage2")
-        by_status = {str(r[0]): int(r[1]) for r in rows("SELECT status, COUNT(*) AS n FROM corpus_stage2 GROUP BY status ORDER BY n DESC")}
-        by_rule = {str(r[0]): int(r[1]) for r in rows("SELECT rule_mode, COUNT(*) AS n FROM corpus_stage2 GROUP BY rule_mode ORDER BY n DESC")}
-        by_script = {str(r[0]): int(r[1]) for r in rows("SELECT effective_script, COUNT(*) AS n FROM corpus_stage2 GROUP BY effective_script ORDER BY n DESC")}
-        by_dataset = {str(r[0]): int(r[1]) for r in rows("SELECT dataset_id, COUNT(*) AS n FROM corpus_stage2 GROUP BY dataset_id ORDER BY n DESC")}
-        agg_rows = rows(
-            """SELECT COUNT(*), COALESCE(SUM(direction_fixes),0), COALESCE(SUM(axis_adjusted),0),
-                      AVG(axis_jitter_before_deg), AVG(axis_jitter_after_deg),
-                      AVG(wobble_before), AVG(wobble_after), AVG(stroke_count)
-               FROM corpus_stage2 WHERE status='ok'"""
-        )
-        agg = agg_rows[0] if agg_rows else (0, 0, 0, None, None, None, None, None)
-        ok = int(agg[0] or 0)
-        ok_stats = {
-            "ok_rows": ok,
-            "total_direction_fixes": int(agg[1] or 0),
-            "total_axis_adjusted": int(agg[2] or 0),
-            "mean_axis_jitter_before_deg": round(float(agg[3] or 0.0), 4),
-            "mean_axis_jitter_after_deg": round(float(agg[4] or 0.0), 4),
-            "mean_wobble_before": round(float(agg[5] or 0.0), 4),
-            "mean_wobble_after": round(float(agg[6] or 0.0), 4),
-            "mean_stroke_count": round(float(agg[7] or 0.0), 4),
-        }
-        by_rule_ok = {str(r[0]): int(r[1]) for r in rows("SELECT rule_mode, COUNT(*) AS n FROM corpus_stage2 WHERE status='ok' GROUP BY rule_mode ORDER BY n DESC")}
-        by_rule_stats: dict[str, Any] = {}
-        for r in rows(
-            """SELECT rule_mode, COUNT(*) AS n, COALESCE(SUM(axis_adjusted),0), COALESCE(SUM(direction_fixes),0),
-                      AVG(axis_jitter_before_deg), AVG(axis_jitter_after_deg), AVG(stroke_count)
-               FROM corpus_stage2 WHERE status='ok' GROUP BY rule_mode ORDER BY n DESC"""
-        ):
-            jb = float(r[4] or 0.0)
-            ja = float(r[5] or 0.0)
-            by_rule_stats[str(r[0])] = {
-                "rows": int(r[1] or 0),
-                "total_axis_adjusted": int(r[2] or 0),
-                "total_direction_fixes": int(r[3] or 0),
-                "mean_axis_jitter_before_deg": round(jb, 4),
-                "mean_axis_jitter_after_deg": round(ja, 4),
-                "axis_jitter_reduction_pct": round((jb - ja) / jb * 100.0, 2) if jb > 1e-9 else 0.0,
-                "mean_stroke_count": round(float(r[6] or 0.0), 4),
+        with _lh.LakeQuerySession(db, lake) as _sess:
+            def scalar(sql: str) -> int:
+                row = _sess.query_one(sql)
+                return int(row[0]) if row is not None and row[0] is not None else 0
+    
+            def rows(sql: str) -> list[tuple[Any, ...]]:
+                _cols, vals = _sess.query_tuples(sql)
+                return vals
+    
+            total_chars = scalar("SELECT COUNT(*) FROM corpus_characters")
+            s1_rows = scalar("SELECT COUNT(*) FROM corpus_stage1")
+            s2_rows = scalar("SELECT COUNT(*) FROM corpus_stage2")
+            by_status = {str(r[0]): int(r[1]) for r in rows("SELECT status, COUNT(*) AS n FROM corpus_stage2 GROUP BY status ORDER BY n DESC")}
+            by_rule = {str(r[0]): int(r[1]) for r in rows("SELECT rule_mode, COUNT(*) AS n FROM corpus_stage2 GROUP BY rule_mode ORDER BY n DESC")}
+            by_script = {str(r[0]): int(r[1]) for r in rows("SELECT effective_script, COUNT(*) AS n FROM corpus_stage2 GROUP BY effective_script ORDER BY n DESC")}
+            by_dataset = {str(r[0]): int(r[1]) for r in rows("SELECT dataset_id, COUNT(*) AS n FROM corpus_stage2 GROUP BY dataset_id ORDER BY n DESC")}
+            agg_rows = rows(
+                """SELECT COUNT(*), COALESCE(SUM(direction_fixes),0), COALESCE(SUM(axis_adjusted),0),
+                          AVG(axis_jitter_before_deg), AVG(axis_jitter_after_deg),
+                          AVG(wobble_before), AVG(wobble_after), AVG(stroke_count)
+                   FROM corpus_stage2 WHERE status='ok'"""
+            )
+            agg = agg_rows[0] if agg_rows else (0, 0, 0, None, None, None, None, None)
+            ok = int(agg[0] or 0)
+            ok_stats = {
+                "ok_rows": ok,
+                "total_direction_fixes": int(agg[1] or 0),
+                "total_axis_adjusted": int(agg[2] or 0),
+                "mean_axis_jitter_before_deg": round(float(agg[3] or 0.0), 4),
+                "mean_axis_jitter_after_deg": round(float(agg[4] or 0.0), 4),
+                "mean_wobble_before": round(float(agg[5] or 0.0), 4),
+                "mean_wobble_after": round(float(agg[6] or 0.0), 4),
+                "mean_stroke_count": round(float(agg[7] or 0.0), 4),
             }
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "db_path": str(db_path),
-            "storage": "parquet-native",
-            "coverage": {
-                "characters_total": total_chars,
-                "stage1_rows": s1_rows,
-                "stage2_rows": s2_rows,
-                "stage2_coverage": round(s2_rows / total_chars, 6) if total_chars else 0.0,
-            },
-            "stage2": {
-                "records": s2_rows,
-                "by_status": by_status,
-                "by_rule": by_rule,
-                "by_rule_ok": by_rule_ok,
-                "by_rule_stats": by_rule_stats,
-                "by_effective_script": by_script,
-                "by_dataset": by_dataset,
-                **ok_stats,
-            },
-        }
-
+            by_rule_ok = {str(r[0]): int(r[1]) for r in rows("SELECT rule_mode, COUNT(*) AS n FROM corpus_stage2 WHERE status='ok' GROUP BY rule_mode ORDER BY n DESC")}
+            by_rule_stats: dict[str, Any] = {}
+            for r in rows(
+                """SELECT rule_mode, COUNT(*) AS n, COALESCE(SUM(axis_adjusted),0), COALESCE(SUM(direction_fixes),0),
+                          AVG(axis_jitter_before_deg), AVG(axis_jitter_after_deg), AVG(stroke_count)
+                   FROM corpus_stage2 WHERE status='ok' GROUP BY rule_mode ORDER BY n DESC"""
+            ):
+                jb = float(r[4] or 0.0)
+                ja = float(r[5] or 0.0)
+                by_rule_stats[str(r[0])] = {
+                    "rows": int(r[1] or 0),
+                    "total_axis_adjusted": int(r[2] or 0),
+                    "total_direction_fixes": int(r[3] or 0),
+                    "mean_axis_jitter_before_deg": round(jb, 4),
+                    "mean_axis_jitter_after_deg": round(ja, 4),
+                    "axis_jitter_reduction_pct": round((jb - ja) / jb * 100.0, 2) if jb > 1e-9 else 0.0,
+                    "mean_stroke_count": round(float(r[6] or 0.0), 4),
+                }
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "db_path": str(db_path),
+                "storage": "parquet-native",
+                "coverage": {
+                    "characters_total": total_chars,
+                    "stage1_rows": s1_rows,
+                    "stage2_rows": s2_rows,
+                    "stage2_coverage": round(s2_rows / total_chars, 6) if total_chars else 0.0,
+                },
+                "stage2": {
+                    "records": s2_rows,
+                    "by_status": by_status,
+                    "by_rule": by_rule,
+                    "by_rule_ok": by_rule_ok,
+                    "by_rule_stats": by_rule_stats,
+                    "by_effective_script": by_script,
+                    "by_dataset": by_dataset,
+                    **ok_stats,
+                },
+            }
+    
     conn = connect(Path(db_path))
     try:
         def scalar(sql: str, params: tuple = ()) -> int:

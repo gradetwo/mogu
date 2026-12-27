@@ -918,21 +918,19 @@ def _enforce_stroke_count(
         if pass_idx == 0:
             # Drop tiny residual fragments before trying the relaxed gap pass.
             while len(work) > max_target:
-                smallest = min(range(len(work)), key=lambda k: work[k]["length"])
-                if work[smallest]["length"] > max(7.0, 0.05 * work[0]["length"]):
+                if work[-1]["length"] > max(7.0, 0.05 * work[0]["length"]):
                     break
-                work.pop(smallest)
+                work.pop()
                 meta["drops"] += 1
 
     # Drop short residual fragments when nearby fragments still could not be joined.
     if len(work) > max_target:
         work.sort(key=lambda c: c["length"], reverse=True)
         while len(work) > max_target and len(work) > 1:
-            smallest = min(range(len(work)), key=lambda k: work[k]["length"])
             stop_len = max(12.0, 0.12 * work[0]["length"]) if strict else max(14.0, 0.12 * work[0]["length"])
-            if work[smallest]["length"] > stop_len:
+            if work[-1]["length"] > stop_len:
                 break
-            work.pop(smallest)
+            work.pop()
             meta["drops"] += 1
 
     # If we have too few chains, split the sharpest interior corner of a long chain.

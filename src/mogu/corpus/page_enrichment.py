@@ -712,7 +712,7 @@ def write_enrichment(
             if any((new_author, new_dynasty, new_title, new_script)):
                 cur = conn.execute(
                     """UPDATE corpus_sources SET
-                       calligrapher = COALESCE(calligrapher, ?),
+                       calligrapher = COALESCE(NULLIF(calligrapher, ''), ?),
                        dynasty = COALESCE(dynasty, ?),
                        work_title = COALESCE(work_title, ?),
                        script = COALESCE(NULLIF(script, ''), ?),
@@ -727,12 +727,12 @@ def write_enrichment(
             if any((new_author, new_dynasty, new_title, new_script)):
                 cur = conn.execute(
                     """UPDATE corpus_characters SET
-                       calligrapher = COALESCE(calligrapher, ?),
+                       calligrapher = COALESCE(NULLIF(calligrapher, ''), ?),
                        dynasty = COALESCE(dynasty, ?),
                        work_title = COALESCE(work_title, ?),
                        script = COALESCE(NULLIF(script, ''), ?),
                        script_label = CASE WHEN (script IS NULL OR script = '') AND ? IS NOT NULL THEN ? ELSE script_label END,
-                       calligrapher_source = CASE WHEN calligrapher IS NULL AND ? IS NOT NULL THEN ? ELSE calligrapher_source END,
+                       calligrapher_source = CASE WHEN (calligrapher IS NULL OR calligrapher = '') AND ? IS NOT NULL THEN ? ELSE calligrapher_source END,
                        dynasty_source = CASE WHEN dynasty IS NULL AND ? IS NOT NULL THEN ? ELSE dynasty_source END,
                        script_source = CASE WHEN (script IS NULL OR script = '') AND ? IS NOT NULL THEN ? ELSE script_source END
                        WHERE source_id = ?""",
@@ -748,7 +748,7 @@ def write_enrichment(
                     native_author_by_source[str(r["source_id"])] = str(new_author)
                 else:
                     cur = conn.execute(
-                        """UPDATE corpus_stage2 SET calligrapher = COALESCE(calligrapher, ?)
+                        """UPDATE corpus_stage2 SET calligrapher = COALESCE(NULLIF(calligrapher, ''), ?)
                            WHERE source_id = ?""",
                         (new_author, r["source_id"]),
                     )

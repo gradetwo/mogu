@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,8 @@ def _load_json_cached(path: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(doc, dict):
         return None
+    if len(_STAGE3_JSON_CACHE) >= 128:
+        _STAGE3_JSON_CACHE.clear()
     _STAGE3_JSON_CACHE[path] = (st.st_mtime_ns, st.st_size, doc)
     return doc
 
@@ -257,7 +260,13 @@ def retrieve_for_char(
                     migrated = True
 
         sig_sim = stroke_signature_similarity(target_sig, proto.get("stroke_kind_signature", []))
-        qual = float(proto.get("confidence", 0.5))
+        _raw_q = proto.get("confidence", 0.5)
+        try:
+            qual = float(_raw_q) if (_raw_q is not None and not isinstance(_raw_q, bool)) else 0.5
+        except (TypeError, ValueError):
+            qual = 0.5
+        if not math.isfinite(qual):
+            qual = 0.5
         morph_sim = 0.0
         morph_residuals: dict[str, float] = {}
         if morphology_active:
@@ -267,7 +276,7 @@ def retrieve_for_char(
             raw_score = 0.45 * comp_hit + 0.30 * sig_sim + 0.25 * qual
         if grade == "imitation_A":
             raw_score *= 0.5  # Section 5.4 hard penalty for imitation materials
-        if raw_score <= 0.05:
+        if (not math.isfinite(raw_score)) or raw_score <= 0.05:
             continue
         breakdown = {
             "component_hit": round(comp_hit, 3),
@@ -291,7 +300,7 @@ def retrieve_for_char(
         }
         scored.append((score_rounded, entry, proto))
 
-    scored.sort(key=lambda x: -x[0])
+    scored.sort(key=lambda x: (-x[0], str(x[1].get("source_glyph_id") or ""), str(x[1].get("component_id") or ""), str(x[1].get("slot") or "")))
     top: list[dict[str, Any]] = []
     for _score, entry, proto in scored[:top_k]:
         # Preserve topological geometry (resampled centerline + width profile) only for top-k

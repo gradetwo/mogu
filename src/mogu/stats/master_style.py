@@ -57,6 +57,8 @@ def _glyph_global_metrics(ir: dict[str, Any]) -> dict[str, float]:
             tot += 1
             if 250.0 <= x <= 750.0 and 250.0 <= y <= 750.0:
                 core += 1
+    if not xs:
+        return {"aspect_ratio": 1.0, "zhonggong_ratio": 0.0, "cx": 500.0, "cy": 500.0}
     bw = max(1.0, max(xs) - min(xs))
     bh = max(1.0, max(ys) - min(ys))
     return {
@@ -209,14 +211,11 @@ def build_master_style_pack(
         fp.update(
             f"{r['glyph_id']}\x1f{r.get('ir_sha256') or ''}\x1f{r.get('provenance_grade') or ''}\x1f{float(w):.6f}\n".encode("utf-8")
         )
-    for dep in (
-        Path(cfg.paths.layer0_dir) / "chassis_10k.jsonl",
-        cfg.paths.layer1_dir / "kai" / "meta.json",
-        cfg.paths.layer1_dir / "running" / "meta.json",
-        cfg.paths.layer1_dir / "cursive" / "meta.json",
-        cfg.paths.layer1_dir / "clerical" / "meta.json",
-        cfg.paths.layer1_dir / "seal" / "meta.json",
-    ):
+    _l1_deps = [Path(cfg.paths.layer0_dir) / "chassis_10k.jsonl"]
+    for _sc in ("kai", "running", "cursive", "clerical", "seal"):
+        for _fn in ("meta.json", "stroke_stats.json", "component_stats.json", "skeleton.jsonl", "advanced_stats.json"):
+            _l1_deps.append(cfg.paths.layer1_dir / _sc / _fn)
+    for dep in _l1_deps:
         try:
             st = dep.stat()
             fp.update(f"\ndep:{dep}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
@@ -374,8 +373,9 @@ def build_master_style_pack(
 
     tot_bw = sum(brush_weights.values()) or 1.0
     mat_dist = {"brush_name": {k: round(v / tot_bw, 4) for k, v in sorted(brush_weights.items())}}
-    mat_med = {k: robust_summary(v, mat_wts[k])["median"] for k, v in mat_vals.items()}
-    mat_mad = {k: robust_summary(v, mat_wts[k])["mad"] for k, v in mat_vals.items()}
+    _mat_sum = {k: robust_summary(v, mat_wts[k]) for k, v in mat_vals.items()}
+    mat_med = {k: s["median"] for k, s in _mat_sum.items()}
+    mat_mad = {k: s["mad"] for k, s in _mat_sum.items()}
     n_eff_global = effective_sample_size([w for _, _, w, _ in kept])
 
     # Stroke tokens by kind + component-slot tokens
@@ -662,7 +662,7 @@ def build_master_style_pack(
 
     grade_counts = Counter(r["provenance_grade"] for r, _, _, _ in kept)
     work_ids = {r["work_id"] for r, _, _, _ in kept}
-    yanshi_vers = sorted({str(ir["provenance"].get("yanshi_version", "unknown")) for _, ir, _, _ in kept})
+    yanshi_vers = sorted({str((ir.get("provenance") or {}).get("yanshi_version") or (ir.get("source") or {}).get("yanshi_version") or "unknown") for _, ir, _, _ in kept})
     soft_ious = [float(ir.get("metrics", {}).get("soft_iou", 0.0)) for _, ir, _, _ in kept if "soft_iou" in ir.get("metrics", {})]
     confs = [float(r["confidence"]) for r, _, _, _ in kept]
     agent_scores = []
@@ -835,7 +835,7 @@ def build_master_style_pack(
         "\n".join(json.dumps(o, ensure_ascii=False) for o in outliers) + ("\n" if outliers else ""),
         encoding="utf-8",
     )
-    ranked_ex = sorted(kept, key=lambda x: float(x[0]["confidence"]), reverse=True)[:12]
+    ranked_ex = sorted(kept, key=lambda x: (-float(x[0]["confidence"]), str(x[0]["glyph_id"])))[:12]
     (out_dir / "exemplars.jsonl").write_text(
         "\n".join(
             json.dumps({"glyph_id": r["glyph_id"], "char": r["char"], "confidence": r["confidence"]}, ensure_ascii=False)

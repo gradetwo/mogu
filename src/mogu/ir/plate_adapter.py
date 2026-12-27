@@ -33,13 +33,18 @@ def _affine_to_2x3(raw: Any) -> list[list[float]]:
     if isinstance(raw, list) and len(raw) == 2 and all(isinstance(r, list) and len(r) == 3 for r in raw):
         return [[float(v) for v in raw[0]], [float(v) for v in raw[1]]]
     if isinstance(raw, dict):
-        sx = float(raw.get("scale_x", raw.get("scale", 1.0)) or 1.0)
-        sy = float(raw.get("scale_y", raw.get("scale", 1.0)) or 1.0)
-        rot = math.radians(float(raw.get("rotation_deg", 0.0) or 0.0))
-        shx = float(raw.get("shear_x", raw.get("shear", 0.0)) or 0.0)
-        shy = float(raw.get("shear_y", 0.0) or 0.0)
-        tx = float(raw.get("tx", raw.get("offset_x", 0.0)) or 0.0)
-        ty = float(raw.get("ty", raw.get("offset_y", 0.0)) or 0.0)
+        def _opt_f(k1: str, k2: str | None, default: float) -> float:
+            v = raw.get(k1)
+            if v is None and k2 is not None:
+                v = raw.get(k2)
+            return float(default if v is None else v)
+        sx = _opt_f("scale_x", "scale", 1.0)
+        sy = _opt_f("scale_y", "scale", 1.0)
+        rot = math.radians(_opt_f("rotation_deg", None, 0.0))
+        shx = _opt_f("shear_x", "shear", 0.0)
+        shy = _opt_f("shear_y", None, 0.0)
+        tx = _opt_f("tx", "offset_x", 0.0)
+        ty = _opt_f("ty", "offset_y", 0.0)
         c, s = math.cos(rot), math.sin(rot)
         # Must match yanshi SourceToEmAffine::matrix(): M = R(rotation) * Shear * Scale
         a = (c + s * shy) * sx
@@ -241,16 +246,16 @@ def _extract_stroke(
         "stroke_index": int(raw_stroke.get("stroke_index", raw_stroke.get("stroke_id", idx + 1))),
         "kind": str(raw_stroke.get("kind", "heng")),
         "centerline_em": [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in centerline],
-        "widths_em": [round(max(1.0, float(w)), 3) for w in widths],
+        "widths_em": [round(max(1.0, float(w)), 3) if math.isfinite(float(w)) else float("nan") for w in widths],
         "entry_style": str(entry_style),
         "exit_style": str(exit_style),
         "corner_style": str(raw_stroke.get("corner_style", "none")),
         "confidence": round(_parse_confidence(raw_stroke.get("confidence"), 0.8), 4),
     }
     if width_left and len(width_left) == n_pts:
-        out["width_left_em"] = [round(max(1.0, float(w)), 3) for w in width_left]
+        out["width_left_em"] = [round(max(1.0, float(w)), 3) if math.isfinite(float(w)) else float("nan") for w in width_left]
     if width_right and len(width_right) == n_pts:
-        out["width_right_em"] = [round(max(1.0, float(w)), 3) for w in width_right]
+        out["width_right_em"] = [round(max(1.0, float(w)), 3) if math.isfinite(float(w)) else float("nan") for w in width_right]
 
     # Map stroke-level or knot-median nib/kinematics fields so downstream L2 stats are populated
     nib_angle = raw_stroke.get("nib_angle_deg")

@@ -170,7 +170,10 @@ def _find_default_config(start: Path | None = None) -> Path | None:
 
 def load_config(config_path: str | Path | None = None, root_override: str | Path | None = None) -> MoguConfig:
     """Load mogu.toml and resolve all relative paths against config directory (or cwd)."""
-    cfg_file = Path(config_path).expanduser().resolve() if config_path else _find_default_config()
+    explicit_cfg = config_path is not None and str(config_path).strip() != ""
+    cfg_file = Path(config_path).expanduser().resolve() if explicit_cfg else _find_default_config()
+    if explicit_cfg and (cfg_file is None or not cfg_file.exists()):
+        raise FileNotFoundError(f"Mogu config file not found: {config_path}")
     raw: dict[str, Any] = {}
     if cfg_file and cfg_file.exists():
         raw = tomllib.loads(cfg_file.read_text(encoding="utf-8"))
@@ -178,13 +181,13 @@ def load_config(config_path: str | Path | None = None, root_override: str | Path
     else:
         base_dir = Path.cwd().resolve()
 
-    if root_override is not None:
-        base_dir = Path(root_override).expanduser().resolve()
-    elif os.environ.get("MOGU_ROOT"):
-        base_dir = Path(os.environ["MOGU_ROOT"]).expanduser().resolve()
-
     p_sec = raw.get("paths", {})
-    root = _resolve_path(base_dir, str(p_sec.get("root", ".")))
+    if root_override is not None:
+        root = Path(root_override).expanduser().resolve()
+    elif os.environ.get("MOGU_ROOT"):
+        root = Path(os.environ["MOGU_ROOT"]).expanduser().resolve()
+    else:
+        root = _resolve_path(base_dir, str(p_sec.get("root", ".")))
     paths = PathsConfig(
         root=root,
         os_v2=_resolve_path(root, str(p_sec.get("os_v2", "os/v2"))),
@@ -246,6 +249,15 @@ def load_config(config_path: str | Path | None = None, root_override: str | Path
         "imitation_A": float(pw_sec.get("imitation_A", 0.25)),
         "synthetic": float(pw_sec.get("synthetic", 0.0)),
     }
+    if isinstance(pw_sec, dict):
+        for k, v in pw_sec.items():
+            if k not in weights and not isinstance(v, bool):
+                try:
+                    fv = float(v)
+                    if fv == fv:
+                        weights[str(k)] = fv
+                except (TypeError, ValueError):
+                    pass
 
     f_sec = raw.get("fonts", {})
     fonts = FontsConfig(

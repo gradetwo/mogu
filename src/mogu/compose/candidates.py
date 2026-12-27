@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import random
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ import numpy as np
 from PIL import Image
 
 from mogu.ir.canonical import atomic_write_json
+_log = logging.getLogger(__name__)
 from mogu.ir.plate_adapter import is_plate_ir, split_plate_ir_to_glyph_irs
 
 
@@ -87,7 +89,8 @@ def canonicalize_candidate_ir(
     """Return a single-glyph canonical IR path, splitting yanshi PlateIR candidates if needed."""
     try:
         doc = json.loads(ir_path.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        _log.warning("Failed to parse candidate IR %s: %s", ir_path, exc)
         return ir_path
     if not isinstance(doc, dict) or not is_plate_ir(doc):
         return ir_path
@@ -149,7 +152,7 @@ def collect_and_deduplicate_candidates(
     keep the one with lower energy and record the other in `duplicates`.
     """
     raw_records: list[CandidateRecord] = []
-    for cand_dir in sorted(p for p in out_dir.iterdir() if p.is_dir()):
+    for cand_dir in sorted(p for p in out_dir.iterdir() if p.is_dir() and not p.name.startswith("_")):
         ir_path = cand_dir / "ir.json"
         render_path = cand_dir / "render.png"
         if not ir_path.exists() or not render_path.exists():

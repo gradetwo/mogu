@@ -412,7 +412,7 @@ def run_refine_low_confidence(
     fit_bin = fit_bin or cfg.yanshi.fit_bin
     out_root = Path(run_dir) if run_dir else (cfg.paths.runs / "stage1_yanshi_refine")
     out_root.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db))
+    conn = _db_connect(db)
     try:
         rows = select_low_confidence_rows(
             conn,
@@ -559,6 +559,7 @@ def run_refine_low_confidence(
                 if native_mode and write:
                     hydrated = row.get("_stage1_row")
                     if not isinstance(hydrated, dict) or not hydrated:
+                        entry["status"] = "error"
                         entry["error"] = "stage1_row_hydration_missing"
                     else:
                         base = dict(hydrated)

@@ -14,7 +14,9 @@ the source GlyphIR (bad boolean union, missing contour, wrong metrics, etc.).
 
 from __future__ import annotations
 
-from functools import lru_cache
+from collections import OrderedDict
+import logging
+import threading
 import json
 import os
 from mogu.ir.canonical import atomic_write_json
@@ -35,9 +37,26 @@ DEFAULT_MIN_CONFIDENCE = 0.62
 DEFAULT_MAX_WIDTH_ERR = 0.45
 
 
-@lru_cache(maxsize=32)
+_log = logging.getLogger(__name__)
+_THREAD_FONT_CACHE = threading.local()
+
+
 def _load_truetype_font(ttf_path_str: str, size: int, mtime_ns: int) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(ttf_path_str, size=size)
+    """Thread-local FreeTypeFont cache so ThreadPoolExecutor workers never share FT_Face handles."""
+    cache: OrderedDict[tuple[str, int, int], ImageFont.FreeTypeFont] | None = getattr(_THREAD_FONT_CACHE, "fonts", None)
+    if cache is None:
+        cache = OrderedDict()
+        _THREAD_FONT_CACHE.fonts = cache
+    key = (ttf_path_str, size, mtime_ns)
+    hit = cache.get(key)
+    if hit is not None:
+        cache.move_to_end(key)
+        return hit
+    fnt = ImageFont.truetype(ttf_path_str, size=size)
+    cache[key] = fnt
+    if len(cache) > 32:
+        cache.popitem(last=False)
+    return fnt
 
 
 def render_ttf_glyph_image(ttf_path: str | Path, char: str, out_path: str | Path, *, size: int = 192, pad: int = 24) -> Path:
@@ -379,6 +398,6 @@ def attach_yanshi_qa_to_manifest(
         try:
             repo.conn.execute("UPDATE fonts SET qa_status = ? WHERE build_id = ?", (qa_status, str(fid)))
             repo.conn.commit()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            _log.warning("Failed to update fonts.qa_status for build_id=%s: %s", fid, exc)
     return manifest

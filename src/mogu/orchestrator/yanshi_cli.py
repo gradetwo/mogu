@@ -93,7 +93,7 @@ def _run_fit_command(
         cmd.extend(extra_args)
     t0 = time.perf_counter()
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout_sec)
     except FileNotFoundError as exc:
         raise YanshiFitError(f"yanshi-fit binary not found: {fit_bin}") from exc
     except subprocess.TimeoutExpired as exc:

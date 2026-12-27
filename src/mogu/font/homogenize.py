@@ -108,12 +108,11 @@ def _compute_hybrid_optical_gravity_prepared(
             continue
         polys.append((_signed_area_np(arr), arr))
 
-    has_positive = any(area > 0.0 for area, _ in polys)
     polys.sort(key=lambda item: abs(item[0]), reverse=True)
+    outer_positive = bool(polys and polys[0][0] > 0.0)
     for area, arr in polys:
         poly_px = np.rint(arr * scale).astype(np.int32)
-        np.clip(poly_px, 0, grid_size - 1, out=poly_px)
-        fill_val = 0.0 if (has_positive and area < 0.0) else 1.0
+        fill_val = 0.0 if (outer_positive and area < 0.0) else 1.0
         cv2.fillPoly(canvas, [poly_px], fill_val)
 
     blurred = cv2.GaussianBlur(canvas, (7, 7), 1.8)
@@ -162,7 +161,7 @@ def homogenize_glyph_contours(
     if not contours:
         return contours
     arrs, pts = _prepare_contours(contours)
-    if len(pts) < 3:
+    if len(pts) < 3 or not np.all(np.isfinite(pts)):
         return contours
 
     x0, y0 = float(np.min(pts[:, 0])), float(np.min(pts[:, 1]))

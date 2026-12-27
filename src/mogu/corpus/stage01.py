@@ -129,6 +129,8 @@ def crop_with_bbox(
         x0f, y0f, x1f, y1f = [float(v) for v in bbox_norm]
     except Exception:
         return gray, 1.0, None
+    if not all(math.isfinite(v) for v in (x0f, y0f, x1f, y1f)):
+        return gray, 1.0, None
     ox0, oy0, ox1, oy1 = int(round(x0f * w)), int(round(y0f * h)), int(round(x1f * w)), int(round(y1f * h))
     orig_w, orig_h = max(0, ox1 - ox0), max(0, oy1 - oy0)
     cx0, cy0 = max(0, min(w, ox0)), max(0, min(h, oy0))
@@ -1461,7 +1463,9 @@ def _parse_bbox(raw: Any) -> list[float] | None:
     try:
         v = json.loads(raw) if isinstance(raw, str) else raw
         if isinstance(v, list) and len(v) == 4:
-            return [float(x) for x in v]
+            vals = [float(x) for x in v]
+            if all(math.isfinite(x) for x in vals):
+                return vals
     except Exception:
         return None
     return None
@@ -1625,7 +1629,8 @@ def _process_source(
             out0.append(row0)
 
         if mode in ("stage1", "stage01"):
-            if fields0["defect_tags_json"] and "empty_ink" in fields0["defect_tags_json"]:
+            _dtags = fields0.get("defect_tags_json") or ""
+            if "empty_ink" in _dtags or "solid_or_blank_ink" in _dtags or "flat_or_empty_image" in _dtags:
                 out1.append(_stage1_stub_row(c, "no_ink", grade0, now))
                 continue
             try:
@@ -1981,6 +1986,7 @@ def run_stage01(
             filtered_tasks.append((sid, skip0, skip1))
         tasks = filtered_tasks
         source_ids = [str(t[0]) for t in tasks]
+        total_chars_planned = sum(source_char_counts.get(sid, 0) for sid in source_ids)
 
     processed_chars = 0
     error_chars = 0
@@ -2099,18 +2105,23 @@ def run_stage01(
         else:
             writer.commit()
         elapsed = time.perf_counter() - t0
-        summary = _build_summary(
-            writer,
-            db_path=db,
-            cache_dir=cache,
-            mode=mode,
-            elapsed=elapsed,
-            processed_chars=processed_chars,
-            error_chars=error_chars,
-            sources_processed=sources_processed,
-            lake_dir=lake,
-        )
-        writer.close()
+        try:
+            summary = _build_summary(
+                writer,
+                db_path=db,
+                cache_dir=cache,
+                mode=mode,
+                elapsed=elapsed,
+                processed_chars=processed_chars,
+                error_chars=error_chars,
+                sources_processed=sources_processed,
+                lake_dir=lake,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[stage01] WARN summary failed: {exc}", file=sys.stderr, flush=True)
+            summary = {}
+        finally:
+            writer.close()
     return summary
 
 

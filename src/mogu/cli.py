@@ -1137,7 +1137,7 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
     from mogu.corpus.records import summarize_records
     from mogu.corpus.store import CorpusStore
 
-    cfg = load_config(args.config)
+    cfg = load_config(None if args.corpus_cmd == "annotations" else args.config)
     if args.corpus_cmd == "harvest":
         full_mode = bool(getattr(args, "all", False))
         if args.out:

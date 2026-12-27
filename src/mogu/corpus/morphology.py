@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import numpy as np
 import os
 import shutil
 import sqlite3
@@ -473,37 +474,25 @@ def extract_stroke_morphology(
     degrees = [0] * n_clean
     edges: list[dict[str, Any]] = []
     best_dists = [float("inf")] * n_clean
-    _sqrt = math.sqrt
-    for i in range(n_clean):
-        ni = nodes[i]
-        ang_i = chord_angs[i]
-        idx_i = stroke_idxs[i]
-        for j in range(i + 1, n_clean):
-            nj = nodes[j]
-            best_d2 = float("inf")
-            for px, py in ni:
-                for qx, qy in nj:
-                    dx = px - qx
-                    dy = py - qy
-                    d2 = dx * dx + dy * dy
-                    if d2 < best_d2:
-                        best_d2 = d2
-            d = _sqrt(best_d2)
-            if d < best_dists[i]:
-                best_dists[i] = d
-            if d < best_dists[j]:
-                best_dists[j] = d
-            if best_d2 <= THRESH_SQ:
-                degrees[i] += 1
-                degrees[j] += 1
-                edges.append(
-                    {
-                        "a": idx_i,
-                        "b": stroke_idxs[j],
-                        "dist": round(d, 2),
-                        "turn_angle_deg": round(_abs_ang_diff_180(ang_i, chord_angs[j]), 2),
-                    }
-                )
+    if n_clean > 1:
+        node_arr = np.asarray(nodes, dtype=np.float64)
+        diff = node_arr[:, None, :, None, :] - node_arr[None, :, None, :, :]
+        d2_mat = np.min(diff[..., 0] ** 2 + diff[..., 1] ** 2, axis=(2, 3))
+        np.fill_diagonal(d2_mat, np.inf)
+        d_mat = np.sqrt(d2_mat)
+        best_dists = np.min(d_mat, axis=1).tolist()
+        ii, jj = np.where(np.triu(d2_mat <= THRESH_SQ, k=1))
+        for i_idx, j_idx in zip(ii.tolist(), jj.tolist()):
+            degrees[i_idx] += 1
+            degrees[j_idx] += 1
+            edges.append(
+                {
+                    "a": stroke_idxs[i_idx],
+                    "b": stroke_idxs[j_idx],
+                    "dist": round(float(d_mat[i_idx, j_idx]), 2),
+                    "turn_angle_deg": round(_abs_ang_diff_180(chord_angs[i_idx], chord_angs[j_idx]), 2),
+                }
+            )
     min_dists = [d for d in best_dists if math.isfinite(d)] if n_clean > 1 else []
     isolated = sum(1 for d in degrees if d == 0)
     topology = {
@@ -748,7 +737,7 @@ def extract_page_layout(
     has_line_index = sum(1 for b in boxes if b["line_index"] is not None) >= max(1, int(0.8 * len(boxes)))
     if has_line_index:
         for b in boxes:
-            key = b["line_index"] if b["line_index"] is not None else round(b["xc"] / max(med_w, 0.05))
+            key = ("idx", b["line_index"]) if b["line_index"] is not None else ("auto", round(b["xc"] / max(med_w, 0.05)))
             groups[key].append(b)
     else:
         # Greedy x-center clustering; tolerant to mild skew inside a column.
@@ -1302,7 +1291,7 @@ def run_morphology(
                 if skip_existing and source_ids:
                     done_rows = qcon.execute(
                         """SELECT s2.source_id FROM corpus_stage2 s2
-                           LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id
+                           LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id AND m.status != 'morphology_error'
                            WHERE s2.status='ok'
                            GROUP BY s2.source_id
                            HAVING COUNT(m.record_id) >= COUNT(*)"""
@@ -1319,7 +1308,7 @@ def run_morphology(
                     str(r[0])
                     for r in conn.execute(
                         """SELECT s2.source_id FROM corpus_stage2 s2
-                           LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id
+                           LEFT JOIN corpus_morphology m ON m.record_id = s2.record_id AND m.status != 'morphology_error'
                            WHERE s2.status='ok'
                            GROUP BY s2.source_id
                            HAVING COUNT(m.record_id) >= COUNT(*)"""
@@ -1340,6 +1329,7 @@ def run_morphology(
         metric_sums: defaultdict[str, float] = defaultdict(float)
         metric_counts: defaultdict[str, int] = defaultdict(int)
         processed = 0
+        next_log_at = 50000
         errors = 0
         buffer: list[dict[str, Any]] = []
         if not source_ids:
@@ -1392,7 +1382,8 @@ def run_morphology(
                             _upsert_rows(conn, "corpus_morphology", _MORPH_COLS, buffer, ("record_id",))
                             conn.commit()
                         buffer.clear()
-                    if progress and processed and processed % 50000 < 100:
+                    if progress and processed >= next_log_at:
+                        next_log_at = ((processed // 50000) + 1) * 50000
                         print(f"[Morphology] {processed} rows ({time.time()-t0:.1f}s)", flush=True)
             if buffer:
                 if lake is not None:
@@ -1480,33 +1471,34 @@ def summarize_morphology(
     from mogu.store import lakehouse as _lh
     lake = _lh.resolve_stage_lake_dir(db, lake_dir, stage_store=stage_store)
     if lake is not None:
-        def rows(sql: str) -> list[tuple[Any, ...]]:
-            _cols, vals = _lh.query_lake_tuples(db, lake, sql)
-            return vals
+        with _lh.LakeQuerySession(db, lake) as sess:
+            def rows(sql: str) -> list[tuple[Any, ...]]:
+                _cols, vals = sess.query_tuples(sql)
+                return vals
 
-        def one(sql: str) -> int:
-            r = _lh.query_lake_one(db, lake, sql)
-            return int(r[0]) if r is not None and r[0] is not None else 0
+            def one(sql: str) -> int:
+                r = sess.query_one(sql)
+                return int(r[0]) if r is not None and r[0] is not None else 0
 
-        by_status = {str(r[0]): int(r[1]) for r in rows("SELECT status, COUNT(*) AS n FROM corpus_morphology GROUP BY 1 ORDER BY n DESC")}
-        by_ink = {str(r[0]): int(r[1]) for r in rows("SELECT ink_status, COUNT(*) AS n FROM corpus_morphology GROUP BY 1 ORDER BY n DESC")}
-        by_script = {str(r[0]): int(r[1]) for r in rows("SELECT COALESCE(effective_script,'unknown') AS s, COUNT(*) AS n FROM corpus_morphology WHERE status='ok' GROUP BY 1 ORDER BY n DESC")}
-        return {
-            "schema_version": SCHEMA_VERSION,
-            "storage": "parquet-native",
-            "coverage": {
-                "stage2_ok_rows": one("SELECT COUNT(*) FROM corpus_stage2 WHERE status='ok'"),
-                "morphology_rows_total": one("SELECT COUNT(*) FROM corpus_morphology"),
-                "morphology_ok_rows": one("SELECT COUNT(*) FROM corpus_morphology WHERE status='ok'"),
-                "ink_ok_rows": one("SELECT COUNT(*) FROM corpus_morphology WHERE ink_status='ok'"),
-            },
-            "by_status": by_status,
-            "by_ink_status": by_ink,
-            "ok_by_effective_script": by_script,
-            "metric_count": len(MORPHOLOGY_KEYS),
-            "metrics": list(MORPHOLOGY_KEYS),
-            "metric_definitions": MORPHOLOGY_KEY_DESCRIPTIONS,
-        }
+            by_status = {str(r[0]): int(r[1]) for r in rows("SELECT status, COUNT(*) AS n FROM corpus_morphology GROUP BY 1 ORDER BY n DESC")}
+            by_ink = {str(r[0]): int(r[1]) for r in rows("SELECT ink_status, COUNT(*) AS n FROM corpus_morphology GROUP BY 1 ORDER BY n DESC")}
+            by_script = {str(r[0]): int(r[1]) for r in rows("SELECT COALESCE(effective_script,'unknown') AS s, COUNT(*) AS n FROM corpus_morphology WHERE status='ok' GROUP BY 1 ORDER BY n DESC")}
+            return {
+                "schema_version": SCHEMA_VERSION,
+                "storage": "parquet-native",
+                "coverage": {
+                    "stage2_ok_rows": one("SELECT COUNT(*) FROM corpus_stage2 WHERE status='ok'"),
+                    "morphology_rows_total": one("SELECT COUNT(*) FROM corpus_morphology"),
+                    "morphology_ok_rows": one("SELECT COUNT(*) FROM corpus_morphology WHERE status='ok'"),
+                    "ink_ok_rows": one("SELECT COUNT(*) FROM corpus_morphology WHERE ink_status='ok'"),
+                },
+                "by_status": by_status,
+                "by_ink_status": by_ink,
+                "ok_by_effective_script": by_script,
+                "metric_count": len(MORPHOLOGY_KEYS),
+                "metrics": list(MORPHOLOGY_KEYS),
+                "metric_definitions": MORPHOLOGY_KEY_DESCRIPTIONS,
+            }
     conn = connect(Path(db_path))
     try:
         by_status = {str(r[0]): int(r[1]) for r in conn.execute("SELECT status, COUNT(*) FROM corpus_morphology GROUP BY 1 ORDER BY 2 DESC")}

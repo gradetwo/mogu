@@ -41,13 +41,19 @@ def _extract_stroke_arrays(
         xq = np.linspace(0.0, 1.0, n)
         return np.interp(xq, xs, clean)
 
-    wl_raw = stroke.get("width_left_em") or stroke.get("width_profile_em") or []
-    wr_raw = stroke.get("width_right_em") or stroke.get("width_profile_em") or []
+    full_w = stroke.get("widths_em")
+    if full_w is None or len(full_w) == 0:
+        full_w = stroke.get("width_profile_em")
+    has_wl = stroke.get("width_left_em") is not None and len(stroke.get("width_left_em")) > 0
+    has_wr = stroke.get("width_right_em") is not None and len(stroke.get("width_right_em")) > 0
+    wl_raw = stroke.get("width_left_em") if has_wl else (full_w if full_w is not None else [])
+    wr_raw = stroke.get("width_right_em") if has_wr else (full_w if full_w is not None else [])
     default_half = max(5.0, float(stroke.get("brush_size_em") or stroke.get("width_em") or 40.0) * 0.5)
     wl = _resample_1d(wl_raw, default_half)
     wr = _resample_1d(wr_raw, default_half)
-    if not stroke.get("width_left_em") and stroke.get("width_profile_em"):
+    if not has_wl and full_w is not None and len(full_w) > 0:
         wl = wl * 0.5
+    if not has_wr and full_w is not None and len(full_w) > 0:
         wr = wr * 0.5
 
     nib_angle = float(stroke.get("nib_angle_deg") or 45.0)
@@ -303,17 +309,16 @@ def extract_role_conditioned_distributions(
         bbox = (gx0, gy0, gx1, gy1)
         cr = cmap.get(str(ir.get("char") or ""))
 
-        # Compute glyph median stroke width for normalized width_ratio
+        # Compute glyph median stroke width for normalized width_ratio (cache parsed arrays)
+        parsed_strokes = [_extract_stroke_arrays(st) for st in strokes]
         stroke_widths: list[float] = []
-        for st in strokes:
-            _, wl, wr, _ = _extract_stroke_arrays(st)
+        for _, wl, wr, _ in parsed_strokes:
             if len(wl):
                 stroke_widths.append(float(np.median(wl + wr)))
         glyph_med_w = float(np.median(stroke_widths)) if stroke_widths else 40.0
         glyph_med_w = max(4.0, glyph_med_w)
 
-        for idx, st in enumerate(strokes):
-            pts, wl, wr, _ = _extract_stroke_arrays(st)
+        for idx, (st, (pts, wl, wr, _)) in enumerate(zip(strokes, parsed_strokes)):
             if len(pts) < 2:
                 continue
             kind = str(st.get("kind") or "heng")

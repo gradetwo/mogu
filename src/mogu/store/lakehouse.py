@@ -297,7 +297,8 @@ def _sqlite_table_schema(db_path: str | Path, table: str) -> list[tuple[str, str
     p = Path(db_path)
     info: list[Any] = []
     if p.exists():
-        con = sqlite3.connect(str(p))
+        con = sqlite3.connect(str(p), timeout=30.0)
+        con.execute("PRAGMA busy_timeout=30000;")
         try:
             info = con.execute(f"PRAGMA table_info({_quote_ident(table)})").fetchall()
         finally:
@@ -731,16 +732,26 @@ class ParquetStageWriter:
                 try:
                     from mogu.store.analytics import _apply_duckdb_safe_limits
                     _apply_duckdb_safe_limits(con)
-                    con.execute(
+                    copy_sql = (
                         f"COPY ({select_sql}) TO "
                         f"{_sql_literal(str(tmp))} (FORMAT PARQUET, COMPRESSION ZSTD)"
                     )
+                    try:
+                        con.execute(copy_sql)
+                    except Exception as exc:
+                        if "out of memory" in str(exc).lower():
+                            con.execute("SET threads=1;")
+                            con.execute("SET preserve_insertion_order=false;")
+                            con.execute(copy_sql)
+                        else:
+                            raise
                     os.replace(tmp, base)
                 except Exception:
                     try:
                         tmp.unlink()
                     except OSError:
                         pass
+                    shutil.rmtree(self._staging, ignore_errors=True)
                     raise
                 finally:
                     con.close()
@@ -1134,12 +1145,16 @@ _SQLITE_TABLES_CACHE: dict[tuple[str, int, int, int, int], list[str]] = {}
 
 
 def _sqlite_stat_key(db_p: Path) -> tuple[str, int, int, int, int]:
-    st = db_p.stat()
+    try:
+        st = db_p.stat()
+    except OSError:
+        return (str(db_p), 0, 0, 0, 0)
     wal = Path(f"{db_p}-wal")
-    if wal.exists():
+    try:
         wst = wal.stat()
         return (str(db_p), st.st_mtime_ns, st.st_size, wst.st_mtime_ns, wst.st_size)
-    return (str(db_p), st.st_mtime_ns, st.st_size, 0, 0)
+    except OSError:
+        return (str(db_p), st.st_mtime_ns, st.st_size, 0, 0)
 
 
 def _cached_sqlite_tables(db_p: Path) -> list[str]:
@@ -1148,7 +1163,8 @@ def _cached_sqlite_tables(db_p: Path) -> list[str]:
         cached = _SQLITE_TABLES_CACHE.get(key)
         if cached is not None:
             return list(cached)
-    con_r = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True)
+    con_r = sqlite3.connect(f"{db_p.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0)
+    con_r.execute("PRAGMA busy_timeout=30000;")
     try:
         tables = [
             str(r[0]) for r in con_r.execute(
@@ -1172,28 +1188,38 @@ def _lake_cache_signature(
     items: list[Any] = []
     if lake is not None:
         mp = lake_manifest_path(lake)
-        if mp.exists():
+        try:
             st = mp.stat()
             items.append(("manifest", st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
         root = lake / "tables"
-        if root.exists():
-            for child in sorted(root.iterdir()):
+        try:
+            children = sorted(root.iterdir())
+        except OSError:
+            children = []
+        for child in children:
+            try:
                 if child.is_dir():
                     tm = child / "meta.json"
-                    if tm.exists():
-                        st = tm.stat()
-                        items.append((child.name, st.st_mtime_ns, st.st_size))
+                    st = tm.stat()
+                    items.append((child.name, st.st_mtime_ns, st.st_size))
                 elif child.suffix == ".parquet":
                     st = child.stat()
                     items.append((child.name, st.st_mtime_ns, st.st_size))
-    if include_sqlite and db_path is not None and db_path.exists():
-        st = db_path.stat()
-        wal = Path(f"{db_path}-wal")
-        if wal.exists():
-            wst = wal.stat()
-            items.append(("sqlite", st.st_mtime_ns, st.st_size, wst.st_mtime_ns, wst.st_size))
-        else:
-            items.append(("sqlite", st.st_mtime_ns, st.st_size, 0, 0))
+            except OSError:
+                continue
+    if include_sqlite and db_path is not None:
+        try:
+            st = db_path.stat()
+            wal = Path(f"{db_path}-wal")
+            try:
+                wst = wal.stat()
+                items.append(("sqlite", st.st_mtime_ns, st.st_size, wst.st_mtime_ns, wst.st_size))
+            except OSError:
+                items.append(("sqlite", st.st_mtime_ns, st.st_size, 0, 0))
+        except OSError:
+            pass
     lake_key = str(lake) if lake is not None else ""
     with _QUERY_CACHE_LOCK:
         items.append(("gen", _QUERY_CACHE_GEN.get("*", 0), _QUERY_CACHE_GEN.get(lake_key, 0)))
@@ -1233,28 +1259,48 @@ def _get_cached_query_connection(
             pass
     con = open_query_connection(db, lake, include_sqlite=include_sqlite)
     cache[key] = (sig, con)
+    with _QUERY_CACHE_LOCK:
+        _ALL_THREAD_CACHES[threading.get_ident()] = cache
     return con
 
 
+_ALL_THREAD_CACHES: dict[int, dict[tuple[str, str, bool], tuple[tuple[Any, ...], Any]]] = {}
+
+
 def close_cached_query_connections(lake_dir: str | Path | None = None) -> None:
-    """Close thread-local cached DuckDB query connections and bump cross-thread generation."""
+    """Close cached DuckDB query connections across threads and bump cross-thread generation."""
     target = str(Path(lake_dir).resolve()) if lake_dir is not None else None
+    to_close: list[Any] = []
     with _QUERY_CACHE_LOCK:
         if target is None:
             _QUERY_CACHE_GEN["*"] = _QUERY_CACHE_GEN.get("*", 0) + 1
         else:
             _QUERY_CACHE_GEN[target] = _QUERY_CACHE_GEN.get(target, 0) + 1
-    cache: dict[tuple[str, str, bool], tuple[tuple[Any, ...], Any]] | None = getattr(_QUERY_CACHE, "conns", None)
-    if not cache:
-        return
-    for k in list(cache.keys()):
-        if target is None or k[0] == target:
-            _, con = cache.pop(k, (None, None))
-            if con is not None:
-                try:
-                    con.close()
-                except Exception:
-                    pass
+        cur_tid = threading.get_ident()
+        cur_cache = getattr(_QUERY_CACHE, "conns", None)
+        if cur_cache is not None:
+            _ALL_THREAD_CACHES[cur_tid] = cur_cache
+        live_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+        for tid in list(_ALL_THREAD_CACHES.keys()):
+            cdict = _ALL_THREAD_CACHES.get(tid)
+            if not cdict:
+                if tid not in live_tids:
+                    _ALL_THREAD_CACHES.pop(tid, None)
+                continue
+            # Always clean up dead threads; for target/global close, close matching connections
+            if target is None or tid == cur_tid or tid not in live_tids:
+                for k in list(cdict.keys()):
+                    if target is None or k[0] == target or tid not in live_tids:
+                        _, con = cdict.pop(k, (None, None))
+                        if con is not None:
+                            to_close.append(con)
+                if not cdict and tid not in live_tids:
+                    _ALL_THREAD_CACHES.pop(tid, None)
+    for con in to_close:
+        try:
+            con.close()
+        except Exception:
+            pass
 
 
 atexit.register(close_cached_query_connections)
@@ -1294,6 +1340,18 @@ class LakeQuerySession:
         cols = [str(d[0]) for d in (cur.description or [])]
         col_idx = {c: i for i, c in enumerate(cols)}
         return [LakeRow(cols, tuple(r), col_idx=col_idx) for r in cur.fetchall()]
+
+    def query_tuples(self, sql: str, params: Iterable[Any] | None = None) -> tuple[list[str], list[tuple[Any, ...]]]:
+        assert self.con is not None
+        cur = self.con.execute(sql, list(params or []))
+        cols = [str(d[0]) for d in (cur.description or [])]
+        return cols, [tuple(r) for r in cur.fetchall()]
+
+    def query_one(self, sql: str, params: Iterable[Any] | None = None) -> tuple[Any, ...] | None:
+        assert self.con is not None
+        cur = self.con.execute(sql, list(params or []))
+        row = cur.fetchone()
+        return tuple(row) if row is not None else None
 
     def query_one(self, sql: str, params: Iterable[Any] | None = None) -> "LakeRow | None":
         rows = self.query_rows(sql, params)
@@ -1419,7 +1477,8 @@ def query_stage_rows(
     lake = resolve_stage_lake_dir(db_path, lake_dir, stage_store=stage_store)
     if lake is not None:
         return query_lake_rows(db_path, lake, sql, params)
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(str(db_path), timeout=30.0)
+    con.execute("PRAGMA busy_timeout=30000;")
     con.row_factory = sqlite3.Row
     try:
         cur = con.execute(sql, list(params or []))
@@ -1443,7 +1502,8 @@ def iter_stage_rows(
     if lake is not None:
         yield from iter_lake_rows(db_path, lake, sql, params, batch_size=batch_size)
         return
-    con = sqlite3.connect(str(db_path))
+    con = sqlite3.connect(str(db_path), timeout=30.0)
+    con.execute("PRAGMA busy_timeout=30000;")
     con.row_factory = sqlite3.Row
     try:
         cur = con.execute(sql, list(params or []))

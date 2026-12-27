@@ -84,7 +84,8 @@ def effective_confidence(grade_confidence: float, geometry_metrics: dict[str, An
     A grade-A source (0.92) with a clean geometry score (>=0.78) stays >=0.77, while a
     low geometry score (<0.58) falls below the 0.65 skeleton gate (0.92 * 0.46 < 0.65).
     """
-    base = _clamp(_finite(grade_confidence, 0.80) or 0.80)
+    _gcf = _finite(grade_confidence, 0.80)
+    base = _clamp(0.80 if _gcf is None else _gcf)
     if not isinstance(geometry_metrics, dict):
         return base
     score = _finite(geometry_metrics.get("geometry_score"))

@@ -135,9 +135,9 @@ def _union_via_shapely(
                 continue
             try:
                 cleaned = shapely.buffer(
-                    shapely.buffer(pg, -cleanup_radius, join_style="mitre"),
+                    shapely.buffer(pg, -cleanup_radius, join_style="bevel"),
                     cleanup_radius,
-                    join_style="mitre",
+                    join_style="bevel",
                 )
                 if not cleaned.is_empty and cleaned.area >= max(1.0, pg.area * 0.55):
                     opened_geoms.extend(_extract_polygon_geoms(cleaned))
@@ -266,7 +266,7 @@ def _union_via_pathops(
                 dedup.append((rx, ry))
                 last_x = rx
                 last_y = ry
-        if len(dedup) >= 3 and abs(_polygon_area(dedup)) >= ring_min:
+        if len(dedup) >= 3 and all(math.isfinite(px) and math.isfinite(py) for px, py in dedup) and abs(_polygon_area(dedup)) >= ring_min:
             contours.append(_simplify_contour(dedup, tol=simplify_tol))
     if not contours:
         raise OutlineValidationError("Boolean union produced zero non-degenerate contours")

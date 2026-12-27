@@ -22,6 +22,26 @@ STROKE_PALETTE = [
 ]
 
 
+from functools import lru_cache
+from PIL import ImageFont
+
+@lru_cache(maxsize=8)
+def _get_cjk_font(size: int = 14) -> ImageFont.ImageFont | ImageFont.FreeTypeFont:
+    for cand in (
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ):
+        if Path(cand).exists():
+            try:
+                return ImageFont.truetype(cand, size=size)
+            except OSError:
+                continue
+    return ImageFont.load_default()
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -32,7 +52,8 @@ def _sha256_file(path: Path) -> str:
 
 def _normalize_square_with_meta(image_path: Path, size: int = 1024) -> tuple[Image.Image, dict[str, float]]:
     """Resize preserving aspect ratio onto a background-matched square canvas and return transform metadata."""
-    img = Image.open(image_path).convert("RGB")
+    with Image.open(image_path) as _im:
+        img = _im.convert("RGB")
     w, h = img.size
     arr = np.asarray(img, dtype=np.uint8)
     # Match letterbox fill to border/background median so dark stone rubbings don't get white bars
@@ -152,31 +173,23 @@ def _em_bbox_to_panel_px(
 
 
 def _otsu_threshold(arr: np.ndarray) -> float:
-    hist, _ = np.histogram(arr.ravel(), bins=256, range=(0, 256))
+    u8 = np.clip(np.rint(arr), 0, 255).astype(np.uint8, copy=False) if arr.dtype != np.uint8 else arr
+    hist = np.bincount(u8.ravel(), minlength=256).astype(np.float64)
     total = float(hist.sum())
-    if total <= 0:
+    if total <= 0.0:
         return 128.0
     bins = np.arange(256, dtype=np.float64)
-    sum_all = float(np.dot(hist, bins))
-    w_b = 0.0
-    sum_b = 0.0
-    max_var = -1.0
-    best_t = 128.0
-    for t in range(256):
-        w_b += float(hist[t])
-        if w_b == 0:
-            continue
-        w_f = total - w_b
-        if w_f == 0:
-            break
-        sum_b += t * float(hist[t])
-        m_b = sum_b / w_b
-        m_f = (sum_all - sum_b) / w_f
-        var_between = w_b * w_f * (m_b - m_f) ** 2
-        if var_between > max_var:
-            max_var = var_between
-            best_t = float(t)
-    return best_t
+    w_b = np.cumsum(hist)
+    w_f = total - w_b
+    sum_b = np.cumsum(hist * bins)
+    sum_all = float(sum_b[-1])
+    valid = (w_b > 0.0) & (w_f > 0.0)
+    if not np.any(valid):
+        return 128.0
+    m_b = np.divide(sum_b, w_b, out=np.zeros_like(sum_b), where=valid)
+    m_f = np.divide(sum_all - sum_b, w_f, out=np.zeros_like(sum_b), where=valid)
+    var_between = np.where(valid, w_b * w_f * (m_b - m_f) ** 2, -1.0)
+    return float(int(np.argmax(var_between)))
 
 
 def _ink_mask(img: Image.Image, threshold: int = 180) -> np.ndarray:
@@ -294,7 +307,8 @@ def detect_auto_crop_boxes(
     padding_px: int = 6,
 ) -> list[dict[str, Any]]:
     """Deterministic classical auto-cropper returning candidate glyph boxes in original plate pixels."""
-    img = Image.open(plate_image).convert("L")
+    with Image.open(plate_image) as _im:
+        img = _im.convert("L")
     orig_w, orig_h = img.size
     if orig_w <= 0 or orig_h <= 0:
         return []
@@ -528,7 +542,7 @@ def generate_blind_rank_sheet(
     header = 36
     sheet = Image.new("RGB", (cols * tile_size, header + rows * tile_size), (250, 250, 250))
     draw = ImageDraw.Draw(sheet)
-    draw.text((12, 10), f"BLIND RANK | char={char} | script={script} | candidates={n_cand}", fill=(20, 20, 20))
+    draw.text((12, 10), f"BLIND RANK | char={char} | script={script} | candidates={n_cand}", fill=(20, 20, 20), font=_get_cjk_font(14))
 
     for i, item in enumerate(blind_items):
         tile = _normalize_square(Path(item["render_path"]), size=tile_size - 16)
@@ -559,7 +573,8 @@ def generate_curator_overlay(
 ) -> dict[str, Any]:
     """Generate a plate thumbnail with numbered auto-crop boxes overlaid and return scale metadata."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    img = Image.open(plate_image).convert("RGB")
+    with Image.open(plate_image) as _im:
+        img = _im.convert("RGB")
     orig_w, orig_h = img.size
     scale = min(1.0, max_long_edge / float(max(orig_w, orig_h, 1)))
     if scale < 1.0:

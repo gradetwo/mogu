@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import tempfile
 import threading
@@ -39,6 +40,9 @@ def _get_queue_lock(path: Path) -> threading.Lock:
         return lock
 
 
+_log = logging.getLogger(__name__)
+
+
 class HumanReviewQueue:
     def __init__(self, queue_path: Path) -> None:
         self.queue_path = queue_path
@@ -65,11 +69,14 @@ class HumanReviewQueue:
                         lfh.write(b"0")
                         lfh.flush()
                     lfh.seek(0)
+                    deadline = time.monotonic() + 30.0
                     while True:
                         try:
                             msvcrt.locking(lfh.fileno(), msvcrt.LK_NBLCK, 1)
                             break
                         except OSError:
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(f"Timed out acquiring lock on {self._lock_file}")
                             time.sleep(0.02)
                     try:
                         yield
@@ -91,7 +98,8 @@ class HumanReviewQueue:
                     continue
                 try:
                     items.append(json.loads(line))
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as exc:
+                    _log.warning("Skipping corrupt review queue JSONL line in %s: %s", self.queue_path, exc)
                     continue
         return items
 
@@ -235,19 +243,21 @@ class HumanReviewQueue:
                     "confidence": 1.0,
                     "rationale": note or f"Human review decision: {verdict}",
                 }
-                repo.set_verdict(verdict_doc)
-                if verdict == "pass":
-                    try:
-                        repo.mark_accepted(target["glyph_id"], True, agent_review=verdict_doc)
-                    except KeyError:
-                        # Font-review glyph ids (font_struct:/font_build:/...) are
-                        # manifest-level pseudo ids, not rows in the glyphs table.
-                        pass
-                elif verdict == "reject":
-                    try:
-                        repo.mark_accepted(target["glyph_id"], False, agent_review=verdict_doc)
-                    except KeyError:
-                        pass
+                tx_ctx = repo.transaction() if hasattr(repo, "transaction") else contextlib.nullcontext()
+                with tx_ctx:
+                    repo.set_verdict(verdict_doc)
+                    if verdict == "pass":
+                        try:
+                            repo.mark_accepted(target["glyph_id"], True, agent_review=verdict_doc)
+                        except KeyError:
+                            # Font-review glyph ids (font_struct:/font_build:/...) are
+                            # manifest-level pseudo ids, not rows in the glyphs table.
+                            pass
+                    elif verdict == "reject":
+                        try:
+                            repo.mark_accepted(target["glyph_id"], False, agent_review=verdict_doc)
+                        except KeyError:
+                            pass
 
             target["status"] = "resolved"
             target["human_verdict"] = verdict
@@ -290,11 +300,12 @@ class HumanReviewQueue:
                     continue
                 if id_set and item.get("item_id") not in id_set:
                     continue
-                if reason_code and self._reason_code(str(item.get("reason") or ""), item.get("metadata")) != reason_code:
+                meta_d = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+                if reason_code and self._reason_code(str(item.get("reason") or ""), meta_d) != reason_code:
                     continue
                 if reason_contains and reason_contains not in str(item.get("reason") or ""):
                     continue
-                if build_id and str((item.get("metadata") or {}).get("build_id") or "") != str(build_id):
+                if build_id and str(meta_d.get("build_id") or "") != str(build_id):
                     continue
                 selected.append(item)
             if dry_run:

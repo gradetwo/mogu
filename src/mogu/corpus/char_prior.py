@@ -281,8 +281,14 @@ def apply_char_prior_cleanup(mask: np.ndarray, char_prior: dict[str, Any] | None
             for b in boxes:
                 if len(b) < 4:
                     continue
+                try:
+                    b0, b1, b2, b3 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+                except (TypeError, ValueError):
+                    continue
+                if not all(math.isfinite(v) for v in (b0, b1, b2, b3, cx_n, cy_n)):
+                    continue
                 pad = 40.0
-                if float(b[0]) - pad <= cx_n <= float(b[2]) + pad and float(b[1]) - pad <= cy_n <= float(b[3]) + pad:
+                if b0 - pad <= cx_n <= b2 + pad and b1 - pad <= cy_n <= b3 + pad:
                     in_prior_box = True
                     break
             protected = in_prior_box and gap_frac <= (0.25 if strength == "strict" else 0.34)

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
+import re
 import json
 import uuid
 from pathlib import Path
@@ -46,7 +48,7 @@ def run_blind_rank(
         reference_paths,
         char=char,
         script=script,
-        out_path=out_dir / f"blind_rank_{char}_s{seed}.png",
+        out_path=out_dir / f"blind_rank_{re.sub(r'[^A-Za-z0-9_.-]+', '_', str(char)).strip('._') or hashlib.sha256(str(char).encode('utf-8')).hexdigest()[:8]}_s{seed}.png",
     )
 
     context = {
@@ -98,7 +100,7 @@ def run_blind_rank(
             reference_paths,
             char=char,
             script=script,
-            out_path=out_dir / f"blind_rank_{char}_s{seed}_swapped.png",
+            out_path=out_dir / f"blind_rank_{re.sub(r'[^A-Za-z0-9_.-]+', '_', str(char)).strip('._') or hashlib.sha256(str(char).encode('utf-8')).hexdigest()[:8]}_s{seed}_swapped.png",
         )
         rev_resp = provider.complete_json(
             role="blind_rank",

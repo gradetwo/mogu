@@ -7,6 +7,7 @@ shares no component prototype with training. Confidence tiers are attached per c
 from __future__ import annotations
 
 from collections import defaultdict
+import math
 from typing import Any, Iterable, Sequence
 
 from mogu.stats.hierarchical import conformal_quantile, stratified_conformal_thresholds
@@ -129,8 +130,13 @@ def evaluate_lco_metrics(fold_results: Sequence[dict[str, Any]]) -> dict[str, An
     for fold in fold_results:
         for row in fold.get("results", []):
             tier = str(row.get("confidence_tier", "unknown"))
-            dist = float(row.get("style_distance", 0.0))
-            succ = float(row.get("expert_acceptable", row.get("automated_pass", 0.0)))
+            try:
+                dist = float(row.get("style_distance", 0.0))
+                succ = float(row.get("expert_acceptable", row.get("automated_pass", 0.0)))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(dist) and math.isfinite(succ)):
+                continue
             by_tier[tier]["n"] += 1.0
             by_tier[tier]["sum_distance"] += dist
             by_tier[tier]["sum_success"] += succ
@@ -142,7 +148,7 @@ def evaluate_lco_metrics(fold_results: Sequence[dict[str, Any]]) -> dict[str, An
         "macro_success_rate": round(sum(all_s) / max(1, len(all_s)), 4),
         "by_tier": {},
     }
-    for tier, acc in by_tier.items():
+    for tier, acc in sorted(by_tier.items()):
         summary["by_tier"][tier] = {
             "n": int(acc["n"]),
             "mean_style_distance": round(acc["sum_distance"] / max(1.0, acc["n"]), 6),

@@ -13,6 +13,8 @@ import os
 import json
 import re
 import sqlite3
+import stat
+import tempfile
 import time
 import zipfile
 from datetime import datetime, timezone
@@ -225,13 +227,32 @@ def _row_sources(conn: sqlite3.Connection, dataset_key: str) -> dict[int, dict[s
     return out
 
 
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _existing_ok(conn: sqlite3.Connection, cache_dir: Path) -> dict[str, dict[str, Any]]:
     rows = conn.execute("SELECT * FROM corpus_images WHERE status = 'ok'").fetchall()
     out: dict[str, dict[str, Any]] = {}
     for r in rows:
         p = cache_dir / str(r["local_relpath"])
-        if p.exists() and p.is_file() and p.stat().st_size > 0:
-            out[str(r["source_id"])] = dict(r)
+        try:
+            st = p.stat()
+            if stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                out[str(r["source_id"])] = dict(r)
+        except OSError:
+            continue
     return out
 
 
@@ -324,7 +345,7 @@ def _fetch_hf_dataset(
                             raise
                         data = _download_bytes(client, fresh_src)
                         width, height = _image_size(data)
-                    dest.write_bytes(data)
+                    _atomic_write_bytes(dest, data)
                     rec = {
                         "source_id": sid,
                         "dataset_id": spec["dataset"],
@@ -449,6 +470,9 @@ def _fetch_hcsu(
                     name = _decode_zip_member_name(info).replace("\\", "/")
                     by_name[name] = info
                 short_style = {"楷书": "楷", "行书": "行", "草书": "草", "隶书": "隶", "篆书": "篆"}
+                by_filename: dict[str, list[str]] = {}
+                for _zname in by_name:
+                    by_filename.setdefault(_zname.rsplit("/", 1)[-1], []).append(_zname)
                 subset_rows = [r for r in missing if str(r["source_id"]).startswith(f"hcsu:{subset}:")]
                 for r in subset_rows:
                     sid = str(r["source_id"])
@@ -468,28 +492,23 @@ def _fetch_hcsu(
                             candidates.append(f"{author}-{script_label}/{filename}")
                     # Last-resort: the archive may use a short style folder or variant author glyphs
                     # (e.g. annotation 文徵明 vs archive folder 文征明).
-                    if info is None and author and filename:
-                        norm_author = author.replace("徵", "征").replace("範", "范")
-                        matches = [
-                            name for name in by_name
-                            if name.rsplit("/", 1)[-1] == filename and name.startswith(norm_author + "-")
-                        ]
-                        if len(matches) == 1:
-                            candidates.append(matches[0])
-                    if info is None and filename:
-                        short = short_style.get(script_label, script_label[:1] if script_label else "")
-                        matches = [
-                            name for name in by_name
-                            if name.rsplit("/", 1)[-1] == filename
-                            and short
-                            and name.split("/", 1)[0].endswith("-" + short)
-                        ]
-                        if len(matches) == 1:
-                            candidates.append(matches[0])
-                    for cand in candidates:
-                        if cand in by_name:
-                            info = by_name[cand]
-                            break
+                    if info is None:
+                        fn_pool = by_filename.get(filename, ()) if filename else ()
+                        if author and fn_pool:
+                            norm_author = author.replace("徵", "征").replace("範", "范")
+                            matches = [name for name in fn_pool if name.startswith(norm_author + "-")]
+                            if len(matches) == 1:
+                                candidates.append(matches[0])
+                        if fn_pool:
+                            short = short_style.get(script_label, script_label[:1] if script_label else "")
+                            if short:
+                                matches = [name for name in fn_pool if name.split("/", 1)[0].endswith("-" + short)]
+                                if len(matches) == 1:
+                                    candidates.append(matches[0])
+                        for cand in candidates:
+                            if cand in by_name:
+                                info = by_name[cand]
+                                break
                     if info is None:
                         stats["failed"] += 1
                         if len(stats["failures"]) < 30:
@@ -501,7 +520,7 @@ def _fetch_hcsu(
                         data = zf.read(info)
                         width, height = _image_size(data)
                         dest.parent.mkdir(parents=True, exist_ok=True)
-                        dest.write_bytes(data)
+                        _atomic_write_bytes(dest, data)
                         rec = {
                             "source_id": sid,
                             "dataset_id": "Tongji209/HCSU",
