@@ -319,24 +319,67 @@ def detect_stripe_or_grid_artifact(
 
     col_e = _periodic_energy(col_profile)
     row_e = _periodic_energy(row_profile)
-    tall_cols = int(np.count_nonzero(col_profile > 0.68))
-    wide_rows = int(np.count_nonzero(row_profile > 0.68))
+    tall_mask = col_profile > 0.68
+    wide_mask = row_profile > 0.68
+    tall_cols = int(np.count_nonzero(tall_mask))
+    wide_rows = int(np.count_nonzero(wide_mask))
     tall_ratio = max(tall_cols / max(1, w), wide_rows / max(1, h))
     # Count high-frequency ink transitions across the middle horizontal band
     mid = bin_m[h // 4 : (3 * h) // 4, :]
     col_transitions = float(np.abs(np.diff(mid, axis=1)).sum(axis=1).mean()) if mid.size else 0.0
-    dense_vertical_fence = (col_transitions >= 12.0 and col_e >= 0.58)
+
+    def _run_stats(flags: np.ndarray) -> tuple[int, float, float]:
+        idx = np.flatnonzero(flags)
+        if idx.size == 0:
+            return 0, 0.0, 0.0
+        starts = idx[np.r_[True, np.diff(idx) > 1]]
+        ends = idx[np.r_[np.diff(idx) > 1, True]]
+        widths = (ends - starts + 1).astype(np.float32)
+        if widths.size <= 1:
+            return int(widths.size), 0.0, 0.0
+        centers = (starts + ends + 1).astype(np.float32) / 2.0
+        gaps = np.diff(centers)
+
+        def _cv(x: np.ndarray) -> float:
+            mean = float(x.mean())
+            return float(x.std() / mean) if mean > 1e-6 else 0.0
+
+        return int(widths.size), _cv(widths), _cv(gaps)
+
+    tall_runs, tall_wcv, tall_gapcv = _run_stats(tall_mask)
 
     stripe_score = round(float(max(col_e, row_e) * 0.7 + min(1.0, tall_ratio * 2.5) * 0.3), 4)
-    is_artifact = bool(
-        (stripe_score >= score_threshold and (tall_cols >= min_tall_cols or wide_rows >= min_tall_cols))
-        or dense_vertical_fence
+    # Real dense seal/calligraphic glyphs often have several tall, irregularly
+    # spaced vertical strokes (e.g. 沛/涤/咫); a rubbing fence artifact has many
+    # uniformly sized, evenly spaced bars with high column periodicity.  Requiring
+    # spacing/width regularity or a very strong tall-column ratio avoids those
+    # dense-legitimate false positives while keeping the synthetic fence caught.
+    regular_vertical_fence = bool(
+        tall_runs >= 5
+        and tall_wcv <= 0.28
+        and tall_gapcv <= 0.30
+        and col_e >= 0.55
+        and tall_cols >= max(min_tall_cols, 8)
     )
+    strong_vertical_fence = bool(
+        col_e >= 0.62
+        and stripe_score >= 0.72
+        and tall_cols >= max(12, int(round(w * 0.30)))
+    )
+    dense_vertical_fence = regular_vertical_fence
+    # Horizontal grids need a stricter bar count because legitimate dense
+    # characters such as seal-script 圆 (囗 + 員) naturally have 6-7 wide
+    # horizontal strokes and high row periodicity without being a rubbing artifact.
+    horizontal_grid = bool(stripe_score >= 0.72 and wide_rows >= max(min_tall_cols, 8))
+    is_artifact = bool(regular_vertical_fence or strong_vertical_fence or horizontal_grid)
     return {
         "stripe_score": stripe_score,
         "col_periodic_energy": round(col_e, 4),
         "row_periodic_energy": round(row_e, 4),
         "tall_cols": tall_cols,
+        "wide_rows": wide_rows,
+        "tall_runs": tall_runs,
         "col_transitions": round(col_transitions, 2),
+        "dense_vertical_fence": dense_vertical_fence,
         "is_stripe_artifact": is_artifact,
     }

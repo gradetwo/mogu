@@ -26,7 +26,7 @@ from mogu.compose.constraints import build_agent_constraints
 from mogu.compose.request_builder import _load_style_pack, build_style_fit_request, load_skeleton_index
 from mogu.config import MoguConfig
 from mogu.font.builder import build_ttf_font, glyph_ir_is_better
-from mogu.font.coverage import analyze_ttf_coverage
+from mogu.font.coverage import analyze_ttf_coverage, detect_near_duplicate_glyphs
 from mogu.font.chisel import (
     apply_chisel_physics_to_glyph_ir,
     decarve_glyph_ir,
@@ -1631,6 +1631,23 @@ def run_font_pipeline(
         from mogu.ir.canonical import canonical_script
         resolved_style = canonical_script(resolved_style)
 
+        # Cross-character duplicate source guard: drop source IRs L1 marked as
+        # near-identical duplicates of a different character (mislabelled corpus
+        # glyphs) before they can pollute this font or be borrowed to peers.
+        from mogu.stats.cross_char_guard import load_ambiguous_source_ids
+        ambiguous_source_ids = load_ambiguous_source_ids(cfg, resolved_style)
+        cross_char_ambiguous_filtered = 0
+        if ambiguous_source_ids and glyph_irs:
+            _pairs = [
+                (_row, _ir)
+                for _row, _ir in zip(glyph_rows, glyph_irs)
+                if str(_ir.get("glyph_id") or _row.get("glyph_id") or "") not in ambiguous_source_ids
+            ]
+            if len(_pairs) != len(glyph_irs):
+                cross_char_ambiguous_filtered = len(glyph_irs) - len(_pairs)
+                glyph_rows = [_p[0] for _p in _pairs]
+                glyph_irs = [_p[1] for _p in _pairs]
+
         # Cross-master borrowing: for characters this master never wrote, take the best
         # real observed glyph from other masters of the SAME script instead of letting
         # them fall through to the synthetic L1 category skeleton (a cross-calligrapher
@@ -1650,6 +1667,10 @@ def run_font_pipeline(
                         continue
                     candidates_by_char.setdefault(_ch, []).append(_row)
                 for _ch, _cands in candidates_by_char.items():
+                    _cands = [
+                        r for r in _cands
+                        if str(r.get("glyph_id") or "") not in ambiguous_source_ids
+                    ]
                     _cands.sort(
                         key=lambda r: (
                             str(r.get("provenance_grade") or "") in ("authentic", "tracing_copy"),
@@ -1806,6 +1827,7 @@ def run_font_pipeline(
                 _m = json.loads(res.manifest_path.read_text(encoding="utf-8"))
                 if cross_master_borrowed_count:
                     _m["cross_master_borrowed_count"] = cross_master_borrowed_count
+                    _m["cross_char_ambiguous_filtered_count"] = cross_char_ambiguous_filtered
                 if skeleton_bridged_count:
                     _m["l1_skeleton_bridged_count"] = skeleton_bridged_count
                     _m["l1_skeleton_fallback_available_count"] = len(skeleton_fallback_irs)
@@ -1824,6 +1846,9 @@ def run_font_pipeline(
             script=resolved_style,
         )
         coverage = analyze_ttf_coverage(res.ttf_path)
+        near_dup_report = detect_near_duplicate_glyphs(res.ttf_path)
+        coverage["near_duplicate_pairs"] = near_dup_report["near_duplicate_pairs"]
+        coverage["normalized_raster_exact_groups"] = near_dup_report["exact_groups"]
         raster_check = sheets.get("raster_check") or {}
 
         qa_verdict: dict[str, Any] | None = None
@@ -1919,6 +1944,9 @@ def run_font_pipeline(
                     script=resolved_style,
                 )
                 coverage = analyze_ttf_coverage(res.ttf_path)
+                near_dup_report = detect_near_duplicate_glyphs(res.ttf_path)
+                coverage["near_duplicate_pairs"] = near_dup_report["near_duplicate_pairs"]
+                coverage["normalized_raster_exact_groups"] = near_dup_report["exact_groups"]
                 raster_check = sheets.get("raster_check") or {}
                 for ch in q_chars:
                     qg = {
@@ -2014,7 +2042,8 @@ def run_font_pipeline(
                 manifest_skip["yanshi_qa"] = {"status": "skipped_no_binary"}
                 atomic_write_json(res.manifest_path, manifest_skip)
 
-        if blank_count > 0 or structural_count > 0:
+        near_dup_pairs = coverage.get("near_duplicate_pairs") or []
+        if blank_count > 0 or structural_count > 0 or near_dup_pairs:
             qa_status = "failed"
             for blank_ch in (raster_check.get("blank_chars") or [])[:100]:
                 queue.enqueue(
@@ -2039,10 +2068,29 @@ def run_font_pipeline(
             manifest_data["overall_qa_status"] = qa_status
             manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
             manifest_data["raster_check"] = raster_check
+            manifest_data["near_duplicate_pairs"] = near_dup_pairs
+            manifest_data["normalized_raster_exact_groups"] = coverage.get("normalized_raster_exact_groups") or []
             manifest_data["qa_failure_reason"] = (
                 f"blank_or_structural_glyph_defects:blank={raster_check.get('blank_chars', [])[:10]} "
-                f"structural={list(structural_issues.items())[:10]}"
+                f"structural={list(structural_issues.items())[:10]} "
+                f"near_duplicates={near_dup_pairs[:10]}"
             )
+            for pair in near_dup_pairs[:100]:
+                p_chars = pair.get("chars") or []
+                queue.enqueue(
+                    glyph_id=f"font_near_dup:{master_id}:{'-'.join(p_chars)}",
+                    reason=f"font_raster_near_duplicate:iou={pair.get('iou')}",
+                    evidence_paths=[str(build_dir / "qa_sheets")],
+                    agent_verdict_id=None,
+                    metadata={
+                        "item_type": "font_raster_near_duplicate",
+                        "build_id": res.build_id,
+                        "master_id": master_id,
+                        "chars": p_chars,
+                        "iou": pair.get("iou"),
+                        "dhash_distance": pair.get("dhash_distance"),
+                    },
+                )
             if quarantined_glyphs:
                 manifest_data["quarantined_glyphs"] = quarantined_glyphs
             atomic_write_json(res.manifest_path, manifest_data)
@@ -2063,6 +2111,8 @@ def run_font_pipeline(
             manifest_data["overall_qa_status"] = qa_status
             manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
             manifest_data["raster_check"] = raster_check
+            manifest_data["near_duplicate_pairs"] = near_dup_pairs
+            manifest_data["normalized_raster_exact_groups"] = coverage.get("normalized_raster_exact_groups") or []
             if quarantined_glyphs:
                 manifest_data["quarantined_glyphs"] = quarantined_glyphs
             atomic_write_json(res.manifest_path, manifest_data)
@@ -2128,6 +2178,8 @@ def run_font_pipeline(
             manifest_data["qa_total_overview_pages"] = int(sheets.get("total_overview_pages", 0))
             manifest_data["qa_updated_at"] = datetime.now(timezone.utc).isoformat()
             manifest_data["raster_check"] = raster_check
+            manifest_data["near_duplicate_pairs"] = near_dup_pairs
+            manifest_data["normalized_raster_exact_groups"] = coverage.get("normalized_raster_exact_groups") or []
             if quarantined_glyphs:
                 manifest_data["quarantined_glyphs"] = quarantined_glyphs
             atomic_write_json(res.manifest_path, manifest_data)
@@ -2139,6 +2191,7 @@ def run_font_pipeline(
             try:
                 _m2 = json.loads(res.manifest_path.read_text(encoding="utf-8"))
                 _m2["cross_master_borrowed_count"] = cross_master_borrowed_count
+                _m2["cross_char_ambiguous_filtered_count"] = cross_char_ambiguous_filtered
                 _m2["l1_skeleton_bridged_count"] = skeleton_bridged_count
                 _m2["l1_skeleton_fallback_available_count"] = len(skeleton_fallback_irs)
                 _m2["l1_skeleton_source"] = f"layer1_categories/{resolved_style}/skeleton.jsonl"
@@ -2161,6 +2214,7 @@ def run_font_pipeline(
             "manifest_path": str(res.manifest_path),
             "compiled_count": res.compiled_count,
             "cross_master_borrowed_count": cross_master_borrowed_count,
+            "cross_char_ambiguous_filtered_count": cross_char_ambiguous_filtered,
             "l1_skeleton_bridged_count": skeleton_bridged_count,
             "l1_skeleton_fallback_available_count": len(skeleton_fallback_irs),
             "fallback_count": len(res.fallback_glyphs),
@@ -2169,7 +2223,9 @@ def run_font_pipeline(
             "sheets": sheets,
             "qa_status": qa_status,
             "overall_qa_status": qa_status,
-            "raster_status": "failed" if (blank_count > 0 or structural_count > 0) else "passed",
+            "raster_status": "failed" if (blank_count > 0 or structural_count > 0 or near_dup_pairs) else "passed",
+            "near_duplicate_pairs": near_dup_pairs,
+            "near_duplicate_count": len(near_dup_pairs),
             "yanshi_qa_status": yanshi_qa_status,
             "yanshi_qa_report_path": yanshi_qa_report_path,
             "yanshi_qa_summary": (

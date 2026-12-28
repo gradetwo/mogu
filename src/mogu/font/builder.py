@@ -254,7 +254,7 @@ def _consensus_variant(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
 def gc_outline_cache(
     cache_dir: Path,
     *,
-    max_entries: int = 20000,
+    max_entries: int = 60000,
     max_age_days: float = 30.0,
 ) -> dict[str, int]:
     """Evict expired or excess LRU outline cache entries so disk usage stays bounded."""
@@ -1003,6 +1003,14 @@ def build_ttf_font(
             else f"v2:{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}"
         ) + _upm_tag + _chisel_tag + _decarve_tag
         cache_key_val = hashlib.sha256(_ck_prefix.encode("utf-8")).hexdigest()[:24]
+        _final_tag = hashlib.sha256(
+            (
+                f"final-v1:{cache_key_val}:hom{int(bool(homogenize))}"
+                f":ex{float(exemplar_taming):.4f}:sr{float(synth_rhythm):.4f}"
+                f":norm{_INK_NORM_TARGET:.4f}:{_INK_NORM_TOLERANCE:.4f}"
+                f":{_INK_NORM_FACTOR_MIN:.3f}:{_INK_NORM_FACTOR_MAX:.3f}:{_INK_NORM_MAX_RETRIES}"
+            ).encode("utf-8")
+        ).hexdigest()[:24]
         desc = glyph_style_descriptor(ir_doc)
         rank = glyph_quality_rank(ir_doc)
         sdist = style_distance_to_centroid(desc, style_centroid)
@@ -1017,6 +1025,7 @@ def build_ttf_font(
             "gid": gid_val,
             "ir_hash": ir_hash_val,
             "cache_file": cache_dir / f"{cache_key_val}.json",
+            "final_cache_file": cache_dir / f"f_{_final_tag}.json",
             "contours": None,
             "error": None,
             "rank": rank,
@@ -1145,6 +1154,61 @@ def build_ttf_font(
     build_warnings: list[str] = []
     seen_outline_sigs: dict[str, str] = {}
     duplicate_nudged_chars: list[str] = []
+    final_cache_hits = 0
+
+    def _load_final_outline_cache(cand: dict[str, Any]):
+        fpath = cand.get("final_cache_file")
+        if not isinstance(fpath, Path) or not fpath.exists():
+            return None
+        try:
+            data = json.loads(fpath.read_text(encoding="utf-8"))
+            ctrs = data.get("contours")
+            ratio = data.get("area_ratio")
+            if not isinstance(ctrs, list) or not isinstance(ratio, (int, float)):
+                return None
+            contours_loaded = [
+                [(float(pt[0]), float(pt[1])) for pt in ring] for ring in ctrs
+            ]
+            if not contours_loaded:
+                return None
+            os.utime(fpath, None)
+            return contours_loaded, float(ratio), [str(w) for w in (data.get("warnings") or [])]
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
+            try:
+                fpath.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
+
+    def _save_final_outline_cache(
+        cand: dict[str, Any], contours: Any, ratio: float, warning: str | None
+    ) -> None:
+        fpath = cand.get("final_cache_file")
+        if not isinstance(fpath, Path):
+            return
+        try:
+            payload = json.dumps(
+                {
+                    "contours": contours,
+                    "area_ratio": round(float(ratio), 6),
+                    "warnings": [warning] if warning else [],
+                },
+                separators=(",", ":"),
+            )
+            fd, tmp_name = tempfile.mkstemp(dir=str(fpath.parent), prefix=".tmpf_", suffix=".json")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.replace(tmp_name, fpath)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except Exception:  # noqa: BLE001 - cache write must never break build
+            pass
+
     for entry in primary_entries:
         candidates = [entry] + fallback_by_cp.get(entry["cp"], [])
         candidate_failures: list[dict[str, str]] = []
@@ -1181,26 +1245,34 @@ def build_ttf_font(
                 continue
             try:
                 ch_val = str(cand.get("char") or "")
-                contours = _finalize_contours(contours, ch_val, cand.get("ir") or {})
-                area_ratio = _contour_net_area_ratio(contours, float(upm))
-                if area_ratio < _PREFERRED_AREA_MIN or area_ratio > _PREFERRED_AREA_MAX:
-                    reason = f"ink_area_out_of_preferred_range:{area_ratio:.4f}"
-                    if len(candidates) > 1 and cand_idx < len(candidates) - 1:
+                _final_cached = _load_final_outline_cache(cand)
+                if _final_cached is not None:
+                    contours, area_ratio, _nw_list = _final_cached
+                    final_cache_hits += 1
+                    for _nw_cached in _nw_list:
+                        build_warnings.append(_nw_cached)
+                else:
+                    contours = _finalize_contours(contours, ch_val, cand.get("ir") or {})
+                    area_ratio = _contour_net_area_ratio(contours, float(upm))
+                    if area_ratio < _PREFERRED_AREA_MIN or area_ratio > _PREFERRED_AREA_MAX:
+                        reason = f"ink_area_out_of_preferred_range:{area_ratio:.4f}"
+                        if len(candidates) > 1 and cand_idx < len(candidates) - 1:
+                            candidate_failures.append({
+                                "glyph_id": str(cand["gid"]), "char": cand["char"],
+                                "status": "font_build_skipped", "reason": reason,
+                            })
+                            deferred_area.append({"cand": cand, "contours": contours, "dist": abs(area_ratio - 0.25)})
+                            continue
+                        deferred_area.append({"cand": cand, "contours": contours, "dist": abs(area_ratio - 0.25)})
                         candidate_failures.append({
                             "glyph_id": str(cand["gid"]), "char": cand["char"],
                             "status": "font_build_skipped", "reason": reason,
                         })
-                        deferred_area.append({"cand": cand, "contours": contours, "dist": abs(area_ratio - 0.25)})
                         continue
-                    deferred_area.append({"cand": cand, "contours": contours, "dist": abs(area_ratio - 0.25)})
-                    candidate_failures.append({
-                        "glyph_id": str(cand["gid"]), "char": cand["char"],
-                        "status": "font_build_skipped", "reason": reason,
-                    })
-                    continue
-                contours, area_ratio, _nw = _normalize_ink_weight(cand, contours, ch_val, area_ratio)
-                if _nw:
-                    build_warnings.append(_nw)
+                    contours, area_ratio, _nw = _normalize_ink_weight(cand, contours, ch_val, area_ratio)
+                    if _nw:
+                        build_warnings.append(_nw)
+                    _save_final_outline_cache(cand, contours, area_ratio, _nw)
                 sig = _contours_signature(contours)
                 other = seen_outline_sigs.get(sig)
                 if other is not None and other != cand["char"]:
@@ -1410,6 +1482,10 @@ def build_ttf_font(
         for ch_name in [chr(cp_name)]
         if ch_name in compiled_contours and gname in glyph_order
     }
+    # An alternate glyph must not duplicate *any* primary or previously accepted
+    # alternate outline.  Comparing only against its own base let a variant such as
+    # 仿.alt1 silently collide with another character's primary outline (彷).
+    seen_glyph_outline_sigs: set[str] = set(base_outline_sigs.values()) | set(seen_outline_sigs)
     fb = FontBuilder(upm, isTTF=True)
     calt_pairs: list[tuple[str, str]] = []
     if alt_glyph_irs:
@@ -1449,6 +1525,9 @@ def build_ttf_font(
                 alt_sig = _contours_signature(alt_contours)
                 if alt_sig == base_outline_sigs.get(base_gname):
                     continue
+                if alt_sig in seen_glyph_outline_sigs:
+                    build_warnings.append(f"alt_global_outline_collision:{_alt_ch}")
+                    continue
                 alt_tt = _contours_to_ttglyph(alt_contours, ascender=ascender)
                 if getattr(alt_tt, "numberOfContours", 0) > 0:
                     alt_gname = f"{base_gname}.alt1"
@@ -1462,6 +1541,7 @@ def build_ttf_font(
                         hmtx[alt_gname] = (base_adv_h, alt_lsb)
                         vmtx[alt_gname] = (base_adv_v, alt_tsb)
                         calt_pairs.append((base_gname, alt_gname))
+                        seen_glyph_outline_sigs.add(alt_sig)
             except Exception:
                 continue
     fb.setupGlyphOrder(glyph_order)
@@ -1611,6 +1691,7 @@ def build_ttf_font(
         "chisel_profile": chisel_cfg,
         "decarve_profile": decarve_cfg,
         "outline_cache_hits": cache_hits,
+        "final_outline_cache_hits": final_cache_hits,
         "failed_glyphs": failed_glyphs,
         "fallback_glyphs": fallback_glyphs,
         "duplicate_glyphs": duplicate_glyphs,

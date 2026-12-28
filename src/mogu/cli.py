@@ -241,10 +241,24 @@ def _run_physics_prior_phase(
     )
 
 
+def _parse_char_list_arg(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    text = str(raw).replace("，", ",").replace(",", " ").strip()
+    if not text:
+        return None
+    chars = [tok for tok in text.split() if tok]
+    # Support a compact string without separators too (e.g. --chars 十凵丸).
+    if len(chars) == 1 and len(chars[0]) > 1:
+        chars = list(chars[0])
+    return chars or None
+
+
 def _cmd_stats(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     if args.stats_cmd == "build-category":
         repo = _open_repo(cfg)
+        chars_arg = _parse_char_list_arg(getattr(args, "chars", None))
         try:
             if getattr(args, "all_scripts", False):
                 results = {}
@@ -259,6 +273,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                         full_charset=args.full_charset,
                         version=args.out_version or "2.0.0",
                         skip_fresh=bool(getattr(args, "skip_fresh", True)),
+                        chars=chars_arg,
                     )
                     results[sc]["elapsed_sec"] = round(time.perf_counter() - t_sc, 2)
                     print(
@@ -282,6 +297,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 full_charset=args.full_charset,
                 version=args.out_version or "2.0.0",
                 skip_fresh=bool(getattr(args, "skip_fresh", True)),
+                chars=chars_arg,
             )
             _print_json(res)
             return 0
@@ -1750,6 +1766,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_sb.add_argument(
         "--skip-fresh", action=argparse.BooleanOptionalAction, default=True,
         help="Skip rebuild when the L1 input fingerprint (glyphs + IR hashes + config) is unchanged (default: on)",
+    )
+    p_sb.add_argument(
+        "--chars", default=None,
+        help="Incremental partial rebuild: comma/space-separated characters to recompute and merge into existing L1 outputs",
     )
     p_sb.set_defaults(func=_cmd_stats)
 

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 from fontTools.ttLib import TTFont
+from PIL import Image, ImageFont
 
 
 @lru_cache(maxsize=1)
@@ -88,4 +91,136 @@ def analyze_ttf_coverage(ttf_path: Path, *, font: TTFont | None = None) -> dict[
         "gb2312_missing_sample": gb2312_missing[:100],
         "empty_glyphs": empty_glyphs,
         "duplicate_glyph_groups": duplicate_groups,
+    }
+
+
+def _normalize_glyph_raster(mask: np.ndarray, *, norm_size: int = 48) -> tuple[np.ndarray | None, int | None]:
+    """Return a translation/scale-invariant binary mask and 64-bit dHash for a glyph."""
+    ys, xs = np.nonzero(mask > 40)
+    if len(xs) == 0:
+        return None, None
+    crop = mask[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+    inner = max(8, norm_size - 4)
+    hh, ww = crop.shape[:2]
+    scale = min(inner / max(1, ww), inner / max(1, hh))
+    nw = max(1, int(round(ww * scale)))
+    nh = max(1, int(round(hh * scale)))
+    resample = getattr(Image, "Resampling", Image).BOX
+    rz = np.asarray(Image.fromarray(crop.astype(np.uint8)).resize((nw, nh), resample), dtype=np.uint8)
+    canvas = np.zeros((norm_size, norm_size), dtype=np.uint8)
+    oy = (norm_size - nh) // 2
+    ox = (norm_size - nw) // 2
+    canvas[oy : oy + nh, ox : ox + nw] = rz
+    binary = canvas > 40
+    small = np.asarray(Image.fromarray(canvas).resize((9, 8), resample), dtype=np.uint8)
+    bits = (small[:, 1:] > small[:, :-1]).flatten()
+    dhash = int("".join("1" if bool(bit) else "0" for bit in bits), 2)
+    return binary, dhash
+
+
+def detect_near_duplicate_glyphs(
+    ttf_path: Path,
+    *,
+    chars: list[str] | None = None,
+    render_size: int = 96,
+    norm_size: int = 48,
+    iou_threshold: float = 0.90,
+    dhash_max_distance: int = 6,
+    max_pairs: int = 2000,
+) -> dict[str, Any]:
+    """Find visually near-duplicate glyphs that byte-exact outline checks miss.
+
+    Each glyph is rendered through FreeType, cropped to its ink bbox, normalized
+    into a centered ``norm_size`` canvas, and compared with both a 64-bit dHash
+    candidate filter and mask IoU.  This catches duplicated/stolen source glyphs
+    (e.g. 藁/槁, 仿/彷) as well as 2-UPM duplicate nudges that remain identical
+    after raster normalization.  Returns a release-gate friendly report.
+    """
+    tt = TTFont(str(ttf_path))
+    try:
+        cmap = tt.getBestCmap() or {}
+    finally:
+        tt.close()
+    if chars is None:
+        chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20]
+    else:
+        chars = [ch for ch in chars if ch and len(ch) == 1 and ord(ch) in cmap]
+
+    fnt = ImageFont.truetype(str(ttf_path), size=int(render_size))
+    kept_chars: list[str] = []
+    masks: list[np.ndarray] = []
+    dhashes: list[int] = []
+    exact_buckets: dict[str, list[str]] = defaultdict(list)
+    for ch in chars:
+        try:
+            try:
+                m = fnt.getmask(ch, mode="L")
+            except TypeError:
+                m = fnt.getmask(ch)
+            w, h = m.size
+            if w <= 0 or h <= 0:
+                continue
+            raw = np.frombuffer(bytes(m), dtype=np.uint8)
+            if raw.size == w * h:
+                arr = raw.reshape(h, w)
+            else:
+                arr = np.asarray(m, dtype=np.uint8).reshape(h, w)
+        except Exception:  # noqa: BLE001 - skip unrenderable codepoints, gate reports rest
+            continue
+        binary, dh = _normalize_glyph_raster(arr, norm_size=norm_size)
+        if binary is None or dh is None:
+            continue
+        kept_chars.append(ch)
+        masks.append(binary)
+        dhashes.append(int(dh))
+        exact_buckets[hashlib.md5(binary.tobytes()).hexdigest()[:16]].append(ch)
+    exact_groups = sorted((sorted(v) for v in exact_buckets.values() if len(v) > 1))
+
+    buckets: dict[tuple[int, int], set[int]] = defaultdict(set)
+    for i, dh in enumerate(dhashes):
+        for k in range(4):
+            buckets[(k, (dh >> (16 * k)) & 0xFFFF)].add(i)
+    checked: set[tuple[int, int]] = set()
+    pairs: list[dict[str, Any]] = []
+    truncated = False
+    for bucket in buckets.values():
+        ids = sorted(bucket)
+        if len(ids) < 2:
+            continue
+        for a_pos in range(len(ids)):
+            i = ids[a_pos]
+            for b_pos in range(a_pos + 1, len(ids)):
+                j = ids[b_pos]
+                if (i, j) in checked:
+                    continue
+                checked.add((i, j))
+                dist = int(dhashes[i] ^ dhashes[j]).bit_count()
+                if dist > dhash_max_distance:
+                    continue
+                inter = int(np.logical_and(masks[i], masks[j]).sum())
+                union = int(np.logical_or(masks[i], masks[j]).sum())
+                iou = inter / max(1, union)
+                if iou >= iou_threshold:
+                    if len(pairs) >= max_pairs:
+                        truncated = True
+                        break
+                    pairs.append(
+                        {
+                            "chars": [kept_chars[i], kept_chars[j]],
+                            "iou": round(float(iou), 4),
+                            "dhash_distance": dist,
+                        }
+                    )
+            if truncated:
+                break
+        if truncated:
+            break
+    pairs.sort(key=lambda p: (-float(p["iou"]), p["chars"]))
+    return {
+        "ttf_path": str(ttf_path),
+        "checked_count": len(kept_chars),
+        "iou_threshold": iou_threshold,
+        "exact_groups": exact_groups,
+        "near_duplicate_pairs": pairs,
+        "truncated": truncated,
     }

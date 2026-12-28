@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
 import os
+import pickle
 import tempfile
 import time
 from array import array
@@ -28,6 +30,7 @@ from mogu.stats.alignment import (
     stroke_geometry_tokens,
 )
 from mogu.stats.robust import robust_summary
+from mogu.stats.cross_char_guard import compute_cross_char_duplicate_sources
 from mogu.stats.advanced import (
     aggregate_advanced_features,
     extract_glyph_advanced_features,
@@ -73,6 +76,61 @@ _EXPLICIT_SKELETON_STROKES: dict[str, list[tuple[str, list[list[float]]]]] = {
         ("pie", [[560.0, 455.0], [440.0, 860.0]]),                    # 撇
         ("dian", [[635.0, 515.0], [755.0, 645.0]]),                   # 点
     ],
+    # Basic standalone radicals / simple characters that the statistical chassis
+    # assembly frequently mangled (v14b audit: 十 became a single bar, 凵 became 山,
+    # 丸 lost its dot, 忄/钅 collapsed to bars, 厶/冖/口/彳 lost strokes).  These
+    # entries override only the assembled branch (zero observed glyphs), so real
+    # calligraphy is never replaced; they provide a structurally valid fallback.
+    "十": [
+        ("heng", [[170.0, 430.0], [830.0, 440.0]]),
+        ("shu", [[500.0, 110.0], [500.0, 890.0]]),
+    ],
+    "凵": [
+        ("shu", [[250.0, 170.0], [250.0, 790.0], [760.0, 795.0]]),  # 竖折
+        ("shu", [[760.0, 190.0], [760.0, 795.0]]),
+    ],
+    "丸": [
+        ("pie", [[500.0, 110.0], [440.0, 450.0], [260.0, 820.0]]),
+        ("heng", [[400.0, 470.0], [680.0, 455.0], [690.0, 690.0], [730.0, 790.0], [790.0, 740.0]]),  # 横折弯钩
+        ("dian", [[470.0, 570.0], [580.0, 670.0]]),
+    ],
+    "忄": [
+        ("dian", [[300.0, 300.0], [230.0, 430.0]]),
+        ("shu", [[500.0, 110.0], [500.0, 890.0]]),
+        ("dian", [[650.0, 300.0], [740.0, 420.0]]),
+    ],
+    "钅": [
+        ("pie", [[460.0, 110.0], [300.0, 360.0]]),
+        ("heng", [[330.0, 370.0], [660.0, 355.0]]),
+        ("heng", [[290.0, 510.0], [640.0, 495.0]]),
+        ("heng", [[270.0, 650.0], [640.0, 635.0]]),
+        ("shu", [[500.0, 510.0], [500.0, 860.0], [680.0, 750.0]]),  # 竖提
+    ],
+    "厶": [
+        ("pie", [[540.0, 180.0], [360.0, 500.0], [300.0, 760.0], [720.0, 780.0]]),  # 撇折
+        ("dian", [[640.0, 380.0], [760.0, 540.0]]),
+    ],
+    "冖": [
+        ("dian", [[290.0, 230.0], [235.0, 350.0]]),
+        ("heng", [[290.0, 320.0], [760.0, 310.0], [780.0, 460.0]]),  # 横钩
+    ],
+    "口": [
+        ("shu", [[250.0, 240.0], [265.0, 800.0]]),
+        ("heng", [[250.0, 250.0], [760.0, 245.0], [770.0, 790.0]]),  # 横折
+        ("heng", [[270.0, 760.0], [770.0, 750.0]]),
+    ],
+    "彳": [
+        ("pie", [[540.0, 140.0], [310.0, 380.0]]),
+        ("pie", [[520.0, 340.0], [270.0, 600.0]]),
+        ("shu", [[490.0, 450.0], [500.0, 880.0]]),
+    ],
+    "平": [
+        ("heng", [[230.0, 210.0], [770.0, 200.0]]),
+        ("dian", [[320.0, 260.0], [285.0, 350.0]]),
+        ("pie", [[690.0, 260.0], [730.0, 350.0]]),
+        ("heng", [[260.0, 430.0], [740.0, 420.0]]),
+        ("shu", [[500.0, 420.0], [500.0, 890.0]]),
+    ],
 }
 
 # Semantic aliases for simplified/traditional radical variants so missing L1
@@ -95,7 +153,154 @@ _RADICAL_TEMPLATE_ALIASES: dict[str, tuple[str, ...]] = {
     "页": ("頁",),
     "饣": ("食",),
     "纟": ("糸",),
+    # Traditional / variant radicals seen in full-charset seal & clerical text:
+    # the template bank is built from observed glyphs (mostly simplified labels),
+    # so reverse-map traditional forms back to their simplified/variant templates.
+    "訁": ("言", "讠"),
+    "言": ("讠",),
+    "釒": ("金", "钅"),
+    "金": ("钅",),
+    "飠": ("食", "饣"),
+    "鳥": ("鸟",),
+    "馬": ("马",),
+    "門": ("门",),
+    "龍": ("龙",),
+    "韋": ("韦",),
+    "齒": ("齿",),
+    "見": ("见",),
+    "貝": ("贝",),
+    "頁": ("页",),
+    "魚": ("鱼",),
+    "車": ("车",),
+    "長": ("长",),
+    "風": ("风",),
+    "麥": ("麦",),
+    "黃": ("黄",),
+    "齊": ("齐",),
+    "華": ("华",),
+    "萬": ("万",),
+    "與": ("与",),
+    "東": ("东",),
+    "樂": ("乐",),
+    "會": ("会",),
+    "糸": ("纟",),
+    "艸": ("艹",),
+    "辵": ("辶",),
+    "水": ("氵",),
+    "人": ("亻",),
+    "手": ("扌",),
+    "心": ("忄",),
 }
+
+# Babelstone IDS table (Unicode 16) gives recursive decompositions for radicals that
+# are absent from the 10k chassis (especially traditional and Extension-B components).
+_IDS_OPS: dict[str, int] = {
+    "⿰": 2, "⿱": 2, "⿲": 3, "⿳": 3,
+    "⿴": 2, "⿵": 2, "⿶": 2, "⿷": 2,
+    "⿸": 2, "⿹": 2, "⿺": 2, "⿻": 2,
+}
+_BABELSTONE_IDS: dict[str, list[str]] | None = None
+
+
+def _is_cjk_id_char(ch: str) -> bool:
+    if not ch:
+        return False
+    cp = ord(ch)
+    return (
+        0x2E80 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0x20000 <= cp <= 0x2FA1F
+        or 0x30000 <= cp <= 0x323AF
+    )
+
+
+def _load_babelstone_ids() -> dict[str, list[str]]:
+    global _BABELSTONE_IDS
+    if _BABELSTONE_IDS is not None:
+        return _BABELSTONE_IDS
+    out: dict[str, list[str]] = {}
+    try:
+        path = Path(__file__).resolve().parents[3] / "registry" / "reference" / "babelstone_ids.txt"
+        if path.exists():
+            with path.open("r", encoding="utf-8-sig", errors="ignore") as fh:
+                for line in fh:
+                    if not line.startswith("U+"):
+                        continue
+                    cols = line.rstrip("\n").split("\t")
+                    if len(cols) < 3:
+                        continue
+                    ch = cols[1]
+                    alts: list[str] = []
+                    for raw in cols[2:]:
+                        raw = raw.strip()
+                        if not raw.startswith("^"):
+                            continue
+                        body = raw[1:].split("$", 1)[0].strip()
+                        if not body or any(x in body for x in "{}？〾≠*[]"):
+                            continue
+                        alts.append(body)
+                    if alts:
+                        out[ch] = alts
+    except Exception:
+        out = {}
+    _BABELSTONE_IDS = out
+    return out
+
+
+def _parse_ids_span(s: str, i: int = 0) -> tuple[str, int] | None:
+    if i >= len(s):
+        return None
+    ch = s[i]
+    if ch in _IDS_OPS:
+        n = _IDS_OPS[ch]
+        kids: list[str] = []
+        pos = i + 1
+        for _ in range(n):
+            r = _parse_ids_span(s, pos)
+            if r is None:
+                return None
+            tok, pos = r
+            kids.append(tok)
+        return ch + "".join(kids), pos
+    if _is_cjk_id_char(ch):
+        return ch, i + 1
+    return None
+
+
+def _parse_ids_expr(expr: str) -> tuple[str, list[str]] | None:
+    """Parse a prefix IDS expression into (top_op, direct_children_as_strings)."""
+    if not expr:
+        return None
+    top = expr[0]
+    if top not in _IDS_OPS:
+        return None
+    parsed = _parse_ids_span(expr, 0)
+    if parsed is None or parsed[1] != len(expr):
+        return None
+    # Re-tokenize direct children to keep nested children as IDS strings.
+    n = _IDS_OPS[top]
+    kids: list[str] = []
+    pos = 1
+    for _ in range(n):
+        r = _parse_ids_span(expr, pos)
+        if r is None:
+            return None
+        tok, pos = r
+        kids.append(tok)
+    return top, kids
+
+
+def _babelstone_specs(radical: str) -> list[tuple[str, list[str]]]:
+    if not radical:
+        return []
+    alts = _load_babelstone_ids().get(radical) or []
+    out: list[tuple[str, list[str]]] = []
+    for alt in alts:
+        parsed = _parse_ids_expr(alt)
+        if parsed is None:
+            continue
+        out.append(parsed)
+    return out
 
 
 def _explicit_skeleton_strokes(ch: str, stroke_stats: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -565,7 +770,7 @@ _SLOT_NAMES_BY_OP: dict[str, list[str]] = {
 def _component_specs_for_component(
     radical: str, chassis_map: dict[str, Any]
 ) -> tuple[str, list[dict[str, str]]] | None:
-    """Find sub-components for an unobserved component radical (chassis or simple IDS)."""
+    """Find sub-components for an unobserved component radical (chassis or IDS)."""
     row = chassis_map.get(radical)
     if row and row.get("components"):
         sub_op = str(row.get("structure_op") or row.get("ids_operator") or "single")
@@ -579,19 +784,43 @@ def _component_specs_for_component(
             out.append({"radical": rr, "slot": sl})
         if 2 <= len(out) <= 3:
             return sub_op, out
-    if isinstance(radical, str) and len(radical) >= 3 and radical[0] in _SLOT_NAMES_BY_OP:
-        sub_op = radical[0]
+    def _from_expr(expr: str) -> tuple[str, list[dict[str, str]]] | None:
+        parsed = _parse_ids_expr(expr)
+        if parsed is None:
+            return None
+        sub_op, body = parsed
+        if sub_op == "single" or sub_op not in _SLOT_NAMES_BY_OP:
+            return None
         slots = _SLOT_NAMES_BY_OP[sub_op]
-        body = list(radical[1:])
-        if sub_op != "single" and len(body) == len(slots) and 2 <= len(body) <= 3:
-            if all(
-                0x2E80 <= ord(c) <= 0x9FFF or 0xF900 <= ord(c) <= 0xFAFF or 0x20000 <= ord(c) <= 0x2FA1F
-                for c in body
-            ):
-                return sub_op, [
-                    {"radical": body[i], "slot": slots[i]} for i in range(len(body))
+        if len(body) != len(slots) or not (2 <= len(body) <= 3):
+            return None
+        if not all(isinstance(c, str) and c for c in body):
+            return None
+        return sub_op, [{"radical": body[i], "slot": slots[i]} for i in range(len(body))]
+    if isinstance(radical, str) and len(radical) >= 3 and radical[0] in _IDS_OPS:
+        res = _from_expr(radical)
+        if res is not None:
+            return res
+    for _op, _kids in _babelstone_specs(radical):
+        # Re-lookup by char: _babelstone_specs returns parsed top op/children, so
+        # convert children into component specs using the same slot layout.
+        if _op in _SLOT_NAMES_BY_OP:
+            slots = _SLOT_NAMES_BY_OP[_op]
+            if len(_kids) == len(slots) and 2 <= len(_kids) <= 3:
+                return _op, [
+                    {"radical": _kids[i], "slot": slots[i]} for i in range(len(_kids))
                 ]
     return None
+
+
+_BASIC_STROKE_KIND: dict[str, str] = {
+    "一": "heng", "丨": "shu", "丿": "pie", "丶": "dian",
+    "乀": "na", "㇏": "na", "乙": "zhe", "乚": "wan", "乛": "zhe",
+    "亅": "shu", "㇑": "shu", "㇒": "pie", "㇐": "heng", "㇔": "dian",
+    "㇕": "zhe", "㇖": "zhe", "㇗": "zhe", "㇘": "zhe", "㇙": "zhe",
+    "㇚": "shu", "㇛": "pie", "㇜": "zhe", "㇝": "na", "㇞": "shu",
+    "㇟": "shu", "㇠": "zhe", "㇡": "zhe", "㇢": "pie",
+}
 
 
 def _synthesize_component_template(
@@ -605,6 +834,8 @@ def _synthesize_component_template(
     *,
     depth: int = 0,
     visited: frozenset[str] = frozenset(),
+    stroke_stats: dict[str, Any] | None = None,
+    overall_width: float = 24.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
     """Resolve a component from the template bank, falling back to recursive IDS assembly."""
     candidates = template_bank.get(radical) or []
@@ -637,6 +868,34 @@ def _synthesize_component_template(
             }]
     if depth >= 3 or radical in visited:
         return None
+    # Traditional/simplified radical aliases apply recursively, not only at the
+    # top-level caller (e.g. 訁 inside 警/證/護).
+    for alias_rad in _RADICAL_TEMPLATE_ALIASES.get(radical, ()):
+        if alias_rad in visited:
+            continue
+        alias_res = _synthesize_component_template(
+            alias_rad, slot_name, op, box, slot_index, chassis_map, template_bank,
+            depth=depth, visited=visited | {radical},
+            stroke_stats=stroke_stats, overall_width=overall_width,
+        )
+        if alias_res is not None:
+            return alias_res
+    # Single basic stroke radical (leaves of recursive IDS trees): emit one thin
+    # stroke in the requested box instead of dropping the stroke.
+    if radical in _BASIC_STROKE_KIND:
+        kind = _BASIC_STROKE_KIND[radical]
+        strokes = _fallback_component_strokes(
+            radical, slot_index, box, [kind], stroke_stats or {}, float(overall_width),
+        )
+        if strokes:
+            return strokes, [{
+                "radical": radical,
+                "slot": slot_name,
+                "source_char": None,
+                "stroke_count": len(strokes),
+                "synthetic_basic_stroke": True,
+            }]
+        return None
     parsed = _component_specs_for_component(radical, chassis_map)
     if parsed is None:
         return None
@@ -661,6 +920,7 @@ def _synthesize_component_template(
         res = _synthesize_component_template(
             sr, ss, sub_op, sub_box, slot_index, chassis_map, template_bank,
             depth=depth + 1, visited=visited | {radical},
+            stroke_stats=stroke_stats, overall_width=overall_width,
         )
         if res is None:
             return None
@@ -687,22 +947,33 @@ def _fallback_component_strokes(
     Never uses the global median stroke width (which made 70-80em black bars); caps
     stroke count and thickness so unknown radicals stay open instead of becoming blobs.
     """
-    draw_n = max(1, min(len(priors) if priors else 4, 8))
+    expanded = [str(k) for k in (priors or [])]
+    unique_kinds: list[str] = []
+    for k in expanded:
+        if k and k not in unique_kinds:
+            unique_kinds.append(k)
+    # A scaffold with many repeated parallel strokes reads as a barcode / wireframe.
+    # Cap at four basic strokes and guarantee at least two distinct kinds; preserve the
+    # host character's stroke priors when they are already diverse.
+    draw_n = max(1, min(len(expanded) if expanded else 3, 4))
+    mixed_kinds = ("heng", "shu", "pie", "na")
+    is_placeholder = str(radical or "").startswith("{") and str(radical or "").endswith("}")
+    if len(unique_kinds) >= 2 and not is_placeholder:
+        kinds = unique_kinds[:draw_n]
+    else:
+        # Distinct unencoded/placeholder components (e.g. Babelstone {59} vs {16})
+        # must not collapse to the same scaffold, otherwise different characters
+        # sharing the same top component become near-duplicates.
+        ph = str(radical or "").strip("{}").strip()
+        try:
+            seed = int(ph) if ph.isdigit() else sum((i + 1) * ord(c) for i, c in enumerate(str(radical or "")))
+        except Exception:
+            seed = 0
+        kinds = [mixed_kinds[(j + seed) % len(mixed_kinds)] for j in range(draw_n)]
     x0, y0, x1, y1 = [float(v) for v in box]
     bw, bh = max(10.0, x1 - x0), max(10.0, y1 - y0)
-    span_w = min(26.0, 0.04 * min(bw, bh))
-    # If the prior slice is one repeated kind (common for an unknown radical whose
-    # strokes all look "shu" from the host char), a pure prior-driven scaffold
-    # degenerates into a barcode.  Mix basic kinds in that case while preserving
-    # the requested number of strokes.
-    use_prior_kinds = bool(priors) and (len({str(k) for k in priors}) > 1 or draw_n == 1)
-    mixed_kinds = ("heng", "shu", "pie", "na")
     out: list[dict[str, Any]] = []
-    for j in range(draw_n):
-        if use_prior_kinds and priors:
-            kind = str(priors[j % len(priors)])
-        else:
-            kind = mixed_kinds[j % len(mixed_kinds)]
+    for j, kind in enumerate(kinds):
         st_stat = stroke_stats.get(kind, {}) if isinstance(stroke_stats, dict) else {}
         km = overall_width
         try:
@@ -711,8 +982,11 @@ def _fallback_component_strokes(
                 km = float(wm["median"])
         except (TypeError, ValueError, AttributeError):
             pass
-        w_mean = max(9.0, min(26.0, span_w, max(10.0, 0.40 * km)))
-        cl = _default_stroke_centerline(kind, box, j, draw_n)
+        # Keep the scaffold in the same stroke-weight family as observed strokes of
+        # this script instead of drawing a thin wireframe; cap by component box size so
+        # narrow radicals never turn into solid ink blocks.
+        w_mean = max(16.0, min(0.78 * km, 0.18 * min(bw, bh)))
+        cl = _default_stroke_centerline(kind, box, j, len(kinds))
         out.append({
             "index": len(out) + 1,
             "kind": kind,
@@ -762,6 +1036,26 @@ def _ir_width_ratios(ir: dict[str, Any], km: dict[str, float], overall: float) -
     if not ratios:
         return 0.0, 0.0
     return float(np.median(ratios)), float(np.max(ratios))
+
+
+def _filter_ambiguous_source_locators(
+    locators: list[tuple[str, str, float]],
+    ambiguous_source_ids: set[str],
+) -> tuple[list[tuple[str, str, float]], list[str]]:
+    """Drop every observed source flagged as a cross-character duplicate.
+
+    Keeping an ambiguous source just because it is the only observation makes
+    both characters reuse the same mislabeled IR and emit byte-identical
+    skeletons (e.g. cursive 屙/疴, 怵/憷, 愣/楞).  With no clean observation
+    left, callers fall back to assembled component templates instead.
+    """
+    if not ambiguous_source_ids or not locators:
+        return locators, []
+    removed = [str(loc[0]) for loc in locators if str(loc[0]) in ambiguous_source_ids]
+    if not removed:
+        return locators, []
+    kept = [loc for loc in locators if str(loc[0]) not in ambiguous_source_ids]
+    return kept, removed
 
 
 def _category_build_char_record(
@@ -1134,6 +1428,7 @@ def _category_build_char_record(
             res = _synthesize_component_template(
                 rad, sl, op, comp_boxes[idx_c], idx_c,
                 chassis_map, template_bank, depth=0, visited=frozenset(),
+                stroke_stats=stroke_stats, overall_width=overall_width,
             )
             if res is not None:
                 mapped, hits = res
@@ -1155,6 +1450,7 @@ def _category_build_char_record(
                 alias_res = _synthesize_component_template(
                     alias_rad, sl, op, comp_boxes[idx_c], idx_c,
                     chassis_map, template_bank, depth=0, visited=frozenset({rad}),
+                    stroke_stats=stroke_stats, overall_width=overall_width,
                 )
                 if alias_res is not None:
                     break
@@ -1165,21 +1461,18 @@ def _category_build_char_record(
                 template_hits.extend(hits)
                 remaining_left = max(1, remaining_left - 1)
                 continue
-            # Never stuff parallel barcode hatches into multi-component characters
-            # (caused diagonal/vertical barcode artifacts on 薤/蓖/蓟/爨/傻/佾/淼/锎).
-            # Leave unresolved sub-components empty with lowered confidence so QA/agent
-            # repair swaps in a real source; only emit a minimal scaffold if the whole
-            # character has a single component and would otherwise be completely empty.
-            if len(comps) == 1 and not out_strokes and not _explicit_skeleton_strokes(ch, stroke_stats):
-                scaffold = _fallback_component_strokes(
-                    rad, idx_c, comp_boxes[idx_c], prior_slice, stroke_stats, overall_width
-                )
-                out_strokes.extend(scaffold)
-                fb_drawn = len(scaffold)
-                fb_reason = "thin_scaffold_no_template"
-            else:
-                fb_drawn = 0
-                fb_reason = "no_template_or_decomposable_chassis"
+            # Never leave a component blank in a multi-component character: a
+            # glyph missing its right/bottom component (派/淫/潺 all became 氵-only,
+            # 佾/侃/隹 all became 亻-only) is not merely low quality -- unrelated
+            # characters collapse to byte-identical outlines and poison font QA.
+            # Thin lane-distributed scaffold strokes keep the component structurally
+            # present and visually distinct without the old barcode/black-bar blob.
+            scaffold = _fallback_component_strokes(
+                rad, idx_c, comp_boxes[idx_c], prior_slice, stroke_stats, overall_width
+            )
+            out_strokes.extend(scaffold)
+            fb_drawn = len(scaffold)
+            fb_reason = "thin_scaffold_no_template"
             fallback_components.append({
                 "component": rad,
                 "slot": sl,
@@ -1419,6 +1712,246 @@ def _augment_template_bank_from_other_scripts(
     return stats
 
 
+_PASS1_CACHE_SCHEMA = "mogu-l1-pass1-cache/1"
+
+
+def _pass1_cache_fingerprint(
+    cat: str,
+    cfg: MoguConfig,
+    eligible_rows: list[dict[str, Any]],
+    chassis_file: Path,
+) -> str:
+    """Fingerprint the exact inputs consumed by pass-1 extraction.
+
+    Deliberately excludes full_charset/version and pass-2 logic so code-only
+    changes to skeleton assembly or stats presentation can reuse pass-1 state.
+    """
+    fp = hashlib.sha256()
+    fp.update(
+        json.dumps(
+            {
+                "schema": _PASS1_CACHE_SCHEMA,
+                "pass1_logic_rev": 1,
+                "script": cat,
+                "min_confidence": float(cfg.gates.skeleton_min_confidence),
+                "provenance_weights": {
+                    str(k): float(v) for k, v in sorted(dict(cfg.provenance_weights).items())
+                },
+                "advanced_feature_keys": list(ADVANCED_FEATURE_KEYS),
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        ).encode("utf-8")
+    )
+    try:
+        st = chassis_file.stat()
+        fp.update(f"\nchassis:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+    except OSError:
+        fp.update(b"\nchassis:missing")
+    for r in sorted(eligible_rows, key=lambda x: str(x["glyph_id"])):
+        fp.update(
+            f"{r['glyph_id']}\x1f{r.get('ir_sha256') or ''}\x1f"
+            f"{r.get('provenance_grade') or ''}\x1f{r.get('script') or ''}\n".encode("utf-8")
+        )
+    return fp.hexdigest()
+
+
+def _load_pass1_state_cache(path: Path, fingerprint: str, n_rows: int) -> dict[str, Any] | None:
+    if not path.exists():
+        return None
+    try:
+        with gzip.open(path, "rb") as fh:
+            payload = pickle.load(fh)
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("schema") != _PASS1_CACHE_SCHEMA:
+            return None
+        if payload.get("fingerprint") != fingerprint:
+            return None
+        state = payload.get("state")
+        if not isinstance(state, dict) or int(state.get("n_rows") or -1) != int(n_rows):
+            return None
+        return state
+    except Exception:  # noqa: BLE001 - corrupt cache must not break build
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+
+def _save_pass1_state_cache(path: Path, fingerprint: str, state: dict[str, Any]) -> None:
+    try:
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_pass1_", suffix=".pkl.gz")
+        try:
+            with os.fdopen(fd, "wb") as raw:
+                with gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=1, mtime=0) as gz:
+                    pickle.dump(
+                        {
+                            "schema": _PASS1_CACHE_SCHEMA,
+                            "fingerprint": fingerprint,
+                            "state": state,
+                        },
+                        gz,
+                        protocol=pickle.HIGHEST_PROTOCOL,
+                    )
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except Exception:  # noqa: BLE001 - cache write is best-effort
+        pass
+
+
+def _merge_partial_l1_outputs(
+    out_dir: Path,
+    target_chars: set[str],
+    new_lines: dict[str, str],
+    new_npz: dict[str, tuple[np.ndarray, float, float]],
+    meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge selectively rebuilt L1 char records back into existing outputs."""
+    skel_jsonl = out_dir / "skeleton.jsonl"
+    npz_path = out_dir / "skeleton.npz"
+    old_lines = [ln for ln in skel_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    merged: list[str] = []
+    seen: set[str] = set()
+    for ln in old_lines:
+        try:
+            ch = str(json.loads(ln).get("char") or "")
+        except Exception:  # noqa: BLE001
+            merged.append(ln)
+            continue
+        if ch in target_chars:
+            if ch in new_lines:
+                merged.append(new_lines[ch])
+                seen.add(ch)
+            # else: drop stale record for a target that failed to rebuild? keep old safer
+            else:
+                merged.append(ln)
+        else:
+            merged.append(ln)
+    for ch in sorted(new_lines):
+        if ch not in seen:
+            merged.append(new_lines[ch])
+    fd, tmp_name = tempfile.mkstemp(dir=str(out_dir), prefix=".skeleton.", suffix=".jsonl.tmp")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(merged) + ("\n" if merged else ""))
+    os.replace(tmp_name, skel_jsonl)
+
+    # Merge compact observed-centerline npz archives by char id.
+    try:
+        old_npz = np.load(npz_path, allow_pickle=False)
+        old_ids = [str(x) for x in old_npz["char_ids"].tolist()]
+        old_means = np.asarray(old_npz["centerline_means"])
+        old_widths = np.asarray(old_npz["width_means"])
+        old_stds = np.asarray(old_npz["centerline_stds"])
+    except Exception:  # noqa: BLE001
+        old_ids = []
+        old_means = np.zeros((0, 16, 2), dtype=np.float32)
+        old_widths = np.zeros((0,), dtype=np.float32)
+        old_stds = np.zeros((0,), dtype=np.float32)
+    ids: list[str] = []
+    means: list[np.ndarray] = []
+    widths: list[float] = []
+    stds: list[float] = []
+    placed: set[str] = set()
+    for idx, ch in enumerate(old_ids):
+        if ch in target_chars:
+            if ch in new_npz:
+                arr, w, sd = new_npz[ch]
+                ids.append(ch); means.append(np.asarray(arr, dtype=np.float32))
+                widths.append(float(w)); stds.append(float(sd)); placed.add(ch)
+            continue
+        ids.append(ch)
+        means.append(old_means[idx])
+        widths.append(float(old_widths[idx]))
+        stds.append(float(old_stds[idx]))
+    for ch in sorted(new_npz):
+        if ch in placed or ch in old_ids:
+            continue
+        arr, w, sd = new_npz[ch]
+        ids.append(ch); means.append(np.asarray(arr, dtype=np.float32))
+        widths.append(float(w)); stds.append(float(sd))
+    fd, tmp_npz = tempfile.mkstemp(dir=str(out_dir), prefix=".skeleton.", suffix=".npz.tmp")
+    os.close(fd)
+    try:
+        if ids:
+            np.savez_compressed(
+                tmp_npz,
+                char_ids=np.asarray(ids),
+                centerline_means=np.stack(means, axis=0).astype(np.float32),
+                width_means=np.asarray(widths, dtype=np.float32),
+                centerline_stds=np.asarray(stds, dtype=np.float32),
+            )
+        else:
+            np.savez_compressed(
+                tmp_npz,
+                char_ids=np.asarray([]),
+                centerline_means=np.zeros((0, 16, 2), dtype=np.float32),
+                width_means=np.zeros((0,), dtype=np.float32),
+                centerline_stds=np.zeros((0,), dtype=np.float32),
+            )
+        os.replace(tmp_npz, npz_path)
+    except Exception:
+        try:
+            os.unlink(tmp_npz)
+        except OSError:
+            pass
+        raise
+
+    # Recompute meta counts/support from merged JSONL so selective runs stay coherent.
+    counts = {"observed": 0, "mixed": 0, "assembled": 0}
+    support_sum_n_obs = 0
+    support_max_n_obs = 0
+    support_chars = 0
+    for ln in merged:
+        try:
+            row = json.loads(ln)
+        except Exception:  # noqa: BLE001
+            continue
+        src = str(row.get("source") or "unknown")
+        if src in counts:
+            counts[src] += 1
+        n_obs = int(row.get("n_observed_glyphs") or 0)
+        support_sum_n_obs += n_obs
+        support_max_n_obs = max(support_max_n_obs, n_obs)
+        if n_obs > 0:
+            support_chars += 1
+    total_out = max(1, sum(counts.values()))
+    support_stats = {
+        "chars_with_observed_support": support_chars,
+        "observed_exact_chars": int(counts["observed"]),
+        "mixed_chars": int(counts["mixed"]),
+        "assembled_chars": int(counts["assembled"]),
+        "observed_exact_ratio": round(counts["observed"] / total_out, 4),
+        "observed_support_ratio": round(support_chars / total_out, 4),
+        "mean_observed_glyphs_per_char": round(support_sum_n_obs / total_out, 4),
+        "max_observed_glyphs_per_char": int(support_max_n_obs),
+    }
+    support_warnings: list[str] = []
+    if total_out >= 100 and support_stats["observed_exact_ratio"] < 0.35:
+        support_warnings.append(f"low_observed_exact_ratio:{support_stats['observed_exact_ratio']:.3f}<0.35")
+    if total_out >= 100 and support_stats["observed_support_ratio"] < 0.5:
+        support_warnings.append(f"low_observed_support_ratio:{support_stats['observed_support_ratio']:.3f}<0.50")
+    meta.update({
+        "total_chars": sum(counts.values()),
+        "counts": counts,
+        "observed_ratio": support_stats["observed_exact_ratio"],
+        "observed_support_ratio": support_stats["observed_support_ratio"],
+        "support_stats": support_stats,
+        "warnings": support_warnings,
+        "partial_rebuild_chars": sorted(target_chars),
+        "partial_rebuild_count": len(target_chars),
+        "partial_rebuilt_ok": len(new_lines),
+    })
+    atomic_write_json(out_dir / "meta.json", meta)
+    return meta
+
+
 def build_category_skeleton(
     cfg: MoguConfig,
     repo: Repository,
@@ -1428,11 +1961,37 @@ def build_category_skeleton(
     version: str = "2.0.0",
     workers: int | None = None,
     skip_fresh: bool = False,
+    chars: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build L1 category skeleton (.jsonl, .npz, stroke_stats.json, component_stats.json)."""
+    """Build L1 category skeleton (.jsonl, .npz, stroke_stats.json, component_stats.json).
+
+    Pass-1 extraction is cached to disk keyed by its input fingerprint so code-only
+    changes reuse it.  When ``chars`` is supplied only those characters are rebuilt
+    in pass-2 and merged into existing skeleton.jsonl/skeleton.npz while global
+    stats assets remain untouched; this enables fast incremental updates.
+    """
     cat = canonical_script(script)
     out_dir = cfg.paths.layer1_dir / cat
     out_dir.mkdir(parents=True, exist_ok=True)
+    target_chars: set[str] | None = None
+    if chars is not None:
+        target_chars = {str(ch).strip() for ch in chars if str(ch).strip()}
+        if not target_chars:
+            target_chars = None
+    partial_mode = target_chars is not None
+    if partial_mode:
+        for _req in (
+            out_dir / "skeleton.jsonl",
+            out_dir / "skeleton.npz",
+            out_dir / "meta.json",
+            out_dir / "stroke_stats.json",
+            out_dir / "component_stats.json",
+            out_dir / "advanced_stats.json",
+        ):
+            if not _req.exists():
+                raise FileNotFoundError(
+                    f"partial L1 rebuild requires existing output { _req }; run a full build first"
+                )
 
     # 1. Gather accepted, high-confidence, provenance-eligible IRs for this script.
     # Push the script filter into SQLite (was loading all 100k+ rows five times and
@@ -1459,7 +2018,7 @@ def build_category_skeleton(
     fp = hashlib.sha256()
     fp.update(json.dumps({
         "version": version,
-        "skeleton_logic_rev": 2,
+        "skeleton_logic_rev": 3,
         "full_charset": bool(full_charset),
         "min_confidence": float(cfg.gates.skeleton_min_confidence),
         "provenance_weights": {str(k): float(v) for k, v in sorted(dict(cfg.provenance_weights).items())},
@@ -1486,7 +2045,7 @@ def build_category_skeleton(
         out_dir / "component_stats.json",
         out_dir / "advanced_stats.json",
     )
-    if skip_fresh and meta_p.exists() and all(p.exists() for p in required_files):
+    if (not partial_mode) and skip_fresh and meta_p.exists() and all(p.exists() for p in required_files):
         try:
             old_meta = json.loads(meta_p.read_text(encoding="utf-8"))
         except Exception:
@@ -1497,50 +2056,70 @@ def build_category_skeleton(
 
     t_start = time.perf_counter()
     t_marks: dict[str, float] = {}
-    state = _new_pass1_state(n_eligible)
-
+    pass1_cache_path = out_dir / "pass1_state.pkl.gz"
+    pass1_fp = _pass1_cache_fingerprint(cat, cfg, eligible_rows, chassis_file)
+    state = _load_pass1_state_cache(pass1_cache_path, pass1_fp, n_eligible)
+    pass1_cache_hit = state is not None
     n_proc_workers = max(1, min(8, os.cpu_count() or 1)) if workers is None else max(1, int(workers))
-    min_parallel = 64 if workers is None else 2
-    can_use_proc = (
-        n_proc_workers > 1
-        and n_eligible >= min_parallel
-        and type(repo).load_ir is Repository.load_ir
-    )
-    used_proc = False
-    if can_use_proc:
-        n_proc_workers = min(n_proc_workers, n_eligible)
-        chunk_size = max(1, min(512, (n_eligible + n_proc_workers * 4 - 1) // (n_proc_workers * 4)))
-        row_specs = [
-            (str(r["glyph_id"]), str(r["ir_path"]), str(r["provenance_grade"]))
-            for r in eligible_rows
-        ]
-        chunks = [row_specs[i:i + chunk_size] for i in range(0, n_eligible, chunk_size)]
-        try:
-            row_idx = 0
-            with ProcessPoolExecutor(
-                max_workers=n_proc_workers,
-                initializer=_category_worker_init,
-                initargs=(chassis_map, dict(cfg.provenance_weights)),
-            ) as pool:
-                for partial in pool.map(_category_process_chunk, chunks):
-                    _merge_pass1_state(state, partial, row_idx)
-                    row_idx += int(partial.get("n_rows") or len(partial["adv_wts"]))
-            used_proc = True
-        except Exception:
-            state = _new_pass1_state(n_eligible)
-            used_proc = False
+    if state is not None:
+        t_marks["pass1_sec"] = 0.0
+        t_marks["pass1_cache_hit"] = 1.0
+    else:
+        state = _new_pass1_state(n_eligible)
 
-    if not used_proc:
-        prov_w = dict(cfg.provenance_weights)
-        whole_needed = _collect_whole_char_needed(chassis_map)
-        for row_idx, r in enumerate(eligible_rows):
-            ir = repo.load_ir(r)
-            item = _category_extract_one(
-                str(r["glyph_id"]), str(r["ir_path"]), str(r["provenance_grade"]),
-                ir, chassis_map, prov_w, whole_needed,
-            )
-            _accumulate_pass1_item(state, row_idx, item)
-    t_marks["pass1_sec"] = round(time.perf_counter() - t_start, 3)
+        min_parallel = 64 if workers is None else 2
+        can_use_proc = (
+            n_proc_workers > 1
+            and n_eligible >= min_parallel
+            and type(repo).load_ir is Repository.load_ir
+        )
+        used_proc = False
+        if can_use_proc:
+            n_proc_workers = min(n_proc_workers, n_eligible)
+            chunk_size = max(1, min(512, (n_eligible + n_proc_workers * 4 - 1) // (n_proc_workers * 4)))
+            row_specs = [
+                (str(r["glyph_id"]), str(r["ir_path"]), str(r["provenance_grade"]))
+                for r in eligible_rows
+            ]
+            chunks = [row_specs[i:i + chunk_size] for i in range(0, n_eligible, chunk_size)]
+            try:
+                row_idx = 0
+                with ProcessPoolExecutor(
+                    max_workers=n_proc_workers,
+                    initializer=_category_worker_init,
+                    initargs=(chassis_map, dict(cfg.provenance_weights)),
+                ) as pool:
+                    for partial_state in pool.map(_category_process_chunk, chunks):
+                        _merge_pass1_state(state, partial_state, row_idx)
+                        row_idx += int(partial_state.get("n_rows") or len(partial_state["adv_wts"]))
+                used_proc = True
+            except Exception:
+                state = _new_pass1_state(n_eligible)
+                used_proc = False
+
+        if not used_proc:
+            prov_w = dict(cfg.provenance_weights)
+            whole_needed = _collect_whole_char_needed(chassis_map)
+            for row_idx, r in enumerate(eligible_rows):
+                ir = repo.load_ir(r)
+                item = _category_extract_one(
+                    str(r["glyph_id"]), str(r["ir_path"]), str(r["provenance_grade"]),
+                    ir, chassis_map, prov_w, whole_needed,
+                )
+                _accumulate_pass1_item(state, row_idx, item)
+        t_marks["pass1_sec"] = round(time.perf_counter() - t_start, 3)
+        t_marks["pass1_cache_hit"] = 0.0
+        _save_pass1_state_cache(pass1_cache_path, pass1_fp, state)
+
+    t_guard_start = time.perf_counter()
+    cross_dup_report = compute_cross_char_duplicate_sources(
+        state["by_char_rows"],
+        cache_path=out_dir / "cross_char_duplicate_sources.json",
+        fingerprint=pass1_fp,
+        workers=n_proc_workers,
+    )
+    ambiguous_source_ids = {str(x) for x in (cross_dup_report.get("ambiguous_glyph_ids") or []) if x}
+    t_marks["cross_char_guard_sec"] = round(time.perf_counter() - t_guard_start, 3)
     by_char_rows = state["by_char_rows"]
     stroke_vals = state["stroke_vals"]
     stroke_wts = state["stroke_wts"]
@@ -1640,6 +2219,12 @@ def build_category_skeleton(
             })
 
     skel_jsonl = out_dir / "skeleton.jsonl"
+    if partial_mode and target_chars is not None:
+        found_chars = {str(row.get("char") or "") for row in chassis_rows}
+        missing_targets = sorted(target_chars - found_chars)
+        chassis_rows = [row for row in chassis_rows if str(row.get("char") or "") in target_chars]
+    else:
+        missing_targets = []
     _fd_j, _tmp_j = tempfile.mkstemp(dir=str(out_dir), prefix=".skeleton.", suffix=".jsonl.tmp")
     os.close(_fd_j)
     tmp_jsonl = Path(_tmp_j)
@@ -1652,7 +2237,22 @@ def build_category_skeleton(
     support_sum_n_obs = 0
     support_max_n_obs = 0
     support_chars = 0
-    p2_tasks = [(row, by_char_rows.pop(row["char"], [])) for row in chassis_rows]
+    partial_new_lines: dict[str, str] = {}
+    partial_new_npz: dict[str, tuple[np.ndarray, float, float]] = {}
+    cross_dup_excluded_glyphs: list[str] = []
+    cross_dup_excluded_count = 0
+
+    def _filter_obs_locators(locators: list[tuple[str, str, float]]) -> list[tuple[str, str, float]]:
+        nonlocal cross_dup_excluded_count
+        kept, removed = _filter_ambiguous_source_locators(locators, ambiguous_source_ids)
+        if removed:
+            cross_dup_excluded_count += len(removed)
+            for gid in removed:
+                if len(cross_dup_excluded_glyphs) < 200:
+                    cross_dup_excluded_glyphs.append(gid)
+        return kept
+
+    p2_tasks = [(row, _filter_obs_locators(by_char_rows.pop(row["char"], []))) for row in chassis_rows]
     p2_min = 64 if workers is None else 2
     p2_use_proc = (
         n_proc_workers > 1
@@ -1668,13 +2268,23 @@ def build_category_skeleton(
             support_max_n_obs = max(support_max_n_obs, n_obs)
             if n_obs > 0:
                 support_chars += 1
+            if partial_mode:
+                try:
+                    _ch_key = str(json.loads(line_str).get("char") or "")
+                except Exception:  # noqa: BLE001
+                    _ch_key = ""
+                if _ch_key:
+                    partial_new_lines[_ch_key] = line_str
             if npz_entry is not None:
                 ch_n, mean_arr, w_m, s_m = npz_entry
                 npz_chars.append(ch_n)
                 npz_means.append(mean_arr)
                 npz_widths.append(w_m)
                 npz_stds.append(s_m)
-            fout.write(line_str + "\n")
+                if partial_mode:
+                    partial_new_npz[ch_n] = (mean_arr, w_m, s_m)
+            if not partial_mode:
+                fout.write(line_str + "\n")
 
         p2_done = False
         if p2_use_proc:
@@ -1708,6 +2318,8 @@ def build_category_skeleton(
                 npz_means.clear()
                 npz_widths.clear()
                 npz_stds.clear()
+                partial_new_lines.clear()
+                partial_new_npz.clear()
                 p2_done = False
 
         if not p2_done:
@@ -1727,8 +2339,39 @@ def build_category_skeleton(
                 )
                 _write_p2_result(res)
 
-    tmp_jsonl.replace(skel_jsonl)
+    if partial_mode:
+        try:
+            tmp_jsonl.unlink(missing_ok=True)
+        except OSError:
+            pass
+    else:
+        tmp_jsonl.replace(skel_jsonl)
     t_marks["pass2_sec"] = round(time.perf_counter() - t_p2_start, 3)
+
+    if partial_mode:
+        try:
+            old_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        except Exception:
+            old_meta = {}
+        t_marks["wall_sec"] = round(time.perf_counter() - t_start, 3)
+        merged_meta = dict(old_meta)
+        merged_meta.update({
+            "script": cat,
+            "version": version,
+            "input_fingerprint": input_fingerprint,
+            "n_eligible_inputs": n_eligible,
+            "skipped_fresh": False,
+            "pass1_cache_hit": bool(pass1_cache_hit),
+            "missing_target_chars": missing_targets,
+            "cross_char_duplicate_pairs_count": int(cross_dup_report.get("pair_count") or 0),
+            "cross_char_duplicate_ambiguous_count": len(ambiguous_source_ids),
+            "cross_char_duplicate_excluded_source_count": int(cross_dup_excluded_count),
+            "cross_char_duplicate_excluded_glyphs": cross_dup_excluded_glyphs,
+            "timings_sec": {**dict(old_meta.get("timings_sec") or {}), **t_marks},
+        })
+        return _merge_partial_l1_outputs(
+            out_dir, target_chars or set(), partial_new_lines, partial_new_npz, merged_meta
+        )
 
     # Save compact .npz for observed mean curves + width & PCA std summaries
     npz_path = out_dir / "skeleton.npz"
@@ -1828,6 +2471,11 @@ def build_category_skeleton(
         "n_eligible_inputs": n_eligible,
         "cross_script_templates": cross_script_template_stats,
         "skipped_fresh": False,
+        "pass1_cache_hit": bool(pass1_cache_hit),
+        "cross_char_duplicate_pairs_count": int(cross_dup_report.get("pair_count") or 0),
+        "cross_char_duplicate_ambiguous_count": len(ambiguous_source_ids),
+        "cross_char_duplicate_excluded_source_count": int(cross_dup_excluded_count),
+        "cross_char_duplicate_excluded_glyphs": cross_dup_excluded_glyphs,
         "timings_sec": {
             **t_marks,
             "wall_sec": round(time.perf_counter() - t_start, 3),
