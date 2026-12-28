@@ -182,10 +182,18 @@ def verify_ttf_raster_ink(
                 ):
                     issues.append("topology_count_mismatch")
                 is_2d_body = bbox_h >= int(size * 0.35) and bbox_w >= int(size * 0.35)
-                if em_ink_ratio > 0.72 or (is_2d_body and bbox_ink_ratio > 0.85):
+                if em_ink_ratio > 0.52 or (is_2d_body and bbox_ink_ratio > 0.80):
                     issues.append("ink_density_extreme")
                 if ink_comps > 18:
                     issues.append("fragmented_ink")
+                if (n_strokes >= 4 or (isinstance(exp_n, (int, float)) and int(exp_n) >= 4)) and em_ink_ratio < 0.055:
+                    issues.append("ultra_light_or_broken")
+                try:
+                    from mogu.corpus.stage0_repair import detect_stripe_or_grid_artifact
+                    if detect_stripe_or_grid_artifact(crop_mask).get("is_stripe_artifact"):
+                        issues.append("stripe_grid_artifact")
+                except Exception:
+                    pass
                 counter_evidence = (
                     (n_strokes >= 8 and bbox_ink_ratio > 0.65)
                     or (bbox_area >= int(size * size * 0.20) and bbox_ink_ratio > 0.72 and (n_strokes == 0 or n_strokes >= 6))

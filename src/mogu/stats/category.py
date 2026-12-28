@@ -75,6 +75,28 @@ _EXPLICIT_SKELETON_STROKES: dict[str, list[tuple[str, list[list[float]]]]] = {
     ],
 }
 
+# Semantic aliases for simplified/traditional radical variants so missing L1
+# templates borrow a real calligraphic radical before ever falling back.
+_RADICAL_TEMPLATE_ALIASES: dict[str, tuple[str, ...]] = {
+    "钅": ("金",),
+    "讠": ("言",),
+    "氵": ("水",),
+    "亻": ("人",),
+    "扌": ("手",),
+    "忄": ("心",),
+    "艹": ("艸",),
+    "辶": ("辵",),
+    "车": ("車",),
+    "马": ("馬",),
+    "鸟": ("鳥",),
+    "鱼": ("魚",),
+    "贝": ("貝",),
+    "见": ("見",),
+    "页": ("頁",),
+    "饣": ("食",),
+    "纟": ("糸",),
+}
+
 
 def _explicit_skeleton_strokes(ch: str, stroke_stats: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Build thin-skeleton stroke dicts for a curated radical, or ``[]`` if unknown."""
@@ -1126,24 +1148,46 @@ def _category_build_char_record(
                 str(priors[(prior_cursor + j) % len(priors)]) if priors else "heng"
                 for j in range(take_n)
             ]
-            # No template and no decomposable chassis children.  Instead of leaving the
-            # whole component blank (which produced characters missing entire radicals,
-            # e.g. 彐/巛/衤 absent from GB2312 coverage and 薤/蔺 reduced to 艹), draw a
-            # thin lane-distributed scaffold from the chassis stroke-order priors.
-            # Thickness is capped at 9-26 UPM so unknown radicals stay open rather than
-            # becoming black blobs, and the gap is still auditable via evidence.
-            scaffold = _fallback_component_strokes(
-                rad, idx_c, comp_boxes[idx_c], prior_slice, stroke_stats, overall_width
-            )
-            out_strokes.extend(scaffold)
+            # First try semantic radical aliases (e.g. 钅->金, 车->車) in template_bank
+            # before giving up on a real calligraphic component.
+            alias_res = None
+            for alias_rad in _RADICAL_TEMPLATE_ALIASES.get(rad, ()):
+                alias_res = _synthesize_component_template(
+                    alias_rad, sl, op, comp_boxes[idx_c], idx_c,
+                    chassis_map, template_bank, depth=0, visited=frozenset({rad}),
+                )
+                if alias_res is not None:
+                    break
+            if alias_res is not None:
+                mapped, hits = alias_res
+                out_strokes.extend(mapped)
+                covered_components += 1
+                template_hits.extend(hits)
+                remaining_left = max(1, remaining_left - 1)
+                continue
+            # Never stuff parallel barcode hatches into multi-component characters
+            # (caused diagonal/vertical barcode artifacts on 薤/蓖/蓟/爨/傻/佾/淼/锎).
+            # Leave unresolved sub-components empty with lowered confidence so QA/agent
+            # repair swaps in a real source; only emit a minimal scaffold if the whole
+            # character has a single component and would otherwise be completely empty.
+            if len(comps) == 1 and not out_strokes and not _explicit_skeleton_strokes(ch, stroke_stats):
+                scaffold = _fallback_component_strokes(
+                    rad, idx_c, comp_boxes[idx_c], prior_slice, stroke_stats, overall_width
+                )
+                out_strokes.extend(scaffold)
+                fb_drawn = len(scaffold)
+                fb_reason = "thin_scaffold_no_template"
+            else:
+                fb_drawn = 0
+                fb_reason = "no_template_or_decomposable_chassis"
             fallback_components.append({
                 "component": rad,
                 "slot": sl,
                 "slot_index": idx_c,
                 "requested_strokes": take_n,
-                "drawn_strokes": len(scaffold),
-                "reason": "thin_scaffold_no_template",
-                "scaffold": True,
+                "drawn_strokes": fb_drawn,
+                "reason": fb_reason,
+                "scaffold": fb_drawn > 0,
             })
             prior_cursor += take_n
             remaining_left = max(1, remaining_left - 1)

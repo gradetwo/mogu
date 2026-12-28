@@ -275,3 +275,68 @@ def fragment_profile(mask: np.ndarray, *, small_area_ratio: float = 0.01) -> dic
         "n_components": int(len(areas)),
         "largest_ratio": round(float(areas.max()) / total, 4),
     }
+
+
+def detect_stripe_or_grid_artifact(
+    mask: np.ndarray,
+    *,
+    score_threshold: float = 0.62,
+    min_tall_cols: int = 6,
+) -> dict[str, Any]:
+    """Detect periodic vertical/horizontal stripe or rubbing-scratch artifacts.
+
+    Distinguishes dense vertical-bar / fence artifacts (e.g. corrupted stele
+    rubbings like 函/菌/痼) from legitimate multi-stroke glyphs (川/州/目) by
+    requiring high periodic FFT energy in the 3..16 px band combined with
+    multiple tall continuous ink columns or rows.
+    """
+    bin_m = (mask > 0).astype(np.float32)
+    h, w = bin_m.shape[:2]
+    ink_px = float(bin_m.sum())
+    if h < 16 or w < 16 or ink_px < 24.0:
+        return {
+            "stripe_score": 0.0,
+            "col_periodic_energy": 0.0,
+            "row_periodic_energy": 0.0,
+            "tall_cols": 0,
+            "is_stripe_artifact": False,
+        }
+
+    col_profile = bin_m.mean(axis=0)
+    row_profile = bin_m.mean(axis=1)
+
+    def _periodic_energy(profile: np.ndarray) -> float:
+        centered = profile - float(profile.mean())
+        spec = np.abs(np.fft.rfft(centered)) ** 2
+        total = float(spec[1:].sum())
+        if total < 1e-8:
+            return 0.0
+        lo = min(6, len(spec) - 1)
+        hi = min(40, len(spec))
+        if hi <= lo:
+            return 0.0
+        return float(spec[lo:hi].sum()) / total
+
+    col_e = _periodic_energy(col_profile)
+    row_e = _periodic_energy(row_profile)
+    tall_cols = int(np.count_nonzero(col_profile > 0.68))
+    wide_rows = int(np.count_nonzero(row_profile > 0.68))
+    tall_ratio = max(tall_cols / max(1, w), wide_rows / max(1, h))
+    # Count high-frequency ink transitions across the middle horizontal band
+    mid = bin_m[h // 4 : (3 * h) // 4, :]
+    col_transitions = float(np.abs(np.diff(mid, axis=1)).sum(axis=1).mean()) if mid.size else 0.0
+    dense_vertical_fence = (col_transitions >= 12.0 and col_e >= 0.58)
+
+    stripe_score = round(float(max(col_e, row_e) * 0.7 + min(1.0, tall_ratio * 2.5) * 0.3), 4)
+    is_artifact = bool(
+        (stripe_score >= score_threshold and (tall_cols >= min_tall_cols or wide_rows >= min_tall_cols))
+        or dense_vertical_fence
+    )
+    return {
+        "stripe_score": stripe_score,
+        "col_periodic_energy": round(col_e, 4),
+        "row_periodic_energy": round(row_e, 4),
+        "tall_cols": tall_cols,
+        "col_transitions": round(col_transitions, 2),
+        "is_stripe_artifact": is_artifact,
+    }

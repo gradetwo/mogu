@@ -428,6 +428,9 @@ def stage2_row_to_glyph_ir(
             )
             and conf >= float(min_confidence)
         )
+    if detect_traditional_in_simplified(ch, len(strokes)):
+        quality_metrics["variant_mismatch"] = True
+        accepted = False
 
     glyph_id = build_stage2_glyph_id(master_id, source_id, ch, record_id)
     ir: dict[str, Any] = {
@@ -478,6 +481,45 @@ def stage2_row_to_glyph_ir(
         except (ValidationError, ValueError, TypeError) as exc:
             return None, f"schema_invalid:{str(exc)[:120]}"
     return ir, None
+
+
+
+# High-delta Simplified -> (simplified_strokes, traditional_strokes) guard table.
+# Blocks ancient Traditional rubbings/exemplars from silently occupying Simplified
+# Unicode codepoints when stroke count matches the Traditional form instead.
+SIMPLIFIED_TRADITIONAL_STROKE_DELTAS: dict[str, tuple[int, int]] = {
+    "国": (8, 11), "临": (9, 17), "闻": (9, 14), "韩": (12, 17), "围": (7, 12),
+    "赠": (16, 19), "图": (8, 14), "专": (4, 11), "东": (5, 8), "梦": (11, 14),
+    "锁": (12, 18), "颈": (11, 16), "铜": (11, 14), "励": (7, 17), "酝": (11, 17),
+    "点": (9, 17), "弥": (8, 17), "馆": (11, 16), "书": (4, 10), "长": (4, 8),
+    "门": (3, 8), "马": (3, 10), "鸟": (5, 11), "鱼": (8, 11), "贝": (4, 7),
+    "见": (4, 7), "车": (4, 7), "风": (4, 9), "飞": (3, 9), "龙": (5, 16),
+    "电": (5, 13), "乐": (5, 15), "实": (8, 14), "学": (8, 16), "发": (5, 12),
+    "华": (6, 12), "广": (3, 15), "开": (4, 12), "关": (6, 19), "头": (5, 16),
+    "买": (6, 12), "卖": (8, 15), "读": (10, 22), "说": (9, 14), "话": (8, 13),
+    "语": (9, 14), "请": (10, 15), "让": (5, 24), "议": (5, 20), "论": (6, 15),
+    "证": (7, 19), "识": (7, 19), "记": (5, 10), "许": (6, 11), "设": (6, 11),
+    "访": (6, 11), "评": (7, 12), "词": (7, 12), "译": (7, 20), "诗": (8, 13),
+    "试": (8, 13), "诚": (8, 13), "该": (8, 13), "详": (8, 13), "调": (10, 15),
+    "谈": (10, 15), "谋": (11, 16), "谓": (11, 16), "谢": (12, 17), "谨": (13, 18),
+    "谱": (14, 19), "钱": (10, 16), "铁": (10, 21), "银": (11, 14), "镜": (16, 19),
+    "钟": (9, 20), "钢": (9, 16), "错": (13, 16), "锦": (13, 16), "镇": (15, 18),
+    "键": (13, 17), "链": (12, 19), "销": (12, 15), "锋": (12, 15), "锐": (12, 15),
+    "锻": (14, 17), "镀": (14, 17), "锡": (13, 16), "锤": (13, 16), "锅": (12, 17),
+    "录": (8, 16),
+}
+
+
+def detect_traditional_in_simplified(ch: str, stroke_count: int) -> bool:
+    """Return True when a Simplified codepoint appears to carry a Traditional glyph."""
+    pair = SIMPLIFIED_TRADITIONAL_STROKE_DELTAS.get(ch)
+    if not pair or stroke_count <= 0:
+        return False
+    simp_n, trad_n = pair
+    if trad_n - simp_n < 3:
+        return False
+    # Closer to Traditional stroke count and at least 3 strokes above Simplified
+    return stroke_count >= simp_n + 3 and abs(stroke_count - trad_n) < abs(stroke_count - simp_n)
 
 
 def _is_hanzi(ch: str) -> bool:

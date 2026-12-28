@@ -29,6 +29,7 @@ import numpy as np
 from mogu.store.db import connect, init_db
 from mogu.corpus.geometry_confidence import score_stage1_geometry
 from mogu.corpus.stage0_repair import (
+    detect_stripe_or_grid_artifact,
     enhance_gray,
     fragment_profile,
     repair_mask_close_fragments,
@@ -498,30 +499,43 @@ def _strip_border_frame_lines(mask: np.ndarray) -> tuple[np.ndarray, int]:
     orig_ink = int(mask.sum())
     cleared = 0
     out = mask.copy()
-    for _side in range(2):  # top / bottom
-        band = out[:5] if _side == 0 else out[-5:][::-1]
+    max_scan_h = max(5, min(14, int(round(h * 0.12))))
+    max_thick_h = max(3, min(6, int(round(h * 0.06))))
+    for _side in range(2):  # top / bottom (handles both edge-flush and slightly inset frame bars)
+        band = out[:max_scan_h] if _side == 0 else out[-max_scan_h:][::-1]
         fracs = band.mean(axis=1)
-        run = 0
-        while run < len(fracs) and fracs[run] > 0.55:
+        # Skip leading whitespace up to 4 px to catch inset page/box frame lines (e.g. 雀/鬟/露)
+        start = 0
+        while start < min(5, len(fracs) - 2) and fracs[start] < 0.05:
+            start += 1
+        thresh = 0.55 if start == 0 else 0.72
+        run = start
+        while run < len(fracs) and fracs[run] > thresh:
             run += 1
-        # A real glyph stroke that reaches the tight crop edge keeps ink in the rows
-        # right below the border; a frame line is followed by a white gap.
-        if 1 <= run <= 3 and run < len(fracs) and fracs[run] < 0.35:
+        thick = run - start
+        if 1 <= thick <= max_thick_h and run < len(fracs) and fracs[run] < 0.35:
             if _side == 0:
-                cleared += int(out[:run].sum()); out[:run] = False
+                cleared += int(out[start:run].sum()); out[start:run] = False
             else:
-                cleared += int(out[-run:].sum()); out[-run:] = False
+                cleared += int(out[h - run : h - start].sum()); out[h - run : h - start] = False
+    max_scan_w = max(5, min(14, int(round(w * 0.12))))
+    max_thick_w = max(3, min(6, int(round(w * 0.06))))
     for _side in range(2):  # left / right
-        band = out[:, :5] if _side == 0 else out[:, -5:][:, ::-1]
+        band = out[:, :max_scan_w] if _side == 0 else out[:, -max_scan_w:][:, ::-1]
         fracs = band.mean(axis=0)
-        run = 0
-        while run < len(fracs) and fracs[run] > 0.55:
+        start = 0
+        while start < min(5, len(fracs) - 2) and fracs[start] < 0.05:
+            start += 1
+        thresh = 0.55 if start == 0 else 0.72
+        run = start
+        while run < len(fracs) and fracs[run] > thresh:
             run += 1
-        if 1 <= run <= 3 and run < len(fracs) and fracs[run] < 0.35:
+        thick = run - start
+        if 1 <= thick <= max_thick_w and run < len(fracs) and fracs[run] < 0.35:
             if _side == 0:
-                cleared += int(out[:, :run].sum()); out[:, :run] = False
+                cleared += int(out[:, start:run].sum()); out[:, start:run] = False
             else:
-                cleared += int(out[:, -run:].sum()); out[:, -run:] = False
+                cleared += int(out[:, w - run : w - start].sum()); out[:, w - run : w - start] = False
     if cleared and int(out.sum()) < int(orig_ink * 0.5):
         return mask, 0
     return out, cleared
@@ -726,6 +740,9 @@ def _stage0_assemble(
         elif src_quality == "missing":
             if not measured_clear:
                 fatal.append("source_quality_missing")
+    stripe_info = detect_stripe_or_grid_artifact(mask) if ink_px > 0 else {"stripe_score": 0.0, "is_stripe_artifact": False}
+    if stripe_info.get("is_stripe_artifact"):
+        fatal.append("stripe_grid_artifact")
     if prior_conflict:
         warnings.append("prior_protected_over_budget_conflict")
 
@@ -771,6 +788,7 @@ def _stage0_assemble(
         "bbox_fill": round(float(bbox_fill), 4),
         "source_quality": src_quality,
         "bbox_clip_ratio": round(float(bbox_clip_ratio), 5),
+        "stripe_score": float(stripe_info.get("stripe_score", 0.0)),
         **prior_info,
     }
     if mask_repair_info:
