@@ -1588,6 +1588,7 @@ def run_font_pipeline(
     yanshi_qa_workers: int | None = None,
     yanshi_qa_apply: bool = True,
     include_skeletons: bool = True,
+    borrow_cross_master: bool = True,
     corner_dwell_gain: float = 0.2,
     chisel: str | dict[str, Any] | None = None,
     decarve: str | dict[str, Any] | None = None,
@@ -1629,6 +1630,58 @@ def run_font_pipeline(
         resolved_style = str(style or glyph_rows[0].get("script") or glyph_irs[0].get("script") or "kai")
         from mogu.ir.canonical import canonical_script
         resolved_style = canonical_script(resolved_style)
+
+        # Cross-master borrowing: for characters this master never wrote, take the best
+        # real observed glyph from other masters of the SAME script instead of letting
+        # them fall through to the synthetic L1 category skeleton (a cross-calligrapher
+        # median that loses stroke topology).  Borrowed IRs keep provenance pointing at
+        # the source master so QA can report the mixing ratio.
+        cross_master_borrowed_count = 0
+        if borrow_cross_master and not authentic_only:
+            try:
+                covered = {str(g.get("char") or "") for g in glyph_irs if len(str(g.get("char") or "")) == 1}
+                pool_rows = repo.query_glyphs(script=resolved_style, accepted=True)
+                candidates_by_char: dict[str, list[dict[str, Any]]] = {}
+                for _row in pool_rows:
+                    _ch = str(_row.get("char") or "")
+                    if len(_ch) != 1 or _ch in covered:
+                        continue
+                    if str(_row.get("master_id") or "") == master_id:
+                        continue
+                    candidates_by_char.setdefault(_ch, []).append(_row)
+                for _ch, _cands in candidates_by_char.items():
+                    _cands.sort(
+                        key=lambda r: (
+                            str(r.get("provenance_grade") or "") in ("authentic", "tracing_copy"),
+                            float(r.get("confidence") or 0.0),
+                        ),
+                        reverse=True,
+                    )
+                    for _cand in _cands[:3]:
+                        try:
+                            _ir = repo.load_ir(_cand)
+                        except Exception:  # noqa: BLE001
+                            continue
+                        if not is_geometry_acceptable_for_font(
+                            _ir, script=resolved_style, min_score=min_geometry_score
+                        ):
+                            continue
+                        _prov = _ir.setdefault("provenance", {})
+                        _prov["master_id"] = master_id
+                        _prov["style_master_id"] = master_id
+                        _prov["calligrapher"] = _prov.get("calligrapher") or ""
+                        _prov["borrowed_from_master"] = str(_cand.get("master_id") or "")
+                        _prov["borrowed_from_glyph"] = str(_cand.get("glyph_id") or "")
+                        glyph_irs.append(_ir)
+                        cross_master_borrowed_count += 1
+                        break
+                if cross_master_borrowed_count:
+                    logger.info(
+                        "borrowed %d observed glyphs from peer %s masters for %s",
+                        cross_master_borrowed_count, resolved_style, master_id,
+                    )
+            except Exception as exc:  # noqa: BLE001 - borrowing is additive
+                logger.warning("cross-master borrow skipped for %s: %s", master_id, exc)
 
         # Bridge L1 category skeletons (10,200 chars) into the compile set for characters
         # that have no accepted observed glyph.  Without this, assembled/mixed skeletons
@@ -1733,9 +1786,11 @@ def run_font_pipeline(
         sm.transition("compiled", payload={"build_id": res.build_id, "compiled_count": res.compiled_count})
 
         build_dir = res.manifest_path.parent
-        if skeleton_bridged_count or geometry_filtered_observed_count:
+        if skeleton_bridged_count or geometry_filtered_observed_count or cross_master_borrowed_count:
             try:
                 _m = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+                if cross_master_borrowed_count:
+                    _m["cross_master_borrowed_count"] = cross_master_borrowed_count
                 if skeleton_bridged_count:
                     _m["l1_skeleton_bridged_count"] = skeleton_bridged_count
                     _m["l1_skeleton_fallback_available_count"] = len(skeleton_fallback_irs)
@@ -2058,6 +2113,7 @@ def run_font_pipeline(
         if skeleton_bridged_count or skeleton_fallback_irs:
             try:
                 _m2 = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+                _m2["cross_master_borrowed_count"] = cross_master_borrowed_count
                 _m2["l1_skeleton_bridged_count"] = skeleton_bridged_count
                 _m2["l1_skeleton_fallback_available_count"] = len(skeleton_fallback_irs)
                 _m2["l1_skeleton_source"] = f"layer1_categories/{resolved_style}/skeleton.jsonl"
@@ -2079,6 +2135,7 @@ def run_font_pipeline(
             "woff_path": str(res.woff_path) if res.woff_path else None,
             "manifest_path": str(res.manifest_path),
             "compiled_count": res.compiled_count,
+            "cross_master_borrowed_count": cross_master_borrowed_count,
             "l1_skeleton_bridged_count": skeleton_bridged_count,
             "l1_skeleton_fallback_available_count": len(skeleton_fallback_irs),
             "fallback_count": len(res.fallback_glyphs),

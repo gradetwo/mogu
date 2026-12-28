@@ -248,6 +248,24 @@ def _ink_candidate_quality(m: np.ndarray) -> float:
     return float(score)
 
 
+def _border_background_median(mg: np.ndarray) -> float:
+    """Median gray of the outer ring: estimates the paper/stone surface polarity.
+
+    Calligraphy crops are tight around the glyph, so the glyph ink is a minority of
+    the image and the crop border is dominated by the writing surface.  A white-on-
+    black stele rubbing therefore has a dark border (ink must be ``light_ink``), while
+    ordinary ink-on-paper has a bright border (ink must be ``dark_ink``).  Using this
+    prior prevents the candidate scorer from choosing the dark background as "ink" on
+    rubbings (which used to paste the whole inverted background into the glyph).
+    """
+    h, w = mg.shape[:2]
+    k = max(1, min(h, w) // 48)
+    ring = np.concatenate(
+        [mg[:k].ravel(), mg[-k:].ravel(), mg[:, :k].ravel(), mg[:, -k:].ravel()]
+    )
+    return float(np.median(ring))
+
+
 def _select_ink_mask_details(
     gray: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, float, float, str, dict[str, Any]]:
@@ -263,6 +281,8 @@ def _select_ink_mask_details(
     contrast = float(mg.std())
     if float(mg.max()) - float(mg.min()) < 8.0:
         return mg, np.zeros(mg.shape, dtype=bool), blur, contrast, "flat", {"binarization": "flat"}
+    bg_med = _border_background_median(mg)
+    border_pol = "light_ink" if bg_med < 115.0 else ("dark_ink" if bg_med > 150.0 else None)
     thr_val, _ = cv2.threshold(mg, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     dark = mg <= thr_val
     light = mg > thr_val
@@ -275,7 +295,11 @@ def _select_ink_mask_details(
         return er * 2.0 + abs(ir - 0.22) * 0.4 + (0.3 if ir > 0.55 else 0.0)
 
     sd, sl = score(dark), score(light)
-    if sd <= sl:
+    if border_pol == "light_ink":
+        m, pol = light, "light_ink"
+    elif border_pol == "dark_ink":
+        m, pol = dark, "dark_ink"
+    elif sd <= sl:
         m, pol = dark, "dark_ink"
     else:
         m, pol = light, "light_ink"
@@ -303,7 +327,15 @@ def _select_ink_mask_details(
             "bg_dark": (_background_normalized_ink_mask(mg, "dark_ink"), "dark_ink"),
             "bg_light": (_background_normalized_ink_mask(mg, "light_ink"), "light_ink"),
         }
-        raw_scores = {name: _ink_candidate_quality(cm) for name, (cm, _cp) in candidates.items()}
+        raw_scores: dict[str, float] = {}
+        for name, (cm, _cp) in candidates.items():
+            val = _ink_candidate_quality(cm)
+            # Background-polarity prior: the crop border is mostly paper/stone, so a
+            # candidate whose "ink" polarity matches the dark border is almost surely
+            # the inverted background (stele rubbings).  Penalise contradictions heavily.
+            if border_pol is not None and _cp != border_pol:
+                val += 2.0
+            raw_scores[name] = val
         scores = {name: round(val, 4) for name, val in raw_scores.items()}
         best_name = min(raw_scores, key=lambda name: (raw_scores[name], 0 if name == "bg_" + pol else 1))
         best_m, best_pol = candidates[best_name]
@@ -340,6 +372,8 @@ def _select_ink_mask_details(
         "raw_significant_components": sig0,
         "raw_largest_component_ratio": round(float(lr0), 4),
         "selected_components": n1,
+        "border_bg_median": round(bg_med, 2),
+        "border_polarity_prior": border_pol,
     }
     if polarity_guard is not None:
         meta["polarity_guard"] = polarity_guard
@@ -583,8 +617,21 @@ def compute_stage0_from_crop(
         warnings.append("soft_blur")
     if edge_ratio > th["edge_ink_warn"]:
         warnings.append("edge_clipping")
-    if ink_px > 0 and sig_comps >= th["fragmented_min_components"] and largest_ratio < th["fragmented_largest_ratio_warn"]:
-        warnings.append("fragmented_ink")
+    if ink_px > 0:
+        if polarity == "light_ink":
+            # White-on-black stele rubbings / carved inscriptions are naturally multi-
+            # component (every stroke is a separate carved island).  The dark-paper
+            # speckle heuristic (>=3 comps, largest <0.35) would discard perfectly
+            # legible glyphs such as 徐/通/祭 as REVIEW; only flag really fragmented
+            # speckle noise for light-ink masks.
+            frag_warn = sig_comps >= 10 and largest_ratio < 0.15
+        else:
+            frag_warn = (
+                sig_comps >= th["fragmented_min_components"]
+                and largest_ratio < th["fragmented_largest_ratio_warn"]
+            )
+        if frag_warn:
+            warnings.append("fragmented_ink")
     if sig_comps > th["many_components_warn"]:
         warnings.append("many_ink_components")
     if ink_px > 0 and bbox_fill < th["sparse_bbox_fill_warn"]:

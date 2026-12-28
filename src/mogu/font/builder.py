@@ -175,6 +175,82 @@ def style_distance_to_centroid(desc: tuple[float, ...] | None, centroid: tuple[f
     return sum(abs(desc[i] - centroid[i]) / scales[i] for i in range(5))
 
 
+def _stroke_mask(ir_doc: dict[str, Any], size: int = 56, corner_dwell_gain: float = 0.0) -> "Any | None":
+    """Rasterise a GlyphIR's ribbon outlines into a normalised em-space boolean mask.
+
+    Used only for consensus (medoid) variant selection; returns ``None`` when the
+    outline cannot be derived so callers can fall back to the metadata ranking.
+    """
+    try:
+        from PIL import Image, ImageDraw
+    except Exception:  # pragma: no cover - PIL is a hard dependency in practice
+        return None
+    try:
+        polys = glyph_ir_to_stroke_polygons(ir_doc, corner_dwell_gain=corner_dwell_gain)
+    except Exception:
+        return None
+    if not polys:
+        return None
+    scale = size / 1000.0
+    canvas = Image.new("1", (size, size), 0)
+    draw = ImageDraw.Draw(canvas)
+    drew = False
+    for poly in polys:
+        if len(poly) < 3:
+            continue
+        pts = [(float(x) * scale, float(y) * scale) for x, y in poly]
+        draw.polygon(pts, fill=1)
+        drew = True
+    if not drew:
+        return None
+    arr = __import__("numpy").asarray(canvas, dtype=bool)
+    if not arr.any():
+        return None
+    return arr
+
+
+def _consensus_variant(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Pick the medoid variant: the candidate with the highest mean outline IoU to peers.
+
+    Metadata ranking (geometry score / coarse 5-dim style distance) cannot tell a
+    well-formed 楷 form from a stray cursive variant of the same character; the medoid
+    of the master's own variants is by construction the majority form.
+    """
+    if len(entries) < 3:
+        return None
+    masks: list[Any] = []
+    valid: list[int] = []
+    for idx, entry in enumerate(entries):
+        m = _stroke_mask(entry.get("ir") or {})
+        masks.append(m)
+        if m is not None:
+            valid.append(idx)
+    if len(valid) < 3:
+        return None
+    best_idx: int | None = None
+    best_score = -1.0
+    for i in valid:
+        mi = masks[i]
+        total = 0.0
+        count = 0
+        for j in valid:
+            if j == i:
+                continue
+            mj = masks[j]
+            inter = int((mi & mj).sum())
+            union = int((mi | mj).sum()) or 1
+            total += inter / union
+            count += 1
+        score = total / max(1, count)
+        if score > best_score + 1e-9:
+            best_score = score
+            best_idx = i
+        elif abs(score - best_score) <= 1e-9 and best_idx is not None:
+            if entries[i]["selection_key"] > entries[best_idx]["selection_key"]:
+                best_idx = i
+    return entries[best_idx] if best_idx is not None else None
+
+
 def gc_outline_cache(
     cache_dir: Path,
     *,
@@ -792,6 +868,29 @@ def build_ttf_font(
                 primary_entries[pi] = entry
             else:
                 fallback_by_cp.setdefault(cp, []).append(entry)
+    # Consensus (medoid) re-selection among equal-quality duplicates.  A master's
+    # variants of one character can include stray cursive forms that still carry good
+    # geometry metadata; picking the medoid of the outlines yields the majority form.
+    consensus_swapped = 0
+    for cp, group in duplicate_groups.items():
+        if len(group) < 3:
+            continue
+        best_prefix = max(e["rank"][:3] for e in group)
+        eligible = [e for e in group if e["rank"][:3] == best_prefix]
+        if len(eligible) < 3:
+            continue
+        winner = _consensus_variant(eligible)
+        if winner is None:
+            continue
+        pi = primary_index[cp]
+        cur = primary_entries[pi]
+        if winner["gid"] == cur["gid"]:
+            continue
+        fb = [e for e in fallback_by_cp.get(cp, []) if e["gid"] != winner["gid"]]
+        fb.append(cur)
+        fallback_by_cp[cp] = fb
+        primary_entries[pi] = winner
+        consensus_swapped += 1
     # L1 category skeletons act as last-resort compile fallbacks for observed
     # glyphs whose contour union fails validation (e.g. degenerate ink area),
     # avoiding missing GB2312 codepoints in an otherwise healthy font.
@@ -1169,6 +1268,7 @@ def build_ttf_font(
             "centroid": list(style_centroid) if style_centroid is not None else None,
             "dimensions": ["aspect", "vertical_slant", "brush_width", "ink_density", "curvature"],
             "policy": "quality gates first; among equal-rank variants choose minimum distance to master median style",
+            "consensus_reselected": consensus_swapped,
         },
         "license": "MITNC-1.0",
         "ttf_path": str(ttf_path),

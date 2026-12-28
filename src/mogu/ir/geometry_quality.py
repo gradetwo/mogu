@@ -14,6 +14,9 @@ from typing import Any
 
 DEFAULT_MIN_GEOMETRY_SCORE = 0.62
 _LOW_LEVEL = "low"
+# Keep observed glyphs whose chassis stroke-count disagrees by a few strokes as long as
+# the rest of the geometry evidence is not clearly weak (lower than this -> L1 fallback).
+_COUNT_MISMATCH_MIN_SCORE = 0.55
 STRICT_COUNT_SCRIPTS = ("kai", "kaishu", "clerical", "lishu", "seal", "zhuanshu", "weibei")
 
 
@@ -155,12 +158,14 @@ def is_geometry_acceptable_for_font(
     script: str | None = None,
     min_score: float = DEFAULT_MIN_GEOMETRY_SCORE,
 ) -> bool:
-    """Font-build gate: reject geometry noise, and strict-script count mismatches below high confidence.
+    """Font-build gate: reject geometry noise; keep observed glyphs whenever possible.
 
     Running/cursive ligatures legitimately alter stroke counts, so only kai/clerical/seal
-    enforce chassis stroke-count agreement here.  A high-confidence mismatch is kept
-    (some hands deliberately split/merge a stroke); medium/low mismatches fall back to
-    the cleaner L1 category skeleton instead of polluting compiled fonts.
+    are sensitive to chassis stroke-count agreement.  A ±1 mismatch is routine in
+    calligraphy (ligature / split strokes / worn stele), and rejecting such a glyph
+    sends the character to the synthetic L1 category skeleton, which is visually far
+    less faithful than the observed glyph.  Only keep the count-based veto when the
+    overall geometry evidence is weak (score below _COUNT_MISMATCH_MIN_SCORE).
     """
     if not is_geometry_acceptable(ir_doc, min_score=min_score):
         return False
@@ -170,6 +175,5 @@ def is_geometry_acceptable_for_font(
     metrics = ir_geometry_metrics(ir_doc)
     if not metrics or metrics.get("geometry_stroke_count_ok", True) is not False:
         return True
-    level = str(metrics.get("geometry_level") or "").strip().lower()
     score = _finite(metrics.get("geometry_score"), 0.0) or 0.0
-    return level == "high" and score >= 0.80
+    return score >= _COUNT_MISMATCH_MIN_SCORE

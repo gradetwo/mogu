@@ -889,7 +889,16 @@ def _enforce_stroke_count(
 
     # Merge fragments at shared/near junction ends until the expected count is reached.
     # Pass 1 is strict junction continuation, pass 2 relaxes the gap for dry-brush breaks.
-    for pass_idx, (mg, ma, ja) in enumerate(((4.5, 55.0, 95.0), (gap_limit, 38.0, 95.0))):
+    # Prior-guided merging: when a strict chassis stroke count is known, allow wider
+    # gaps at junction crossings so one physical stroke is not split by the tracer,
+    # while enforcing near-continuation tangents to avoid gluing distinct strokes.
+    merge_passes = ((4.5, 55.0, 95.0), (gap_limit, 38.0, 95.0))
+    if strict and expected and expected > 0:
+        merge_passes = merge_passes + (
+            (gap_limit * 1.8, 60.0, 100.0),
+            (gap_limit * 2.8, 70.0, 110.0),
+        )
+    for pass_idx, (mg, ma, ja) in enumerate(merge_passes):
         rounds = 0
         while len(work) > max_target and rounds < max_merge_rounds:
             rounds += 1
@@ -915,7 +924,7 @@ def _enforce_stroke_count(
             work.sort(key=lambda c: c["length"], reverse=True)
         if len(work) <= max_target:
             break
-        if pass_idx == 0:
+        if pass_idx < len(merge_passes) - 1:
             # Drop tiny residual fragments before trying the relaxed gap pass.
             while len(work) > max_target:
                 if work[-1]["length"] > max(7.0, 0.05 * work[0]["length"]):

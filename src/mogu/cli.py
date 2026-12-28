@@ -1041,6 +1041,7 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 yanshi_qa_workers=getattr(args, "yanshi_qa_workers", None),
                 yanshi_qa_apply=bool(getattr(args, "yanshi_qa_apply", True)),
                 include_skeletons=bool(getattr(args, "include_skeletons", True)),
+                borrow_cross_master=bool(getattr(args, "borrow_cross_master", True)),
                 corner_dwell_gain=float(getattr(args, "corner_dwell_gain", 0.2) if getattr(args, "corner_dwell_gain", None) is not None else 0.2),
                 chisel=getattr(args, "chisel", None),
                 decarve=getattr(args, "decarve", None),
@@ -1979,6 +1980,10 @@ def build_parser() -> argparse.ArgumentParser:
                       help="Do not enqueue flagged glyphs")
     p_pf.add_argument("--skeletons", dest="include_skeletons", action=argparse.BooleanOptionalAction, default=True,
                       help="Bridge L1 category skeletons for uncovered chars (default: on)")
+    p_pf.add_argument("--borrow-cross-master", dest="borrow_cross_master", action=argparse.BooleanOptionalAction,
+                      default=True,
+                      help="For chars this master never wrote, borrow real observed glyphs from other masters "
+                           "of the same script before falling back to synthetic L1 skeletons (default: on)")
     p_pf.add_argument("--corner-dwell-gain", type=float, default=0.2,
                       help="Corner-dwell pressure width gain at 折/钩 turns (default: 0.2; 0 disables)")
     p_pf.add_argument("--chisel", default=None,
