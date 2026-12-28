@@ -28,6 +28,13 @@ import numpy as np
 
 from mogu.store.db import connect, init_db
 from mogu.corpus.geometry_confidence import score_stage1_geometry
+from mogu.corpus.stage0_repair import (
+    enhance_gray,
+    fragment_profile,
+    repair_mask_close_fragments,
+    repair_mask_specks,
+    upscale_small_crop,
+)
 from mogu.corpus.char_prior import (
     apply_char_prior_cleanup,
     build_char_prior,
@@ -541,34 +548,31 @@ def _failed_stage0_row(
     }
 
 
-def compute_stage0_from_crop(
-    crop: np.ndarray,
+def _stage0_assemble(
+    crop_shape: tuple[int, int],
+    mask: np.ndarray,
+    *,
+    metrics_gray: np.ndarray,
+    blur: float,
+    contrast: float,
+    polarity: str,
+    mask_meta: dict[str, Any],
+    border_fragment_info: dict[str, Any],
+    prior_info: dict[str, Any],
+    total_comps: int,
+    sig_comps: int,
+    largest_ratio: float,
+    ink_px: int,
     bbox_clip_ratio: float,
     source_meta: dict[str, Any],
     dataset_id: str | None,
     image_w: int | None,
     image_h: int | None,
-    char_prior: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
-    """Compute Stage 0 metrics on a crop.
-
-    Returns ``(stage0_fields_without_identity, metric_gray, grayscale_mask_or_empty)``.
-    The mask is reused by Stage 1 to avoid a second threshold pass.
-    """
-    h, w = crop.shape[:2]
-    metrics_gray, mask_sel, blur, contrast, polarity, mask_meta = _select_ink_mask_details(crop)
-    mask, total_comps, sig_comps, largest_ratio = _cleanup_mask(mask_sel)
-    mask, border_fragment_info = _strip_isolated_border_fragments(mask)
-    mask, prior_info = apply_char_prior_cleanup(mask, char_prior)
+    mask_repair_info: dict[str, Any] | None = None,
+    resolved_source_quality: bool = False,
+) -> dict[str, Any]:
+    h, w = crop_shape
     prior_conflict = prior_info.get("prior_decision") == "protected_over_budget_conflict"
-    if border_fragment_info.get("removed", 0) > 0 or prior_info.get("prior_removed_noise", 0) > 0:
-        final_comps, final_sig, final_lr, ink_px = _mask_component_stats(mask)
-        if final_comps > 0:
-            total_comps = final_comps
-            sig_comps = final_sig
-            largest_ratio = final_lr
-    else:
-        ink_px = int(mask.sum())
     ink_ratio = float(ink_px) / max(1, mask.size)
     if ink_px > 0:
         border = np.concatenate([mask[:2].ravel(), mask[-2:].ravel(), mask[:, :2].ravel(), mask[:, -2:].ravel()])
@@ -617,6 +621,7 @@ def compute_stage0_from_crop(
         warnings.append("soft_blur")
     if edge_ratio > th["edge_ink_warn"]:
         warnings.append("edge_clipping")
+    frag_prof = fragment_profile(mask) if ink_px > 0 else {"small_area_frac": 0.0, "small_count": 0, "n_components": 0, "largest_ratio": 0.0}
     if ink_px > 0:
         if polarity == "light_ink":
             # White-on-black stele rubbings / carved inscriptions are naturally multi-
@@ -626,9 +631,14 @@ def compute_stage0_from_crop(
             # speckle noise for light-ink masks.
             frag_warn = sig_comps >= 10 and largest_ratio < 0.15
         else:
+            # Many components alone are NOT fragmentation: brush-written glyphs such
+            # as 湖/鹊/朝 naturally consist of numerous separate stroke islands of
+            # comparable size.  Only treat it as fragmented_ink when a meaningful
+            # share of ink sits in sub-1% flecks (paper grain / broken speckles).
             frag_warn = (
                 sig_comps >= th["fragmented_min_components"]
                 and largest_ratio < th["fragmented_largest_ratio_warn"]
+                and frag_prof["small_area_frac"] >= 0.05
             )
         if frag_warn:
             warnings.append("fragmented_ink")
@@ -636,10 +646,16 @@ def compute_stage0_from_crop(
         warnings.append("many_ink_components")
     if ink_px > 0 and bbox_fill < th["sparse_bbox_fill_warn"]:
         warnings.append("sparse_glyph_in_crop")
-    if src_quality == "blurry":
-        warnings.append("source_quality_blurry")
-    elif src_quality == "missing":
-        fatal.append("source_quality_missing")
+    if not resolved_source_quality:
+        measured_clear = (blur >= th["soft_blur_warn"]) and (contrast >= th["low_contrast_warn"])
+        if src_quality == "blurry":
+            # Dataset annotation "blurry" is a global label, not per-crop evidence;
+            # only block when the measured sharpness/contrast also fails.
+            if not measured_clear:
+                warnings.append("source_quality_blurry")
+        elif src_quality == "missing":
+            if not measured_clear:
+                fatal.append("source_quality_missing")
     if prior_conflict:
         warnings.append("prior_protected_over_budget_conflict")
 
@@ -655,12 +671,40 @@ def compute_stage0_from_crop(
     reference_only = int((grade == "B" or provenance not in PROVENANCE_ELIGIBLE) and grade != "C")
 
     clarity = 0.45 * min(1.0, blur / 300.0) + 0.20 * min(1.0, contrast / 45.0) + 0.20 * min(1.0, min_side / 48.0) + 0.15 * min(1.0, ink_ratio / 0.08)
-    if src_quality == "blurry":
+    if src_quality == "blurry" and not resolved_source_quality:
         clarity *= 0.7
     clarity = max(0.0, min(1.0, clarity))
     damage = 0.45 * min(1.0, bbox_clip_ratio) + 0.35 * min(1.0, max(0.0, edge_ratio - 0.02) / 0.30) + 0.20 * min(1.0, max(0, sig_comps - 1) / 6.0)
     damage = max(0.0, min(1.0, damage))
 
+    metrics_payload = {
+        "thresholds_version": "stage0-v1",
+        "polarity": polarity,
+        "binarization": mask_meta.get("binarization", "otsu"),
+        "polarity_guard": mask_meta.get("polarity_guard"),
+        "raw_ink_components": int(mask_meta.get("raw_components", 0)),
+        "raw_ink_components_significant": int(mask_meta.get("raw_significant_components", 0)),
+        "raw_largest_component_ratio": float(mask_meta.get("raw_largest_component_ratio", 0.0)),
+        "border_fragments_removed": int(border_fragment_info.get("removed", 0)),
+        "border_fragment_area_ratio": float(border_fragment_info.get("area_ratio", 0.0)),
+        "border_fragment_max_gap_frac": float(border_fragment_info.get("max_gap_frac", 0.0)),
+        "min_side": int(min_side),
+        "blur_score": round(blur, 3),
+        "contrast": round(contrast, 3),
+        "ink_ratio": round(ink_ratio, 5),
+        "edge_ink_ratio": round(edge_ratio, 5),
+        "ink_components_total": int(total_comps),
+        "ink_components_significant": int(sig_comps),
+        "largest_component_ratio": round(float(largest_ratio), 4),
+        "fragment_small_area_frac": float(frag_prof.get("small_area_frac", 0.0)),
+        "fragment_small_count": int(frag_prof.get("small_count", 0)),
+        "bbox_fill": round(float(bbox_fill), 4),
+        "source_quality": src_quality,
+        "bbox_clip_ratio": round(float(bbox_clip_ratio), 5),
+        **prior_info,
+    }
+    if mask_repair_info:
+        metrics_payload["mask_repair"] = mask_repair_info
     fields = {
         "provenance_class": provenance,
         "quality_grade": grade,
@@ -680,34 +724,258 @@ def compute_stage0_from_crop(
         "contrast": round(contrast, 3),
         "ink_components": int(sig_comps),
         "bbox_clip_ratio": round(float(bbox_clip_ratio), 5),
-        "metrics_json": _json_compact(
-            {
-                "thresholds_version": "stage0-v1",
-                "polarity": polarity,
-                "binarization": mask_meta.get("binarization", "otsu"),
-                "polarity_guard": mask_meta.get("polarity_guard"),
-                "raw_ink_components": int(mask_meta.get("raw_components", 0)),
-                "raw_ink_components_significant": int(mask_meta.get("raw_significant_components", 0)),
-                "raw_largest_component_ratio": float(mask_meta.get("raw_largest_component_ratio", 0.0)),
-                "border_fragments_removed": int(border_fragment_info.get("removed", 0)),
-                "border_fragment_area_ratio": float(border_fragment_info.get("area_ratio", 0.0)),
-                "border_fragment_max_gap_frac": float(border_fragment_info.get("max_gap_frac", 0.0)),
-                "min_side": int(min_side),
-                "blur_score": round(blur, 3),
-                "contrast": round(contrast, 3),
-                "ink_ratio": round(ink_ratio, 5),
-                "edge_ink_ratio": round(edge_ratio, 5),
-                "ink_components_total": int(total_comps),
-                "ink_components_significant": int(sig_comps),
-                "largest_component_ratio": round(float(largest_ratio), 4),
-                "bbox_fill": round(float(bbox_fill), 4),
-                "source_quality": src_quality,
-                "bbox_clip_ratio": round(float(bbox_clip_ratio), 5),
-                **prior_info,
-            }
-        ),
+        "metrics_json": _json_compact(metrics_payload),
     }
+    return fields
+
+
+def _stage0_run_pass(
+    crop: np.ndarray,
+    bbox_clip_ratio: float,
+    source_meta: dict[str, Any],
+    dataset_id: str | None,
+    image_w: int | None,
+    image_h: int | None,
+    char_prior: dict[str, Any] | None,
+    *,
+    mask_repair: dict[str, Any] | None = None,
+    resolved_source_quality: bool = False,
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
+    metrics_gray, mask_sel, blur, contrast, polarity, mask_meta = _select_ink_mask_details(crop)
+    mask, total_comps, sig_comps, largest_ratio = _cleanup_mask(mask_sel)
+    mask_repair_info: dict[str, Any] | None = None
+    changed = False
+    if mask_repair:
+        mask_repair_info = {}
+        if mask_repair.get("specks"):
+            mask, sp_info = repair_mask_specks(mask)
+            mask_repair_info["specks"] = sp_info
+            changed = changed or sp_info.get("removed", 0) > 0
+        close_k = int(mask_repair.get("close_ksize", 0) or 0)
+        if close_k >= 2:
+            mask, cl_info = repair_mask_close_fragments(mask, ksize=close_k)
+            mask_repair_info["close"] = cl_info
+            changed = changed or bool(cl_info.get("closed"))
+        if changed:
+            total_comps, sig_comps, largest_ratio, ink_px = _mask_component_stats(mask)
+            if total_comps == 0 and mask.any():
+                total_comps, sig_comps, largest_ratio, ink_px = 1, 1, 1.0, int(mask.sum())
+        else:
+            ink_px = int(mask.sum())
+    mask, border_fragment_info = _strip_isolated_border_fragments(mask)
+    mask, prior_info = apply_char_prior_cleanup(mask, char_prior)
+    prior_conflict = prior_info.get("prior_decision") == "protected_over_budget_conflict"
+    if border_fragment_info.get("removed", 0) > 0 or prior_info.get("prior_removed_noise", 0) > 0:
+        final_comps, final_sig, final_lr, ink_px = _mask_component_stats(mask)
+        if final_comps > 0:
+            total_comps = final_comps
+            sig_comps = final_sig
+            largest_ratio = final_lr
+    elif not changed:
+        ink_px = int(mask.sum())
+    fields = _stage0_assemble(
+        crop.shape[:2],
+        mask,
+        metrics_gray=metrics_gray,
+        blur=blur,
+        contrast=contrast,
+        polarity=polarity,
+        mask_meta=mask_meta,
+        border_fragment_info=border_fragment_info,
+        prior_info=prior_info,
+        total_comps=total_comps,
+        sig_comps=sig_comps,
+        largest_ratio=largest_ratio,
+        ink_px=ink_px,
+        bbox_clip_ratio=bbox_clip_ratio,
+        source_meta=source_meta,
+        dataset_id=dataset_id,
+        image_w=image_w,
+        image_h=image_h,
+        mask_repair_info=mask_repair_info,
+        resolved_source_quality=resolved_source_quality,
+    )
     return fields, metrics_gray, (mask if polarity != "flat" else np.zeros_like(mask))
+
+
+def compute_stage0_from_crop(
+    crop: np.ndarray,
+    bbox_clip_ratio: float,
+    source_meta: dict[str, Any],
+    dataset_id: str | None,
+    image_w: int | None,
+    image_h: int | None,
+    char_prior: dict[str, Any] | None = None,
+    *,
+    allow_repair: bool = True,
+    repair_context: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
+    """Compute Stage 0 metrics on a crop.
+
+    Returns ``(stage0_fields_without_identity, metric_gray, grayscale_mask_or_empty)``.
+    The mask is reused by Stage 1 to avoid a second threshold pass.
+
+    When a crop fails the visual gate only due to repairable degradation
+    (low resolution / blur / low contrast / speckle fragmentation), bounded
+    restoration is attempted and the restored crop is re-screened; the accepted
+    repair provenance is recorded in ``metrics_json['repair']``.
+    """
+    base_fields, base_gray, base_mask = _stage0_run_pass(
+        crop, bbox_clip_ratio, source_meta, dataset_id, image_w, image_h, char_prior
+    )
+    if not allow_repair or base_fields.get("quality_grade") == "A":
+        return base_fields, base_gray, base_mask
+    try:
+        base_defects = json.loads(base_fields.get("defect_tags_json") or "[]")
+    except Exception:
+        base_defects = []
+    defect_set = set(base_defects)
+    h0, w0 = crop.shape[:2]
+    th = THRESHOLDS
+    attempts: list[tuple[str, np.ndarray, dict[str, Any] | None, bool, dict[str, Any]]] = []
+
+    def add_attempt(action: str, img: np.ndarray, mask_repair: dict[str, Any] | None, resolved: bool, params: dict[str, Any]) -> None:
+        attempts.append((action, img, mask_repair, resolved, params))
+
+    tiny = (min(h0, w0) < th["min_crop_side_warn"]) or ("crop_too_small" in defect_set) or ("low_resolution" in defect_set)
+    needs_contrast = bool(defect_set & {"low_contrast", "sparse_ink"})
+    needs_blur = bool(defect_set & {"soft_blur", "source_quality_blurry", "source_quality_missing", "severe_blur", "severe_low_contrast"})
+    needs_clean = bool(defect_set & {"fragmented_ink", "many_ink_components", "prior_protected_over_budget_conflict", "edge_clipping", "sparse_glyph_in_crop"})
+    src_blurry = bool(defect_set & {"source_quality_blurry", "source_quality_missing"})
+
+    up_gray = crop
+    up_scale = 1.0
+    if tiny:
+        up_gray, up_scale = upscale_small_crop(crop)
+        if up_scale > 1.0:
+            add_attempt("upscale", up_gray, None, False, {"upscale_scale": up_scale})
+            if "fragmented_ink" in defect_set or "many_ink_components" in defect_set:
+                add_attempt("upscale+specks", up_gray, {"specks": True}, False, {"upscale_scale": up_scale})
+            # Cubic upscaling flattens gradients (blur_score drops), which can turn a
+            # tiny-crop warning into a soft_blur warning; pair upscale with a
+            # sharpen/contrast pass so it can genuinely re-pass the gate.
+            for mode in ("blur", "contrast"):
+                add_attempt(
+                    f"upscale+enhance_{mode}",
+                    enhance_gray(up_gray, mode=mode),
+                    None,
+                    src_blurry,
+                    {"enhance_mode": mode, "upscale_scale": up_scale},
+                )
+
+    if needs_blur:
+        for mode in ("blur", "contrast"):
+            enh = enhance_gray(crop, mode=mode)
+            add_attempt(f"enhance_{mode}", enh, None, src_blurry, {"enhance_mode": mode})
+            if up_scale > 1.0:
+                enh_up = enhance_gray(up_gray, mode=mode)
+                add_attempt(f"upscale+enhance_{mode}", enh_up, None, src_blurry, {"enhance_mode": mode, "upscale_scale": up_scale})
+        if needs_clean:
+            for mode in ("contrast",):
+                enh = enhance_gray(crop, mode=mode)
+                add_attempt(f"enhance_{mode}+specks", enh, {"specks": True}, src_blurry, {"enhance_mode": mode})
+                add_attempt(
+                    "enhance_contrast+specks+close5",
+                    enh,
+                    {"specks": True, "close_ksize": 5},
+                    src_blurry,
+                    {"enhance_mode": mode, "close_ksize": 5},
+                )
+    elif needs_contrast:
+        for mode in ("contrast", "blur"):
+            enh = enhance_gray(crop, mode=mode)
+            add_attempt(f"enhance_{mode}", enh, None, src_blurry, {"enhance_mode": mode})
+            if needs_clean:
+                add_attempt(f"enhance_{mode}+specks", enh, {"specks": True}, src_blurry, {"enhance_mode": mode})
+                if mode == "contrast":
+                    add_attempt(
+                        "enhance_contrast+specks+close5",
+                        enh,
+                        {"specks": True, "close_ksize": 5},
+                        src_blurry,
+                        {"enhance_mode": mode, "close_ksize": 5},
+                    )
+            if up_scale > 1.0:
+                enh_up = enhance_gray(up_gray, mode=mode)
+                add_attempt(f"upscale+enhance_{mode}", enh_up, None, src_blurry, {"enhance_mode": mode, "upscale_scale": up_scale})
+
+    if needs_clean:
+        add_attempt("mask_specks", crop, {"specks": True}, False, {})
+        if defect_set & {"fragmented_ink", "prior_protected_over_budget_conflict", "many_ink_components"}:
+            # Bounded morphological closing: bridges 1-3 px stroke breaks / merges
+            # speckle clusters while preserving glyph shape (ink gain stays small).
+            for k in (3, 5, 7):
+                add_attempt(f"mask_specks+close{k}", crop, {"specks": True, "close_ksize": k}, False, {"close_ksize": k})
+
+    if not attempts:
+        # Generic fallback for remaining C-grade rows (e.g. flat/empty due to faded ink):
+        add_attempt("enhance_blur", enhance_gray(crop, mode="blur"), None, src_blurry, {"enhance_mode": "blur"})
+        add_attempt("enhance_contrast", enhance_gray(crop, mode="contrast"), None, src_blurry, {"enhance_mode": "contrast"})
+
+    grade_rank = {"A": 0, "B": 1, "C": 2}
+    base_key = (grade_rank.get(base_fields.get("quality_grade"), 3), len(base_defects))
+    best_fields: dict[str, Any] | None = None
+    best_gray: np.ndarray | None = None
+    best_mask: np.ndarray | None = None
+    best_key = base_key
+    best_meta: dict[str, Any] | None = None
+    seen: set[str] = set()
+    for action, img, mask_repair, resolved, params in attempts:
+        if img is None or img.size == 0:
+            continue
+        sig = f"{action}:{img.shape}:{sorted((mask_repair or {}).items())}"
+        if sig in seen:
+            continue
+        seen.add(sig)
+        try:
+            fields, mgray, mmask = _stage0_run_pass(
+                img,
+                bbox_clip_ratio,
+                source_meta,
+                dataset_id,
+                image_w,
+                image_h,
+                char_prior,
+                mask_repair=mask_repair,
+                resolved_source_quality=resolved,
+            )
+        except Exception:
+            continue
+        try:
+            per_defects = json.loads(fields.get("defect_tags_json") or "[]")
+        except Exception:
+            per_defects = []
+        key = (grade_rank.get(fields.get("quality_grade"), 3), len(per_defects))
+        if key < best_key or (key == best_key and best_fields is not None and fields.get("clarity_score", 0) > best_fields.get("clarity_score", 0)):
+            best_key = key
+            best_fields, best_gray, best_mask = fields, mgray, mmask
+            best_meta = {
+                "action": action,
+                "original_grade": base_fields.get("quality_grade"),
+                "original_defects": base_defects,
+                "restored_grade": fields.get("quality_grade"),
+                "restored_defects": per_defects,
+                "params": params,
+            }
+    if best_fields is None or best_key >= base_key:
+        # Nothing strictly better: keep baseline but note attempted repairs for audit.
+        try:
+            mj = json.loads(base_fields.get("metrics_json") or "{}")
+        except Exception:
+            mj = {}
+        mj["repair_attempted"] = {"tried": [a[0] for a in attempts], "outcome": "no_improvement"}
+        base_fields["metrics_json"] = _json_compact(mj)
+        return base_fields, base_gray, base_mask
+    try:
+        mj = json.loads(best_fields.get("metrics_json") or "{}")
+    except Exception:
+        mj = {}
+    repair_info = dict(best_meta or {})
+    if repair_context:
+        repair_info.update(repair_context)
+    mj["repair"] = repair_info
+    best_fields["metrics_json"] = _json_compact(mj)
+    return best_fields, best_gray, best_mask
 
 
 # ---------------------------------------------------------------------------
