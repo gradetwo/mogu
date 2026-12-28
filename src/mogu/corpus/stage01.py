@@ -109,8 +109,36 @@ def _round1(v: float) -> float:
 # image loading / crop helpers
 # ---------------------------------------------------------------------------
 def load_gray_image(path: str | Path) -> np.ndarray | None:
-    """Load an image as uint8 grayscale, compositing transparent PNGs onto white paper."""
+    """Load an image as uint8 grayscale, compositing transparent PNGs onto white paper.
+
+    JPEG EXIF orientation is honoured (Pillow ``exif_transpose``) because ``cv2.imread``
+    ignores the Orientation tag; a handful of source scans carry Orientation=2 (mirror)
+    or 6/8 (90/270 deg rotation) and must be corrected before bbox cropping.
+    """
     p = str(path)
+    orient = 1
+    if p.lower().endswith((".jpg", ".jpeg", ".png", ".tif", ".tiff")):
+        try:
+            from PIL import Image
+
+            with Image.open(p) as _im:
+                orient = int(_im.getexif().get(274, 1) or 1)
+        except Exception:  # noqa: BLE001 - EXIF is optional metadata
+            orient = 1
+    if orient != 1:
+        try:
+            from PIL import Image, ImageOps
+
+            with Image.open(p) as _im:
+                fixed = ImageOps.exif_transpose(_im)
+                if fixed.mode in ("RGBA", "LA", "P"):
+                    rgba = fixed.convert("RGBA")
+                    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    bg.alpha_composite(rgba)
+                    return np.asarray(bg.convert("L"), dtype=np.uint8)
+                return np.asarray(fixed.convert("L"), dtype=np.uint8)
+        except Exception:  # noqa: BLE001 - fall back to raw cv2 decode
+            pass
     arr = cv2.imread(p, cv2.IMREAD_UNCHANGED)
     if arr is None:
         return None
@@ -457,6 +485,48 @@ def _strip_isolated_border_fragments(mask: np.ndarray) -> tuple[np.ndarray, dict
     }
 
 
+def _strip_border_frame_lines(mask: np.ndarray) -> tuple[np.ndarray, int]:
+    """Clear thin solid frame/border lines glued to the crop edge (scan borders, rubbings frames).
+
+    A real stroke does not fill an entire border row/column at the very edge of a loose
+    character crop; when the first 1-4 px band is >55% ink across the full span it is a
+    page/scan frame line, not part of the glyph.
+    """
+    h, w = mask.shape[:2]
+    if h < 12 or w < 12 or not mask.any():
+        return mask, 0
+    orig_ink = int(mask.sum())
+    cleared = 0
+    out = mask.copy()
+    for _side in range(2):  # top / bottom
+        band = out[:5] if _side == 0 else out[-5:][::-1]
+        fracs = band.mean(axis=1)
+        run = 0
+        while run < len(fracs) and fracs[run] > 0.55:
+            run += 1
+        # A real glyph stroke that reaches the tight crop edge keeps ink in the rows
+        # right below the border; a frame line is followed by a white gap.
+        if 1 <= run <= 3 and run < len(fracs) and fracs[run] < 0.35:
+            if _side == 0:
+                cleared += int(out[:run].sum()); out[:run] = False
+            else:
+                cleared += int(out[-run:].sum()); out[-run:] = False
+    for _side in range(2):  # left / right
+        band = out[:, :5] if _side == 0 else out[:, -5:][:, ::-1]
+        fracs = band.mean(axis=0)
+        run = 0
+        while run < len(fracs) and fracs[run] > 0.55:
+            run += 1
+        if 1 <= run <= 3 and run < len(fracs) and fracs[run] < 0.35:
+            if _side == 0:
+                cleared += int(out[:, :run].sum()); out[:, :run] = False
+            else:
+                cleared += int(out[:, -run:].sum()); out[:, -run:] = False
+    if cleared and int(out.sum()) < int(orig_ink * 0.5):
+        return mask, 0
+    return out, cleared
+
+
 def _cleanup_mask(mask: np.ndarray) -> tuple[np.ndarray, int, int, float]:
     """Remove specks and boundary fragments; return mask, total, significant, largest ratio."""
     u = mask.astype(np.uint8) * 255
@@ -762,7 +832,13 @@ def _stage0_run_pass(
                 total_comps, sig_comps, largest_ratio, ink_px = 1, 1, 1.0, int(mask.sum())
         else:
             ink_px = int(mask.sum())
+    mask, _frame_cleared = _strip_border_frame_lines(mask)
+    if _frame_cleared:
+        total_comps, sig_comps, largest_ratio, ink_px = _mask_component_stats(mask)
     mask, border_fragment_info = _strip_isolated_border_fragments(mask)
+    if _frame_cleared:
+        border_fragment_info = dict(border_fragment_info or {})
+        border_fragment_info["frame_line_px"] = int(_frame_cleared)
     mask, prior_info = apply_char_prior_cleanup(mask, char_prior)
     prior_conflict = prior_info.get("prior_decision") == "protected_over_budget_conflict"
     if border_fragment_info.get("removed", 0) > 0 or prior_info.get("prior_removed_noise", 0) > 0:

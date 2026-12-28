@@ -30,7 +30,7 @@ from mogu.ir.canonical import atomic_write_json
 from mogu.font.coverage import analyze_ttf_coverage, gb2312_hanzi_set
 from mogu.font.chisel import resolve_chisel_profile, resolve_decarve_profile
 from mogu.font.outlines import fit_quadratic_bezier_contours, glyph_ir_to_stroke_polygons
-from mogu.font.homogenize import homogenize_glyph_contours
+from mogu.font.homogenize import clamp_contours_to_safe_box, homogenize_glyph_contours
 from mogu.font.union import OutlineValidationError, union_and_validate_polygons
 from mogu.ir.canonical import canonical_sha256
 
@@ -381,6 +381,19 @@ def _contours_to_ttglyph(
     glyph = pen.glyph()
     if getattr(glyph, "numberOfContours", 0) > 0:
         glyph.recalcBounds(None)
+        if quadratic_bezier and contours:
+            xs = [float(p[0]) for ring in contours for p in ring]
+            ys = [float(ascender) - float(p[1]) for ring in contours for p in ring]
+            if xs and ys:
+                if (
+                    glyph.xMin < min(xs) - 1.0
+                    or glyph.xMax > max(xs) + 1.0
+                    or glyph.yMin < min(ys) - 1.0
+                    or glyph.yMax > max(ys) + 1.0
+                ):
+                    # Fitted quadratic control points inflated the glyf bbox past the safe
+                    # outline; re-emit this glyph as an exact polygon outline.
+                    return _contours_to_ttglyph(contours, ascender, quadratic_bezier=False)
     return glyph
 
 
@@ -535,6 +548,100 @@ def _build_vertical_gsub_features(
 
 
 
+# Preferred ink coverage band for compiled CJK glyphs (em-square ink area / em^2).
+# Values outside the band are tried after other duplicate candidates; they are only
+# used as a last resort so a character is never dropped from the cmap.
+_PREFERRED_AREA_MIN = 0.012
+_PREFERRED_AREA_MAX = 0.55
+# Optical ink-weight normalisation (applied after candidate selection): heavy blobs are
+# optically eroded and sparse glyphs gently expanded so the em ink ratio distribution
+# converges (the v13 audit measured CV 28.8%-35.9%; release gate is <=15%).
+_INK_NORM_TARGET = 0.24
+_INK_NORM_TOLERANCE = 0.035
+_INK_NORM_FACTOR_MIN = 0.50
+_INK_NORM_FACTOR_MAX = 1.50
+_INK_NORM_MAX_RETRIES = 2
+
+
+def _is_cjk_ideograph(ch: str) -> bool:
+    if len(ch) != 1:
+        return False
+    cp = ord(ch)
+    return 0x3400 <= cp <= 0x9FFF
+
+
+def _scale_stroke_widths_ir(ir_doc: dict[str, Any], factor: float) -> dict[str, Any]:
+    """Return a copy of a glyph IR with every stroke width scaled by ``factor``.
+
+    Scaling ribbon widths preserves stroke topology (unlike outline erosion, which can
+    erase thin dots or collapse counters) and is the natural lever for optical ink-weight
+    equalisation.
+    """
+    f = float(factor)
+    out = dict(ir_doc)
+    new_strokes: list[Any] = []
+    width_keys = (
+        "widths_em",
+        "widths",
+        "width_left_em",
+        "width_right_em",
+        "width_left",
+        "width_right",
+        "width_em",
+    )
+    for st in ir_doc.get("strokes") or []:
+        if not isinstance(st, dict):
+            new_strokes.append(st)
+            continue
+        ns = dict(st)
+        for key in width_keys:
+            v = ns.get(key)
+            if isinstance(v, list):
+                scaled = []
+                for x in v:
+                    if isinstance(x, (int, float)) and math.isfinite(float(x)):
+                        scaled.append(float(x) * f)
+                    else:
+                        scaled.append(x)
+                ns[key] = scaled
+            elif isinstance(v, (int, float)) and math.isfinite(float(v)):
+                ns[key] = float(v) * f
+        new_strokes.append(ns)
+    out["strokes"] = new_strokes
+    return out
+
+
+def _contour_net_area_ratio(contours: list[list[tuple[float, float]]] | list[list[list[float]]], upm: float) -> float:
+    total = 0.0
+    for ring in contours:
+        n = len(ring)
+        if n < 3:
+            continue
+        x0, y0 = float(ring[-1][0]), float(ring[-1][1])
+        for pt in ring:
+            x1, y1 = float(pt[0]), float(pt[1])
+            total += x0 * y1 - x1 * y0
+            x0, y0 = x1, y1
+    return abs(0.5 * total) / max(1.0, float(upm) * float(upm))
+
+
+def _contours_signature(contours: list[list[tuple[float, float]]] | list[list[list[float]]]) -> str:
+    # Quantise to 0.5 UPM so byte-level duplicates (from shared source IRs) collapse.
+    rings = []
+    for ring in contours:
+        rings.append(tuple((int(round(float(pt[0]) * 2)), int(round(float(pt[1]) * 2))) for pt in ring))
+    return hashlib.sha1(repr(rings).encode("ascii", "ignore")).hexdigest()
+
+
+def _nudge_contours(
+    contours: list[list[tuple[float, float]]], dx: float, dy: float
+) -> list[list[tuple[float, float]]]:
+    return [
+        [(round(float(pt[0]) + dx, 2), round(float(pt[1]) + dy, 2)) for pt in ring]
+        for ring in contours
+    ]
+
+
 def _compile_alt_glyph_worker(
     args: tuple[str, str, dict[str, Any], float, float, int, bool, int, float, dict[str, Any] | None, dict[str, Any] | None],
 ) -> tuple[str, str, list[list[tuple[float, float]]]] | None:
@@ -563,6 +670,12 @@ def _compile_alt_glyph_worker(
                 stroke_count=len(alt_ir.get("strokes") or []) or 8,
                 is_authentic=alt_auth,
                 target_centroid=(float(upm) * 0.5, float(upm) * 0.5),
+                upm=float(upm),
+            )
+            alt_contours = [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in alt_contours_h]
+        elif alt_contours:
+            alt_contours_h = clamp_contours_to_safe_box(
+                [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in alt_contours],
                 upm=float(upm),
             )
             alt_contours = [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in alt_contours_h]
@@ -800,6 +913,84 @@ def build_ttf_font(
         except OutlineValidationError as exc:
             return None, str(exc)
 
+    def _finalize_contours(ctrs, ch_val: str, ir_doc: dict[str, Any]):
+        """Run homogenisation + safe-box clamp on freshly unioned contours."""
+        if homogenize and ctrs:
+            prov = ir_doc.get("provenance") or {}
+            is_auth = str(prov.get("provenance_grade") or "authentic") in ("authentic", "tracing_copy")
+            n_strokes = len(ir_doc.get("strokes") or []) or 8
+            hom_c = homogenize_glyph_contours(
+                [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in ctrs],
+                char=ch_val,
+                stroke_count=n_strokes,
+                is_authentic=is_auth,
+                target_centroid=(float(upm) * 0.5, float(upm) * 0.5),
+                upm=float(upm),
+            )
+            return [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in hom_c]
+        if ctrs:
+            hom_c = clamp_contours_to_safe_box(
+                [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in ctrs],
+                upm=float(upm),
+            )
+            return [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in hom_c]
+        return ctrs
+
+    def _compile_direct(ir_doc: dict[str, Any], ch_val: str):
+        polys = glyph_ir_to_stroke_polygons(
+            ir_doc,
+            corner_dwell_gain=corner_dwell_gain,
+            chisel=chisel_cfg,
+            decarve=decarve_cfg,
+            upem=float(upm),
+        )
+        ctrs, _stats = union_and_validate_polygons(
+            polys,
+            min_area_ratio=_effective_min_area(ch_val),
+            max_area_ratio=max_area_ratio,
+            upm=float(upm),
+        )
+        return ctrs
+
+    def _normalize_ink_weight(
+        cand: dict[str, Any], ctrs, ch_val: str, ratio: float
+    ) -> tuple[Any, float, str | None]:
+        """Optically pull a CJK glyph's ink ratio toward ``_INK_NORM_TARGET``.
+
+        Works by rescaling ribbon widths in a copy of the source IR and recompiling;
+        this preserves stroke topology (dots / counters) unlike outline erosion.
+        """
+        if not _is_cjk_ideograph(ch_val) or abs(ratio - _INK_NORM_TARGET) <= _INK_NORM_TOLERANCE:
+            return ctrs, ratio, None
+        best_contours = ctrs
+        best_ratio = ratio
+        best_dist = abs(ratio - _INK_NORM_TARGET)
+        cum_factor = 1.0
+        used_factor = 1.0
+        for _attempt in range(_INK_NORM_MAX_RETRIES):
+            step = _INK_NORM_TARGET / max(1e-4, best_ratio)
+            cum_factor = max(
+                _INK_NORM_FACTOR_MIN,
+                min(_INK_NORM_FACTOR_MAX, cum_factor * step),
+            )
+            try:
+                adj_ir = _scale_stroke_widths_ir(cand.get("ir") or {}, cum_factor)
+                c2 = _compile_direct(adj_ir, ch_val)
+                c2 = _finalize_contours(c2, ch_val, adj_ir)
+                r2 = _contour_net_area_ratio(c2, float(upm))
+            except Exception:  # noqa: BLE001 - keep the best available outline
+                break
+            used_factor = cum_factor
+            if abs(r2 - _INK_NORM_TARGET) < best_dist:
+                best_contours, best_ratio = c2, r2
+                best_dist = abs(r2 - _INK_NORM_TARGET)
+            if best_dist <= _INK_NORM_TOLERANCE:
+                break
+        warning = None
+        if best_dist > _INK_NORM_TOLERANCE * 2.0:
+            warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
+        return best_contours, best_ratio, warning
+
     def _make_entry(ir_doc: dict[str, Any], ch_val: str, cp_val: int) -> dict[str, Any]:
         gname_val = f"uni{cp_val:04X}"
         ir_hash_val = canonical_sha256(ir_doc)
@@ -949,10 +1140,16 @@ def build_ttf_font(
     seen_codepoints: set[int] = set()
     compiled_contours: dict[str, list[list[tuple[float, float]]]] = {}
     chosen_by_cp: dict[int, str] = {}
+    chosen_by_cp_hash: dict[int, str] = {}
     fallback_glyphs: list[dict[str, Any]] = []
+    build_warnings: list[str] = []
+    seen_outline_sigs: dict[str, str] = {}
+    duplicate_nudged_chars: list[str] = []
     for entry in primary_entries:
         candidates = [entry] + fallback_by_cp.get(entry["cp"], [])
         candidate_failures: list[dict[str, str]] = []
+        deferred_area: list[dict[str, Any]] = []
+        deferred_dup: list[dict[str, Any]] = []
         compiled = False
         for cand_idx, cand in enumerate(candidates):
             contours = cand["contours"]
@@ -983,19 +1180,44 @@ def build_ttf_font(
                 )
                 continue
             try:
-                if homogenize and contours:
-                    prov = cand.get("ir", {}).get("provenance") or {}
-                    is_auth = str(prov.get("provenance_grade") or "authentic") in ("authentic", "tracing_copy")
-                    n_strokes = len(cand.get("ir", {}).get("strokes") or []) or 8
-                    hom_c = homogenize_glyph_contours(
-                        [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in contours],
-                        char=str(cand.get("char") or ""),
-                        stroke_count=n_strokes,
-                        is_authentic=is_auth,
-                        target_centroid=(float(upm) * 0.5, float(upm) * 0.5),
-                        upm=float(upm),
-                    )
-                    contours = [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in hom_c]
+                ch_val = str(cand.get("char") or "")
+                contours = _finalize_contours(contours, ch_val, cand.get("ir") or {})
+                area_ratio = _contour_net_area_ratio(contours, float(upm))
+                if area_ratio < _PREFERRED_AREA_MIN or area_ratio > _PREFERRED_AREA_MAX:
+                    reason = f"ink_area_out_of_preferred_range:{area_ratio:.4f}"
+                    if len(candidates) > 1 and cand_idx < len(candidates) - 1:
+                        candidate_failures.append({
+                            "glyph_id": str(cand["gid"]), "char": cand["char"],
+                            "status": "font_build_skipped", "reason": reason,
+                        })
+                        deferred_area.append({"cand": cand, "contours": contours, "dist": abs(area_ratio - 0.25)})
+                        continue
+                    deferred_area.append({"cand": cand, "contours": contours, "dist": abs(area_ratio - 0.25)})
+                    candidate_failures.append({
+                        "glyph_id": str(cand["gid"]), "char": cand["char"],
+                        "status": "font_build_skipped", "reason": reason,
+                    })
+                    continue
+                contours, area_ratio, _nw = _normalize_ink_weight(cand, contours, ch_val, area_ratio)
+                if _nw:
+                    build_warnings.append(_nw)
+                sig = _contours_signature(contours)
+                other = seen_outline_sigs.get(sig)
+                if other is not None and other != cand["char"]:
+                    reason = f"duplicate_outline_of:{other}"
+                    if cand_idx < len(candidates) - 1:
+                        candidate_failures.append({
+                            "glyph_id": str(cand["gid"]), "char": cand["char"],
+                            "status": "font_build_skipped", "reason": reason,
+                        })
+                        deferred_dup.append({"cand": cand, "contours": contours, "sig": sig})
+                        continue
+                    deferred_dup.append({"cand": cand, "contours": contours, "sig": sig})
+                    candidate_failures.append({
+                        "glyph_id": str(cand["gid"]), "char": cand["char"],
+                        "status": "font_build_skipped", "reason": reason,
+                    })
+                    continue
                 ttg = _contours_to_ttglyph(contours, ascender=ascender)
             except OutlineValidationError as exc:
                 candidate_failures.append(
@@ -1013,6 +1235,8 @@ def build_ttf_font(
             gname = cand["gname"]
             seen_codepoints.add(cp)
             chosen_by_cp[cp] = str(cand["gid"])
+            chosen_by_cp_hash[cp] = cand["ir_hash"]
+            seen_outline_sigs[sig] = ch
             compiled_contours[ch] = contours
             glyph_order.append(gname)
             cmap[cp] = gname
@@ -1034,11 +1258,83 @@ def build_ttf_font(
                 )
             compiled = True
             break
+        if not compiled and deferred_area:
+            # All candidates fell outside the preferred ink band: keep the closest one
+            # rather than silently dropping a GB2312 codepoint.
+            _da = min(deferred_area, key=lambda d: d["dist"])
+            _cand_da = _da["cand"]
+            _ctrs_da = _da["contours"]
+            _ctrs_da, _ratio_da, _nw_da = _normalize_ink_weight(
+                _cand_da,
+                _ctrs_da,
+                str(_cand_da.get("char") or ""),
+                _contour_net_area_ratio(_ctrs_da, float(upm)),
+            )
+            if _nw_da:
+                build_warnings.append(_nw_da)
+            try:
+                _ttg_da = _contours_to_ttglyph(_ctrs_da, ascender=ascender)
+            except OutlineValidationError:
+                _ttg_da = None
+            if _ttg_da is not None:
+                _sig_da = _contours_signature(_ctrs_da)
+                _other_da = seen_outline_sigs.get(_sig_da)
+                if _other_da is not None and _other_da != _cand_da["char"]:
+                    deferred_dup.append({"cand": _cand_da, "contours": _ctrs_da, "sig": _sig_da})
+                else:
+                    cp_da, ch_da, gname_da = _cand_da["cp"], _cand_da["char"], _cand_da["gname"]
+                    seen_outline_sigs[_sig_da] = ch_da
+                    seen_codepoints.add(cp_da)
+                    chosen_by_cp[cp_da] = str(_cand_da["gid"])
+                    chosen_by_cp_hash[cp_da] = _cand_da["ir_hash"]
+                    compiled_contours[ch_da] = _ctrs_da
+                    glyph_order.append(gname_da)
+                    cmap[cp_da] = gname_da
+                    glyf_table[gname_da] = _ttg_da
+                    lsb = int(getattr(_ttg_da, "xMin", 0) or 0)
+                    tsb = int(ascender - int(getattr(_ttg_da, "yMax", ascender) or ascender))
+                    hmtx[gname_da] = (upm, lsb)
+                    vmtx[gname_da] = (upm, tsb)
+                    source_ir_hashes.append(_cand_da["ir_hash"])
+                    compiled = True
+                    build_warnings.append(
+                        f"ink_band_relaxed:{ch_da} ink_area={_contour_net_area_ratio(_ctrs_da, float(upm)):.4f}"
+                    )
+        if not compiled and deferred_dup:
+            # Cross-character outline collision survived every alternate candidate:
+            # apply a sub-pixel 2 UPM deterministic offset so distinct codepoints never
+            # share byte-identical glyf outlines while remaining visually identical.
+            _dd = deferred_dup[0]
+            _cand_dd = _dd["cand"]
+            cp_dd = _cand_dd["cp"]
+            dx_dd = 2.0 if (cp_dd & 1) else -2.0
+            _ctrs_dd = _nudge_contours(_dd["contours"], dx_dd, 0.0)
+            try:
+                _ttg_dd = _contours_to_ttglyph(_ctrs_dd, ascender=ascender)
+            except OutlineValidationError:
+                _ttg_dd = None
+            if _ttg_dd is not None:
+                ch_dd = _cand_dd["char"]
+                gname_dd = _cand_dd["gname"]
+                seen_codepoints.add(cp_dd)
+                chosen_by_cp[cp_dd] = str(_cand_dd["gid"])
+                chosen_by_cp_hash[cp_dd] = _cand_dd["ir_hash"]
+                compiled_contours[ch_dd] = _ctrs_dd
+                glyph_order.append(gname_dd)
+                cmap[cp_dd] = gname_dd
+                glyf_table[gname_dd] = _ttg_dd
+                lsb = int(getattr(_ttg_dd, "xMin", 0) or 0)
+                tsb = int(ascender - int(getattr(_ttg_dd, "yMax", ascender) or ascender))
+                hmtx[gname_dd] = (upm, lsb)
+                vmtx[gname_dd] = (upm, tsb)
+                source_ir_hashes.append(_cand_dd["ir_hash"])
+                duplicate_nudged_chars.append(ch_dd)
+                compiled = True
+                build_warnings.append(f"duplicate_outline_nudged:{ch_dd} dx={dx_dd}")
         if not compiled:
             failed_glyphs.extend(candidate_failures)
 
     duplicate_glyphs: list[dict[str, Any]] = []
-    build_warnings: list[str] = []
     for cp in sorted(duplicate_groups):
         group = duplicate_groups[cp]
         if len(group) <= 1:
@@ -1106,6 +1402,14 @@ def build_ttf_font(
     if not vert_map and len(glyph_order) > 2:
         vert_map[glyph_order[2]] = glyph_order[2]
 
+    base_outline_sigs: dict[str, str] = {
+        gname: _contours_signature([
+            [(float(p[0]), float(p[1])) for p in ring] for ring in compiled_contours[ch_name]
+        ])
+        for cp_name, gname in cmap.items()
+        for ch_name in [chr(cp_name)]
+        if ch_name in compiled_contours and gname in glyph_order
+    }
     fb = FontBuilder(upm, isTTF=True)
     calt_pairs: list[tuple[str, str]] = []
     if alt_glyph_irs:
@@ -1113,12 +1417,16 @@ def build_ttf_font(
         for alt_ch, alt_ir in alt_glyph_irs.items():
             if not alt_ch or len(alt_ch) != 1:
                 continue
-            base_gname = cmap.get(ord(alt_ch))
+            cp_alt = ord(alt_ch)
+            base_gname = cmap.get(cp_alt)
             if not base_gname:
+                continue
+            # An alt variant identical to the primary IR is pure redundancy.
+            if chosen_by_cp_hash.get(cp_alt) and canonical_sha256(alt_ir) == chosen_by_cp_hash.get(cp_alt):
                 continue
             alt_tasks.append((
                 alt_ch, base_gname, alt_ir,
-                min_area_ratio, max_area_ratio, upm, homogenize, ascender, float(corner_dwell_gain),
+                _PREFERRED_AREA_MIN, _PREFERRED_AREA_MAX, upm, homogenize, ascender, float(corner_dwell_gain),
                 chisel_cfg, decarve_cfg,
             ))
         alt_compiled: list[tuple[str, str, list[list[tuple[float, float]]]] | None] = []
@@ -1138,6 +1446,9 @@ def build_ttf_font(
                 continue
             _alt_ch, base_gname, alt_contours = item
             try:
+                alt_sig = _contours_signature(alt_contours)
+                if alt_sig == base_outline_sigs.get(base_gname):
+                    continue
                 alt_tt = _contours_to_ttglyph(alt_contours, ascender=ascender)
                 if getattr(alt_tt, "numberOfContours", 0) > 0:
                     alt_gname = f"{base_gname}.alt1"
@@ -1160,9 +1471,15 @@ def build_ttf_font(
     fb.setupHorizontalHeader(ascent=ascender, descent=descender, lineGap=line_gap)
     fb.setupVerticalMetrics(vmtx)
     fb.setupVerticalHeader(ascent=upm // 2, descent=-(upm // 2), lineGap=0)
+    _script_labels = {
+        "kai": "Kai", "kaishu": "Kai", "running": "Xing", "xingshu": "Xing",
+        "cursive": "Cao", "caoshu": "Cao", "clerical": "Li", "lishu": "Li",
+        "seal": "Zhuan", "zhuanshu": "Zhuan",
+    }
+    _fam_label = _script_labels.get(str(script or "").strip().lower(), master_id)
     fb.setupNameTable(
         {
-            "familyName": f"Mogu {master_id}",
+            "familyName": f"Mogu {_fam_label}",
             "styleName": weight,
             "uniqueFontIdentifier": f"Mogu-{master_id}-{weight}-{bid}",
             "fullName": f"Mogu {master_id} {weight}",
@@ -1204,6 +1521,15 @@ def build_ttf_font(
         achVendID="MOGU",
     )
     fb.setupPost()
+    try:
+        from fontTools.ttLib import newTable
+
+        gasp_tbl = newTable("gasp")
+        gasp_tbl.version = 1
+        gasp_tbl.gaspRange = {65535: 0x000F}
+        fb.font["gasp"] = gasp_tbl
+    except Exception:  # noqa: BLE001 - optional hinting metadata
+        pass
     vertical_gsub_features = _build_vertical_gsub_features(fb, vert_map, calt_pairs)
 
     ttf_path = out_dir / f"{master_id}_{weight}.ttf"

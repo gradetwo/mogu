@@ -250,12 +250,15 @@ def test_l1_strict_script_filters_wrong_count_and_selects_best_reference(tmp_pat
     assert rec["strokes"][0]["centerline_mean_em"][0][0] > 202.0
 
     # Only wrong-count observations remain -> strict script falls back to assembled.
-    # Unknown components must stay blank (recorded in fallback_components) rather than
-    # fabricating synthetic strokes that turn an unresolved glyph into a black bar.
+    # Unknown components get a thin lane-distributed scaffold (v14 audit fix) so a
+    # whole radical is not silently dropped; thickness stays <= 26 UPM (no black bars).
     source2, n_obs2, payload2, _ = _category_build_char_record(row, locs[:1], **kwargs)
     rec2 = json.loads(payload2)
-    assert source2 == "assembled" and n_obs2 == 0 and len(rec2["strokes"]) == 0
-    assert rec2["evidence"]["fallback_components"]
+    assert source2 == "assembled" and n_obs2 == 0
+    assert len(rec2["strokes"]) == 2
+    assert all(float(s.get("width_mean_em") or 0) <= 40.0 for s in rec2["strokes"])
+    fbs = rec2["evidence"]["fallback_components"]
+    assert fbs and all(int(x.get("drawn_strokes") or 0) > 0 for x in fbs)
 
 
 def test_stage1_cleaned_mask_recovers_noisy_speck_glyph() -> None:

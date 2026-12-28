@@ -95,6 +95,7 @@ def _union_via_shapely(
     cleanup_radius: float,
     simplify_tol: float,
     ring_min: float,
+    min_island_area: float = 0.0,
 ) -> list[list[tuple[float, float]]]:
     """Vectorized GEOS C++ boolean union + morphological opening + topology-preserving simplify."""
     raw_polys: list[Any] = []
@@ -125,6 +126,13 @@ def _union_via_shapely(
     geoms = _extract_polygon_geoms(merged)
     if not geoms:
         raise OutlineValidationError("Boolean union produced zero non-degenerate contours")
+    # Drop tiny disconnected islands (paper-grain specks / stray ink dots) when the
+    # glyph has a real main body; keep every component if the whole glyph is a single
+    # dot/short stroke.
+    if min_island_area > 0.0 and len(geoms) > 1:
+        kept_geoms = [pg for pg in geoms if pg.area >= float(min_island_area)]
+        if kept_geoms:
+            geoms = kept_geoms
 
     # Apply morphological opening (erode then dilate) per merged component to strip
     # hairline spurs / paper-fibre spikes while preserving thin valid strokes.
@@ -283,6 +291,7 @@ def union_and_validate_polygons(
     upm: float = 1000.0,
     cleanup_radius: float = 0.6,
     min_ring_area: float = 0.0,
+    min_island_area: float | None = None,
 ) -> tuple[list[list[tuple[float, float]]], dict[str, Any]]:
     """Union stroke polygons via vectorized GEOS (Shapely 2.x) and validate geometry."""
     if not polygons:
@@ -291,6 +300,11 @@ def union_and_validate_polygons(
     upm_val = max(1.0, float(upm))
     r_clean = float(cleanup_radius) if cleanup_radius and cleanup_radius > 0 else 0.0
     ring_min = float(min_ring_area) if min_ring_area and min_ring_area > 0 else upm_val * upm_val * 0.00003
+    island_min = (
+        float(min_island_area)
+        if min_island_area is not None and min_island_area >= 0
+        else upm_val * upm_val * 0.00012
+    )
 
     try:
         contours = _union_via_shapely(
@@ -298,6 +312,7 @@ def union_and_validate_polygons(
             cleanup_radius=r_clean,
             simplify_tol=simplify_tol,
             ring_min=ring_min,
+            min_island_area=island_min,
         )
     except OutlineValidationError:
         raise

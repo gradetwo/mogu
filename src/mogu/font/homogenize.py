@@ -145,6 +145,54 @@ def compute_hybrid_optical_gravity(
     )
 
 
+def clamp_contours_to_safe_box(
+    contours: list[list[list[float]]],
+    *,
+    x_bounds: tuple[float, float] = (40.0, 960.0),
+    y_bounds: tuple[float, float] = (40.0, 960.0),
+    upm: float = 1000.0,
+) -> list[list[list[float]]]:
+    """Uniformly fit glyph contours inside a typographic safe box.
+
+    Observed calligraphy IRs are normalised so their tight ink box spans the full
+    0..1000 em frame; ribbon stroke widths and optical centering can then push
+    coordinates past the em box (x<0 / x>1000, y>ascender / y<descender).  This
+    final guard scales (never enlarges) and centres every glyph so all points stay
+    inside ``x_bounds`` x ``y_bounds``.  IR coordinates are y-down (0..1000), so the
+    TTF-safe box x in [40, 960], y_ttf in [-80, 840] maps to y_ir in [40, 960] for
+    the default 880 / -120 hhea metrics (y_ttf = ascender - y_ir).
+    """
+    if not contours:
+        return contours
+    arrs, pts = _prepare_contours(contours)
+    if len(pts) < 3 or not np.all(np.isfinite(pts)):
+        return contours
+    x0, y0 = float(np.min(pts[:, 0])), float(np.min(pts[:, 1]))
+    x1, y1 = float(np.max(pts[:, 0])), float(np.max(pts[:, 1]))
+    bw, bh = max(1e-6, x1 - x0), max(1e-6, y1 - y0)
+    bx0, bx1 = float(x_bounds[0]), float(x_bounds[1])
+    by0, by1 = float(y_bounds[0]), float(y_bounds[1])
+    bw_box, bh_box = max(1.0, bx1 - bx0), max(1.0, by1 - by0)
+    scale = min(1.0, bw_box / bw, bh_box / bh)
+    src_cx, src_cy = (x0 + x1) * 0.5, (y0 + y1) * 0.5
+    dst_cx, dst_cy = (bx0 + bx1) * 0.5, (by0 + by1) * 0.5
+    # If the glyph already fits the safe box we still snap its ink centre to the
+    # em visual centre so vertical position is consistent across the whole font.
+    out: list[list[list[float]]] = []
+    for arr in arrs:
+        if len(arr) == 0:
+            out.append([])
+            continue
+        scaled = np.empty_like(arr)
+        scaled[:, 0] = np.round((arr[:, 0] - src_cx) * scale + dst_cx, 2)
+        scaled[:, 1] = np.round((arr[:, 1] - src_cy) * scale + dst_cy, 2)
+        nxt = scaled.tolist()
+        if nxt and len(nxt) > 1 and nxt[0] == nxt[-1]:
+            nxt = nxt[:-1]
+        out.append(nxt)
+    return out
+
+
 def homogenize_glyph_contours(
     contours: list[list[list[float]]],
     *,
@@ -226,4 +274,4 @@ def homogenize_glyph_contours(
         scaled[:, 1] += off_y
         np.round(scaled[:, 1], 2, out=scaled[:, 1])
         out.append(scaled.tolist())
-    return out
+    return clamp_contours_to_safe_box(out, upm=upm)

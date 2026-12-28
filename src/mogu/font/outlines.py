@@ -546,6 +546,42 @@ def _point_to_seg_dist(pt: tuple[float, float], a: tuple[float, float], b: tuple
     return math.hypot(pt[0] - (a[0] + t * dx), pt[1] - (a[1] + t * dy))
 
 
+def _fitted_ring_bbox_ok(fitted_ring: list[tuple[float, float, bool]], ring: Any, tol: float = 0.75) -> bool:
+    """Guard against quadratic control-point overshoot.
+
+    A quadratic off-curve control point may extrapolate far outside the source
+    polygon for tight cusp spans (e.g. ``C = 2*mid - 0.5*(p0+p2)``), inflating the
+    glyf bounding box well past the em-safe box even though the curve itself is
+    close to the polygon.  Reject any fitted ring whose control points leave the
+    source contour bbox by more than ``tol`` UPM so the caller can fall back to a
+    plain polygon outline for that ring.
+    """
+    src = np.asarray(ring, dtype=np.float64)
+    if src.ndim != 2 or src.shape[0] < 3:
+        return True
+    x0, y0 = float(np.min(src[:, 0])), float(np.min(src[:, 1]))
+    x1, y1 = float(np.max(src[:, 0])), float(np.max(src[:, 1]))
+    for px, py, _on in fitted_ring:
+        if px < x0 - tol or px > x1 + tol or py < y0 - tol or py > y1 + tol:
+            return False
+    return True
+
+
+def _polygon_ring_points(ring: Any) -> list[tuple[float, float, bool]]:
+    """Emit a contour ring as on-curve polygon points (deduped, rounded)."""
+    arr = np.asarray(ring, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 3:
+        return []
+    pts: list[tuple[float, float, bool]] = []
+    for x, y in arr[:, :2].tolist():
+        p = (round(float(x), 2), round(float(y), 2), True)
+        if not pts or (pts[-1][0], pts[-1][1]) != (p[0], p[1]):
+            pts.append(p)
+    if len(pts) > 1 and (pts[0][0], pts[0][1]) == (pts[-1][0], pts[-1][1]):
+        pts.pop()
+    return pts
+
+
 def fit_quadratic_bezier_contours(
     contours: list[list[list[float]]],
     *,
@@ -556,14 +592,20 @@ def fit_quadratic_bezier_contours(
 
     Returns contours of ``(x, y, on_curve)`` tuples. Sharp corners / brush tips (> cusp_angle_deg)
     are locked as on-curve anchor knots; smooth interior runs are fitted with quadratic control
-    points within ``max_err_upm``.
+    points within ``max_err_upm``. Any ring whose fitted control points overshoot the source
+    contour bounding box is emitted as a plain polygon ring instead (no bbox inflation).
     """
     fitted: list[list[tuple[float, float, bool]]] = []
     for ring in contours:
         native_ring = fit_quad_bezier_ring_native(ring, cusp_angle_deg=cusp_angle_deg, max_err_upm=max_err_upm)
         if native_ring is not None:
             if len(native_ring) >= 3:
-                fitted.append(native_ring)
+                if _fitted_ring_bbox_ok(native_ring, ring):
+                    fitted.append(native_ring)
+                else:
+                    poly_ring = _polygon_ring_points(ring)
+                    if len(poly_ring) >= 3:
+                        fitted.append(poly_ring)
             continue
         arr = np.asarray(ring, dtype=np.float64)
         if arr.ndim != 2 or arr.shape[0] < 3 or arr.shape[1] < 2:
@@ -661,7 +703,12 @@ def fit_quadratic_bezier_contours(
                     stack.append((seg[: worst_k + 1], False))
 
         if len(out_ring) >= 3:
-            fitted.append(out_ring)
+            if _fitted_ring_bbox_ok(out_ring, ring):
+                fitted.append(out_ring)
+            else:
+                poly_ring = _polygon_ring_points(ring)
+                if len(poly_ring) >= 3:
+                    fitted.append(poly_ring)
     return fitted
 
 

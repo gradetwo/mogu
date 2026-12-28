@@ -874,7 +874,10 @@ def _enforce_stroke_count(
         work.sort(key=lambda c: c["length"], reverse=True)
         while len(work) > max_target:
             smallest = min(range(len(work)), key=lambda k: work[k]["length"])
-            tiny_limit = max(5.0, 0.035 * work[0]["length"])
+            # Absolute floor (2 px on the 128 px canvas == ~18 UPM) so short dot/ti
+            # strokes of a narrow left radical (钅/亻/扌) are never deleted merely because
+            # the right half of the character is long.
+            tiny_limit = 2.0
             if work[smallest]["length"] > tiny_limit:
                 break
             work.pop(smallest)
@@ -927,7 +930,7 @@ def _enforce_stroke_count(
         if pass_idx < len(merge_passes) - 1:
             # Drop tiny residual fragments before trying the relaxed gap pass.
             while len(work) > max_target:
-                if work[-1]["length"] > max(7.0, 0.05 * work[0]["length"]):
+                if work[-1]["length"] > 3.0:
                     break
                 work.pop()
                 meta["drops"] += 1
@@ -936,7 +939,9 @@ def _enforce_stroke_count(
     if len(work) > max_target:
         work.sort(key=lambda c: c["length"], reverse=True)
         while len(work) > max_target and len(work) > 1:
-            stop_len = max(12.0, 0.12 * work[0]["length"]) if strict else max(14.0, 0.12 * work[0]["length"])
+            # Never discard a chain long enough to be a real short stroke (dot, ti,
+            # short heng ~ 20-40 UPM); only 3 px (~28 UPM) noise flecks may go.
+            stop_len = 3.0
             if work[-1]["length"] > stop_len:
                 break
             work.pop()

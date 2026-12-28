@@ -49,6 +49,63 @@ from mogu.stats.component_templates import (
 from mogu.store.repository import Repository
 
 # Canonical slot bounding boxes in 1000x1000 em square for each IDS operator
+# Hand-curated thin skeletons for standalone GB2312 radicals whose L0 chassis
+# stroke priors or IDS decomposition are wrong (e.g. 彐 was described as two
+# vertical bars across one horizontal -> rendered like 廾, 巛 as two竖一横,
+# 衤 with an oversized horizontal).  Used only when the character has zero
+# observed glyphs (assembled branch), as the last-resort geometric scaffold.
+_EXPLICIT_SKELETON_STROKES: dict[str, list[tuple[str, list[list[float]]]]] = {
+    "彐": [
+        ("heng", [[170.0, 190.0], [830.0, 190.0]]),   # 横折·上横
+        ("shu", [[830.0, 190.0], [800.0, 810.0]]),    # 横折·右竖
+        ("heng", [[170.0, 500.0], [800.0, 500.0]]),   # 中横
+        ("heng", [[140.0, 810.0], [800.0, 810.0]]),   # 底横
+    ],
+    "巛": [
+        ("pie", [[300.0, 140.0], [250.0, 500.0], [220.0, 860.0]]),
+        ("pie", [[520.0, 140.0], [470.0, 500.0], [440.0, 860.0]]),
+        ("pie", [[740.0, 140.0], [690.0, 500.0], [660.0, 860.0]]),
+    ],
+    "衤": [
+        ("dian", [[430.0, 110.0], [485.0, 215.0]]),                   # 点
+        ("heng", [[230.0, 325.0], [650.0, 300.0], [250.0, 465.0], [210.0, 545.0]]),  # 横撇
+        ("shu", [[335.0, 430.0], [335.0, 860.0]]),                    # 竖
+        ("pie", [[560.0, 455.0], [440.0, 860.0]]),                    # 撇
+        ("dian", [[635.0, 515.0], [755.0, 645.0]]),                   # 点
+    ],
+}
+
+
+def _explicit_skeleton_strokes(ch: str, stroke_stats: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Build thin-skeleton stroke dicts for a curated radical, or ``[]`` if unknown."""
+    spec = _EXPLICIT_SKELETON_STROKES.get(ch)
+    if not spec:
+        return []
+    out: list[dict[str, Any]] = []
+    for kind, pts in spec:
+        w = 27.0
+        try:
+            st = (stroke_stats or {}).get(kind) or {}
+            wm = st.get("width_mean_em") or {}
+            if isinstance(wm, dict) and wm.get("median") is not None:
+                w = float(wm["median"])
+        except (TypeError, ValueError, AttributeError):
+            pass
+        w = max(9.0, min(34.0, w))
+        out.append({
+            "index": len(out) + 1,
+            "kind": kind,
+            "slot": 0,
+            "n": 0,
+            "centerline_mean_em": [[round(float(x), 2), round(float(y), 2)] for x, y in pts],
+            "centerline_std_em": 0.0,
+            "width_mean_em": round(w, 2),
+            "fallback": True,
+            "pca_modes": [],
+        })
+    return out
+
+
 OP_SLOT_LAYOUTS: dict[str, list[list[float]]] = {
     "single": [[120.0, 110.0, 880.0, 890.0]],
     "⿰": [[95.0, 110.0, 465.0, 890.0], [495.0, 110.0, 905.0, 890.0]],
@@ -616,7 +673,7 @@ def _fallback_component_strokes(
     # strokes all look "shu" from the host char), a pure prior-driven scaffold
     # degenerates into a barcode.  Mix basic kinds in that case while preserving
     # the requested number of strokes.
-    use_prior_kinds = len({str(k) for k in (priors or [])}) > 1
+    use_prior_kinds = bool(priors) and (len({str(k) for k in priors}) > 1 or draw_n == 1)
     mixed_kinds = ("heng", "shu", "pie", "na")
     out: list[dict[str, Any]] = []
     for j in range(draw_n):
@@ -1069,20 +1126,42 @@ def _category_build_char_record(
                 str(priors[(prior_cursor + j) % len(priors)]) if priors else "heng"
                 for j in range(take_n)
             ]
-            # No template and no decomposable chassis children: do NOT invent fake
-            # strokes from the global prior (that was the source of black bars and
-            # non-stroke artifacts in the compiled font).  Leave the component blank
-            # and lower confidence; downstream QA/ledgers can see the exact gap.
+            # No template and no decomposable chassis children.  Instead of leaving the
+            # whole component blank (which produced characters missing entire radicals,
+            # e.g. 彐/巛/衤 absent from GB2312 coverage and 薤/蔺 reduced to 艹), draw a
+            # thin lane-distributed scaffold from the chassis stroke-order priors.
+            # Thickness is capped at 9-26 UPM so unknown radicals stay open rather than
+            # becoming black blobs, and the gap is still auditable via evidence.
+            scaffold = _fallback_component_strokes(
+                rad, idx_c, comp_boxes[idx_c], prior_slice, stroke_stats, overall_width
+            )
+            out_strokes.extend(scaffold)
             fallback_components.append({
                 "component": rad,
                 "slot": sl,
                 "slot_index": idx_c,
                 "requested_strokes": take_n,
-                "drawn_strokes": 0,
-                "reason": "no_template_or_decomposable_chassis",
+                "drawn_strokes": len(scaffold),
+                "reason": "thin_scaffold_no_template",
+                "scaffold": True,
             })
             prior_cursor += take_n
             remaining_left = max(1, remaining_left - 1)
+        # Curated override for standalone radicals whose chassis priors / IDS are
+        # structurally wrong (彐/巛/衤): substitute a hand-checked thin skeleton.
+        _explicit_strokes = _explicit_skeleton_strokes(ch, stroke_stats)
+        if _explicit_strokes:
+            out_strokes = _explicit_strokes
+            template_hits = []
+            fallback_components = [{
+                "component": ch,
+                "slot": "single",
+                "slot_index": 0,
+                "requested_strokes": len(out_strokes),
+                "drawn_strokes": len(out_strokes),
+                "reason": "explicit_curated_skeleton",
+                "scaffold": True,
+            }]
         for si_out, st_out in enumerate(out_strokes):
             st_out["index"] = si_out + 1
 
@@ -1336,6 +1415,7 @@ def build_category_skeleton(
     fp = hashlib.sha256()
     fp.update(json.dumps({
         "version": version,
+        "skeleton_logic_rev": 2,
         "full_charset": bool(full_charset),
         "min_confidence": float(cfg.gates.skeleton_min_confidence),
         "provenance_weights": {str(k): float(v) for k, v in sorted(dict(cfg.provenance_weights).items())},

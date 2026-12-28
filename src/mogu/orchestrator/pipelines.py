@@ -1662,6 +1662,10 @@ def run_font_pipeline(
                             _ir = repo.load_ir(_cand)
                         except Exception:  # noqa: BLE001
                             continue
+                        # Guard against shared IR files / mislabelled rows: a borrowed
+                        # glyph must actually belong to the character being filled.
+                        if str(_ir.get("char") or "") != _ch:
+                            continue
                         if not is_geometry_acceptable_for_font(
                             _ir, script=resolved_style, min_score=min_geometry_score
                         ):
@@ -1732,16 +1736,27 @@ def run_font_pipeline(
                 "skeleton_bridged_count": skeleton_bridged_count,
             },
         )
+        from mogu.ir.canonical import canonical_sha256 as _canon_sha
+
+        def _pick_alt_ir(vars_list: list[dict[str, Any]]) -> dict[str, Any] | None:
+            if len(vars_list) < 2:
+                return None
+            primary_hash = _canon_sha(vars_list[0])
+            for _v in vars_list[1:]:
+                if _canon_sha(_v) != primary_hash:
+                    return _v
+            return None
+
         by_char_variants: dict[str, list[dict[str, Any]]] = {}
         for g_ir in glyph_irs:
             ch_k = str(g_ir.get("char") or "")
             if len(ch_k) == 1:
                 by_char_variants.setdefault(ch_k, []).append(g_ir)
-        alt_glyph_irs = {
-            ch_k: vars_list[1]
-            for ch_k, vars_list in by_char_variants.items()
-            if len(vars_list) >= 2
-        }
+        alt_glyph_irs: dict[str, dict[str, Any]] = {}
+        for ch_k, vars_list in by_char_variants.items():
+            picked = _pick_alt_ir(vars_list)
+            if picked is not None:
+                alt_glyph_irs[ch_k] = picked
         physics_prior = None
         try:
             style_pack = _load_style_pack(cfg, master_id)
@@ -1851,12 +1866,22 @@ def run_font_pipeline(
                     break
                 q_set = set(q_chars)
                 kept_irs = [ir for ir in glyph_irs if str(ir.get("char") or "") not in q_set]
+                # Do not drop the codepoint: substitute the L1 skeleton fallback for the
+                # quarantined glyph so GB2312 coverage never shrinks.
+                for _qch in q_chars:
+                    _fb = skeleton_fallback_irs.get(_qch)
+                    if isinstance(_fb, dict):
+                        kept_irs.append(json.loads(json.dumps(_fb)))
                 kept_by_char: dict[str, list[dict[str, Any]]] = {}
                 for g_ir in kept_irs:
                     ch_k = str(g_ir.get("char") or "")
                     if len(ch_k) == 1:
                         kept_by_char.setdefault(ch_k, []).append(g_ir)
-                kept_alts = {ch_k: vs[1] for ch_k, vs in kept_by_char.items() if len(vs) >= 2}
+                kept_alts = {}
+                for ch_k, vs in kept_by_char.items():
+                    _p = _pick_alt_ir(vs)
+                    if _p is not None:
+                        kept_alts[ch_k] = _p
                 rebuilt = build_ttf_font(
                     cfg,
                     master_id=master_id,
