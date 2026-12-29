@@ -221,6 +221,71 @@ def _rasterize_strokes(
     return np.asarray(img, dtype=np.uint8) > 0
 
 
+def _normalize_polylines_to_grid(
+    lines: list[list[list[float]]],
+    *,
+    size: int = 64,
+    margin: float | None = None,
+    preserve_aspect: bool = True,
+) -> list[list[list[float]]] | None:
+    """Uniformly scale+center polylines into the raster grid (shape-only comparison).
+
+    Observed/master glyphs are normalized to fill the em box (~900x900), while
+    MakeMeAHanzi canonical medians have smaller native proportions (e.g. 口 is
+    ~445x381).  Comparing raw em coordinates therefore penalizes healthy observed
+    glyphs and blurs Simplified/Traditional differences.  This helper maps both
+    sides by a single uniform scale + translation, preserving aspect ratio and
+    topology while removing absolute em-box occupancy.
+    """
+    all_pts = [p for line in lines for p in line]
+    if not all_pts:
+        return None
+    xs = [float(p[0]) for p in all_pts]
+    ys = [float(p[1]) for p in all_pts]
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    span = max(x1 - x0, y1 - y0)
+    if margin is None:
+        margin = float(max(2.0, size * 0.065))
+    usable = max(1.0, float(size) - 2.0 * margin)
+    scale_x = usable / max(1e-6, x1 - x0)
+    scale_y = usable / max(1e-6, y1 - y0)
+    if preserve_aspect:
+        uniform = usable / span if span > 1e-6 else 1.0
+        scale_x = scale_y = uniform
+    cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    half = 0.5 * float(size)
+    out: list[list[list[float]]] = []
+    for line in lines:
+        if len(line) < 2:
+            continue
+        out.append([
+            [
+                round((float(p[0]) - cx) * scale_x + half, 3),
+                round((float(p[1]) - cy) * scale_y + half, 3),
+            ]
+            for p in line
+        ])
+    return out or None
+
+
+def _rasterize_grid_strokes(
+    strokes: list[list[list[float]]],
+    *,
+    size: int = 64,
+    width: float = 3.0,
+) -> np.ndarray | None:
+    """Rasterize polylines already expressed in grid coordinates."""
+    from PIL import Image, ImageDraw
+
+    img = Image.new("L", (size, size), 0)
+    draw = ImageDraw.Draw(img)
+    for pts in strokes:
+        if len(pts) >= 2:
+            draw.line([(p[0], p[1]) for p in pts], fill=255, width=max(1, int(round(width))), joint="curve")
+    arr = np.asarray(img, dtype=np.uint8) > 0
+    return arr if arr.any() else None
+
+
 @lru_cache(maxsize=8192)
 def _canonical_raster_and_edt(ch: str, size: int, width: float) -> tuple[np.ndarray, np.ndarray] | None:
     from scipy.ndimage import distance_transform_edt
@@ -234,21 +299,47 @@ def _canonical_raster_and_edt(ch: str, size: int, width: float) -> tuple[np.ndar
     return a, distance_transform_edt(~a)
 
 
+@lru_cache(maxsize=8192)
+def _canonical_normalized_raster_and_edt(
+    ch: str, size: int, width: float, margin_key: int, preserve_aspect: bool = True
+) -> tuple[np.ndarray, np.ndarray] | None:
+    from scipy.ndimage import distance_transform_edt
+
+    ref = canonical_centerlines(ch)
+    if not ref:
+        return None
+    margin = float(margin_key) / 100.0 if margin_key >= 0 else None
+    norm = _normalize_polylines_to_grid(
+        [pts for _, pts in ref], size=size, margin=margin, preserve_aspect=preserve_aspect
+    )
+    if not norm:
+        return None
+    a = _rasterize_grid_strokes(norm, size=size, width=width)
+    if a is None:
+        return None
+    return a, distance_transform_edt(~a)
+
+
 def canonical_chamfer_distance(
     ch: str,
     strokes: list[dict[str, Any]],
     size: int = 64,
     width: float = 3.0,
+    *,
+    normalize: bool = False,
+    preserve_aspect: bool = True,
 ) -> float | None:
-    """Symmetric Chamfer distance (in 64px grid cells) between an IR and canonical medians."""
+    """Symmetric Chamfer distance (in 64px grid cells) between an IR and canonical medians.
+
+    With ``normalize=True`` both shapes are uniformly centered/scaled to the grid
+    (translation + uniform scale invariant), so healthy observed glyphs scaled to
+    the em box are not rejected against smaller canonical medians and Traditional
+    forms remain clearly closer to their Traditional canonical scaffold.
+    """
     from scipy.ndimage import distance_transform_edt
 
     if not strokes:
         return None
-    cached = _canonical_raster_and_edt(ch, size, width)
-    if cached is None:
-        return None
-    a, da = cached
     cand = [
         st.get("centerline_mean_em") or st.get("centerline_em") or []
         for st in strokes
@@ -256,6 +347,28 @@ def canonical_chamfer_distance(
     cand = [pts for pts in cand if len(pts) >= 2]
     if not cand:
         return None
+    if normalize:
+        margin = float(max(2.0, size * 0.065))
+        cached = _canonical_normalized_raster_and_edt(
+            ch, size, width, int(round(margin * 100)), preserve_aspect
+        )
+        if cached is None:
+            return None
+        a, da = cached
+        norm_cand = _normalize_polylines_to_grid(
+            cand, size=size, margin=margin, preserve_aspect=preserve_aspect
+        )
+        if not norm_cand:
+            return None
+        b = _rasterize_grid_strokes(norm_cand, size=size, width=width)
+        if b is None:
+            return None
+        db = distance_transform_edt(~b)
+        return float(0.5 * (da[b].mean() + db[a].mean()))
+    cached = _canonical_raster_and_edt(ch, size, width)
+    if cached is None:
+        return None
+    a, da = cached
     b = _rasterize_strokes(cand, size=size, width=width)
     if not b.any():
         return None
@@ -378,6 +491,8 @@ def canonical_simplified_traditional_distances(
     *,
     size: int = 64,
     width: float = 3.0,
+    normalize: bool = False,
+    preserve_aspect: bool = True,
 ) -> tuple[float | None, float | None]:
     """Return symmetric Chamfer distances from ``strokes`` to Simplified/Traditional medians.
 
@@ -386,12 +501,16 @@ def canonical_simplified_traditional_distances(
     exist in the canonical table.  Returns ``(d_simp, d_trad)`` where either
     element may be ``None`` when the corresponding canonical record is missing.
     """
-    d_simp = canonical_chamfer_distance(ch, strokes, size=size, width=width)
+    d_simp = canonical_chamfer_distance(
+        ch, strokes, size=size, width=width, normalize=normalize, preserve_aspect=preserve_aspect
+    )
     variants = canonical_traditional_variants(ch)
     if not variants:
         return d_simp, None
     dists = [
-        canonical_chamfer_distance(v, strokes, size=size, width=width)
+        canonical_chamfer_distance(
+            v, strokes, size=size, width=width, normalize=normalize, preserve_aspect=preserve_aspect
+        )
         for v in variants
     ]
     dists = [d for d in dists if d is not None]

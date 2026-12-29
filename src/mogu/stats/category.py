@@ -1530,8 +1530,12 @@ def _category_build_char_record(
     # component templates were routinely poisoned by mis-segmented plates (Hough spines
     # collapsing radicals into dots or tangled curves), so assembled glyphs use the
     # structurally exact canonical scaffold unless a hand-curated skeleton exists.
-    # Observed/mixed glyphs keep their calligraphy unless their structure diverges
-    # sharply from canonical (Chamfer d64 > 5.2 AND stroke count off by > 2).
+    # Observed/mixed glyphs keep their calligraphy unless their shape topology diverges
+    # from canonical (aspect-normalized Chamfer, robust to em-box scaling/proportion).
+    # v18 audit found aggregated L1 medians producing wrong-character forms (kai
+    # 九/丽/出, clerical 云/火/舟/秋...) while the old raw d64>5.2 & count-diff>2 gate
+    # almost never fired; any clear normalized divergence now falls back to the
+    # canonical scaffold while preserving category stroke widths/layout.
     canonical_note: dict[str, Any] | None = None
     try:
         from mogu.stats.canonical_medians import (
@@ -1550,11 +1554,12 @@ def _category_build_char_record(
             if source == "assembled" and not _explicit_ok:
                 _replace = True
             elif source in ("observed", "mixed"):
-                _d64 = canonical_chamfer_distance(ch, out_strokes)
-                if (
-                    _d64 is not None
-                    and _d64 > 5.2
-                    and abs(len(out_strokes) - _canon_n) > 2
+                _d64 = canonical_chamfer_distance(
+                    ch, out_strokes, normalize=True, preserve_aspect=False
+                )
+                if _d64 is not None and (
+                    _d64 > 2.0
+                    or (abs(len(out_strokes) - _canon_n) >= 2 and _d64 > 1.5)
                 ):
                     _replace = True
             if _replace:

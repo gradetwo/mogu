@@ -1171,6 +1171,52 @@ def inject_physics_prior_tips(
     return out
 
 
+def _has_dense_vertical_stroke_cluster(strokes: list[dict[str, Any]]) -> bool:
+    """Detect mis-segmented glyphs dominated by >=4 full-height parallel vertical strokes.
+
+    v18 seal 流/湔/潦/瀑 etc. had normal bbox/global ink and low-ish Chamfer distance
+    but had 5-8 nearly full-height straight vertical strokes (comb/strip appearance).
+    Valid vertical-heavy characters (川/非/州) have <=3 such strokes, so requiring at
+    least 4 long straight verticals covering >=32% of strokes catches the corruption
+    without rejecting legitimate dense vertical calligraphy (川/册 fall back safely to
+    canonical if rejected).
+    """
+    if not strokes or len(strokes) < 4:
+        return False
+    xs: list[float] = []
+    ys: list[float] = []
+    per: list[tuple[float, float, float, float, int]] = []
+    for st in strokes:
+        pts = st.get("centerline_em") or st.get("centerline_mean_em") or []
+        coords: list[tuple[float, float]] = []
+        for pt in pts:
+            try:
+                coords.append((float(pt[0]), float(pt[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        if len(coords) < 2:
+            continue
+        px = [p[0] for p in coords]
+        py = [p[1] for p in coords]
+        xs.extend(px)
+        ys.extend(py)
+        per.append((min(px), max(px), min(py), max(py), len(coords)))
+    if not xs or not ys:
+        return False
+    W = max(xs) - min(xs)
+    H = max(ys) - min(ys)
+    if H < 300.0 or W < 100.0:
+        return False
+    span_ref = max(W, H)
+    long_verticals = 0
+    for x0, x1, y0, y1, npts in per:
+        if npts < 4:
+            continue
+        if (y1 - y0) >= 0.55 * H and (x1 - x0) <= 0.16 * span_ref:
+            long_verticals += 1
+    return long_verticals >= 4 and (long_verticals / float(len(per))) >= 0.32
+
+
 def has_vertical_spike_tangle(mask: Any) -> bool:
     """Detect high-frequency vertical-spike / comb-tangle corruption on a binary mask.
 
@@ -1210,6 +1256,65 @@ def has_vertical_spike_tangle(mask: Any) -> bool:
         ) * 2
         return ((needles_1px + needles_2px) / float(ink)) >= 0.45
     return False
+
+
+def _fit_canonical_strokes_to_em(
+    strokes: list[dict[str, Any]], *, target_span: float = 840.0, center: float = 500.0
+) -> list[dict[str, Any]]:
+    """Uniformly scale/center canonical-median centerlines into the em square.
+
+    MakeMeAHanzi medians are intentionally tight (e.g. 口 ~445x381) while observed
+    master skeletons/IRs are normalized to the em box (~900x900).  Using raw
+    medians as fallback caused simple/common characters to shrink to 30-50% of
+    their previous area.  Fit the longest bbox axis to ``target_span`` (preserving
+    aspect ratio and stroke topology) and scale ribbon widths by the same factor
+    so large simple glyphs keep proportional brush weight.
+    """
+    if not strokes:
+        return strokes
+    xs: list[float] = []
+    ys: list[float] = []
+    for st in strokes:
+        pts = st.get("centerline_mean_em") or st.get("centerline_em") or []
+        for p in pts:
+            try:
+                xs.append(float(p[0]))
+                ys.append(float(p[1]))
+            except (TypeError, ValueError, IndexError):
+                continue
+    if not xs or not ys:
+        return strokes
+    x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+    span = max(x1 - x0, y1 - y0)
+    if span <= 1e-6:
+        return strokes
+    scale = float(target_span) / span
+    # Guard against pathological tiny/degenerate canvases while keeping simple chars
+    # (口/日/田/皿) large enough to avoid the v18 shrink regression.
+    scale = max(0.55, min(2.6, scale))
+    cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    out: list[dict[str, Any]] = []
+    for st in strokes:
+        ns = dict(st)
+        for key in ("centerline_mean_em", "centerline_em"):
+            pts = st.get(key)
+            if isinstance(pts, list) and pts:
+                ns[key] = [
+                    [round((float(p[0]) - cx) * scale + center, 2), round((float(p[1]) - cy) * scale + center, 2)]
+                    for p in pts
+                ]
+        for key in ("width_mean_em", "width_em"):
+            w = ns.get(key)
+            if isinstance(w, (int, float)):
+                ns[key] = round(float(w) * scale, 2)
+        for key in ("widths_em", "width_left_em", "width_right_em"):
+            arr = ns.get(key)
+            if isinstance(arr, list) and arr:
+                ns[key] = [
+                    round(float(x) * scale, 2) if isinstance(x, (int, float)) else x for x in arr
+                ]
+        out.append(ns)
+    return out
 
 
 def _script_flavor_canonical_ir(ir_doc: dict[str, Any], script: str | None) -> dict[str, Any]:
@@ -1501,14 +1606,19 @@ def build_ttf_font(
     _resolved_script = str(
         script or (glyph_irs[0].get("script") if glyph_irs else "kai") or "kai"
     ).strip().lower()
-    _exempt_modern_simp = _resolved_script in ("seal", "cursive")
+    # Seal/cursive legitimately use narrow/tall proportions, so only their
+    # bbox-axis ratio gets a relaxed floor.  Simplified-vs-Traditional and
+    # structural/topology guards apply to ALL scripts (v18 audit P0).
+    _relaxed_axes = _resolved_script in ("seal", "cursive")
     candidate_guard_stats = {
         "trad_downgraded": 0,
         "left_radical_downgraded": 0,
         "canonical_structural_downgraded": 0,
         "canonical_incomplete_downgraded": 0,
         "vertical_spike_downgraded": 0,
+        "vertical_cluster_downgraded": 0,
         "local_blob_downgraded": 0,
+        "near_duplicate_repaired": 0,
         "canonical_fallbacks_added": 0,
     }
     try:
@@ -1617,15 +1727,31 @@ def build_ttf_font(
         if not variants:
             return False
         try:
-            d_simp, d_trad = canonical_simplified_traditional_distances(ch, strokes)
+            # Aspect-normalized shape comparison removes the seal/cursive narrow
+            # proportions and em-box scaling differences that previously made
+            # Traditional forms look close to Simplified medians.
+            d_simp, d_trad = canonical_simplified_traditional_distances(
+                ch, strokes, normalize=True, preserve_aspect=False
+            )
         except Exception:  # noqa: BLE001
             d_simp, d_trad = None, None
         if d_simp is not None and d_trad is not None:
-            # Both distances are symmetric Chamfer in 64-grid cells.  Exact canonical
-            # Simplified has d_simp=0; calligraphy distortion adds ~1-3 cells to both,
-            # so require a clear Traditional advantage rather than a bare sign flip.
-            if d_trad <= 4.0 and d_trad + 0.25 <= d_simp and d_trad <= 0.65 * d_simp:
+            # Exact canonical Traditional has d_trad~0; moderate calligraphy
+            # distortion adds <2 cells while Simplified stays clearly farther.
+            if d_trad <= 2.8 and d_trad + 0.20 <= d_simp and d_trad <= 0.80 * d_simp:
                 return True
+            # A Simplified codepoint must be *clearly* closer to the Simplified
+            # canonical form.  Calligraphic variants of 国/诗/鹤/军/数/复 can sit
+            # almost equidistant between the two canonical skeletons (or even
+            # closer to the Traditional one), so near-ties are unsafe: route
+            # them to the Simplified canonical medians fallback instead of
+            # guessing from a weak margin.
+            if d_simp + 0.50 > d_trad:
+                return True
+        elif variants:
+            # Without a reliable distance comparison, do not risk emitting a
+            # Traditional form for a Simplified codepoint.
+            return True
         if pair and obs_n >= pair[0] + 2 and abs(obs_n - pair[1]) <= 1:
             return True
         return False
@@ -1636,44 +1762,74 @@ def build_ttf_font(
         if _is_canonical_fallback(ir):
             return
         strokes = ir.get("strokes") or []
-        # 1) Simplified codepoints must never carry a Traditional calligraphy form
-        # for modern scripts (kai/running/clerical).  Exempt seal (historically
-        # ancient/traditional) and cursive (heavily abbreviated) so authentic
-        # glyphs are not overwritten by modern Simplified Kai medians.
-        if not _exempt_modern_simp and _traditional_like(ch, strokes):
+        # 1) Simplified codepoints must never carry a Traditional calligraphy form.
+        # Apply to all five scripts; narrow seal/cursive proportions are removed by
+        # aspect-normalized shape comparison so authentic Simplified forms survive.
+        if _traditional_like(ch, strokes):
             entry["selection_key"] = (-10,)
             candidate_guard_stats["trad_downgraded"] += 1
+            return
+        # 1b) Cheap raster topology guards run before the expensive canonical
+        # distance check so corrupted comb/yarn-ball rasters are attributed to the
+        # dedicated vertical-spike/cluster counters (and rejected regardless of
+        # how close a coarse Chamfer score happens to look).
+        mask_arr = _stroke_mask(ir, size=64)
+        if has_vertical_spike_tangle(mask_arr):
+            entry["selection_key"] = (-10,)
+            candidate_guard_stats["vertical_spike_downgraded"] += 1
+            return
+        if _has_dense_vertical_stroke_cluster(strokes):
+            entry["selection_key"] = (-10,)
+            candidate_guard_stats["vertical_cluster_downgraded"] += 1
             return
         # 2) Structural divergence from the canonical GB2312 medians: wrong-char
         # plates, collapsed radicals, scattered dots and collapsed one-bar glyphs.
         # Explicit caller-supplied fallbacks are trusted legacy candidates unless
         # they are L1 category skeletons (which can themselves be mis-segmented).
         prov_doc = ir.get("provenance") or {}
-        _check_structure = (not is_l1_fallback) or (
+        _is_l1_skeleton = bool(
             isinstance(prov_doc, dict)
             and str(prov_doc.get("generated_from") or "") == "mogu_l1_category_skeleton"
         )
-        canon_n = _canon_counts.get(ch) if (_check_structure and not _exempt_modern_simp) else None
+        _check_structure = (not is_l1_fallback) or _is_l1_skeleton
+        canon_n = _canon_counts.get(ch) if _check_structure else None
         if canon_n:
             obs_n = len(strokes)
             try:
-                d64 = canonical_chamfer_distance(ch, strokes)
+                # Uniform, scale/translation-invariant shape distance: healthy observed
+                # glyphs normalized to the em box no longer get rejected against the
+                # smaller MakeMeAHanzi medians (root cause of v18 bbox shrink + bad
+                # L1 skeleton fallback).  Aspect-normalized topology catches broken
+                # strokes/radicals even in narrow seal/cursive proportions.
+                d64 = canonical_chamfer_distance(
+                    ch, strokes, normalize=True, preserve_aspect=False
+                )
             except Exception:  # noqa: BLE001
                 d64 = None
             if d64 is not None:
                 diff = abs(obs_n - canon_n)
-                if (diff > 2 and d64 > 5.2) or (diff >= 1 and d64 > 5.8) or d64 > 6.4:
-                    entry["selection_key"] = (-10,)
-                    candidate_guard_stats["canonical_structural_downgraded"] += 1
-                    return
+                if _is_l1_skeleton:
+                    # L1 category skeletons are aggregated medians and are the main
+                    # source of wrong-char/rare-variant forms (e.g. kai 九/丽/出,
+                    # clerical 云/火/舟/秋 ...).  Only keep them when close to the
+                    # canonical topology; otherwise canonical fallback takes over.
+                    if d64 > 1.5 or (diff >= 2 and d64 > 1.2):
+                        entry["selection_key"] = (-10,)
+                        candidate_guard_stats["canonical_structural_downgraded"] += 1
+                        return
+                else:
+                    if (diff > 2 and d64 > 2.2) or (diff >= 1 and d64 > 2.5) or d64 > 3.2:
+                        entry["selection_key"] = (-10,)
+                        candidate_guard_stats["canonical_structural_downgraded"] += 1
+                        return
         # 2b) Sparse scribble / over-dense ink proxy relative to canonical strokes.
         cp_proxy = _canon_ink_proxy(ch) if _check_structure else None
         if cp_proxy and strokes:
             cand_proxy = _strokes_ink_proxy(strokes)
             if cand_proxy > 0.0:
                 pr = cand_proxy / cp_proxy
-                _pr_min = 0.18 if _exempt_modern_simp else 0.35
-                _pr_max = 2.8 if _exempt_modern_simp else 2.0
+                _pr_min = 0.20 if _relaxed_axes else 0.35
+                _pr_max = 2.6 if _relaxed_axes else 2.0
                 if pr < _pr_min or pr > _pr_max:
                     entry["selection_key"] = (-10,)
                     candidate_guard_stats["canonical_incomplete_downgraded"] += 1
@@ -1687,17 +1843,12 @@ def build_ttf_font(
         if cb is not None and sb is not None:
             cw, chh = cb[2] - cb[0], cb[3] - cb[1]
             sw, sh = sb[2] - sb[0], sb[3] - sb[1]
-            _axis_floor = 0.25 if _exempt_modern_simp else 0.62
+            _axis_floor = 0.25 if _relaxed_axes else 0.62
             if (cw >= 250.0 and sw < _axis_floor * cw) or (chh >= 250.0 and sh < _axis_floor * chh):
                 entry["selection_key"] = (-10,)
                 candidate_guard_stats["canonical_incomplete_downgraded"] += 1
                 return
-        mask_arr = _stroke_mask(ir, size=64)
-        if has_vertical_spike_tangle(mask_arr):
-            entry["selection_key"] = (-10,)
-            candidate_guard_stats["vertical_spike_downgraded"] += 1
-            return
-        if not _exempt_modern_simp and ch in lr_structure_chars:
+        if ch in lr_structure_chars:
             if mask_arr is not None and mask_arr.shape[0] >= 16:
                 np_mod = __import__("numpy")
                 ys, xs = np_mod.nonzero(mask_arr)
@@ -1805,6 +1956,7 @@ def build_ttf_font(
                     canon_strokes = canonical_skeleton_strokes(ch_k, width_scale=0.9)
                     if not canon_strokes:
                         continue
+                    canon_strokes = _fit_canonical_strokes_to_em(canon_strokes)
                     fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
                         {
                             "char": ch_k,
@@ -1840,6 +1992,150 @@ def build_ttf_font(
                 candidate_guard_stats["canonical_fallbacks_added"] += 1
             for cp, lst in fallback_by_cp.items():
                 lst.sort(key=lambda e: e["selection_key"], reverse=True)
+
+    # Near-duplicate repair: rare characters sometimes share a mislabelled plate or
+    # collapsed L1 median (v18 seal 锎/锏, 荃/莶, 伦/伧 ...; clerical 伙/夥).
+    # Detect visually near-identical candidate outlines via 24x24 IoU and, when the
+    # canonical medians are genuinely distinct, force the worse-fitting character to
+    # its canonical fallback instead of emitting two near-identical glyphs.
+    try:
+        import numpy as _np_nd
+        from PIL import Image as _PILImage
+
+        def _candidate_norm_mask(ir_doc: dict[str, Any]) -> Any | None:
+            try:
+                m = _stroke_mask(ir_doc, size=64)
+            except Exception:  # noqa: BLE001
+                return None
+            if m is None:
+                return None
+            arr = _np_nd.asarray(m, dtype=bool)
+            if not arr.any():
+                return None
+            ys, xs = _np_nd.nonzero(arr)
+            crop = (arr[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1] * 255).astype(_np_nd.uint8)
+            return _np_nd.asarray(_PILImage.fromarray(crop).resize((24, 24), _PILImage.BOX)) > 0
+
+        def _mask_dhash(mask: Any) -> int:
+            crop = (mask.astype(_np_nd.uint8) * 255)
+            small = _np_nd.asarray(_PILImage.fromarray(crop).resize((9, 8), _PILImage.BOX))
+            dh = 0
+            for r in range(8):
+                for c in range(8):
+                    dh = (dh << 1) | int(small[r, c] > small[r, c + 1])
+            return dh
+
+        def _canonical_mask24(ch: str) -> Any | None:
+            try:
+                cst = canonical_skeleton_strokes(ch, width_scale=0.9)
+                if not cst:
+                    return None
+                ir_c, _r = skeleton_row_to_glyph_ir(
+                    {"char": ch, "source": "assembled", "strokes": cst,
+                     "builder_version": "near_dup_canonical_probe"},
+                    script=script or "kai",
+                )
+            except Exception:  # noqa: BLE001
+                return None
+            if not ir_c:
+                return None
+            return _candidate_norm_mask(ir_c)
+
+        best_by_cp: dict[int, dict[str, Any]] = {}
+        for cp, entry in primary_index.items():
+            cands = sorted(
+                [primary_entries[entry]] + list(fallback_by_cp.get(cp, [])),
+                key=lambda e: e.get("selection_key") or (),
+                reverse=True,
+            )
+            if cands:
+                best_by_cp[cp] = cands[0]
+        masks: dict[int, Any] = {}
+        for cp, cand in best_by_cp.items():
+            if _is_canonical_fallback(cand.get("ir") or {}):
+                continue
+            m = _candidate_norm_mask(cand.get("ir") or {})
+            if m is not None:
+                masks[cp] = m
+        buckets: dict[tuple[int, int], list[int]] = {}
+        for cp, m in masks.items():
+            dh = _mask_dhash(m)
+            for shift in (0, 16, 32, 48):
+                buckets.setdefault((shift, (dh >> shift) & 0xFFFF), []).append(cp)
+        seen_pairs: set[tuple[int, int]] = set()
+        repaired_cps: set[int] = set()
+        canon_mask_cache: dict[str, Any | None] = {}
+        for key, cps in buckets.items():
+            if len(cps) < 2 or len(cps) > 400:
+                continue
+            for i in range(len(cps)):
+                for j in range(i + 1, len(cps)):
+                    cpa, cpb = cps[i], cps[j]
+                    pair_key = (min(cpa, cpb), max(cpa, cpb))
+                    if pair_key in seen_pairs:
+                        continue
+                    seen_pairs.add(pair_key)
+                    A, B = masks[cpa], masks[cpb]
+                    inter = int((A & B).sum())
+                    uni = int((A | B).sum())
+                    if uni <= 0 or inter / float(uni) < 0.85:
+                        continue
+                    cha, chb = chr(cpa), chr(cpb)
+                    ca = canon_mask_cache.setdefault(cha, _canonical_mask24(cha))
+                    cb = canon_mask_cache.setdefault(chb, _canonical_mask24(chb))
+                    if ca is not None and cb is not None:
+                        ci = int((ca & cb).sum())
+                        cu = int((ca | cb).sum())
+                        if cu > 0 and ci / float(cu) >= 0.82:
+                            continue
+                    # Pick the candidate less faithful to canonical as the repair target.
+                    sides: list[tuple[float, int]] = []
+                    for cp_x, ch_x in ((cpa, cha), (cpb, chb)):
+                        if cp_x in repaired_cps:
+                            continue
+                        c_x = best_by_cp.get(cp_x)
+                        if not c_x or _is_canonical_fallback(c_x.get("ir") or {}):
+                            continue
+                        try:
+                            dx = canonical_chamfer_distance(
+                                ch_x, (c_x.get("ir") or {}).get("strokes") or [],
+                                normalize=True, preserve_aspect=False,
+                            )
+                        except Exception:  # noqa: BLE001
+                            dx = None
+                        sides.append((float(dx) if dx is not None else 99.0, cp_x))
+                    if not sides:
+                        continue
+                    sides.sort(reverse=True)
+                    cp_fix = sides[0][1]
+                    fix_cands = fallback_by_cp.get(cp_fix, [])
+                    canon_entry = next(
+                        (e for e in fix_cands if str(e.get("fallback_source") or "") == "canonical_medians"),
+                        None,
+                    )
+                    if canon_entry is None:
+                        continue
+                    # Verify canonical replacement actually separates the pair.
+                    new_mask = _candidate_norm_mask(canon_entry.get("ir") or {})
+                    other_cp = cpb if cp_fix == cpa else cpa
+                    other_mask = masks.get(other_cp)
+                    if new_mask is not None and other_mask is not None:
+                        ni = int((new_mask & other_mask).sum())
+                        nu = int((new_mask | other_mask).sum())
+                        if nu > 0 and ni / float(nu) >= 0.85:
+                            continue
+                    # Demote all non-canonical candidates for this codepoint; rank the
+                    # canonical repair above them (-1,) so the main loop picks it.
+                    for e in [primary_entries[primary_index[cp_fix]]] + list(fix_cands):
+                        if _is_canonical_fallback(e.get("ir") or {}):
+                            e["selection_key"] = (-1,)
+                        else:
+                            e["selection_key"] = (-10,)
+                    repaired_cps.add(cp_fix)
+                    candidate_guard_stats["near_duplicate_repaired"] += 1
+                    best_by_cp[cp_fix] = canon_entry
+    except Exception:  # noqa: BLE001 - repair is additive, never break font build
+        pass
 
     cold_entries: list[dict[str, Any]] = []
     for entry in primary_entries:
@@ -2008,8 +2304,8 @@ def build_ttf_font(
                     area_ratio = _contour_net_area_ratio(contours, float(upm))
                     _raster_reason: str | None = None
                     _ir_strokes_n = len((cand.get("ir") or {}).get("strokes") or [])
-                    _r_min_area = 0.05 if _exempt_modern_simp else 0.06
-                    _r_max_area = 0.50 if _exempt_modern_simp else 0.48
+                    _r_min_area = 0.05 if _relaxed_axes else 0.06
+                    _r_max_area = 0.50 if _relaxed_axes else 0.48
                     if _is_cjk_ideograph(ch_val) and _ir_strokes_n >= 2 and (area_ratio < _r_min_area or area_ratio > _r_max_area):
                         _raster_reason = f"raster_ink_area_out_of_range:{area_ratio:.4f}"
                     if _raster_reason is None and _is_cjk_ideograph(ch_val) and len(candidates) > 1:
@@ -2025,7 +2321,7 @@ def build_ttf_font(
                                 _chh = max(_ally) - min(_ally)
                                 _refw = _cb[2] - _cb[0]
                                 _refh = _cb[3] - _cb[1]
-                                _r_axis_floor = 0.25 if _exempt_modern_simp else 0.58
+                                _r_axis_floor = 0.25 if _relaxed_axes else 0.58
                                 if (_refw >= 250.0 and _cw < _r_axis_floor * _refw) or (_refh >= 250.0 and _chh < _r_axis_floor * _refh):
                                     _raster_reason = f"raster_bbox_incomplete:{_cw:.0f}x{_chh:.0f}"
                     if _raster_reason is not None and len(candidates) > 1:

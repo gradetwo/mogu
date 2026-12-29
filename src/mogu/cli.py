@@ -1464,6 +1464,28 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
         _print_json(summary)
         return 0
 
+    if args.corpus_cmd == "visual-grade":
+        import sqlite3
+        from mogu.corpus.source_grading import (
+            apply_visual_grades_to_stage0,
+            load_visual_grades,
+            summarize_visual_grades,
+        )
+        reg_path = Path(args.registry)
+        records = load_visual_grades(reg_path)
+        summary = summarize_visual_grades(records)
+        if args.apply:
+            db_path = Path(args.db) if args.db else Path(cfg.paths.db_path)
+            conn = sqlite3.connect(str(db_path))
+            conn.row_factory = sqlite3.Row
+            summary["applied"] = apply_visual_grades_to_stage0(conn, records)
+            conn.close()
+        out_json = json.dumps(summary, ensure_ascii=False, indent=2)
+        if args.out:
+            Path(args.out).write_text(out_json + "\n", encoding="utf-8")
+        print(out_json)
+        return 0
+
     if args.corpus_cmd in ("stage0", "stage1", "stage01", "stage-summary"):
         from mogu.corpus.stage01 import run_stage01, summarize_stage01
 
@@ -2079,6 +2101,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cf.add_argument("--out", default=None)
     p_cf.add_argument("--db", default=None)
     p_cf.set_defaults(func=_cmd_corpus)
+
+    p_vg = corpus_sub.add_parser(
+        "visual-grade",
+        help="Validate/summarize a per-glyph visual source-grade registry and optionally apply it to Stage 0",
+    )
+    p_vg.add_argument("--registry", required=True, help="JSONL visual source-grade registry")
+    p_vg.add_argument("--apply", action="store_true", help="Apply grades to corpus_stage0 rows in SQLite")
+    p_vg.add_argument("--out", default=None)
+    p_vg.add_argument("--db", default=None)
+    p_vg.set_defaults(func=_cmd_corpus)
 
     for stage_name, stage_help in (
         ("stage0", "Run Stage 0 provenance + visual quality screening for harvested character crops"),

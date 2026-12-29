@@ -52,10 +52,12 @@ def _shape_ir(
     return ir
 
 
-def test_seal_and_cursive_exempt_modern_simplified_guards(tmp_path: Path) -> None:
+def test_seal_and_cursive_apply_modern_simplified_guards(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
     for sc in ("seal", "cursive"):
-        # Authentic Traditional form (愛 under 爱) + tall-narrow small-seal proportions (x_scale=0.52)
+        # Authentic Traditional form (愛 under 爱) + tall-narrow small-seal proportions (x_scale=0.52).
+        # Aspect-normalized shape comparison keeps authentic Simplified forms while
+        # still rejecting a Traditional form under a Simplified codepoint.
         trad_narrow = _shape_ir("爱", "愛", script=sc, x_scale=0.52)
         # Collapsed one-bar corruption (皿 reduced to a single horizontal bar) must still be caught
         collapsed_bar, reason = skeleton_row_to_glyph_ir(
@@ -76,18 +78,20 @@ def test_seal_and_cursive_exempt_modern_simplified_guards(tmp_path: Path) -> Non
             glyph_irs=[trad_narrow, collapsed_bar],
             charset="爱皿",
             script=sc,
-            build_id=f"b_{sc}_exempt",
+            build_id=f"b_{sc}_guard",
             fallback_glyph_irs={},
         )
         assert res.failed_glyphs == []
         manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
         stats = manifest["candidate_guard_stats"]
-        assert stats["trad_downgraded"] == 0, (sc, stats)
-        assert stats["canonical_structural_downgraded"] == 0, (sc, stats)
-        assert stats["canonical_incomplete_downgraded"] >= 1, (sc, stats)
+        assert stats["trad_downgraded"] == 1, (sc, stats)
+        assert (
+            stats["canonical_incomplete_downgraded"]
+            + stats["canonical_structural_downgraded"]
+        ) >= 1, (sc, stats)
 
         fb_by_char = {g["char"]: g for g in manifest["fallback_glyphs"]}
-        assert "爱" not in fb_by_char, f"{sc} authentic glyph should not fall back to modern Kai"
+        assert fb_by_char["爱"]["fallback_source"] == "canonical_medians", (sc, fb_by_char)
         assert fb_by_char["皿"]["fallback_source"] == "canonical_medians"
 
 

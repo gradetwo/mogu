@@ -757,6 +757,7 @@ def ingest_stage2_glyphs(
     progress: bool = True,
     batch_size: int = 1000,
     workers: int = 1,
+    visual_grades_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Convert production-eligible Stage 2 corpus rows into GlyphIR files + ``glyphs`` table rows.
 
@@ -843,6 +844,20 @@ def ingest_stage2_glyphs(
     )
     candidate_gids: set[str] = set()
 
+    # Optional per-glyph visual source-grade registry.  Whole-glyph ingestion is
+    # blocked for unusable and partial-usable glyphs: partial records are
+    # reserved for declared stroke/details-only consumers and must never enter
+    # medians, skeletons or font fallback.  Unusable records stay registered and
+    # are deactivated (accepted=0) if a previous ingestion already emitted them.
+    from mogu.corpus.source_grading import (
+        FULL_GRADES,
+        lookup_visual_grade,
+        build_visual_grade_index,
+        load_visual_grades,
+    )
+    vg_path = Path(visual_grades_path) if visual_grades_path else (Path(cfg.paths.os_v2) / "visual_source_grades.jsonl")
+    visual_index = build_visual_grade_index(load_visual_grades(vg_path))
+
     fetch_n = max(1, int(batch_size))
     cursor = None if lake is not None else repo.conn.execute(sql, query_params)
     lake_iter = (
@@ -874,9 +889,20 @@ def ingest_stage2_glyphs(
                 script = str(row.get("script") or "").strip().lower()
                 callig = str(row.get("calligrapher") or "").strip()
                 master_id = master_key_for(callig, script) if callig else f"unattributed_{script}"
-                source_sha = _stage2_source_sha256(row)
+                gid = ""
+                vg = lookup_visual_grade(row, visual_index) if visual_index else None
                 if len(ch) == 1:
                     gid = build_stage2_glyph_id(master_id, row.get("source_id"), ch, row.get("record_id"))
+                if vg is not None and vg["visual_grade"] not in FULL_GRADES:
+                    vg_key = "skipped_visual_unusable" if vg["visual_grade"] == "unusable" else "skipped_visual_partial"
+                    counts[vg_key] += 1
+                    if gid and gid in existing_hashes:
+                        repo.conn.execute("UPDATE glyphs SET accepted = 0 WHERE glyph_id = ?", (gid,))
+                        existing_hashes.pop(gid, None)
+                        counts["deactivated_visual_downgraded"] += 1
+                    continue
+                source_sha = _stage2_source_sha256(row)
+                if len(ch) == 1:
                     if not force and gid in existing_hashes:
                         if existing_hashes[gid] == source_sha:
                             counts["skipped_existing"] += 1
