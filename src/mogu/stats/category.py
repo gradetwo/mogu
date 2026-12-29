@@ -1595,11 +1595,24 @@ def _category_build_char_record(
                 _d64 = canonical_chamfer_distance(
                     ch, out_strokes, normalize=True, preserve_aspect=False
                 )
+            _agg_cov = 0.0
+            _mcov = aggregation_info.get("matched_counts") if isinstance(aggregation_info, dict) else None
+            _nin = aggregation_info.get("n_inputs") if isinstance(aggregation_info, dict) else None
+            if isinstance(aggregation_info, dict) and aggregation_info.get("method") == "single_obs_width_robust_clamp":
+                # Single-observation L1 records have no cross-observation stroke
+                # alignment step, so there is no coverage risk to gate here.
+                _agg_cov = 1.0
+            elif _mcov and _nin and out_strokes:
+                try:
+                    _agg_cov = float(sum(_mcov)) / float(int(_nin) * len(out_strokes))
+                except (TypeError, ValueError, ZeroDivisionError):
+                    _agg_cov = 0.0
             _replace = should_replace_with_canonical(
                 source,
                 explicit_ok=_explicit_ok,
                 count_diff=abs(len(out_strokes) - _canon_n),
                 d64=_d64,
+                aggregation_coverage=_agg_cov,
             )
             if _replace:
                 _canon_st = canonical_skeleton_strokes(ch, stroke_stats, width_scale=0.9)
@@ -2052,26 +2065,38 @@ def _merge_partial_l1_outputs(
     return meta
 
 
+MIN_OBSERVED_AGGREGATION_COVERAGE = 0.6
+
+
 def should_replace_with_canonical(
     source: str,
     *,
     explicit_ok: bool,
     count_diff: int,
     d64: float | None,
+    aggregation_coverage: float = 0.0,
 ) -> bool:
     """Decide whether L1 should replace a skeleton with canonical Kai medians.
 
     Assembled scaffolds without explicit curated strokes are canonical by design.
-    Observed/mixed skeletons are real calligraphy medians and must be preserved;
-    only catastrophic wrong-glyph topology may be replaced.  Normal running/cursive/
-    clerical/seal distortion (d64 ~2-5) is NOT a replacement reason.
+    Observed/mixed multi-glyph medians are preserved only when cross-observation
+    stroke alignment is reliable (coverage >= 0.6) AND the resulting shape stays
+    close to the canonical topology (the conservative divergence gate).  Low
+    coverage medians stitch strokes from different writings into wrong/garbled
+    shapes (v20 real-data visual check: kai 丰/亏/云 passed coverage 0.6 but
+    became unrelated characters), and relaxing the divergence gate to d64<=8
+    let those six-stroke/kind-mismatched medians through.  Such records must
+    fall back to the canonical scaffold instead; font compilation then applies
+    real-trace Tier3/4 style transfer so output style is not collapsed to Kai.
     """
     if source == "assembled" and not explicit_ok:
         return True
     if source in ("observed", "mixed"):
+        if aggregation_coverage < MIN_OBSERVED_AGGREGATION_COVERAGE:
+            return True
         if d64 is None:
             return False
-        return d64 > 8.0 or (count_diff >= 3 and d64 > 6.0)
+        return d64 > 2.0 or (count_diff >= 2 and d64 > 1.5)
     return False
 
 

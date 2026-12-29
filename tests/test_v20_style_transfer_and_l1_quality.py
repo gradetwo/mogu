@@ -24,17 +24,45 @@ def _cfg(tmp_path: Path):
     return cfg
 
 
-def test_l1_keeps_observed_and_mixed_calligraphy_skeletons():
-    # Moderate chamfer divergence is normal brush/cursive style, not wrong glyphs.
-    assert should_replace_with_canonical("observed", explicit_ok=False, count_diff=0, d64=2.63) is False
-    assert should_replace_with_canonical("observed", explicit_ok=False, count_diff=1, d64=3.31) is False
-    assert should_replace_with_canonical("mixed", explicit_ok=False, count_diff=2, d64=5.5) is False
+def test_l1_keeps_only_close_high_coverage_observed_and_rejects_low_coverage():
+    # Reliable high-coverage medians that stay close to canonical topology keep
+    # real calligraphy.
+    assert should_replace_with_canonical(
+        "observed", explicit_ok=False, count_diff=0, d64=1.2, aggregation_coverage=0.8
+    ) is False
+    assert should_replace_with_canonical(
+        "mixed", explicit_ok=False, count_diff=1, d64=1.6, aggregation_coverage=0.65
+    ) is False
+    # Real-data visual check: kai 丰 (coverage 0.625, d64 2.93) and 亏 (coverage
+    # 1.0, d64 3.40) were unrelated glyphs when the divergence gate was relaxed;
+    # keep the conservative old divergence gate instead.
+    assert should_replace_with_canonical(
+        "observed", explicit_ok=False, count_diff=0, d64=2.63, aggregation_coverage=0.8
+    ) is True
+    assert should_replace_with_canonical(
+        "observed", explicit_ok=False, count_diff=1, d64=3.31, aggregation_coverage=0.6
+    ) is True
+    assert should_replace_with_canonical(
+        "observed", explicit_ok=False, count_diff=2, d64=1.6, aggregation_coverage=0.9
+    ) is True
+    # Low-coverage medians stitch mismatched strokes -> canonical fallback.
+    assert should_replace_with_canonical(
+        "observed", explicit_ok=False, count_diff=0, d64=1.0, aggregation_coverage=0.58
+    ) is True
+    assert should_replace_with_canonical(
+        "observed", explicit_ok=False, count_diff=0, d64=2.63, aggregation_coverage=0.2
+    ) is True
+    # Single-observation records pass coverage=1.0 from the caller (no alignment
+    # step), so a close near-canonical glyph is preserved.
+    assert should_replace_with_canonical(
+        "mixed", explicit_ok=False, count_diff=0, d64=1.0, aggregation_coverage=1.0
+    ) is False
+    assert should_replace_with_canonical(
+        "mixed", explicit_ok=False, count_diff=0, d64=2.5, aggregation_coverage=1.0
+    ) is True
     # Assembled canonical scaffolds still use canonical medians as structure.
     assert should_replace_with_canonical("assembled", explicit_ok=False, count_diff=0, d64=None) is True
     assert should_replace_with_canonical("assembled", explicit_ok=True, count_diff=0, d64=None) is False
-    # Only catastrophic wrong-glyph topology is replaced for observed/mixed.
-    assert should_replace_with_canonical("observed", explicit_ok=False, count_diff=0, d64=8.5) is True
-    assert should_replace_with_canonical("observed", explicit_ok=False, count_diff=3, d64=6.5) is True
 
 
 def _bad_ir(ch: str, shape_ch: str, script: str = "kai") -> dict:
