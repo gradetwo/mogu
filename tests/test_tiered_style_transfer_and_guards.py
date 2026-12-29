@@ -54,7 +54,8 @@ def test_build_style_fit_request_accepts_base_skeleton_ir_and_tier_strength(tmp_
         style_pack_doc={"display_name": "test", "version": "1.0", "created_from": {"glyph_count": 120}},
     )
     assert req["style_strength"] == 0.70
-    assert req["generation_tier"] == "tier2_borrowed_stylefit"
+    assert "generation_tier" not in req
+    assert req["provenance_versions"]["generation_tier"] == "tier2_borrowed_stylefit"
     sk = req.get("skeleton_prior") or {}
     assert len(sk.get("strokes") or []) == 1
 

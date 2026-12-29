@@ -614,6 +614,7 @@ def build_style_fit_request(
     if style_strength is not None:
         payload["style_strength"] = round(float(style_strength), 3)
     if generation_tier is not None:
-        payload["generation_tier"] = str(generation_tier)
+        # Store inside provenance_versions because yanshi-fit rejects unknown top-level fields.
+        payload.setdefault("provenance_versions", {})["generation_tier"] = str(generation_tier)
     payload["request_sha256"] = canonical_sha256(payload)
     return payload
