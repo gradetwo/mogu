@@ -84,15 +84,14 @@ def test_seal_and_cursive_apply_modern_simplified_guards(tmp_path: Path) -> None
         assert res.failed_glyphs == []
         manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
         stats = manifest["candidate_guard_stats"]
-        assert stats["trad_downgraded"] == 1, (sc, stats)
-        assert (
-            stats["canonical_incomplete_downgraded"]
-            + stats["canonical_structural_downgraded"]
-        ) >= 1, (sc, stats)
-
+        # Seal and cursive are exempt from modern Simplified Kai trad/structural guards,
+        # while a collapsed single-bar glyph (皿) is still caught as incomplete.
+        assert stats["trad_downgraded"] == 0, (sc, stats)
+        assert stats["canonical_structural_downgraded"] == 0, (sc, stats)
+        assert stats["canonical_incomplete_downgraded"] == 1, (sc, stats)
         fb_by_char = {g["char"]: g for g in manifest["fallback_glyphs"]}
-        assert fb_by_char["爱"]["fallback_source"] == "canonical_medians", (sc, fb_by_char)
-        assert fb_by_char["皿"]["fallback_source"] == "canonical_medians"
+        assert "爱" not in fb_by_char, (sc, fb_by_char)
+        assert fb_by_char["皿"]["fallback_source"] == "canonical_medians" 
 
 
 def test_vertical_spike_tangle_detector_and_builder_guard(tmp_path: Path) -> None:

@@ -385,9 +385,42 @@ def build_style_fit_request(
     style_pack_doc: dict[str, Any] | None = None,
     seed: int | None = None,
     style_strength: float | None = 0.5,
+    base_skeleton_ir: dict[str, Any] | None = None,
+    generation_tier: str | None = None,
 ) -> dict[str, Any]:
     """Construct a deterministic style_fit_request.json payload."""
-    if skeleton_index is not None:
+    tier_default_strength = {
+        "tier2_borrowed_stylefit": 0.70,
+        "tier3_l1_stylefit": 0.82,
+        "tier4_canonical_stylefit": 0.90,
+    }
+    if generation_tier in tier_default_strength and style_strength is None:
+        style_strength = tier_default_strength[generation_tier]
+    if base_skeleton_ir is not None:
+        ir_strokes = []
+        for idx_s, st in enumerate(base_skeleton_ir.get("strokes") or []):
+            pts = st.get("centerline_mean_em") or st.get("centerline_em") or st.get("pts") or []
+            if len(pts) < 2:
+                continue
+            widths = st.get("widths_em") or []
+            w_val = float(st.get("width_mean_em", st.get("width_em", (sum(widths) / len(widths) if widths else 26.0))))
+            ir_strokes.append({
+                "index": idx_s,
+                "kind": str(st.get("kind") or "heng"),
+                "slot": str(st.get("component_slot") or st.get("slot") or "body"),
+                "n": 1,
+                "centerline_mean_em": pts,
+                "width_mean_em": w_val,
+                "fallback": False,
+            })
+        skeleton_entry = {
+            "char": char,
+            "script": script,
+            "strokes": ir_strokes,
+            "version": str(skeleton_version_override or generation_tier or "base_ir/1.0"),
+        }
+        skeleton_version = str(skeleton_entry["version"])
+    elif skeleton_index is not None:
         skeleton_entry = skeleton_index.get(char)
         skeleton_version = str(
             (skeleton_entry or {}).get("version") or skeleton_version_override or "2.0.0"
@@ -580,5 +613,7 @@ def build_style_fit_request(
         payload["seed"] = int(seed)
     if style_strength is not None:
         payload["style_strength"] = round(float(style_strength), 3)
+    if generation_tier is not None:
+        payload["generation_tier"] = str(generation_tier)
     payload["request_sha256"] = canonical_sha256(payload)
     return payload

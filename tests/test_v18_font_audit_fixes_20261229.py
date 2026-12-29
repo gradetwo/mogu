@@ -140,12 +140,12 @@ def test_dense_vertical_stroke_cluster_is_rejected(tmp_path):
     ]
     ir, reason = skeleton_row_to_glyph_ir(
         {"char": "流", "source": "observed", "strokes": strokes, "builder_version": "v18-test"},
-        script="seal",
+        script="kai",
     )
     assert reason is None and ir is not None
-    ir["glyph_id"] = "v18-test/seal/流/dense-vertical"
+    ir["glyph_id"] = "v18-test/kai/流/dense-vertical"
     res = build_ttf_font(
-        cfg, master_id="dense_vertical", glyph_irs=[ir], charset="流", script="seal",
+        cfg, master_id="dense_vertical", glyph_irs=[ir], charset="流", script="kai",
         build_id="b_dense", fallback_glyph_irs={},
     )
     manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))

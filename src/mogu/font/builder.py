@@ -1356,6 +1356,21 @@ def _script_flavor_canonical_ir(ir_doc: dict[str, Any], script: str | None) -> d
     return out
 
 
+_GENERATION_TIER_RANK: dict[str, int] = {
+    "tier1_authentic": 4,
+    "tier2_borrowed_stylefit": 3,
+    "tier3_l1_stylefit": 2,
+    "tier4_canonical_stylefit": 1,
+}
+
+
+def _generation_tier_score(ir_doc: dict[str, Any]) -> int:
+    prov = ir_doc.get("provenance") if isinstance(ir_doc, dict) else None
+    if not isinstance(prov, dict):
+        return 0
+    return _GENERATION_TIER_RANK.get(str(prov.get("generation_tier") or ""), 0)
+
+
 def build_ttf_font(
     cfg: MoguConfig,
     *,
@@ -1575,7 +1590,8 @@ def build_ttf_font(
         sdist = style_distance_to_centroid(desc, style_centroid)
         # Quality gates stay primary; among equally valid variants prefer the one closest
         # to the master's median style so mixed hands/scripts are not selected arbitrarily.
-        selection_key = (rank[0], rank[1], rank[2], -round(sdist, 5)) + tuple(rank[3:])
+        tier_score = _generation_tier_score(ir_doc)
+        selection_key = (tier_score, rank[0], rank[1], rank[2], -round(sdist, 5)) + tuple(rank[3:])
         return {
             "ir": ir_doc,
             "char": ch_val,
@@ -1606,10 +1622,11 @@ def build_ttf_font(
     _resolved_script = str(
         script or (glyph_irs[0].get("script") if glyph_irs else "kai") or "kai"
     ).strip().lower()
-    # Seal/cursive legitimately use narrow/tall proportions, so only their
-    # bbox-axis ratio gets a relaxed floor.  Simplified-vs-Traditional and
-    # structural/topology guards apply to ALL scripts (v18 audit P0).
-    _relaxed_axes = _resolved_script in ("seal", "cursive")
+    # Seal (pre-Qin/traditional pictographic topology) and cursive (heavily
+    # abbreviated/ligatured) intentionally diverge from modern Simplified Kai
+    # canonical skeletons even after aspect-ratio normalization.
+    _exempt_modern_simp = _resolved_script in ("seal", "cursive")
+    _relaxed_axes = _exempt_modern_simp
     candidate_guard_stats = {
         "trad_downgraded": 0,
         "left_radical_downgraded": 0,
@@ -1736,22 +1753,15 @@ def build_ttf_font(
         except Exception:  # noqa: BLE001
             d_simp, d_trad = None, None
         if d_simp is not None and d_trad is not None:
-            # Exact canonical Traditional has d_trad~0; moderate calligraphy
-            # distortion adds <2 cells while Simplified stays clearly farther.
-            if d_trad <= 2.8 and d_trad + 0.20 <= d_simp and d_trad <= 0.80 * d_simp:
-                return True
-            # A Simplified codepoint must be *clearly* closer to the Simplified
-            # canonical form.  Calligraphic variants of 国/诗/鹤/军/数/复 can sit
-            # almost equidistant between the two canonical skeletons (or even
-            # closer to the Traditional one), so near-ties are unsafe: route
-            # them to the Simplified canonical medians fallback instead of
-            # guessing from a weak margin.
-            if d_simp + 0.50 > d_trad:
+            # Require a clear Traditional advantage rather than rejecting
+            # near-ties: authentic flowing/brush calligraphy routinely shifts
+            # both distances within ~0.5 cells of the printed Simplified median.
+            if d_trad <= 2.8 and d_trad + 0.25 <= d_simp and d_trad <= 0.72 * d_simp:
                 return True
         elif variants:
-            # Without a reliable distance comparison, do not risk emitting a
-            # Traditional form for a Simplified codepoint.
-            return True
+            # Without a reliable distance comparison, keep the glyph rather than
+            # silently overwriting valid calligraphy with canonical Kai medians.
+            return False
         if pair and obs_n >= pair[0] + 2 and abs(obs_n - pair[1]) <= 1:
             return True
         return False
@@ -1765,7 +1775,7 @@ def build_ttf_font(
         # 1) Simplified codepoints must never carry a Traditional calligraphy form.
         # Apply to all five scripts; narrow seal/cursive proportions are removed by
         # aspect-normalized shape comparison so authentic Simplified forms survive.
-        if _traditional_like(ch, strokes):
+        if not _exempt_modern_simp and _traditional_like(ch, strokes):
             entry["selection_key"] = (-10,)
             candidate_guard_stats["trad_downgraded"] += 1
             return
@@ -1778,7 +1788,7 @@ def build_ttf_font(
             entry["selection_key"] = (-10,)
             candidate_guard_stats["vertical_spike_downgraded"] += 1
             return
-        if _has_dense_vertical_stroke_cluster(strokes):
+        if _resolved_script != "seal" and _has_dense_vertical_stroke_cluster(strokes):
             entry["selection_key"] = (-10,)
             candidate_guard_stats["vertical_cluster_downgraded"] += 1
             return
@@ -1792,7 +1802,7 @@ def build_ttf_font(
             and str(prov_doc.get("generated_from") or "") == "mogu_l1_category_skeleton"
         )
         _check_structure = (not is_l1_fallback) or _is_l1_skeleton
-        canon_n = _canon_counts.get(ch) if _check_structure else None
+        canon_n = _canon_counts.get(ch) if (_check_structure and not _exempt_modern_simp) else None
         if canon_n:
             obs_n = len(strokes)
             try:
@@ -1808,22 +1818,27 @@ def build_ttf_font(
                 d64 = None
             if d64 is not None:
                 diff = abs(obs_n - canon_n)
+                if _resolved_script == "running":
+                    _l1_d, _l1_d2 = 4.4, 3.6
+                    _obs_d2, _obs_d1, _obs_d0 = 5.0, 5.4, 6.2
+                elif _resolved_script == "clerical":
+                    _l1_d, _l1_d2 = 3.6, 2.8
+                    _obs_d2, _obs_d1, _obs_d0 = 4.4, 4.8, 5.6
+                else:
+                    _l1_d, _l1_d2 = 1.5, 1.2
+                    _obs_d2, _obs_d1, _obs_d0 = 2.6, 3.0, 3.6
                 if _is_l1_skeleton:
-                    # L1 category skeletons are aggregated medians and are the main
-                    # source of wrong-char/rare-variant forms (e.g. kai 九/丽/出,
-                    # clerical 云/火/舟/秋 ...).  Only keep them when close to the
-                    # canonical topology; otherwise canonical fallback takes over.
-                    if d64 > 1.5 or (diff >= 2 and d64 > 1.2):
+                    if d64 > _l1_d or (diff >= 2 and d64 > _l1_d2):
                         entry["selection_key"] = (-10,)
                         candidate_guard_stats["canonical_structural_downgraded"] += 1
                         return
                 else:
-                    if (diff > 2 and d64 > 2.2) or (diff >= 1 and d64 > 2.5) or d64 > 3.2:
+                    if (diff > 2 and d64 > _obs_d2) or (diff >= 1 and d64 > _obs_d1) or d64 > _obs_d0:
                         entry["selection_key"] = (-10,)
                         candidate_guard_stats["canonical_structural_downgraded"] += 1
                         return
         # 2b) Sparse scribble / over-dense ink proxy relative to canonical strokes.
-        cp_proxy = _canon_ink_proxy(ch) if _check_structure else None
+        cp_proxy = _canon_ink_proxy(ch) if (_check_structure and not _exempt_modern_simp) else None
         if cp_proxy and strokes:
             cand_proxy = _strokes_ink_proxy(strokes)
             if cand_proxy > 0.0:
@@ -1848,7 +1863,7 @@ def build_ttf_font(
                 entry["selection_key"] = (-10,)
                 candidate_guard_stats["canonical_incomplete_downgraded"] += 1
                 return
-        if ch in lr_structure_chars:
+        if not _exempt_modern_simp and ch in lr_structure_chars:
             if mask_arr is not None and mask_arr.shape[0] >= 16:
                 np_mod = __import__("numpy")
                 ys, xs = np_mod.nonzero(mask_arr)
