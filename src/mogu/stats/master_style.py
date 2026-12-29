@@ -45,6 +45,42 @@ from mogu.stats.hierarchical import (
 from mogu.store.repository import Repository
 
 
+def _infer_entry_exit_styles(st: dict[str, Any], tok: dict[str, Any]) -> tuple[str | None, str | None, bool, bool]:
+    """Return (entry_style, exit_style, entry_inferred, exit_inferred).
+
+    Preserves explicit labels whenever provided. When corpus IR omits discrete
+    tags, checks ``tips`` metadata and otherwise derives conservative
+    geometry-backed categories from measured width ratios so StylePack stroke
+    tokens are never silently empty.
+    """
+    tips = st.get("tips") if isinstance(st.get("tips"), dict) else {}
+    entry = st.get("entry_style") or (tips.get("entry_style") if tips else None)
+    exit_s = st.get("exit_style") or (tips.get("exit_style") if tips else None)
+    en_inf = False
+    ex_inf = False
+    widths = st.get("widths_em") or []
+    has_profile = isinstance(widths, list) and len(widths) >= 2
+    if not entry and has_profile:
+        en_r = float(tok.get("entry_width_ratio", 1.0))
+        if en_r >= 1.15:
+            entry = "heavy_press"
+        elif en_r <= 0.65:
+            entry = "tapered_light"
+        else:
+            entry = "balanced"
+        en_inf = True
+    if not exit_s and has_profile:
+        ex_r = float(tok.get("exit_width_ratio", 1.0))
+        if ex_r >= 1.15:
+            exit_s = "heavy_press"
+        elif ex_r <= 0.65:
+            exit_s = "sharp_taper"
+        else:
+            exit_s = "balanced"
+        ex_inf = True
+    return (str(entry) if entry else None, str(exit_s) if exit_s else None, en_inf, ex_inf)
+
+
 def _glyph_global_metrics(ir: dict[str, Any]) -> dict[str, float]:
     xs, ys = [], []
     core = 0
@@ -419,6 +455,8 @@ def build_master_style_pack(
         n_eff_k = effective_sample_size(wts)
         entry_counts: dict[str, float] = defaultdict(float)
         exit_counts: dict[str, float] = defaultdict(float)
+        entry_sources: set[str] = set()
+        exit_sources: set[str] = set()
         nib_angles: list[float] = []
         nib_angle_wts: list[float] = []
         nib_ars: list[float] = []
@@ -427,11 +465,14 @@ def build_master_style_pack(
         nib_ar_id: list[float] = []
         tilt_id: list[float] = []
 
-        for st, _, w in items:
-            if st.get("entry_style"):
-                entry_counts[st["entry_style"]] += w
-            if st.get("exit_style"):
-                exit_counts[st["exit_style"]] += w
+        for st, tok, w in items:
+            en_lbl, ex_lbl, en_inf, ex_inf = _infer_entry_exit_styles(st, tok)
+            if en_lbl:
+                entry_counts[en_lbl] += w
+                entry_sources.add("inferred" if en_inf else "explicit")
+            if ex_lbl:
+                exit_counts[ex_lbl] += w
+                exit_sources.add("inferred" if ex_inf else "explicit")
             ident = st.get("identified") or {}
             if "nib_angle_deg" in st and st["nib_angle_deg"] is not None:
                 nib_angles.append(float(st["nib_angle_deg"]))
@@ -494,7 +535,9 @@ def build_master_style_pack(
             "n": len(items),
             "n_eff": round(n_eff_k, 3),
             "entry_style": {k: round(v / tot_en, 4) for k, v in sorted(entry_counts.items())},
+            "entry_style_source": ("mixed" if len(entry_sources) > 1 else (next(iter(entry_sources)) if entry_sources else "none")),
             "exit_style": {k: round(v / tot_ex, 4) for k, v in sorted(exit_counts.items())},
+            "exit_style_source": ("mixed" if len(exit_sources) > 1 else (next(iter(exit_sources)) if exit_sources else "none")),
             "chord_angle_deg": chord_sum,
             "arc_chord_ratio": arc_sum,
             "thick_thin_ratio": tt_sum,

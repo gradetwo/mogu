@@ -1058,6 +1058,33 @@ def _filter_ambiguous_source_locators(
     return kept, removed
 
 
+def _ir_has_vertical_spike_tangle(ir: dict[str, Any], canvas: int = 64) -> bool:
+    """Rasterize an observation IR's centerlines and detect needle-comb corruption."""
+    strokes = ir.get("strokes") or []
+    if not strokes:
+        return False
+    from PIL import Image, ImageDraw
+    from mogu.font.builder import has_vertical_spike_tangle
+
+    im = Image.new("L", (canvas, canvas), 0)
+    dr = ImageDraw.Draw(im)
+    drawn = 0
+    for st in strokes:
+        pts = st.get("centerline_em") or []
+        if len(pts) < 2:
+            continue
+        xy = [(max(0.0, min(float(canvas - 1), float(p[0]) / 1000.0 * (canvas - 1))),
+               max(0.0, min(float(canvas - 1), float(p[1]) / 1000.0 * (canvas - 1)))) for p in pts]
+        widths = st.get("widths_em") or []
+        w_em = float(np.median(widths)) if widths else 22.0
+        w_px = max(1, min(6, int(round(w_em / 1000.0 * canvas))))
+        dr.line(xy, fill=255, width=w_px)
+        drawn += 1
+    if drawn == 0:
+        return False
+    return bool(has_vertical_spike_tangle(np.asarray(im) > 0))
+
+
 def _category_build_char_record(
     row: dict[str, Any],
     obs_locators: list[tuple[str, str, float]],
@@ -1141,6 +1168,19 @@ def _category_build_char_record(
                 "mode": mode,
             }
         obs_irs = kept
+    if obs_irs:
+        spike_kept = [ir for ir in obs_irs if not _ir_has_vertical_spike_tangle(ir)]
+        if len(spike_kept) < len(obs_irs):
+            spike_info = {
+                "mode": "vertical_spike_rejected",
+                "input_count": len(obs_irs),
+                "kept_count": len(spike_kept),
+                "rejected_count": len(obs_irs) - len(spike_kept),
+            }
+            if count_filter_info:
+                spike_info["prev_filter"] = dict(count_filter_info)
+            count_filter_info = spike_info
+            obs_irs = spike_kept
     n_obs = len(obs_irs)
     n_masters = len({ir["provenance"]["master_id"] for ir in obs_irs})
 

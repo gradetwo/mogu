@@ -237,6 +237,20 @@ class YanshiFitRunner:
         _, fp_help = self._run_help(["fit-plate", "--help"])
         _, root_help = self._run_help(["--help"])
         combined_help = fp_help + "\n" + root_help
+        root_norm = root_help.strip()
+        root_lines_clean = [
+            ln for ln in root_help.splitlines()
+            if not any(
+                bad in ln.lower()
+                for bad in ("未知参数", "未知子命令", "unknown argument", "unknown subcommand", "unknown option", "unrecognized", "unexpected argument")
+            )
+        ]
+
+        def _listed_as_subcommand(subcmd: str) -> bool:
+            import re as _re
+            pat = _re.compile(rf"(?:^|\s){_re.escape(subcmd)}(?:\s|$)")
+            return any(pat.search(ln) for ln in root_lines_clean)
+
         caps = {
             "fit_plate": True,
             "fit_single": False,
@@ -248,9 +262,23 @@ class YanshiFitRunner:
             "plate_id": ("--plate-id" in combined_help),
             "style_strength": False,
         }
+        fp_low = fp_help.lower()
+        if any(
+            m in fp_help or m in fp_low
+            for m in (
+                "未知子命令",
+                "unknown subcommand",
+                "未知参数: fit-plate",
+                "未知参数:fit-plate",
+                "unknown argument: fit-plate",
+                "unrecognized arguments: fit-plate",
+            )
+        ):
+            caps["fit_plate"] = False
+
         for key, subcmd in (("fit_single", "fit-single"), ("style_fit", "style-fit"), ("refine", "refine")):
             # If root usage explicitly lists the subcommand (outside an error echo), accept it
-            if subcmd in root_help and f"未知参数: {subcmd}" not in root_help and f"未知参数:{subcmd}" not in root_help:
+            if _listed_as_subcommand(subcmd):
                 caps[key] = True
                 continue
             rc_sub, sub_text = self._run_help([subcmd, "--help"])
@@ -271,8 +299,17 @@ class YanshiFitRunner:
             if any(m in sub_text or m in low for m in sub_reject_markers):
                 caps[key] = False
                 continue
+            # Legacy single-mode binaries ignore unknown positional subcommands when
+            # `--help` is passed and simply echo root help with exit code 0.
+            sub_norm = sub_text.strip()
+            if root_norm and sub_norm == root_norm and not _listed_as_subcommand(subcmd):
+                caps[key] = False
+                continue
             if rc_sub == 0 and ("--image" in sub_text or "--request" in sub_text):
-                caps[key] = True
+                if subcmd in sub_text:
+                    caps[key] = True
+                else:
+                    caps[key] = False
             elif "未知参数: --help" in sub_text or "未知参数:--help" in sub_text:
                 # Real yanshi-fit accepts valid subcommands and then rejects `--help` as an unknown flag
                 caps[key] = True
