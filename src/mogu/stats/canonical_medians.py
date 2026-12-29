@@ -1,0 +1,303 @@
+"""Canonical MakeMeAHanzi stroke-median prior (9,574 CJK glyphs, 100% GB2312).
+
+The compressed table (``registry/reference/hanzi_medians.bin.zlib``) stores the
+standard stroke centerlines, component slots and IDS structure kind for every
+GB2312 character.  It is used as a *structural ground truth* to:
+
+* supply clean component/whole-character scaffolds when observed plates are
+  missing or geometrically corrupted (Hough spine fragmentation, collapsed
+  radicals, mis-assigned component slots), and
+* validate observed IRs before they enter the reusable component template bank,
+  so a single mis-segmented plate can never poison hundreds of assembled chars.
+
+The table is never emitted as raw final outlines: callers rescale stroke widths
+and apply script-specific geometry grammar so the resulting L1 skeleton stays in
+the target script's weight/proportion family.
+"""
+
+from __future__ import annotations
+
+import bisect
+import math
+import struct
+import zlib
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+_MAGIC = b"YSHZ"
+_VERSION = 3
+_DEFAULT_PATH = Path(__file__).resolve().parents[3] / "registry" / "reference" / "hanzi_medians.bin.zlib"
+
+# Map YSHZ structure_kind to the IDS operator used by chassis_10k.jsonl.
+_STRUCTURE_KIND_TO_OP: dict[int, str] = {
+    0: "single", 1: "⿰", 2: "⿱", 3: "⿲", 4: "⿳",
+    5: "⿴", 6: "⿵", 7: "⿶", 8: "⿷", 9: "⿸",
+    10: "⿹", 11: "⿺", 12: "⿻",
+}
+
+# Canonical IR safe box (matches mogu.font.homogenize / builder guards).
+_BOX_MIN = 70.0
+_BOX_SPAN = 860.0
+_NORM = 255.0
+
+
+class _CanonicalDb:
+    __slots__ = ("raw", "count", "cps", "offs", "payload")
+
+    def __init__(self, path: Path | None = None) -> None:
+        p = path or _DEFAULT_PATH
+        raw = zlib.decompress(p.read_bytes())
+        if raw[:4] != _MAGIC or struct.unpack_from("<H", raw, 4)[0] != _VERSION:
+            raise ValueError("invalid hanzi_medians.bin.zlib header")
+        count = struct.unpack_from("<I", raw, 8)[0]
+        cps = struct.unpack_from(f"<{count}I", raw, 12)
+        offs = struct.unpack_from(f"<{count}I", raw, 12 + count * 4)
+        self.raw = raw
+        self.count = count
+        self.cps = cps
+        self.offs = offs
+        self.payload = 12 + count * 8
+
+    def decode(self, ch: str) -> dict[str, Any] | None:
+        if not ch or len(ch) != 1:
+            return None
+        cp = ord(ch)
+        idx = bisect.bisect_left(self.cps, cp)
+        if idx >= self.count or self.cps[idx] != cp:
+            return None
+        p = self.payload + self.offs[idx]
+        sk = self.raw[p]
+        n = self.raw[p + 1]
+        p += 2
+        strokes: list[dict[str, Any]] = []
+        for _ in range(n):
+            slot = self.raw[p]
+            npts = self.raw[p + 1]
+            x0, y0 = self.raw[p + 2], self.raw[p + 3]
+            p += 4
+            pts = [[x0, y0]]
+            for _ in range(npts - 1):
+                dx = struct.unpack_from("<b", self.raw, p)[0]
+                dy = struct.unpack_from("<b", self.raw, p + 1)[0]
+                p += 2
+                pts.append([(pts[-1][0] + dx) & 0xFF, (pts[-1][1] + dy) & 0xFF])
+            strokes.append({
+                "slot": int(slot) if slot < 250 else 255,
+                "pts": pts,
+            })
+        return {
+            "char": ch,
+            "structure_kind": sk,
+            "structure_op": _STRUCTURE_KIND_TO_OP.get(sk, "single"),
+            "strokes": strokes,
+        }
+
+
+_DB: _CanonicalDb | None = None
+
+
+def get_db() -> _CanonicalDb:
+    global _DB
+    if _DB is None:
+        _DB = _CanonicalDb()
+    return _DB
+
+
+def decode_canonical(ch: str) -> dict[str, Any] | None:
+    """Return raw canonical MMAH record for ``ch`` (points in [0,255] y-down)."""
+    return get_db().decode(ch)
+
+
+def canonical_centerlines(ch: str) -> list[tuple[int, list[list[float]]]] | None:
+    """Return ``(component_slot, centerline_em)`` pairs mapped into the IR safe box."""
+    rec = decode_canonical(ch)
+    if rec is None:
+        return None
+    out: list[tuple[int, list[list[float]]]] = []
+    for st in rec["strokes"]:
+        pts = [
+            [_BOX_MIN + p[0] / _NORM * _BOX_SPAN, _BOX_MIN + p[1] / _NORM * _BOX_SPAN]
+            for p in st["pts"]
+        ]
+        if len(pts) >= 2:
+            out.append((int(st["slot"]), [[round(x, 2), round(y, 2)] for x, y in pts]))
+    return out or None
+
+
+def infer_stroke_kind(centerline: list[list[float]]) -> str:
+    """Classify a canonical stroke centerline into an L1 stroke kind."""
+    from mogu.stats.component_templates import infer_stroke_kind as _infer
+
+    return _infer(centerline)
+
+
+def _median_width(stroke_stats: dict[str, Any] | None, kind: str) -> float:
+    try:
+        st = (stroke_stats or {}).get(kind) or {}
+        wm = st.get("width_mean_em") or {}
+        if isinstance(wm, dict) and wm.get("median") is not None:
+            return float(wm["median"])
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return 62.0
+
+
+def canonical_skeleton_strokes(
+    ch: str,
+    stroke_stats: dict[str, Any] | None = None,
+    *,
+    width_scale: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Build L1-compatible thin stroke records from the canonical medians.
+
+    ``width_scale`` lets callers keep the assembled scaffold slightly lighter than
+    full-weight observed brush strokes, preventing local ink blobs.
+    """
+    lines = canonical_centerlines(ch)
+    if not lines:
+        return []
+    out: list[dict[str, Any]] = []
+    # Deterministic slot numbering: map distinct MMAH slots in order of appearance to 0..n-1.
+    seen_slots: dict[int, int] = {}
+    for raw_slot, pts in lines:
+        if raw_slot not in seen_slots:
+            seen_slots[raw_slot] = len(seen_slots)
+        kind = infer_stroke_kind(pts)
+        w = max(18.0, min(88.0, _median_width(stroke_stats, kind) * width_scale))
+        out.append({
+            "index": len(out) + 1,
+            "kind": kind,
+            "slot": seen_slots[raw_slot],
+            "n": 0,
+            "centerline_mean_em": pts,
+            "centerline_std_em": 0.0,
+            "width_mean_em": round(w, 2),
+            "fallback": True,
+            "canonical_median": True,
+            "pca_modes": [],
+        })
+    return out
+
+
+def canonical_component_bboxes(ch: str) -> dict[int, list[float]]:
+    """Return per-slot bounding boxes in IR em coordinates."""
+    lines = canonical_centerlines(ch)
+    if not lines:
+        return {}
+    boxes: dict[int, list[float]] = {}
+    for slot, pts in lines:
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        b = [min(xs), min(ys), max(xs), max(ys)]
+        if slot not in boxes:
+            boxes[slot] = b
+        else:
+            prev = boxes[slot]
+            boxes[slot] = [
+                min(prev[0], b[0]), min(prev[1], b[1]),
+                max(prev[2], b[2]), max(prev[3], b[3]),
+            ]
+    return boxes
+
+
+def _rasterize_strokes(
+    strokes: list[list[list[float]]],
+    size: int = 64,
+    width: float = 3.0,
+) -> np.ndarray:
+    from PIL import Image, ImageDraw
+
+    img = Image.new("L", (size, size), 0)
+    draw = ImageDraw.Draw(img)
+    scale = size / 1000.0
+    for pts in strokes:
+        xy = [(p[0] * scale, p[1] * scale) for p in pts]
+        if len(xy) >= 2:
+            draw.line(xy, fill=255, width=max(1, int(round(width))), joint="curve")
+    return np.asarray(img, dtype=np.uint8) > 0
+
+
+@lru_cache(maxsize=8192)
+def _canonical_raster_and_edt(ch: str, size: int, width: float) -> tuple[np.ndarray, np.ndarray] | None:
+    from scipy.ndimage import distance_transform_edt
+
+    ref = canonical_centerlines(ch)
+    if not ref:
+        return None
+    a = _rasterize_strokes([pts for _, pts in ref], size=size, width=width)
+    if not a.any():
+        return None
+    return a, distance_transform_edt(~a)
+
+
+def canonical_chamfer_distance(
+    ch: str,
+    strokes: list[dict[str, Any]],
+    size: int = 64,
+    width: float = 3.0,
+) -> float | None:
+    """Symmetric Chamfer distance (in 64px grid cells) between an IR and canonical medians."""
+    from scipy.ndimage import distance_transform_edt
+
+    if not strokes:
+        return None
+    cached = _canonical_raster_and_edt(ch, size, width)
+    if cached is None:
+        return None
+    a, da = cached
+    cand = [
+        st.get("centerline_mean_em") or st.get("centerline_em") or []
+        for st in strokes
+    ]
+    cand = [pts for pts in cand if len(pts) >= 2]
+    if not cand:
+        return None
+    b = _rasterize_strokes(cand, size=size, width=width)
+    if not b.any():
+        return None
+    db = distance_transform_edt(~b)
+    return float(0.5 * (da[b].mean() + db[a].mean()))
+
+
+def canonical_records() -> dict[str, dict[str, Any]]:
+    """Decode all canonical records into a char-keyed map (cached)."""
+    return _all_records()
+
+
+@lru_cache(maxsize=1)
+def _all_records() -> dict[str, dict[str, Any]]:
+    db = get_db()
+    out: dict[str, dict[str, Any]] = {}
+    for cp in db.cps:
+        out[chr(cp)] = db.decode(chr(cp))  # type: ignore[assignment]
+    return out
+
+
+def canonical_stroke_counts() -> dict[str, int]:
+    return {ch: len(rec["strokes"]) for ch, rec in canonical_records().items() if rec}
+
+
+def canonical_slot_count(ch: str) -> int:
+    rec = decode_canonical(ch)
+    if not rec:
+        return 1
+    slots = {s["slot"] for s in rec["strokes"] if s["slot"] < 250}
+    return max(1, len(slots))
+
+
+def stroke_direction_kinds(centerline: list[list[float]]) -> tuple[float, float]:
+    """Return (mean angle degrees, arc/chord ratio) for a centerline."""
+    if len(centerline) < 2:
+        return 0.0, 1.0
+    pts = np.asarray(centerline, dtype=np.float64)
+    seg = np.diff(pts, axis=0)
+    seg_len = np.hypot(seg[:, 0], seg[:, 1])
+    total = float(seg_len.sum())
+    dx = float(pts[-1, 0] - pts[0, 0])
+    dy = float(pts[-1, 1] - pts[0, 1])
+    chord = math.hypot(dx, dy)
+    angle = math.degrees(math.atan2(dy, dx))
+    return angle, (total / max(1e-6, chord) if chord > 1e-6 else 1.0)

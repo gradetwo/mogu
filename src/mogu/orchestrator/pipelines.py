@@ -1721,17 +1721,22 @@ def run_font_pipeline(
                 existing_chars = {str(g.get("char") or "") for g in glyph_irs}
                 all_skel_irs = load_category_skeleton_irs(skel_path, script=resolved_style)
                 skel_irs = []
+                observed_fallback_count = 0
                 for sk_ir in all_skel_irs:
                     sk_ch = str(sk_ir.get("char") or "")
+                    # Retain a full L1 skeleton fallback for EVERY character, not just
+                    # those with observed glyphs.  QA structural quarantine re-compiles
+                    # from skeleton_fallback_irs after removing flagged glyph_irs; if a
+                    # bridged skeleton char is quarantined, its only IR would otherwise
+                    # disappear and permanently shrink GB2312 coverage.
+                    fb_ir = json.loads(json.dumps(sk_ir))
+                    prov = fb_ir.setdefault("provenance", {})
+                    prov["master_id"] = master_id
+                    prov["calligrapher"] = prov.get("calligrapher") or ""
+                    prov["style_master_id"] = master_id
+                    skeleton_fallback_irs[sk_ch] = fb_ir
                     if sk_ch in existing_chars:
-                        # Keep a fallback copy for observed chars whose outline
-                        # fails validation (e.g. ink area ratio out of bounds).
-                        fb_ir = json.loads(json.dumps(sk_ir))
-                        prov = fb_ir.setdefault("provenance", {})
-                        prov["master_id"] = master_id
-                        prov["calligrapher"] = prov.get("calligrapher") or ""
-                        prov["style_master_id"] = master_id
-                        skeleton_fallback_irs[sk_ch] = fb_ir
+                        observed_fallback_count += 1
                     else:
                         skel_irs.append(sk_ir)
                 for sk_ir in skel_irs:
@@ -1744,7 +1749,7 @@ def run_font_pipeline(
                     skeleton_bridged_count = len(skel_irs)
                     logger.info(
                         "bridged %d L1 skeletons for %s (%s), %d compile fallbacks available",
-                        skeleton_bridged_count, master_id, resolved_style, len(skeleton_fallback_irs),
+                        skeleton_bridged_count, master_id, resolved_style, observed_fallback_count,
                     )
             except Exception as exc:  # noqa: BLE001 - skeleton bridge is additive, observed glyphs still compile
                 logger.warning("L1 skeleton bridge skipped for %s: %s", master_id, exc)

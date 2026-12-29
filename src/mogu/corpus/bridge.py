@@ -529,6 +529,41 @@ def _is_hanzi(ch: str) -> bool:
     return 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0x20000 <= cp <= 0x2FA1F
 
 
+def _skeleton_density_width_scale(
+    parsed: list[tuple[list[list[float]], float, str, int]], sc: str
+) -> float:
+    """Adapt canonical seal skeleton stroke widths to local ink density.
+
+    Canonical MakeMeAHanzi medians are structure-exact but uniformly weighted.  In
+    Small Seal (篆书), tightly packed multi-stroke skeletons (e.g. 髑/酮/翮) then
+    fuse into an ink blob at QA raster resolution, while four-dot skeletons (灬)
+    fall below the minimum ink threshold.  Rescaling the ribbon width by the
+    estimated ink density keeps both extremes inside the QA ink band without
+    changing centerline topology.
+    """
+    if sc != "seal" or not parsed:
+        return 1.0
+    all_pts = [p for pts, _, _, _ in parsed for p in pts]
+    xs = [p[0] for p in all_pts]
+    ys = [p[1] for p in all_pts]
+    bw = max(1.0, max(xs) - min(xs)) + 60.0
+    bh = max(1.0, max(ys) - min(ys)) + 60.0
+    total_ink = 0.0
+    for pts, wid, _, _ in parsed:
+        seg_len = sum(
+            math.hypot(b[0] - a[0], b[1] - a[1])
+            for a, b in zip(pts, pts[1:])
+        )
+        total_ink += seg_len * wid
+    density = total_ink / (bw * bh)
+    em_est = total_ink / 1_000_000.0
+    if density > 0.38:
+        return max(0.42, min(1.0, 0.38 / density))
+    if em_est < 0.055:
+        return min(2.0, max(1.0, 0.055 / em_est))
+    return 1.0
+
+
 def skeleton_row_to_glyph_ir(
     row: dict[str, Any], *, script: str | None = None, validate: bool = True
 ) -> tuple[dict[str, Any] | None, str | None]:
@@ -550,7 +585,7 @@ def skeleton_row_to_glyph_ir(
     raw_strokes = row.get("strokes")
     if not isinstance(raw_strokes, list) or not raw_strokes:
         return None, "empty_strokes"
-    strokes: list[dict[str, Any]] = []
+    parsed: list[tuple[list[list[float]], float, str, int]] = []
     for st in raw_strokes:
         if not isinstance(st, dict):
             continue
@@ -566,13 +601,20 @@ def skeleton_row_to_glyph_ir(
         except (TypeError, ValueError):
             wid = 70.0
         wid = wid if math.isfinite(wid) and wid > 0 else 70.0
+        parsed.append((pts, wid, str(st.get("kind") or "unknown"), int(st.get("slot") or 0)))
+    if not parsed:
+        return None, "no_valid_strokes"
+    density_scale = _skeleton_density_width_scale(parsed, sc)
+    strokes: list[dict[str, Any]] = []
+    for pts, raw_wid, kind, slot in parsed:
+        wid = raw_wid * density_scale
         # centerline_mean_em is already in the 0..1000 em frame (Stage 1 normalized).
         width_em = [round(wid, 2)] * len(pts)
         radius = round(wid * 0.5, 2)
         strokes.append({
             "stroke_index": len(strokes),
-            "kind": str(st.get("kind") or "unknown"),
-            "slot": int(st.get("slot") or 0),
+            "kind": kind,
+            "slot": slot,
             "centerline_em": [[round(x, 2), round(y, 2)] for x, y in pts],
             "widths_em": width_em,
             "width_left_em": [radius] * len(pts),

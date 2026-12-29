@@ -1372,9 +1372,36 @@ def build_ttf_font(
     except Exception:  # noqa: BLE001
         SIMPLIFIED_TRADITIONAL_STROKE_DELTAS, detect_traditional_in_simplified = {}, lambda *_a, **_k: False
     lr_structure_chars = _load_lr_structure_chars(cfg)
-    candidate_guard_stats = {"trad_downgraded": 0, "left_radical_downgraded": 0}
+    candidate_guard_stats = {
+        "trad_downgraded": 0,
+        "left_radical_downgraded": 0,
+        "canonical_structural_downgraded": 0,
+        "local_blob_downgraded": 0,
+    }
+    try:
+        from mogu.stats.canonical_medians import (
+            canonical_chamfer_distance,
+            canonical_stroke_counts,
+        )
+        _canon_counts = canonical_stroke_counts()
+    except Exception:  # noqa: BLE001
+        _canon_counts = {}
 
-    def _apply_candidate_guards(entry: dict[str, Any]) -> None:
+    def _has_local_ink_blob(mask: Any) -> bool:
+        """Detect 16x16 flooded white-space pockets missed by global ink-ratio QA."""
+        if mask is None or mask.shape[0] < 64 or mask.shape[1] < 64:
+            return False
+        a = __import__("numpy").asarray(mask, dtype=float)
+        if float(a.mean()) > 0.55:
+            return False
+        flooded = 0
+        for by in (8, 24, 40):
+            for bx in (8, 24, 40):
+                if float(a[by : by + 16, bx : bx + 16].mean()) > 0.90:
+                    flooded += 1
+        return flooded >= 2
+
+    def _apply_candidate_guards(entry: dict[str, Any], *, is_l1_fallback: bool = False) -> None:
         ch = entry["char"]
         ir = entry["ir"]
         pair = SIMPLIFIED_TRADITIONAL_STROKE_DELTAS.get(ch)
@@ -1390,8 +1417,21 @@ def build_ttf_font(
                 entry["selection_key"] = (-10,)
                 candidate_guard_stats["trad_downgraded"] += 1
                 return
+        if not is_l1_fallback:
+            obs_n = len(ir.get("strokes") or [])
+            canon_n = _canon_counts.get(ch)
+            # An observed plate whose stroke topology diverges sharply from the
+            # canonical GB2312 medians is almost always a mis-segmented or wrong-char
+            # plate; demote it so the canonical L1 scaffold wins instead of emitting
+            # collapsed radicals / scattered dots.
+            if canon_n and abs(obs_n - canon_n) > 2:
+                d64 = canonical_chamfer_distance(ch, ir.get("strokes") or [])
+                if d64 is not None and d64 > 5.2:
+                    entry["selection_key"] = (-10,)
+                    candidate_guard_stats["canonical_structural_downgraded"] += 1
+                    return
+        mask_arr = _stroke_mask(ir, size=64)
         if ch in lr_structure_chars:
-            mask_arr = _stroke_mask(ir, size=64)
             if mask_arr is not None and mask_arr.shape[0] >= 16:
                 np_mod = __import__("numpy")
                 ys, xs = np_mod.nonzero(mask_arr)
@@ -1403,6 +1443,10 @@ def build_ttf_font(
                     if left_ink < 0.03 and right_ink > 0.10:
                         entry["selection_key"] = (-10,)
                         candidate_guard_stats["left_radical_downgraded"] += 1
+                        return
+        if not is_l1_fallback and _has_local_ink_blob(mask_arr):
+            entry["selection_key"] = (-10,)
+            candidate_guard_stats["local_blob_downgraded"] += 1
 
     primary_entries: list[dict[str, Any]] = []
     primary_index: dict[int, int] = {}
@@ -1467,7 +1511,7 @@ def build_ttf_font(
         if allowed_chars is not None and ch_k not in allowed_chars:
             continue
         fb_entry = _make_entry(fb_ir, ch_k, cp)
-        _apply_candidate_guards(fb_entry)
+        _apply_candidate_guards(fb_entry, is_l1_fallback=True)
         fb_entry["fallback_source"] = "l1_skeleton"
         fallback_by_cp.setdefault(cp, []).append(fb_entry)
     for cp, lst in fallback_by_cp.items():

@@ -1526,6 +1526,61 @@ def _category_build_char_record(
         )
         _template_hits = template_hits
 
+    # Canonical MakeMeAHanzi median prior (100% GB2312 coverage).  Observation-cropped
+    # component templates were routinely poisoned by mis-segmented plates (Hough spines
+    # collapsing radicals into dots or tangled curves), so assembled glyphs use the
+    # structurally exact canonical scaffold unless a hand-curated skeleton exists.
+    # Observed/mixed glyphs keep their calligraphy unless their structure diverges
+    # sharply from canonical (Chamfer d64 > 5.2 AND stroke count off by > 2).
+    canonical_note: dict[str, Any] | None = None
+    try:
+        from mogu.stats.canonical_medians import (
+            canonical_chamfer_distance,
+            canonical_component_bboxes,
+            canonical_skeleton_strokes,
+            decode_canonical,
+        )
+
+        _canon = decode_canonical(ch)
+        if _canon is not None:
+            _canon_n = len(_canon["strokes"])
+            _explicit_ok = bool(_explicit_skeleton_strokes(ch, stroke_stats))
+            _replace = False
+            _d64: float | None = None
+            if source == "assembled" and not _explicit_ok:
+                _replace = True
+            elif source in ("observed", "mixed"):
+                _d64 = canonical_chamfer_distance(ch, out_strokes)
+                if (
+                    _d64 is not None
+                    and _d64 > 5.2
+                    and abs(len(out_strokes) - _canon_n) > 2
+                ):
+                    _replace = True
+            if _replace:
+                _canon_st = canonical_skeleton_strokes(ch, stroke_stats, width_scale=0.9)
+                if _canon_st:
+                    out_strokes = _canon_st
+                    _canon_boxes = canonical_component_bboxes(ch)
+                    if _canon_boxes:
+                        comp_boxes = [_canon_boxes[k] for k in sorted(_canon_boxes)]
+                    if source == "assembled":
+                        template_hits = []
+                        fallback_components = []
+                        _template_hits = []
+                        confidence = max(confidence, 0.72)
+                    else:
+                        confidence = min(confidence, 0.58)
+                    canonical_note = {
+                        "reason": "assembled_canonical" if source == "assembled" else "observed_structural_divergence",
+                        "d64": round(_d64, 3) if _d64 is not None else None,
+                        "canonical_stroke_count": _canon_n,
+                    }
+    except Exception:  # noqa: BLE001 - prior is additive, never break L1 build
+        canonical_note = None
+    for si_out, st_out in enumerate(out_strokes):
+        st_out["index"] = si_out + 1
+
     rec = {
         "char": ch,
         "script": cat,
@@ -1545,6 +1600,7 @@ def _category_build_char_record(
             **({"aggregation": aggregation_info} if aggregation_info else {}),
             **({"template_hits": _template_hits} if source == "assembled" else {}),
             **({"fallback_components": fallback_components} if source == "assembled" and fallback_components else {}),
+            **({"canonical_medians": canonical_note} if canonical_note else {}),
         },
         "strokes": out_strokes,
         "layout": {
@@ -2018,7 +2074,7 @@ def build_category_skeleton(
     fp = hashlib.sha256()
     fp.update(json.dumps({
         "version": version,
-        "skeleton_logic_rev": 3,
+        "skeleton_logic_rev": 4,
         "full_charset": bool(full_charset),
         "min_confidence": float(cfg.gates.skeleton_min_confidence),
         "provenance_weights": {str(k): float(v) for k, v in sorted(dict(cfg.provenance_weights).items())},

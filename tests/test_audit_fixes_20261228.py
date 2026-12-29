@@ -184,3 +184,26 @@ def test_strip_ir_frame_strokes_removes_top_border_only() -> None:
     assert n == 1 and len(fixed["strokes"]) == 2
     assert real_top in fixed["strokes"] and body in fixed["strokes"]
     assert len(ir["strokes"]) == 3  # original untouched
+
+
+def test_canonical_medians_cover_gb2312_and_fix_broken_structure() -> None:
+    from mogu.stats.canonical_medians import (
+        canonical_chamfer_distance,
+        canonical_skeleton_strokes,
+        canonical_stroke_counts,
+    )
+
+    counts = canonical_stroke_counts()
+    assert len(counts) >= 9500
+    expected = {"钯": 9, "钔": 8, "锪": 13, "产": 6, "闩": 4, "丨": 1, "囗": 3, "钅": 5, "讠": 2, "氵": 3}
+    for ch, n in expected.items():
+        assert counts[ch] == n, (ch, counts[ch], n)
+        strokes = canonical_skeleton_strokes(ch)
+        assert len(strokes) == n
+        for st in strokes:
+            assert len(st["centerline_mean_em"]) >= 2
+            assert 60.0 <= st["centerline_mean_em"][0][0] <= 940.0
+    # Canonical scaffold must be much closer to canonical medians than the
+    # corrupted v15 L1 assembly of 钯 (collapsed into scattered dots).
+    d = canonical_chamfer_distance("钯", canonical_skeleton_strokes("钯"))
+    assert d is not None and d < 0.5
