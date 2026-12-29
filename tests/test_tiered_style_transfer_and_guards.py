@@ -89,3 +89,41 @@ def test_apply_tiered_style_transfer_fill_gracefully_skips_when_unavailable(tmp_
         "tier3_l1_stylefit",
         "tier4_canonical_stylefit",
     ]
+
+
+def test_runner_style_fit_strips_internal_generation_tier(tmp_path: Path) -> None:
+    from mogu.orchestrator.runner import YanshiFitRunner
+
+    cfg = YanshiConfig(fit_bin="yanshi-fit")
+    runner = YanshiFitRunner(cfg)
+    captured: dict[str, object] = {}
+
+    def _fake_probe() -> dict[str, bool]:
+        return {"style_fit": True}
+
+    def _fake_detect() -> str:
+        return "yanshi_cli"
+
+    def _fake_run_v2(subcommand: str, payload_name: str, payload: dict, run_dir: Path):
+        captured["subcommand"] = subcommand
+        captured["payload_name"] = payload_name
+        captured["payload"] = payload
+        captured["run_dir"] = run_dir
+        return object()
+
+    runner.probe_capabilities = _fake_probe  # type: ignore[method-assign]
+    runner.detect_protocol = _fake_detect  # type: ignore[method-assign]
+    runner._run_v2_request = _fake_run_v2  # type: ignore[method-assign]
+
+    req = {
+        "schema_version": "style-fit-request/1.0",
+        "text": "口",
+        "script": "running",
+        "generation_tier": "tier3_l1_stylefit",
+    }
+    runner.style_fit(req, tmp_path)
+    assert captured["subcommand"] == "style-fit"
+    sent = captured["payload"]
+    assert isinstance(sent, dict)
+    assert "generation_tier" not in sent
+    assert sent["text"] == "口"
