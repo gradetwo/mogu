@@ -1171,6 +1171,47 @@ def inject_physics_prior_tips(
     return out
 
 
+def has_vertical_spike_tangle(mask: Any) -> bool:
+    """Detect high-frequency vertical-spike / comb-tangle corruption on a binary mask.
+
+    Catches mis-traced glyphs whose interior collapses into dense 1-pixel-wide
+    vertical needles (e.g. broken seal/clerical scans with normal outer bbox and
+    global ink ratio) while leaving legitimate dense vertical strokes (川/册/非/黼)
+    untouched.
+    """
+    if mask is None:
+        return False
+    np_mod = __import__("numpy")
+    arr = (np_mod.asarray(mask) > 0).astype(np_mod.uint8)
+    if arr.ndim != 2:
+        return False
+    ink = int(arr.sum())
+    if ink < 40:
+        return False
+    ys, xs = np_mod.nonzero(arr)
+    crop = arr[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+    h, w = crop.shape
+    if h < 16 or w < 16:
+        return False
+    trans = (crop[:, 1:] > crop[:, :-1]).sum(axis=1) + crop[:, 0]
+    if int(trans.max()) < 7:
+        return False
+    if float(np_mod.percentile(trans, 90)) < 5.5:
+        return False
+    p90_t = float(np_mod.percentile(trans, 90))
+    padded = np_mod.pad(crop, ((0, 0), (1, 1)), mode="constant")
+    needles_1px = int(((padded[:, 1:-1] == 1) & (padded[:, :-2] == 0) & (padded[:, 2:] == 0)).sum())
+    if (needles_1px / float(ink)) >= 0.034:
+        return True
+    if p90_t >= 8.0:
+        p2 = np_mod.pad(crop, ((0, 0), (1, 2)), mode="constant")
+        needles_2px = int(
+            ((p2[:, 1:-2] == 1) & (p2[:, 2:-1] == 1) & (p2[:, :-3] == 0) & (p2[:, 3:] == 0)).sum()
+        ) * 2
+        return ((needles_1px + needles_2px) / float(ink)) >= 0.45
+    return False
+
+
 def _script_flavor_canonical_ir(ir_doc: dict[str, Any], script: str | None) -> dict[str, Any]:
     """Add light script-aware brush weight/taper to canonical-median fallback IRs.
 
@@ -1457,11 +1498,16 @@ def build_ttf_font(
     except Exception:  # noqa: BLE001
         detect_traditional_in_simplified = lambda *_a, **_k: False  # type: ignore[assignment]
     lr_structure_chars = _load_lr_structure_chars(cfg)
+    _resolved_script = str(
+        script or (glyph_irs[0].get("script") if glyph_irs else "kai") or "kai"
+    ).strip().lower()
+    _exempt_modern_simp = _resolved_script in ("seal", "cursive")
     candidate_guard_stats = {
         "trad_downgraded": 0,
         "left_radical_downgraded": 0,
         "canonical_structural_downgraded": 0,
         "canonical_incomplete_downgraded": 0,
+        "vertical_spike_downgraded": 0,
         "local_blob_downgraded": 0,
         "canonical_fallbacks_added": 0,
     }
@@ -1590,9 +1636,11 @@ def build_ttf_font(
         if _is_canonical_fallback(ir):
             return
         strokes = ir.get("strokes") or []
-        # 1) Simplified codepoints must never carry a Traditional calligraphy form.
-        # This runs for observed, mixed, bridged L1 and L1 fallback candidates alike.
-        if _traditional_like(ch, strokes):
+        # 1) Simplified codepoints must never carry a Traditional calligraphy form
+        # for modern scripts (kai/running/clerical).  Exempt seal (historically
+        # ancient/traditional) and cursive (heavily abbreviated) so authentic
+        # glyphs are not overwritten by modern Simplified Kai medians.
+        if not _exempt_modern_simp and _traditional_like(ch, strokes):
             entry["selection_key"] = (-10,)
             candidate_guard_stats["trad_downgraded"] += 1
             return
@@ -1605,7 +1653,7 @@ def build_ttf_font(
             isinstance(prov_doc, dict)
             and str(prov_doc.get("generated_from") or "") == "mogu_l1_category_skeleton"
         )
-        canon_n = _canon_counts.get(ch) if _check_structure else None
+        canon_n = _canon_counts.get(ch) if (_check_structure and not _exempt_modern_simp) else None
         if canon_n:
             obs_n = len(strokes)
             try:
@@ -1624,23 +1672,32 @@ def build_ttf_font(
             cand_proxy = _strokes_ink_proxy(strokes)
             if cand_proxy > 0.0:
                 pr = cand_proxy / cp_proxy
-                if pr < 0.35 or pr > 2.0:
+                _pr_min = 0.18 if _exempt_modern_simp else 0.35
+                _pr_max = 2.8 if _exempt_modern_simp else 2.0
+                if pr < _pr_min or pr > _pr_max:
                     entry["selection_key"] = (-10,)
                     candidate_guard_stats["canonical_incomplete_downgraded"] += 1
                     return
         # 3) Completeness guard: reject glyphs whose centerline bbox lost a major
         # axis (e.g. 皿/向/门 reduced to a horizontal bar, 崖 reduced to 山).
+        # Seal/cursive use relaxed collapsed-bar ratios so valid narrow seal or
+        # fluid cursive forms are preserved while single-bar corruptions are caught.
         cb = canonical_bbox(ch) if _check_structure else None
         sb = _strokes_centerline_bbox(strokes)
         if cb is not None and sb is not None:
             cw, chh = cb[2] - cb[0], cb[3] - cb[1]
             sw, sh = sb[2] - sb[0], sb[3] - sb[1]
-            if (cw >= 250.0 and sw < 0.62 * cw) or (chh >= 250.0 and sh < 0.62 * chh):
+            _axis_floor = 0.25 if _exempt_modern_simp else 0.62
+            if (cw >= 250.0 and sw < _axis_floor * cw) or (chh >= 250.0 and sh < _axis_floor * chh):
                 entry["selection_key"] = (-10,)
                 candidate_guard_stats["canonical_incomplete_downgraded"] += 1
                 return
         mask_arr = _stroke_mask(ir, size=64)
-        if ch in lr_structure_chars:
+        if has_vertical_spike_tangle(mask_arr):
+            entry["selection_key"] = (-10,)
+            candidate_guard_stats["vertical_spike_downgraded"] += 1
+            return
+        if not _exempt_modern_simp and ch in lr_structure_chars:
             if mask_arr is not None and mask_arr.shape[0] >= 16:
                 np_mod = __import__("numpy")
                 ys, xs = np_mod.nonzero(mask_arr)
@@ -1951,7 +2008,9 @@ def build_ttf_font(
                     area_ratio = _contour_net_area_ratio(contours, float(upm))
                     _raster_reason: str | None = None
                     _ir_strokes_n = len((cand.get("ir") or {}).get("strokes") or [])
-                    if _is_cjk_ideograph(ch_val) and _ir_strokes_n >= 2 and (area_ratio < 0.06 or area_ratio > 0.48):
+                    _r_min_area = 0.05 if _exempt_modern_simp else 0.06
+                    _r_max_area = 0.50 if _exempt_modern_simp else 0.48
+                    if _is_cjk_ideograph(ch_val) and _ir_strokes_n >= 2 and (area_ratio < _r_min_area or area_ratio > _r_max_area):
                         _raster_reason = f"raster_ink_area_out_of_range:{area_ratio:.4f}"
                     if _raster_reason is None and _is_cjk_ideograph(ch_val) and len(candidates) > 1:
                         try:
@@ -1966,7 +2025,8 @@ def build_ttf_font(
                                 _chh = max(_ally) - min(_ally)
                                 _refw = _cb[2] - _cb[0]
                                 _refh = _cb[3] - _cb[1]
-                                if (_refw >= 250.0 and _cw < 0.58 * _refw) or (_refh >= 250.0 and _chh < 0.58 * _refh):
+                                _r_axis_floor = 0.25 if _exempt_modern_simp else 0.58
+                                if (_refw >= 250.0 and _cw < _r_axis_floor * _refw) or (_refh >= 250.0 and _chh < _r_axis_floor * _refh):
                                     _raster_reason = f"raster_bbox_incomplete:{_cw:.0f}x{_chh:.0f}"
                     if _raster_reason is not None and len(candidates) > 1:
                         candidate_failures.append({

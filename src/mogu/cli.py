@@ -750,7 +750,7 @@ def _cmd_font(args: argparse.Namespace) -> int:
                 charset=args.charset,
                 script=style,
                 physics_prior=physics_prior,
-                fallback_glyph_irs=skeleton_fallback or None,
+                fallback_glyph_irs=skeleton_fallback,
             )
             repo.create_font_build(
                 build_id=res.build_id,
