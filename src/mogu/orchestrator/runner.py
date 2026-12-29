@@ -1089,4 +1089,8 @@ class YanshiFitRunner:
                 f"yanshi-fit binary '{self.cfg.fit_bin}' uses yanshi_cli protocol without 'style-fit' subcommand "
                 f"(capabilities={caps}). Upgrade yanshi-fit to a version supporting 'style-fit' before running unseen synthesis."
             )
-        return self._run_v2_request("style-fit", "style_fit_request.json", style_request, run_dir)
+        # `generation_tier` is mogu-internal provenance metadata; current yanshi-fit
+        # style-fit request schemas reject unknown fields, so strip it before sending.
+        req_payload = dict(style_request)
+        req_payload.pop("generation_tier", None)
+        return self._run_v2_request("style-fit", "style_fit_request.json", req_payload, run_dir)

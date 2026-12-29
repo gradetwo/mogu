@@ -1884,15 +1884,6 @@ def run_font_pipeline(
             except Exception as exc:  # noqa: BLE001 - skeleton bridge is additive, observed glyphs still compile
                 logger.warning("L1 skeleton bridge skipped for %s: %s", master_id, exc)
 
-        sm.transition(
-            "outline_building",
-            payload={
-                "master_id": master_id,
-                "glyph_count": len(glyph_irs),
-                "skeleton_bridged_count": skeleton_bridged_count,
-            "style_transfer_tiers": tier_stats,
-            },
-        )
         from mogu.ir.canonical import canonical_sha256 as _canon_sha
 
         def _pick_alt_ir(vars_list: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -1930,6 +1921,15 @@ def run_font_pipeline(
             style_pack=style_pack if isinstance(style_pack, dict) else None,
             fit_bin=yanshi_qa_fit_bin,
             style_transfer_enabled=enable_style_transfer_fill,
+        )
+        sm.transition(
+            "outline_building",
+            payload={
+                "master_id": master_id,
+                "glyph_count": len(glyph_irs),
+                "skeleton_bridged_count": skeleton_bridged_count,
+                "style_transfer_tiers": tier_stats,
+            },
         )
         res = build_ttf_font(
             cfg,
