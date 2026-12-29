@@ -18,6 +18,7 @@ the target script's weight/proportion family.
 from __future__ import annotations
 
 import bisect
+import json
 import math
 import struct
 import zlib
@@ -278,6 +279,123 @@ def _all_records() -> dict[str, dict[str, Any]]:
 
 def canonical_stroke_counts() -> dict[str, int]:
     return {ch: len(rec["strokes"]) for ch, rec in canonical_records().items() if rec}
+
+
+_SIMP_TRAD_MAP_PATH = Path(__file__).resolve().parents[1] / "font" / "simp_trad_map.json"
+
+
+@lru_cache(maxsize=1)
+def simplified_traditional_map() -> dict[str, tuple[str, ...]]:
+    """OpenCC Simplified->Traditional single-character map (GB2312 keys).
+
+    The resource is a compact subset of OpenCC ``STCharacters.txt`` (Apache-2.0)
+    restricted to GB2312 single characters with at least one distinct Traditional
+    form.  Values are tuples because a Simplified character can map to several
+    Traditional variants (e.g. 发 -> 發 / 髮).
+    """
+    if not _SIMP_TRAD_MAP_PATH.exists():
+        return {}
+    try:
+        raw = json.loads(_SIMP_TRAD_MAP_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return {str(k): tuple(str(v) for v in vals if len(str(v)) == 1) for k, vals in raw.items() if len(k) == 1}
+
+
+def canonical_traditional_variants(ch: str) -> tuple[str, ...]:
+    """Return Traditional forms of ``ch`` that exist in the canonical medians table."""
+    variants = simplified_traditional_map().get(ch, ())
+    if not variants:
+        return ()
+    records = canonical_records()
+    return tuple(v for v in variants if v in records)
+
+
+@lru_cache(maxsize=1)
+def simplified_traditional_stroke_deltas() -> dict[str, tuple[int, int]]:
+    """Simplified -> (simplified_stroke_count, traditional_stroke_count) for guards."""
+    counts = canonical_stroke_counts()
+    out: dict[str, tuple[int, int]] = {}
+    for simp, variants in simplified_traditional_map().items():
+        sn = counts.get(simp)
+        if not sn:
+            continue
+        tns = [counts[v] for v in variants if v in counts and counts[v] != sn]
+        if not tns:
+            continue
+        tn = max(tns)
+        if tn > sn:
+            out[simp] = (int(sn), int(tn))
+    return out
+
+
+@lru_cache(maxsize=1)
+def canonical_bboxes() -> dict[str, tuple[float, float, float, float]]:
+    """Whole-glyph canonical centerline bbox (x0, y0, x1, y1) in IR em units."""
+    out: dict[str, tuple[float, float, float, float]] = {}
+    for ch, rec in canonical_records().items():
+        if not rec:
+            continue
+        # Use the same safe-box mapping as canonical_centerlines().
+        xs: list[float] = []
+        ys: list[float] = []
+        for st in rec["strokes"]:
+            for p in st["pts"]:
+                xs.append(_BOX_MIN + p[0] / _NORM * _BOX_SPAN)
+                ys.append(_BOX_MIN + p[1] / _NORM * _BOX_SPAN)
+        if xs and ys:
+            out[ch] = (min(xs), min(ys), max(xs), max(ys))
+    return out
+
+
+def canonical_bbox(ch: str) -> tuple[float, float, float, float] | None:
+    return canonical_bboxes().get(ch)
+
+
+@lru_cache(maxsize=1)
+def canonical_ink_proxies() -> dict[str, float]:
+    """Rough canonical ink area proxy (centerline length * nominal 62 UPM width)."""
+    out: dict[str, float] = {}
+    for ch in canonical_records():
+        lines = canonical_centerlines(ch)
+        if not lines:
+            continue
+        total = 0.0
+        for _slot, pts in lines:
+            for a, b in zip(pts, pts[1:]):
+                total += math.hypot(b[0] - a[0], b[1] - a[1])
+        out[ch] = total * 62.0
+    return out
+
+
+def canonical_ink_proxy(ch: str) -> float | None:
+    return canonical_ink_proxies().get(ch)
+
+
+def canonical_simplified_traditional_distances(
+    ch: str,
+    strokes: list[dict[str, Any]],
+    *,
+    size: int = 64,
+    width: float = 3.0,
+) -> tuple[float | None, float | None]:
+    """Return symmetric Chamfer distances from ``strokes`` to Simplified/Traditional medians.
+
+    The Simplified distance is to the canonical record of ``ch`` itself; the
+    Traditional distance is the best match among its Traditional variants that
+    exist in the canonical table.  Returns ``(d_simp, d_trad)`` where either
+    element may be ``None`` when the corresponding canonical record is missing.
+    """
+    d_simp = canonical_chamfer_distance(ch, strokes, size=size, width=width)
+    variants = canonical_traditional_variants(ch)
+    if not variants:
+        return d_simp, None
+    dists = [
+        canonical_chamfer_distance(v, strokes, size=size, width=width)
+        for v in variants
+    ]
+    dists = [d for d in dists if d is not None]
+    return d_simp, (min(dists) if dists else None)
 
 
 def canonical_slot_count(ch: str) -> int:

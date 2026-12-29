@@ -513,6 +513,13 @@ SIMPLIFIED_TRADITIONAL_STROKE_DELTAS: dict[str, tuple[int, int]] = {
 def detect_traditional_in_simplified(ch: str, stroke_count: int) -> bool:
     """Return True when a Simplified codepoint appears to carry a Traditional glyph."""
     pair = SIMPLIFIED_TRADITIONAL_STROKE_DELTAS.get(ch)
+    if pair is None:
+        try:
+            from mogu.stats.canonical_medians import simplified_traditional_stroke_deltas
+
+            pair = simplified_traditional_stroke_deltas().get(ch)
+        except Exception:  # noqa: BLE001 - guard is additive
+            pair = None
     if not pair or stroke_count <= 0:
         return False
     simp_n, trad_n = pair

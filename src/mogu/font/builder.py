@@ -518,6 +518,44 @@ def _load_basic_glyphs() -> dict[str, Any]:
         return {}
 
 
+# Horizontal translation (in 1000-UPM units) for quote glyphs in the Noto SC
+# extraction.  Noto CJK places opening marks flush-right and closing marks
+# flush-left (its vertical-typography convention); in horizontal Simplified
+# Chinese text U+2018/U+201C must sit at the left of their cell and U+2019/U+201D
+# at the right, otherwise ``‘`` visually disappears into the following glyph.
+_BASIC_GLYPH_DX = {
+    0x2018: -759.0,
+    0x2019: 759.0,
+    0x201C: -587.0,
+    0x201D: 587.0,
+}
+
+# Missing in the Noto extraction but part of GB2312/common Chinese punctuation.
+_EXTRA_BASIC_GLYPHS: dict[int, dict[str, Any]] = {
+    0x00B7: {"advance": 1000, "contours": []},  # filled by _middle_dot_contour()
+}
+
+
+def _middle_dot_contour(upm: float = 1000.0) -> list[list[float]]:
+    """Return a clean, centred CJK middle dot (U+00B7) polygon."""
+    cx = upm * 0.5
+    cy = upm * 0.5
+    rx = upm * 0.105
+    ry = upm * 0.105
+    pts: list[list[float]] = []
+    for i in range(20):
+        ang = 2.0 * math.pi * i / 20.0
+        pts.append([round(cx + rx * math.cos(ang), 2), round(cy + ry * math.sin(ang), 2)])
+    return pts
+
+
+def _adjust_basic_glyph_contours(cp: int, contours: list[list[tuple[float, float]]]) -> list[list[tuple[float, float]]]:
+    dx = _BASIC_GLYPH_DX.get(cp)
+    if not dx:
+        return contours
+    return [[(x + dx, y) for x, y in ring] for ring in contours]
+
+
 def _inject_basic_glyphs(
     glyph_order: list[str],
     glyf_table: dict[str, Any],
@@ -531,7 +569,17 @@ def _inject_basic_glyphs(
     """Add ASCII and full-width punctuation glyphs so the font is usable in layout."""
     data = _load_basic_glyphs()
     added = 0
-    for cp_hex, spec in (data.get("glyphs") or {}).items():
+    glyph_specs = dict(data.get("glyphs") or {})
+    for cp_extra, spec_extra in _EXTRA_BASIC_GLYPHS.items():
+        cp_hex_extra = f"{cp_extra:04X}"
+        if cp_hex_extra not in glyph_specs:
+            if cp_extra == 0x00B7:
+                spec_extra = {
+                    "advance": int(spec_extra.get("advance") or upm),
+                    "contours": [_middle_dot_contour(float(upm))],
+                }
+            glyph_specs[cp_hex_extra] = spec_extra
+    for cp_hex, spec in glyph_specs.items():
         try:
             cp = int(cp_hex, 16)
         except ValueError:
@@ -545,6 +593,7 @@ def _inject_basic_glyphs(
             [(float(p[0]), float(p[1])) for p in ring]
             for ring in (spec.get("contours") or [])
         ]
+        ctrs = _adjust_basic_glyph_contours(cp, ctrs)
         if not ctrs:
             continue
         try:
@@ -1122,6 +1171,45 @@ def inject_physics_prior_tips(
     return out
 
 
+def _script_flavor_canonical_ir(ir_doc: dict[str, Any], script: str | None) -> dict[str, Any]:
+    """Add light script-aware brush weight/taper to canonical-median fallback IRs.
+
+    The raw canonical medians are uniform single-line skeletons; used as a fallback
+    for Simplified/Traditional or structurally broken glyphs they can look like
+    hard-pen geometry next to brush calligraphy.  This applies only width profile
+    changes (never centerline topology): script scale + tapered stroke tips.
+    """
+    sc = str(script or "kai").strip().lower()
+    scales = {"kai": 0.92, "running": 0.88, "cursive": 0.84, "clerical": 0.96, "seal": 0.86}
+    base_scale = scales.get(sc, 0.92)
+    tip_floor = {"kai": 0.72, "running": 0.66, "cursive": 0.60, "clerical": 0.78, "seal": 0.88}.get(sc, 0.72)
+    out = dict(ir_doc)
+    new_strokes: list[dict[str, Any]] = []
+    for st in ir_doc.get("strokes") or []:
+        st2 = dict(st)
+        pts = st.get("centerline_em") or st.get("centerline_mean_em") or []
+        n = len(pts)
+        if n >= 2:
+            factors: list[float] = []
+            for i in range(n):
+                t = min(i, n - 1 - i) / max(1.0, (n - 1) * 0.22)
+                taper = tip_floor + (1.0 - tip_floor) * min(1.0, t)
+                factors.append(base_scale * taper)
+            for key in ("widths_em", "width_left_em", "width_right_em"):
+                arr = st.get(key)
+                if isinstance(arr, list) and len(arr) == n:
+                    st2[key] = [round(max(12.0, float(w) * float(f)), 2) for w, f in zip(arr, factors)]
+            wmean = st.get("width_mean_em")
+            if wmean is not None:
+                try:
+                    st2["width_mean_em"] = round(max(12.0, float(wmean) * base_scale), 2)
+                except (TypeError, ValueError):
+                    pass
+        new_strokes.append(st2)
+    out["strokes"] = new_strokes
+    return out
+
+
 def build_ttf_font(
     cfg: MoguConfig,
     *,
@@ -1365,27 +1453,55 @@ def build_ttf_font(
         return str(cand["gid"]) < str(cur["gid"])
 
     try:
-        from mogu.corpus.bridge import (
-            SIMPLIFIED_TRADITIONAL_STROKE_DELTAS,
-            detect_traditional_in_simplified,
-        )
+        from mogu.corpus.bridge import detect_traditional_in_simplified
     except Exception:  # noqa: BLE001
-        SIMPLIFIED_TRADITIONAL_STROKE_DELTAS, detect_traditional_in_simplified = {}, lambda *_a, **_k: False
+        detect_traditional_in_simplified = lambda *_a, **_k: False  # type: ignore[assignment]
     lr_structure_chars = _load_lr_structure_chars(cfg)
     candidate_guard_stats = {
         "trad_downgraded": 0,
         "left_radical_downgraded": 0,
         "canonical_structural_downgraded": 0,
+        "canonical_incomplete_downgraded": 0,
         "local_blob_downgraded": 0,
+        "canonical_fallbacks_added": 0,
     }
     try:
         from mogu.stats.canonical_medians import (
+            canonical_bbox,
             canonical_chamfer_distance,
+            canonical_ink_proxy,
+            canonical_simplified_traditional_distances,
+            canonical_skeleton_strokes,
             canonical_stroke_counts,
+            canonical_traditional_variants,
+            simplified_traditional_stroke_deltas,
         )
         _canon_counts = canonical_stroke_counts()
+        _canon_ink_proxy = canonical_ink_proxy
+        _simp_trad_deltas = simplified_traditional_stroke_deltas()
     except Exception:  # noqa: BLE001
         _canon_counts = {}
+        _simp_trad_deltas = {}
+        _canon_ink_proxy = lambda _ch: None  # type: ignore[assignment]
+
+        def canonical_bbox(_ch: str):  # type: ignore[misc]
+            return None
+
+        def canonical_chamfer_distance(_ch: str, _strokes: Any, **_k: Any):  # type: ignore[misc]
+            return None
+
+        def canonical_simplified_traditional_distances(_ch: str, _strokes: Any, **_k: Any):  # type: ignore[misc]
+            return None, None
+
+        def canonical_skeleton_strokes(_ch: str, _stats: Any = None, **_k: Any):  # type: ignore[misc]
+            return []
+
+        def canonical_traditional_variants(_ch: str):  # type: ignore[misc]
+            return ()
+
+    def _is_canonical_fallback(ir_doc: dict[str, Any]) -> bool:
+        prov = ir_doc.get("provenance") or {}
+        return isinstance(prov, dict) and bool(prov.get("canonical_fallback"))
 
     def _has_local_ink_blob(mask: Any) -> bool:
         """Detect 16x16 flooded white-space pockets missed by global ink-ratio QA."""
@@ -1401,35 +1517,128 @@ def build_ttf_font(
                     flooded += 1
         return flooded >= 2
 
-    def _apply_candidate_guards(entry: dict[str, Any], *, is_l1_fallback: bool = False) -> None:
-        ch = entry["char"]
-        ir = entry["ir"]
-        pair = SIMPLIFIED_TRADITIONAL_STROKE_DELTAS.get(ch)
+    def _strokes_centerline_bbox(strokes: list[dict[str, Any]]) -> tuple[float, float, float, float] | None:
+        xs: list[float] = []
+        ys: list[float] = []
+        for st in strokes:
+            pts = st.get("centerline_em") or st.get("centerline_mean_em") or []
+            for pt in pts:
+                try:
+                    xs.append(float(pt[0]))
+                    ys.append(float(pt[1]))
+                except (TypeError, ValueError, IndexError):
+                    continue
+        if not xs or not ys:
+            return None
+        return min(xs), min(ys), max(xs), max(ys)
+
+    def _strokes_ink_proxy(strokes: list[dict[str, Any]]) -> float:
+        total = 0.0
+        for st in strokes:
+            pts = st.get("centerline_em") or st.get("centerline_mean_em") or []
+            length = 0.0
+            for a, b in zip(pts, pts[1:]):
+                try:
+                    length += math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1]))
+                except (TypeError, ValueError, IndexError):
+                    continue
+            if length <= 0.0:
+                continue
+            w = st.get("width_mean_em")
+            if w is None:
+                wr = st.get("widths_em")
+                if isinstance(wr, list) and wr:
+                    nums = [float(x) for x in wr if isinstance(x, (int, float))]
+                    w = sum(nums) / len(nums) if nums else 62.0
+                else:
+                    w = 62.0
+            total += length * float(w)
+        return total
+
+    def _traditional_like(ch: str, strokes: list[dict[str, Any]]) -> bool:
+        """True when a Simplified codepoint carries its Traditional glyph form."""
+        if not strokes:
+            return False
+        obs_n = len(strokes)
+        pair = _simp_trad_deltas.get(ch)
         if pair:
             simp_n, trad_n = pair
-            obs_n = len(ir.get("strokes") or [])
-            # Traditional calligraphy corpora are often mislabelled onto Simplified
-            # codepoints.  When the observed stroke count is much closer to the
-            # Traditional form, demote it so a Simplified candidate/L1 skeleton wins.
             if trad_n - simp_n >= 3 and (
                 detect_traditional_in_simplified(ch, obs_n) or obs_n > simp_n + 2
             ):
-                entry["selection_key"] = (-10,)
-                candidate_guard_stats["trad_downgraded"] += 1
-                return
-        if not is_l1_fallback:
-            obs_n = len(ir.get("strokes") or [])
-            canon_n = _canon_counts.get(ch)
-            # An observed plate whose stroke topology diverges sharply from the
-            # canonical GB2312 medians is almost always a mis-segmented or wrong-char
-            # plate; demote it so the canonical L1 scaffold wins instead of emitting
-            # collapsed radicals / scattered dots.
-            if canon_n and abs(obs_n - canon_n) > 2:
-                d64 = canonical_chamfer_distance(ch, ir.get("strokes") or [])
-                if d64 is not None and d64 > 5.2:
+                return True
+        variants = canonical_traditional_variants(ch)
+        if not variants:
+            return False
+        try:
+            d_simp, d_trad = canonical_simplified_traditional_distances(ch, strokes)
+        except Exception:  # noqa: BLE001
+            d_simp, d_trad = None, None
+        if d_simp is not None and d_trad is not None:
+            # Both distances are symmetric Chamfer in 64-grid cells.  Exact canonical
+            # Simplified has d_simp=0; calligraphy distortion adds ~1-3 cells to both,
+            # so require a clear Traditional advantage rather than a bare sign flip.
+            if d_trad <= 4.0 and d_trad + 0.25 <= d_simp and d_trad <= 0.65 * d_simp:
+                return True
+        if pair and obs_n >= pair[0] + 2 and abs(obs_n - pair[1]) <= 1:
+            return True
+        return False
+
+    def _apply_candidate_guards(entry: dict[str, Any], *, is_l1_fallback: bool = False) -> None:
+        ch = entry["char"]
+        ir = entry["ir"]
+        if _is_canonical_fallback(ir):
+            return
+        strokes = ir.get("strokes") or []
+        # 1) Simplified codepoints must never carry a Traditional calligraphy form.
+        # This runs for observed, mixed, bridged L1 and L1 fallback candidates alike.
+        if _traditional_like(ch, strokes):
+            entry["selection_key"] = (-10,)
+            candidate_guard_stats["trad_downgraded"] += 1
+            return
+        # 2) Structural divergence from the canonical GB2312 medians: wrong-char
+        # plates, collapsed radicals, scattered dots and collapsed one-bar glyphs.
+        # Explicit caller-supplied fallbacks are trusted legacy candidates unless
+        # they are L1 category skeletons (which can themselves be mis-segmented).
+        prov_doc = ir.get("provenance") or {}
+        _check_structure = (not is_l1_fallback) or (
+            isinstance(prov_doc, dict)
+            and str(prov_doc.get("generated_from") or "") == "mogu_l1_category_skeleton"
+        )
+        canon_n = _canon_counts.get(ch) if _check_structure else None
+        if canon_n:
+            obs_n = len(strokes)
+            try:
+                d64 = canonical_chamfer_distance(ch, strokes)
+            except Exception:  # noqa: BLE001
+                d64 = None
+            if d64 is not None:
+                diff = abs(obs_n - canon_n)
+                if (diff > 2 and d64 > 5.2) or (diff >= 1 and d64 > 5.8) or d64 > 6.4:
                     entry["selection_key"] = (-10,)
                     candidate_guard_stats["canonical_structural_downgraded"] += 1
                     return
+        # 2b) Sparse scribble / over-dense ink proxy relative to canonical strokes.
+        cp_proxy = _canon_ink_proxy(ch) if _check_structure else None
+        if cp_proxy and strokes:
+            cand_proxy = _strokes_ink_proxy(strokes)
+            if cand_proxy > 0.0:
+                pr = cand_proxy / cp_proxy
+                if pr < 0.35 or pr > 2.0:
+                    entry["selection_key"] = (-10,)
+                    candidate_guard_stats["canonical_incomplete_downgraded"] += 1
+                    return
+        # 3) Completeness guard: reject glyphs whose centerline bbox lost a major
+        # axis (e.g. 皿/向/门 reduced to a horizontal bar, 崖 reduced to 山).
+        cb = canonical_bbox(ch) if _check_structure else None
+        sb = _strokes_centerline_bbox(strokes)
+        if cb is not None and sb is not None:
+            cw, chh = cb[2] - cb[0], cb[3] - cb[1]
+            sw, sh = sb[2] - sb[0], sb[3] - sb[1]
+            if (cw >= 250.0 and sw < 0.62 * cw) or (chh >= 250.0 and sh < 0.62 * chh):
+                entry["selection_key"] = (-10,)
+                candidate_guard_stats["canonical_incomplete_downgraded"] += 1
+                return
         mask_arr = _stroke_mask(ir, size=64)
         if ch in lr_structure_chars:
             if mask_arr is not None and mask_arr.shape[0] >= 16:
@@ -1444,7 +1653,7 @@ def build_ttf_font(
                         entry["selection_key"] = (-10,)
                         candidate_guard_stats["left_radical_downgraded"] += 1
                         return
-        if not is_l1_fallback and _has_local_ink_blob(mask_arr):
+        if _has_local_ink_blob(mask_arr):
             entry["selection_key"] = (-10,)
             candidate_guard_stats["local_blob_downgraded"] += 1
 
@@ -1516,6 +1725,64 @@ def build_ttf_font(
         fallback_by_cp.setdefault(cp, []).append(fb_entry)
     for cp, lst in fallback_by_cp.items():
         lst.sort(key=lambda e: e["selection_key"], reverse=True)
+
+    # Every character compiled in a production skeleton context gets a deterministic
+    # canonical-median fallback built from the correct Simplified centerlines.  It is
+    # only compiled when topology/raster guards reject all higher-ranked candidates
+    # (Traditional forms under Simplified codepoints, wrong-char plates, collapsed
+    # radicals, sparse dots, ink blobs, or missing major bbox axes).
+    need_canonical: set[int] = set(primary_index) if (_canon_counts and fallback_glyph_irs is not None) else set()
+    if need_canonical:
+        try:
+            from mogu.corpus.bridge import skeleton_row_to_glyph_ir
+        except Exception:  # noqa: BLE001
+            skeleton_row_to_glyph_ir = None  # type: ignore[assignment]
+        if skeleton_row_to_glyph_ir is not None:
+            for cp in sorted(need_canonical):
+                ch_k = chr(cp)
+                if not ch_k or ch_k not in _canon_counts:
+                    continue
+                if allowed_chars is not None and ch_k not in allowed_chars:
+                    continue
+                try:
+                    canon_strokes = canonical_skeleton_strokes(ch_k, width_scale=0.9)
+                    if not canon_strokes:
+                        continue
+                    fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
+                        {
+                            "char": ch_k,
+                            "source": "assembled",
+                            "strokes": canon_strokes,
+                            "builder_version": "canonical_medians_builder_fallback",
+                            "n_observed_glyphs": 0,
+                        },
+                        script=script or "kai",
+                    )
+                except Exception:  # noqa: BLE001
+                    fb_ir = None
+                if not fb_ir:
+                    continue
+                prov = fb_ir.setdefault("provenance", {})
+                prov["generated_from"] = "mogu_canonical_medians_fallback"
+                prov["skeleton_source"] = "canonical_medians"
+                prov["canonical_fallback"] = True
+                fb_ir = _script_flavor_canonical_ir(fb_ir, script)
+                if physics_prior:
+                    try:
+                        fb_ir = inject_physics_prior_tips([fb_ir], physics_prior)[0]
+                    except Exception:  # noqa: BLE001
+                        pass
+                fb_entry = _make_entry(fb_ir, ch_k, cp)
+                _apply_candidate_guards(fb_entry, is_l1_fallback=True)
+                # Rank canonical repairs above demoted candidates (-10,) but below any
+                # healthy observed/L1 candidate, so it only takes over when guards or
+                # raster validation reject the primary alternatives.
+                fb_entry["selection_key"] = (-1,)
+                fb_entry["fallback_source"] = "canonical_medians"
+                fallback_by_cp.setdefault(cp, []).append(fb_entry)
+                candidate_guard_stats["canonical_fallbacks_added"] += 1
+            for cp, lst in fallback_by_cp.items():
+                lst.sort(key=lambda e: e["selection_key"], reverse=True)
 
     cold_entries: list[dict[str, Any]] = []
     for entry in primary_entries:
@@ -1624,7 +1891,11 @@ def build_ttf_font(
             pass
 
     for entry in primary_entries:
-        candidates = [entry] + fallback_by_cp.get(entry["cp"], [])
+        candidates = sorted(
+            [entry] + list(fallback_by_cp.get(entry["cp"], [])),
+            key=lambda e: e.get("selection_key") or (),
+            reverse=True,
+        )
         candidate_failures: list[dict[str, str]] = []
         deferred_area: list[dict[str, Any]] = []
         deferred_dup: list[dict[str, Any]] = []
@@ -1632,7 +1903,7 @@ def build_ttf_font(
         for cand_idx, cand in enumerate(candidates):
             contours = cand["contours"]
             err = cand["error"]
-            if cand_idx > 0:
+            if cand_idx > 0 or contours is None:
                 cfile = cand["cache_file"]
                 if cfile.exists():
                     try:
@@ -1678,6 +1949,32 @@ def build_ttf_font(
                         )
                         build_warnings.append(f"frame_stroke_guard:{ch_val}:removed{_rm_frame}")
                     area_ratio = _contour_net_area_ratio(contours, float(upm))
+                    _raster_reason: str | None = None
+                    _ir_strokes_n = len((cand.get("ir") or {}).get("strokes") or [])
+                    if _is_cjk_ideograph(ch_val) and _ir_strokes_n >= 2 and (area_ratio < 0.06 or area_ratio > 0.48):
+                        _raster_reason = f"raster_ink_area_out_of_range:{area_ratio:.4f}"
+                    if _raster_reason is None and _is_cjk_ideograph(ch_val) and len(candidates) > 1:
+                        try:
+                            _cb = canonical_bbox(ch_val)
+                        except Exception:  # noqa: BLE001
+                            _cb = None
+                        if _cb is not None and contours:
+                            _allx = [float(pt[0]) for ring in contours for pt in ring]
+                            _ally = [float(pt[1]) for ring in contours for pt in ring]
+                            if _allx and _ally:
+                                _cw = max(_allx) - min(_allx)
+                                _chh = max(_ally) - min(_ally)
+                                _refw = _cb[2] - _cb[0]
+                                _refh = _cb[3] - _cb[1]
+                                if (_refw >= 250.0 and _cw < 0.58 * _refw) or (_refh >= 250.0 and _chh < 0.58 * _refh):
+                                    _raster_reason = f"raster_bbox_incomplete:{_cw:.0f}x{_chh:.0f}"
+                    if _raster_reason is not None and len(candidates) > 1:
+                        candidate_failures.append({
+                            "glyph_id": str(cand["gid"]), "char": cand["char"],
+                            "status": "font_build_skipped", "reason": _raster_reason,
+                        })
+                        deferred_area.append({"cand": cand, "contours": contours, "dist": abs(area_ratio - 0.25)})
+                        continue
                     if area_ratio < _PREFERRED_AREA_MIN or area_ratio > _PREFERRED_AREA_MAX:
                         reason = f"ink_area_out_of_preferred_range:{area_ratio:.4f}"
                         if len(candidates) > 1 and cand_idx < len(candidates) - 1:
@@ -1751,7 +2048,7 @@ def build_ttf_font(
             hmtx[gname] = (upm, lsb)
             vmtx[gname] = (upm, tsb)
             source_ir_hashes.append(cand["ir_hash"])
-            if cand_idx > 0:
+            if str(cand["gid"]) != str(entry["gid"]):
                 fallback_glyphs.append(
                     {
                         "char": ch,
