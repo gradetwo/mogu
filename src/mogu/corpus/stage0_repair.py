@@ -370,7 +370,9 @@ def detect_stripe_or_grid_artifact(
     # Horizontal grids need a stricter bar count because legitimate dense
     # characters such as seal-script 圆 (囗 + 員) naturally have 6-7 wide
     # horizontal strokes and high row periodicity without being a rubbing artifact.
-    horizontal_grid = bool(stripe_score >= 0.72 and wide_rows >= max(min_tall_cols, 8))
+    horizontal_grid = bool(
+        stripe_score >= 0.72 and row_e >= 0.55 and wide_rows >= max(min_tall_cols, 8)
+    )
     is_artifact = bool(regular_vertical_fence or strong_vertical_fence or horizontal_grid)
     return {
         "stripe_score": stripe_score,

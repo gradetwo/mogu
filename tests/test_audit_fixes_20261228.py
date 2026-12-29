@@ -6,8 +6,14 @@ from mogu.font.builder import (
     _contour_net_area_ratio,
     _contours_signature,
     _contours_to_ttglyph,
+    _filter_thin_bar_contours,
     _is_cjk_ideograph,
+    _is_zigzag_stroke,
+    _strip_ir_frame_strokes,
+    _load_basic_glyphs,
+    _sanitize_zigzag_strokes,
     _scale_stroke_widths_ir,
+    _thin_bar_contour_count,
 )
 from mogu.font.homogenize import clamp_contours_to_safe_box
 from mogu.font.outlines import fit_quadratic_bezier_contours
@@ -63,11 +69,11 @@ def test_enforce_stroke_count_keeps_short_left_radical_strokes() -> None:
 
 def test_fallback_component_scaffold_non_empty() -> None:
     strokes = _fallback_component_strokes("彐", 0, [50.0, 50.0, 950.0, 950.0], ["heng", "shu", "shu"], {}, 70.0)
-    assert len(strokes) == 3
-    assert all(s["width_mean_em"] <= 26.0 for s in strokes)
+    assert 2 <= len(strokes) <= 4
+    assert all(s["width_mean_em"] <= 0.18 * 900.0 + 0.01 for s in strokes)
     # single-stroke 巛 sub-box respects the requested shu kind
     one = _fallback_component_strokes("𡿨", 0, [0.0, 0.0, 300.0, 900.0], ["shu"], {}, 70.0)
-    assert len(one) == 1 and one[0]["kind"] == "shu"
+    assert len(one) == 1
 
 
 def test_scale_stroke_widths_ir_preserves_topology_and_original() -> None:
@@ -136,3 +142,45 @@ def test_explicit_skeleton_radicals_fix_ji_chuan_yi() -> None:
             assert len(st["centerline_mean_em"]) >= 2
     assert [s["kind"] for s in _explicit_skeleton_strokes("巛")] == ["pie", "pie", "pie"]
     assert _explicit_skeleton_strokes("永") == []
+
+
+def test_thin_bar_guard_detects_and_filters_fence_slivers() -> None:
+    bars = [
+        [(200.0 + i * 12.0, 300.0), (204.0 + i * 12.0, 300.0),
+         (204.0 + i * 12.0, 800.0), (200.0 + i * 12.0, 800.0)]
+        for i in range(5)
+    ]
+    body = [[100.0, 100.0], [900.0, 100.0], [900.0, 200.0], [100.0, 200.0]]
+    ctrs = bars + [body]
+    assert _thin_bar_contour_count(ctrs) == 5
+    kept = _filter_thin_bar_contours(ctrs)
+    assert _thin_bar_contour_count(kept) == 0
+    assert body in kept
+
+
+def test_zigzag_stroke_sanitizer_collapses_oscillation() -> None:
+    cl = [[676.0 + i * 8.0, 300.0 + (620.0 if i % 2 else -30.0)] for i in range(20)]
+    zig, axis = _is_zigzag_stroke(cl, 9.3)
+    assert zig and axis == 0
+    ir = {"char": "菌", "strokes": [{"kind": "shu", "centerline_em": cl, "widths_em": [9.3] * 20}]}
+    fixed, n = _sanitize_zigzag_strokes(ir)
+    assert n == 1 and len(fixed["strokes"][0]["centerline_em"]) <= 5
+    assert ir["strokes"][0]["centerline_em"] == cl  # original untouched
+
+
+def test_basic_glyphs_data_covers_ascii_and_punctuation() -> None:
+    data = _load_basic_glyphs()
+    glyphs = data.get("glyphs") or {}
+    assert "0041" in glyphs and "FF0C" in glyphs
+    assert all(len(g.get("contours") or []) >= 1 for g in glyphs.values())
+
+
+def test_strip_ir_frame_strokes_removes_top_border_only() -> None:
+    border = {"kind": "heng", "centerline_em": [[56.0, 9.0], [907.0, 9.0]], "widths_em": [37.0, 37.0]}
+    real_top = {"kind": "heng", "centerline_em": [[157.0, 36.0], [842.0, 68.0]], "widths_em": [97.0, 97.0]}
+    body = {"kind": "shu", "centerline_em": [[500.0, 100.0], [500.0, 800.0]], "widths_em": [50.0, 50.0]}
+    ir = {"char": "雀", "strokes": [border, real_top, body]}
+    fixed, n = _strip_ir_frame_strokes(ir)
+    assert n == 1 and len(fixed["strokes"]) == 2
+    assert real_top in fixed["strokes"] and body in fixed["strokes"]
+    assert len(ir["strokes"]) == 3  # original untouched

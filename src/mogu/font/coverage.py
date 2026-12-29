@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import unicodedata
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
@@ -194,6 +195,10 @@ def detect_near_duplicate_glyphs(
                 if (i, j) in checked:
                     continue
                 checked.add((i, j))
+                # Half-width/full-width pairs (e.g. '|'/'｜', '{'/'｛') are legitimate
+                # typographic width variants, not duplicated source glyphs.
+                if unicodedata.normalize("NFKC", kept_chars[i]).replace("\u301c", "~") == unicodedata.normalize("NFKC", kept_chars[j]).replace("\u301c", "~"):
+                    continue
                 dist = int(dhashes[i] ^ dhashes[j]).bit_count()
                 if dist > dhash_max_distance:
                     continue

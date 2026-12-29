@@ -507,6 +507,64 @@ def _rotate_contours_for_vertical(
     return out
 
 
+def _load_basic_glyphs() -> dict[str, Any]:
+    """Load self-contained ASCII/full-width punctuation outlines (Noto Sans CJK SC)."""
+    p = Path(__file__).with_name("basic_glyphs.json")
+    if not p.exists():
+        return {}
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _inject_basic_glyphs(
+    glyph_order: list[str],
+    glyf_table: dict[str, Any],
+    hmtx: dict[str, tuple[int, int]],
+    vmtx: dict[str, tuple[int, int]],
+    cmap: dict[int, str],
+    *,
+    ascender: int,
+    upm: int,
+) -> int:
+    """Add ASCII and full-width punctuation glyphs so the font is usable in layout."""
+    data = _load_basic_glyphs()
+    added = 0
+    for cp_hex, spec in (data.get("glyphs") or {}).items():
+        try:
+            cp = int(cp_hex, 16)
+        except ValueError:
+            continue
+        if cp in cmap or cp == 0x20:
+            continue
+        gname = f"uni{cp_hex}"
+        if gname in glyf_table:
+            continue
+        ctrs = [
+            [(float(p[0]), float(p[1])) for p in ring]
+            for ring in (spec.get("contours") or [])
+        ]
+        if not ctrs:
+            continue
+        try:
+            ttg = _contours_to_ttglyph(ctrs, ascender=ascender)
+        except Exception:  # noqa: BLE001 - skip degenerate source contour
+            continue
+        if getattr(ttg, "numberOfContours", 0) <= 0:
+            continue
+        adv = int(spec.get("advance") or upm)
+        lsb = int(getattr(ttg, "xMin", 0) or 0)
+        tsb = int(ascender - int(getattr(ttg, "yMax", ascender) or ascender))
+        glyph_order.append(gname)
+        glyf_table[gname] = ttg
+        hmtx[gname] = (adv, lsb)
+        vmtx[gname] = (adv, tsb)
+        cmap[cp] = gname
+        added += 1
+    return added
+
+
 def _build_vertical_gsub_features(
     fb: FontBuilder,
     vert_map: dict[str, str],
@@ -539,10 +597,31 @@ def _build_vertical_gsub_features(
         lines.append("feature calt {")
         lines.append("    sub @REPEAT_CHARS @REPEAT_CHARS' by @REPEAT_CHARS_ALT1;")
         lines.append("} calt;")
-    if not has_vert and not calt_pairs:
+    kern_pairs = [
+        ("uni0041", "uni0056", -60), ("uni0041", "uni0059", -40),
+        ("uni0046", "uni0041", -50), ("uni0046", "uni0065", -40),
+        ("uni004C", "uni0054", -60), ("uni0050", "uni0041", -60),
+        ("uni0054", "uni006F", -50), ("uni0056", "uni0041", -70),
+        ("uni0056", "uni0065", -50), ("uni0057", "uni0041", -60),
+        ("uni0059", "uni0061", -40), ("uni0059", "uni006F", -40),
+        ("uni0030", "uni0030", -20),
+    ]
+    present = set(fb.font.getGlyphOrder())
+    valid_kern = [(a, b, v) for a, b, v in kern_pairs if a in present and b in present]
+    if valid_kern:
+        lines.append("feature kern {")
+        for a, b, v in valid_kern:
+            lines.append(f"    pos {a} {b} {v};")
+        lines.append("} kern;")
+    if not has_vert and not calt_pairs and not valid_kern:
         return []
     addOpenTypeFeaturesFromString(fb.font, "\n".join(lines))
-    return ["vert", "vrt2"] if has_vert else []
+    feats = []
+    if has_vert:
+        feats.extend(["vert", "vrt2"])
+    if valid_kern:
+        feats.append("kern")
+    return feats
 
 
 
@@ -561,6 +640,252 @@ _INK_NORM_TOLERANCE = 0.035
 _INK_NORM_FACTOR_MIN = 0.50
 _INK_NORM_FACTOR_MAX = 1.50
 _INK_NORM_MAX_RETRIES = 2
+
+# Final outline cache revision: bumped when post-compilation outline guards change.
+_FINAL_CACHE_REV = 4
+# Rubbing/Hough fence artifact guard.  A fence glyph emits many thin, tall contour
+# slivers (w<25 UPM, h>=30 UPM, h/w>3.4), which come from high-frequency zigzag
+# oscillation in Stage 1 Hough centreline tracking.  Detect and repair at compile
+# time so the release gate ("vertical stripe artifacts = 0") holds without a
+# multi-hour upstream stage rerun.
+_FENCE_THIN_W = 25.0
+_FENCE_THIN_H = 30.0
+_FENCE_THIN_ASPECT = 3.4
+_FENCE_MIN_THIN = 3
+
+
+def _is_thin_bar_ring(ring: Any) -> bool:
+    if not ring or len(ring) < 3:
+        return False
+    xs = [float(p[0]) for p in ring]
+    ys = [float(p[1]) for p in ring]
+    w = max(xs) - min(xs)
+    h = max(ys) - min(ys)
+    return w < _FENCE_THIN_W and h >= _FENCE_THIN_H and h / max(1.0, w) > _FENCE_THIN_ASPECT
+
+
+def _thin_bar_contour_count(ctrs: Any) -> int:
+    return sum(1 for ring in ctrs if _is_thin_bar_ring(ring))
+
+
+def _ring_signed_area(ring: Any) -> float:
+    n = len(ring)
+    if n < 3:
+        return 0.0
+    s = 0.0
+    for i in range(n):
+        x0, y0 = float(ring[i][0]), float(ring[i][1])
+        x1, y1 = float(ring[(i + 1) % n][0]), float(ring[(i + 1) % n][1])
+        s += x0 * y1 - x1 * y0
+    return abs(s) * 0.5
+
+
+def _filter_thin_bar_contours(ctrs: Any, min_keep_ratio: float = 0.55) -> Any:
+    """Drop thin fence slivers only when sufficient real ink mass remains."""
+    kept = [ring for ring in ctrs if not _is_thin_bar_ring(ring)]
+    if not kept:
+        return ctrs
+    tot = sum(_ring_signed_area(ring) for ring in ctrs)
+    kept_area = sum(_ring_signed_area(ring) for ring in kept)
+    if tot > 1.0 and kept_area / tot < min_keep_ratio:
+        return ctrs
+    return kept
+
+
+def _is_zigzag_stroke(centerline: Any, width: float) -> tuple[bool, int]:
+    """Detect Hough spine oscillation: monotonic advance on one axis, rapid flips on the other."""
+    pts = []
+    for p in centerline or []:
+        try:
+            pts.append((float(p[0]), float(p[1])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    if len(pts) < 8 or width >= 22.0:
+        return False, 0
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    rx = max(xs) - min(xs)
+    ry = max(ys) - min(ys)
+    # In Hough spine oscillation the cross-axis excursion dwarfs the forward
+    # advance, so the *shorter* span is the monotonic travel axis.
+    axis = 0 if rx <= ry else 1
+    mono = (abs(xs[-1] - xs[0]) / max(1.0, rx)) if axis == 0 else (abs(ys[-1] - ys[0]) / max(1.0, ry))
+    cross = ys if axis == 0 else xs
+    d = [cross[i + 1] - cross[i] for i in range(len(cross) - 1)]
+    ad = [abs(v) for v in d]
+    ad_sorted = sorted(ad)
+    med_step = ad_sorted[len(ad_sorted) // 2] or 1.0
+    flips = 0
+    for i in range(len(d) - 1):
+        if (
+            d[i] * d[i + 1] < 0
+            and ad[i] > med_step * 0.5
+            and ad[i + 1] > med_step * 0.5
+        ):
+            flips += 1
+    cross_std = (sum((v - sum(cross) / len(cross)) ** 2 for v in cross) / len(cross)) ** 0.5
+    return bool(mono >= 0.55 and flips >= 4 and cross_std >= max(60.0, 4.0 * width)), axis
+
+
+def _sanitize_zigzag_strokes(ir_doc: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Collapse oscillating Hough centreline spurs into a single median trend stroke."""
+    strokes = ir_doc.get("strokes") or []
+    if not strokes:
+        return ir_doc, 0
+    med_widths = []
+    for st in strokes:
+        if not isinstance(st, dict):
+            continue
+        ws = [float(x) for x in (st.get("widths_em") or []) if isinstance(x, (int, float))]
+        if ws:
+            ws.sort()
+            med_widths.append(ws[len(ws) // 2])
+    good = [w for w in med_widths if w >= 20.0]
+    good.sort()
+    target_w = good[len(good) // 2] if good else 40.0
+    out = dict(ir_doc)
+    new_strokes: list[Any] = []
+    n_fixed = 0
+    for st in strokes:
+        if not isinstance(st, dict):
+            new_strokes.append(st)
+            continue
+        ws = [float(x) for x in (st.get("widths_em") or []) if isinstance(x, (int, float))]
+        w = (sorted(ws)[len(ws) // 2] if ws else 40.0)
+        zig, axis = _is_zigzag_stroke(st.get("centerline_em") or [], w)
+        if not zig:
+            new_strokes.append(st)
+            continue
+        pts = []
+        for p in st.get("centerline_em") or []:
+            try:
+                pts.append((float(p[0]), float(p[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        vals = [p[axis] for p in pts]
+        lo, hi = min(vals), max(vals)
+        nb = 5
+        edges = [lo + (hi - lo) * k / nb for k in range(nb + 1)]
+        trend: list[list[float]] = []
+        for k in range(nb):
+            sel = [p for p in pts if edges[k] <= p[axis] < edges[k + 1] or (k == nb - 1 and p[axis] >= edges[k])]
+            if not sel:
+                continue
+            cross_sorted = sorted(p[1 - axis] for p in sel)
+            cm = cross_sorted[len(cross_sorted) // 2]
+            main_sorted = sorted(p[axis] for p in sel)
+            mm = main_sorted[len(main_sorted) // 2]
+            trend.append([mm, cm] if axis == 0 else [cm, mm])
+        if len(trend) < 2:
+            new_strokes.append(st)
+            continue
+        ns = dict(st)
+        ns["centerline_em"] = [[round(x, 1), round(y, 1)] for x, y in trend]
+        rw = round(max(12.0, target_w * 0.65), 1)
+        ns["widths_em"] = [rw] * len(trend)
+        ns["width_left_em"] = [round(rw * 0.5, 1)] * len(trend)
+        ns["width_right_em"] = [round(rw * 0.5, 1)] * len(trend)
+        new_strokes.append(ns)
+        n_fixed += 1
+    out["strokes"] = new_strokes
+    return out, n_fixed
+
+
+def _strip_ir_frame_strokes(ir_doc: dict[str, Any]) -> tuple[dict[str, Any], int]:
+    """Drop spurious top border-line strokes mis-segmented from scanned pages."""
+    strokes = ir_doc.get("strokes") or []
+    if not strokes:
+        return ir_doc, 0
+    keep: list[Any] = []
+    removed = 0
+    for st in strokes:
+        if not isinstance(st, dict):
+            keep.append(st)
+            continue
+        pts = []
+        for p in st.get("centerline_em") or []:
+            try:
+                pts.append((float(p[0]), float(p[1])))
+            except (TypeError, ValueError, IndexError):
+                continue
+        drop = False
+        if len(pts) >= 2:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            ws = [float(x) for x in (st.get("widths_em") or []) if isinstance(x, (int, float))]
+            wm = sorted(ws)[len(ws) // 2] if ws else 40.0
+            if (
+                (max(ys) - min(ys)) < 25.0
+                and (sum(ys) / len(ys)) < 45.0
+                and (max(xs) - min(xs)) > 800.0
+                and wm < 45.0
+            ):
+                drop = True
+        if drop:
+            removed += 1
+        else:
+            keep.append(st)
+    if not removed:
+        return ir_doc, 0
+    out = dict(ir_doc)
+    out["strokes"] = keep
+    return out, removed
+
+
+def _guard_fence_artifacts(
+    ctrs: Any,
+    ir_doc: dict[str, Any],
+    ch_val: str,
+    compile_direct: Any,
+    finalize_contours: Any,
+) -> tuple[Any, str | None]:
+    """Repair visible vertical-fence / barcode artifacts in compiled CJK outlines."""
+    if not _is_cjk_ideograph(ch_val) or not ctrs:
+        return ctrs, None
+    n0 = _thin_bar_contour_count(ctrs)
+    if n0 < _FENCE_MIN_THIN:
+        return ctrs, None
+    best_ctrs, best_n = ctrs, n0
+    fixed_ir, n_fixed = _sanitize_zigzag_strokes(ir_doc or {})
+    if n_fixed:
+        try:
+            c2 = compile_direct(fixed_ir, ch_val)
+            c2 = finalize_contours(c2, ch_val, fixed_ir)
+            n2 = _thin_bar_contour_count(c2)
+            if n2 < best_n:
+                best_ctrs, best_n = c2, n2
+        except Exception:  # noqa: BLE001 - keep the original outline
+            pass
+    if best_n >= _FENCE_MIN_THIN:
+        c3 = _filter_thin_bar_contours(best_ctrs)
+        n3 = _thin_bar_contour_count(c3)
+        if n3 < best_n:
+            best_ctrs, best_n = c3, n3
+    if best_ctrs is ctrs:
+        return ctrs, None
+    return best_ctrs, f"fence_guard:{ch_val}:{n0}->{best_n}"
+
+
+def _load_lr_structure_chars(cfg: Any) -> set[str]:
+    """Load GB2312 left-right (⿰) characters from the chassis structural priors."""
+    try:
+        p = Path(cfg.paths.layer0_dir) / "chassis_10k.jsonl"
+        if not p.exists():
+            return set()
+        gb = gb2312_hanzi_set()
+        out: set[str] = set()
+        with p.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                if row.get("structure_op") == "⿰" or row.get("ids_operator") == "⿰":
+                    ch = str(row.get("char") or "")
+                    if ch in gb:
+                        out.add(ch)
+        return out
+    except Exception:  # noqa: BLE001 - structural priors are optional
+        return set()
 
 
 def _is_cjk_ideograph(ch: str) -> bool:
@@ -1039,6 +1364,46 @@ def build_ttf_font(
             return cand["selection_key"] > cur["selection_key"]
         return str(cand["gid"]) < str(cur["gid"])
 
+    try:
+        from mogu.corpus.bridge import (
+            SIMPLIFIED_TRADITIONAL_STROKE_DELTAS,
+            detect_traditional_in_simplified,
+        )
+    except Exception:  # noqa: BLE001
+        SIMPLIFIED_TRADITIONAL_STROKE_DELTAS, detect_traditional_in_simplified = {}, lambda *_a, **_k: False
+    lr_structure_chars = _load_lr_structure_chars(cfg)
+    candidate_guard_stats = {"trad_downgraded": 0, "left_radical_downgraded": 0}
+
+    def _apply_candidate_guards(entry: dict[str, Any]) -> None:
+        ch = entry["char"]
+        ir = entry["ir"]
+        pair = SIMPLIFIED_TRADITIONAL_STROKE_DELTAS.get(ch)
+        if pair:
+            simp_n, trad_n = pair
+            obs_n = len(ir.get("strokes") or [])
+            # Traditional calligraphy corpora are often mislabelled onto Simplified
+            # codepoints.  When the observed stroke count is much closer to the
+            # Traditional form, demote it so a Simplified candidate/L1 skeleton wins.
+            if trad_n - simp_n >= 3 and (
+                detect_traditional_in_simplified(ch, obs_n) or obs_n > simp_n + 2
+            ):
+                entry["selection_key"] = (-10,)
+                candidate_guard_stats["trad_downgraded"] += 1
+                return
+        if ch in lr_structure_chars:
+            mask_arr = _stroke_mask(ir, size=64)
+            if mask_arr is not None and mask_arr.shape[0] >= 16:
+                np_mod = __import__("numpy")
+                ys, xs = np_mod.nonzero(mask_arr)
+                if len(xs) >= 8:
+                    crop = mask_arr[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1]
+                    w = crop.shape[1]
+                    left_ink = float(crop[:, : max(1, w // 3)].mean())
+                    right_ink = float(crop[:, (2 * w) // 3 :].mean())
+                    if left_ink < 0.03 and right_ink > 0.10:
+                        entry["selection_key"] = (-10,)
+                        candidate_guard_stats["left_radical_downgraded"] += 1
+
     primary_entries: list[dict[str, Any]] = []
     primary_index: dict[int, int] = {}
     duplicate_groups: dict[int, list[dict[str, Any]]] = {}
@@ -1055,6 +1420,7 @@ def build_ttf_font(
             continue
         cp = ord(ch)
         entry = _make_entry(ir, ch, cp)
+        _apply_candidate_guards(entry)
         if cp not in primary_index:
             primary_index[cp] = len(primary_entries)
             primary_entries.append(entry)
@@ -1101,6 +1467,7 @@ def build_ttf_font(
         if allowed_chars is not None and ch_k not in allowed_chars:
             continue
         fb_entry = _make_entry(fb_ir, ch_k, cp)
+        _apply_candidate_guards(fb_entry)
         fb_entry["fallback_source"] = "l1_skeleton"
         fallback_by_cp.setdefault(cp, []).append(fb_entry)
     for cp, lst in fallback_by_cp.items():
@@ -1162,6 +1529,8 @@ def build_ttf_font(
             return None
         try:
             data = json.loads(fpath.read_text(encoding="utf-8"))
+            if int(data.get("rev") or 0) != _FINAL_CACHE_REV:
+                return None
             ctrs = data.get("contours")
             ratio = data.get("area_ratio")
             if not isinstance(ctrs, list) or not isinstance(ratio, (int, float)):
@@ -1189,6 +1558,7 @@ def build_ttf_font(
         try:
             payload = json.dumps(
                 {
+                    "rev": _FINAL_CACHE_REV,
                     "contours": contours,
                     "area_ratio": round(float(ratio), 6),
                     "warnings": [warning] if warning else [],
@@ -1253,6 +1623,16 @@ def build_ttf_font(
                         build_warnings.append(_nw_cached)
                 else:
                     contours = _finalize_contours(contours, ch_val, cand.get("ir") or {})
+                    _ir_clean, _rm_frame = _strip_ir_frame_strokes(cand.get("ir") or {})
+                    if _rm_frame:
+                        # Replace the candidate IR itself so downstream ink-weight
+                        # normalisation cannot reintroduce the stripped border line.
+                        cand = dict(cand)
+                        cand["ir"] = _ir_clean
+                        contours = _finalize_contours(
+                            _compile_direct(_ir_clean, ch_val), ch_val, _ir_clean
+                        )
+                        build_warnings.append(f"frame_stroke_guard:{ch_val}:removed{_rm_frame}")
                     area_ratio = _contour_net_area_ratio(contours, float(upm))
                     if area_ratio < _PREFERRED_AREA_MIN or area_ratio > _PREFERRED_AREA_MAX:
                         reason = f"ink_area_out_of_preferred_range:{area_ratio:.4f}"
@@ -1272,7 +1652,16 @@ def build_ttf_font(
                     contours, area_ratio, _nw = _normalize_ink_weight(cand, contours, ch_val, area_ratio)
                     if _nw:
                         build_warnings.append(_nw)
-                    _save_final_outline_cache(cand, contours, area_ratio, _nw)
+                    contours, _fg = _guard_fence_artifacts(
+                        contours, cand.get("ir") or {}, ch_val, _compile_direct, _finalize_contours
+                    )
+                    if _fg:
+                        build_warnings.append(_fg)
+                    area_ratio = _contour_net_area_ratio(contours, float(upm))
+                    _save_final_outline_cache(
+                        cand, contours, area_ratio,
+                        "|".join(x for x in (_nw, _fg) if x) or None,
+                    )
                 sig = _contours_signature(contours)
                 other = seen_outline_sigs.get(sig)
                 if other is not None and other != cand["char"]:
@@ -1344,6 +1733,15 @@ def build_ttf_font(
             )
             if _nw_da:
                 build_warnings.append(_nw_da)
+            _ctrs_da, _fg_da = _guard_fence_artifacts(
+                _ctrs_da,
+                _cand_da.get("ir") or {},
+                str(_cand_da.get("char") or ""),
+                _compile_direct,
+                _finalize_contours,
+            )
+            if _fg_da:
+                build_warnings.append(_fg_da)
             try:
                 _ttg_da = _contours_to_ttglyph(_ctrs_da, ascender=ascender)
             except OutlineValidationError:
@@ -1544,6 +1942,37 @@ def build_ttf_font(
                         seen_glyph_outline_sigs.add(alt_sig)
             except Exception:
                 continue
+    # Final contour-level fence guard across every compile path (primary, fallback,
+    # deferred and duplicate-nudge).  Guarantees no emitted CJK glyph keeps >=3 thin
+    # tall slivers, regardless of which candidate supplied its outline.
+    final_fence_fixed = 0
+    for cp_f, gname_f in list(cmap.items()):
+        if not (0x3400 <= cp_f <= 0x9FFF):
+            continue
+        ch_f = chr(cp_f)
+        ctrs_f = compiled_contours.get(ch_f)
+        if not ctrs_f:
+            continue
+        n_f = _thin_bar_contour_count(ctrs_f)
+        if n_f < _FENCE_MIN_THIN:
+            continue
+        c2_f = _filter_thin_bar_contours(ctrs_f)
+        n2_f = _thin_bar_contour_count(c2_f)
+        if n2_f >= n_f:
+            continue
+        try:
+            ttg_f = _contours_to_ttglyph(c2_f, ascender=ascender)
+        except Exception:  # noqa: BLE001
+            continue
+        glyf_table[gname_f] = ttg_f
+        compiled_contours[ch_f] = c2_f
+        build_warnings.append(f"final_fence_guard:{ch_f}:{n_f}->{n2_f}")
+        final_fence_fixed += 1
+
+    basic_glyphs_added = _inject_basic_glyphs(
+        glyph_order, glyf_table, hmtx, vmtx, cmap,
+        ascender=ascender, upm=int(upm),
+    )
     fb.setupGlyphOrder(glyph_order)
     fb.setupCharacterMap(cmap)
     fb.setupGlyf(glyf_table)
@@ -1696,6 +2125,9 @@ def build_ttf_font(
         "fallback_glyphs": fallback_glyphs,
         "duplicate_glyphs": duplicate_glyphs,
         "warnings": build_warnings,
+        "candidate_guard_stats": candidate_guard_stats,
+        "basic_glyphs_added": basic_glyphs_added,
+        "final_fence_guard_fixed": final_fence_fixed,
         "source_ir_list_sha256": canonical_sha256(sorted(source_ir_hashes)),
         "capabilities": {
             "vertical_metrics_vmtx": True,

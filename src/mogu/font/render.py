@@ -188,12 +188,19 @@ def verify_ttf_raster_ink(
                     issues.append("fragmented_ink")
                 if (n_strokes >= 4 or (isinstance(exp_n, (int, float)) and int(exp_n) >= 4)) and em_ink_ratio < 0.055:
                     issues.append("ultra_light_or_broken")
-                try:
-                    from mogu.corpus.stage0_repair import detect_stripe_or_grid_artifact
-                    if detect_stripe_or_grid_artifact(crop_mask).get("is_stripe_artifact"):
-                        issues.append("stripe_grid_artifact")
-                except Exception:
-                    pass
+                # The stripe/grid detector was calibrated for full-resolution source
+                # scans (~1024px).  At QA sheet resolution (64px) the bbox crop is only
+                # ~50x50 px, where periodic FFT energy and tall-column runs become
+                # unreliable and flag normal dense glyphs (e.g. clerical 岫/帷/曷).
+                # Contour-level fence artifacts are guarded during font compilation
+                # instead; keep this raster detector only for high-res QA renders.
+                if size >= 128 and min(crop_mask.shape) >= 96:
+                    try:
+                        from mogu.corpus.stage0_repair import detect_stripe_or_grid_artifact
+                        if detect_stripe_or_grid_artifact(crop_mask).get("is_stripe_artifact"):
+                            issues.append("stripe_grid_artifact")
+                    except Exception:
+                        pass
                 counter_evidence = (
                     (n_strokes >= 8 and bbox_ink_ratio > 0.65)
                     or (bbox_area >= int(size * size * 0.20) and bbox_ink_ratio > 0.72 and (n_strokes == 0 or n_strokes >= 6))
