@@ -1591,17 +1591,16 @@ def _category_build_char_record(
             _explicit_ok = bool(_explicit_skeleton_strokes(ch, stroke_stats))
             _replace = False
             _d64: float | None = None
-            if source == "assembled" and not _explicit_ok:
-                _replace = True
-            elif source in ("observed", "mixed"):
+            if source in ("observed", "mixed"):
                 _d64 = canonical_chamfer_distance(
                     ch, out_strokes, normalize=True, preserve_aspect=False
                 )
-                if _d64 is not None and (
-                    _d64 > 2.0
-                    or (abs(len(out_strokes) - _canon_n) >= 2 and _d64 > 1.5)
-                ):
-                    _replace = True
+            _replace = should_replace_with_canonical(
+                source,
+                explicit_ok=_explicit_ok,
+                count_diff=abs(len(out_strokes) - _canon_n),
+                d64=_d64,
+            )
             if _replace:
                 _canon_st = canonical_skeleton_strokes(ch, stroke_stats, width_scale=0.9)
                 if _canon_st:
@@ -2051,6 +2050,29 @@ def _merge_partial_l1_outputs(
     })
     atomic_write_json(out_dir / "meta.json", meta)
     return meta
+
+
+def should_replace_with_canonical(
+    source: str,
+    *,
+    explicit_ok: bool,
+    count_diff: int,
+    d64: float | None,
+) -> bool:
+    """Decide whether L1 should replace a skeleton with canonical Kai medians.
+
+    Assembled scaffolds without explicit curated strokes are canonical by design.
+    Observed/mixed skeletons are real calligraphy medians and must be preserved;
+    only catastrophic wrong-glyph topology may be replaced.  Normal running/cursive/
+    clerical/seal distortion (d64 ~2-5) is NOT a replacement reason.
+    """
+    if source == "assembled" and not explicit_ok:
+        return True
+    if source in ("observed", "mixed"):
+        if d64 is None:
+            return False
+        return d64 > 8.0 or (count_diff >= 3 and d64 > 6.0)
+    return False
 
 
 def build_category_skeleton(

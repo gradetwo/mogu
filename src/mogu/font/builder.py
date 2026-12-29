@@ -1391,6 +1391,7 @@ def build_ttf_font(
     synth_rhythm: float = 0.35,
     alt_glyph_irs: dict[str, dict[str, Any]] | None = None,
     fallback_glyph_irs: dict[str, dict[str, Any]] | None = None,
+    style_transfer_fn: Any | None = None,
     corner_dwell_gain: float = 0.0,
     chisel: Any = None,
     decarve: Any = None,
@@ -2196,6 +2197,7 @@ def build_ttf_font(
     compiled_contours: dict[str, list[list[tuple[float, float]]]] = {}
     chosen_by_cp: dict[int, str] = {}
     chosen_by_cp_hash: dict[int, str] = {}
+    chosen_cand_by_char: dict[str, dict[str, Any]] = {}
     fallback_glyphs: list[dict[str, Any]] = []
     build_warnings: list[str] = []
     seen_outline_sigs: dict[str, str] = {}
@@ -2409,6 +2411,7 @@ def build_ttf_font(
             seen_codepoints.add(cp)
             chosen_by_cp[cp] = str(cand["gid"])
             chosen_by_cp_hash[cp] = cand["ir_hash"]
+            chosen_cand_by_char[ch] = cand
             seen_outline_sigs[sig] = ch
             compiled_contours[ch] = contours
             glyph_order.append(gname)
@@ -2469,6 +2472,7 @@ def build_ttf_font(
                     seen_codepoints.add(cp_da)
                     chosen_by_cp[cp_da] = str(_cand_da["gid"])
                     chosen_by_cp_hash[cp_da] = _cand_da["ir_hash"]
+                    chosen_cand_by_char[ch_da] = _cand_da
                     compiled_contours[ch_da] = _ctrs_da
                     glyph_order.append(gname_da)
                     cmap[cp_da] = gname_da
@@ -2501,6 +2505,7 @@ def build_ttf_font(
                 seen_codepoints.add(cp_dd)
                 chosen_by_cp[cp_dd] = str(_cand_dd["gid"])
                 chosen_by_cp_hash[cp_dd] = _cand_dd["ir_hash"]
+                chosen_cand_by_char[ch_dd] = _cand_dd
                 compiled_contours[ch_dd] = _ctrs_dd
                 glyph_order.append(gname_dd)
                 cmap[cp_dd] = gname_dd
@@ -2515,6 +2520,79 @@ def build_ttf_font(
                 build_warnings.append(f"duplicate_outline_nudged:{ch_dd} dx={dx_dd}")
         if not compiled:
             failed_glyphs.extend(candidate_failures)
+
+    # Tier 3/4 fallback entries (L1 category skeleton / canonical medians) are
+    # synthesized inside this builder, after the pipeline's glyph_irs style-transfer
+    # pass.  Apply the same real-trace style transfer lazily only to fallback glyphs
+    # that actually won selection, so unseen/fallback output never ships raw canonical
+    # Kai geometry.
+    fallback_style_transfer_stats = {
+        "tier3_l1_skeleton_styled": 0,
+        "tier4_canonical_styled": 0,
+        "style_transfer_failed": 0,
+    }
+    if style_transfer_fn is not None and fallback_glyphs:
+        for fg in fallback_glyphs:
+            fg_ch = str(fg.get("char") or "")
+            fg_src = str(fg.get("fallback_source") or "")
+            if fg_src not in ("canonical_medians", "l1_skeleton"):
+                continue
+            cand_fb = chosen_cand_by_char.get(fg_ch)
+            if cand_fb is None:
+                continue
+            tier_fb = (
+                "tier4_canonical_stylefit"
+                if fg_src == "canonical_medians"
+                else "tier3_l1_stylefit"
+            )
+            try:
+                styled_ir = style_transfer_fn(cand_fb.get("ir") or {}, fg_ch, tier_fb)
+            except Exception:  # noqa: BLE001 - additive transfer must never break build
+                styled_ir = None
+            if not isinstance(styled_ir, dict) or not (styled_ir.get("strokes") or []):
+                fallback_style_transfer_stats["style_transfer_failed"] += 1
+                continue
+            try:
+                new_ctrs = _finalize_contours(
+                    _compile_direct(styled_ir, fg_ch), fg_ch, styled_ir
+                )
+                new_cand_fb = dict(cand_fb)
+                new_cand_fb["ir"] = styled_ir
+                new_cand_fb["ir_hash"] = canonical_sha256(styled_ir)
+                new_ratio = _contour_net_area_ratio(new_ctrs, float(upm))
+                new_ctrs, new_ratio, _nw_fb = _normalize_ink_weight(
+                    new_cand_fb, new_ctrs, fg_ch, new_ratio
+                )
+                if _nw_fb:
+                    build_warnings.append(_nw_fb)
+                new_ctrs, _fg_fb = _guard_fence_artifacts(
+                    new_ctrs, styled_ir, fg_ch, _compile_direct, _finalize_contours
+                )
+                if _fg_fb:
+                    build_warnings.append(_fg_fb)
+                new_ttg_fb = _contours_to_ttglyph(new_ctrs, ascender=ascender)
+                gname_fb = str(cand_fb.get("gname") or cmap.get(cand_fb["cp"]) or "")
+                if not gname_fb:
+                    raise OutlineValidationError(f"missing glyph name for fallback {fg_ch}")
+                glyf_table[gname_fb] = new_ttg_fb
+                compiled_contours[fg_ch] = new_ctrs
+                cand_fb["ir"] = styled_ir
+                cand_fb["ir_hash"] = new_cand_fb["ir_hash"]
+                chosen_by_cp_hash[cand_fb["cp"]] = new_cand_fb["ir_hash"]
+                hmtx[gname_fb] = (upm, int(getattr(new_ttg_fb, "xMin", 0) or 0))
+                vmtx[gname_fb] = (
+                    upm,
+                    int(ascender - int(getattr(new_ttg_fb, "yMax", ascender) or ascender)),
+                )
+                fg["style_transfer_tier"] = tier_fb
+                fg["style_transfer_applied"] = True
+                if fg_src == "canonical_medians":
+                    fallback_style_transfer_stats["tier4_canonical_styled"] += 1
+                else:
+                    fallback_style_transfer_stats["tier3_l1_skeleton_styled"] += 1
+            except Exception as exc:  # noqa: BLE001
+                fallback_style_transfer_stats["style_transfer_failed"] += 1
+                build_warnings.append(f"fallback_style_transfer_failed:{fg_ch}:{exc}")
 
     duplicate_glyphs: list[dict[str, Any]] = []
     for cp in sorted(duplicate_groups):
@@ -2835,6 +2913,7 @@ def build_ttf_font(
         "final_outline_cache_hits": final_cache_hits,
         "failed_glyphs": failed_glyphs,
         "fallback_glyphs": fallback_glyphs,
+        "fallback_style_transfer_stats": fallback_style_transfer_stats,
         "duplicate_glyphs": duplicate_glyphs,
         "warnings": build_warnings,
         "candidate_guard_stats": candidate_guard_stats,

@@ -1567,47 +1567,35 @@ def _executable_available(bin_spec: str | None) -> bool:
     return shutil.which(s) is not None
 
 
-def _apply_tiered_style_transfer_fill(
+_TIERED_STYLE_STRENGTHS: dict[str, float] = {
+    "tier2_borrowed_stylefit": 0.70,
+    "tier3_l1_stylefit": 0.82,
+    "tier4_canonical_stylefit": 0.90,
+}
+
+
+def _classify_generation_tier(ir_doc: dict[str, Any]) -> str:
+    prov = ir_doc.get("provenance") if isinstance(ir_doc.get("provenance"), dict) else {}
+    if prov.get("borrowed_from_master"):
+        return "tier2_borrowed_stylefit"
+    gen_from = str(prov.get("generated_from") or "")
+    if gen_from == "mogu_canonical_medians_fallback" or prov.get("skeleton_source") == "canonical_medians":
+        return "tier4_canonical_stylefit"
+    if gen_from == "mogu_l1_category_skeleton" or prov.get("skeleton_source") == "l1_skeleton":
+        return "tier3_l1_stylefit"
+    if prov.get("generation_tier") in _TIERED_STYLE_STRENGTHS or prov.get("generation_tier") == "tier1_authentic":
+        return str(prov.get("generation_tier"))
+    return "tier1_authentic"
+
+
+def _prepare_tiered_style_context(
     cfg: MoguConfig,
     *,
     master_id: str,
-    script: str,
-    glyph_irs: list[dict[str, Any]],
     style_pack: dict[str, Any] | None,
     fit_bin: str | None = None,
     style_transfer_enabled: bool = True,
-) -> dict[str, int]:
-    """Tag Tier 1..4 provenance and run style-fit transfer for Tiers 2..4 when available.
-
-    Gracefully skips transfer (keeping original IRs and tagging their tier) when
-    disabled, when no master style_pack exists, or when yanshi-fit lacks style-fit.
-    """
-    counts = {
-        "tier1_authentic": 0,
-        "tier2_borrowed_stylefit": 0,
-        "tier3_l1_stylefit": 0,
-        "tier4_canonical_stylefit": 0,
-        "style_transfer_applied": 0,
-        "style_transfer_cached": 0,
-        "style_transfer_skipped": 0,
-    }
-    tier_strengths = {
-        "tier2_borrowed_stylefit": 0.70,
-        "tier3_l1_stylefit": 0.82,
-        "tier4_canonical_stylefit": 0.90,
-    }
-
-    def _classify_tier(ir_doc: dict[str, Any]) -> str:
-        prov = ir_doc.get("provenance") if isinstance(ir_doc.get("provenance"), dict) else {}
-        if prov.get("borrowed_from_master"):
-            return "tier2_borrowed_stylefit"
-        gen_from = str(prov.get("generated_from") or "")
-        if gen_from == "mogu_canonical_medians_fallback" or prov.get("skeleton_source") == "canonical_medians":
-            return "tier4_canonical_stylefit"
-        if gen_from == "mogu_l1_category_skeleton" or prov.get("skeleton_source") == "l1_skeleton":
-            return "tier3_l1_stylefit"
-        return "tier1_authentic"
-
+) -> tuple[Any | None, Path, bool]:
     runner = None
     can_transfer = False
     if style_transfer_enabled and isinstance(style_pack, dict) and style_pack:
@@ -1626,11 +1614,133 @@ def _apply_tiered_style_transfer_fill(
         except Exception as exc:  # noqa: BLE001
             logger.warning("tiered style transfer unavailable for %s: %s", master_id, exc)
             can_transfer = False
+    cache_root = cfg.paths.runs / "_idempotency_cache" / "tiered_style_fit"
+    return runner, cache_root, can_transfer
+
+
+def _style_fit_ir_cached(
+    cfg: MoguConfig,
+    *,
+    runner: Any | None,
+    cache_root: Path,
+    master_id: str,
+    script: str,
+    style_pack: dict[str, Any] | None,
+    ir_doc: dict[str, Any],
+    tier: str,
+) -> tuple[dict[str, Any] | None, str]:
+    """Run (or reuse cached) yanshi style-fit transfer for one non-authentic IR.
+
+    Returns ``(new_ir_or_None, status)`` where status is ``cached``/``applied``/``skipped``.
+    """
+    if runner is None or tier == "tier1_authentic":
+        return None, "skipped"
+    strength = _TIERED_STYLE_STRENGTHS.get(tier)
+    if strength is None:
+        return None, "skipped"
+    ch = str(ir_doc.get("char") or "")
+    if len(ch) != 1:
+        return None, "skipped"
+    from mogu.ir.canonical import canonical_sha256 as _csha
 
     sp_fp = str((style_pack or {}).get("input_fingerprint") or "none")
-    cache_root = cfg.paths.runs / "_idempotency_cache" / "tiered_style_fit"
+    src_hash = _csha(ir_doc)
+    ckey = f"{master_id}_{ord(ch):04X}_{tier}_{src_hash[:12]}_{sp_fp[:12]}_{int(strength * 100)}"
+    cfile = cache_root / f"{ckey}.json"
+    if cfile.exists():
+        try:
+            cached_ir = json.loads(cfile.read_text(encoding="utf-8"))
+            cached_ir.setdefault("provenance", {})["generation_tier"] = tier
+            return cached_ir, "cached"
+        except Exception:  # noqa: BLE001
+            try:
+                cfile.unlink(missing_ok=True)
+            except OSError:
+                pass
+    try:
+        import tempfile as _tf
+
+        req = build_style_fit_request(
+            cfg,
+            master_id=master_id,
+            char=ch,
+            script=script,
+            variant="simplified",
+            num_candidates=1,
+            allow_imitation=False,
+            style_pack_doc=style_pack,
+            style_strength=strength,
+            base_skeleton_ir=ir_doc,
+            generation_tier=tier,
+            seed=2026,
+        )
+        with _tf.TemporaryDirectory(prefix="mogu_tsf_") as td:
+            runner.style_fit(req, Path(td))
+            ir_p = Path(td) / "style-fit_out" / "cand_000" / "ir.json"
+            if not ir_p.exists():
+                ir_p = Path(td) / "style-fit_out" / "ir.json"
+            if not ir_p.exists():
+                return None, "skipped"
+            out_doc = json.loads(ir_p.read_text(encoding="utf-8"))
+            new_ir = (out_doc.get("glyphs") or [None])[0]
+            if not isinstance(new_ir, dict) or not (new_ir.get("strokes") or []):
+                return None, "skipped"
+            old_prov = ir_doc.get("provenance") if isinstance(ir_doc.get("provenance"), dict) else {}
+            nprov = new_ir.setdefault("provenance", {})
+            nprov["master_id"] = master_id
+            nprov["style_master_id"] = master_id
+            nprov["generation_tier"] = tier
+            nprov["style_transfer_strength"] = strength
+            if old_prov.get("borrowed_from_master"):
+                nprov["borrowed_from_master"] = old_prov["borrowed_from_master"]
+            for _pk in ("generated_from", "skeleton_source", "canonical_fallback"):
+                if _pk in old_prov:
+                    nprov[_pk] = old_prov[_pk]
+            cache_root.mkdir(parents=True, exist_ok=True)
+            cfile.write_text(json.dumps(new_ir, ensure_ascii=False), encoding="utf-8")
+            return new_ir, "applied"
+    except Exception as exc:  # noqa: BLE001 - additive transfer must not break font build
+        logger.debug("tiered style-fit skipped for %s/%s (%s): %s", master_id, ch, tier, exc)
+        return None, "skipped"
+
+
+def _apply_tiered_style_transfer_fill(
+    cfg: MoguConfig,
+    *,
+    master_id: str,
+    script: str,
+    glyph_irs: list[dict[str, Any]],
+    style_pack: dict[str, Any] | None,
+    fit_bin: str | None = None,
+    style_transfer_enabled: bool = True,
+    runner_ctx: tuple[Any | None, Path, bool] | None = None,
+) -> dict[str, int]:
+    """Tag Tier 1..4 provenance and run style-fit transfer for Tiers 2..4 when available.
+
+    Gracefully skips transfer (keeping original IRs and tagging their tier) when
+    disabled, when no master style_pack exists, or when yanshi-fit lacks style-fit.
+    """
+    counts = {
+        "tier1_authentic": 0,
+        "tier2_borrowed_stylefit": 0,
+        "tier3_l1_stylefit": 0,
+        "tier4_canonical_stylefit": 0,
+        "style_transfer_applied": 0,
+        "style_transfer_cached": 0,
+        "style_transfer_skipped": 0,
+    }
+    if runner_ctx is None:
+        runner, cache_root, can_transfer = _prepare_tiered_style_context(
+            cfg,
+            master_id=master_id,
+            style_pack=style_pack,
+            fit_bin=fit_bin,
+            style_transfer_enabled=style_transfer_enabled,
+        )
+    else:
+        runner, cache_root, can_transfer = runner_ctx
     for idx_ir, g_ir in enumerate(glyph_irs):
-        tier = _classify_tier(g_ir)
+        tier = _classify_generation_tier(g_ir)
         prov = g_ir.setdefault("provenance", {})
         prov["generation_tier"] = tier
         counts[tier] += 1
@@ -1638,61 +1748,23 @@ def _apply_tiered_style_transfer_fill(
             if tier != "tier1_authentic":
                 counts["style_transfer_skipped"] += 1
             continue
-        ch = str(g_ir.get("char") or "")
-        if len(ch) != 1:
-            continue
-        strength = tier_strengths[tier]
-        from mogu.ir.canonical import canonical_sha256 as _csha
-        src_hash = _csha(g_ir)
-        ckey = f"{master_id}_{ord(ch):04X}_{tier}_{src_hash[:12]}_{sp_fp[:12]}_{int(strength * 100)}"
-        cfile = cache_root / f"{ckey}.json"
-        if cfile.exists():
-            try:
-                cached_ir = json.loads(cfile.read_text(encoding="utf-8"))
-                cached_ir.setdefault("provenance", {})["generation_tier"] = tier
-                glyph_irs[idx_ir] = cached_ir
-                counts["style_transfer_cached"] += 1
-                counts["style_transfer_applied"] += 1
-                continue
-            except Exception:  # noqa: BLE001
-                pass
-        try:
-            import tempfile as _tf
-            req = build_style_fit_request(
-                cfg,
-                master_id=master_id,
-                char=ch,
-                script=script,
-                variant="simplified",
-                num_candidates=1,
-                allow_imitation=False,
-                style_pack_doc=style_pack,
-                style_strength=strength,
-                base_skeleton_ir=g_ir,
-                generation_tier=tier,
-                seed=2026,
-            )
-            with _tf.TemporaryDirectory(prefix="mogu_tsf_") as td:
-                runner.style_fit(req, Path(td))
-                ir_p = Path(td) / "style-fit_out" / "cand_000" / "ir.json"
-                if ir_p.exists():
-                    out_doc = json.loads(ir_p.read_text(encoding="utf-8"))
-                    new_ir = (out_doc.get("glyphs") or [None])[0]
-                    if isinstance(new_ir, dict) and (new_ir.get("strokes") or []):
-                        nprov = new_ir.setdefault("provenance", {})
-                        nprov["master_id"] = master_id
-                        nprov["style_master_id"] = master_id
-                        nprov["generation_tier"] = tier
-                        nprov["style_transfer_strength"] = strength
-                        if prov.get("borrowed_from_master"):
-                            nprov["borrowed_from_master"] = prov["borrowed_from_master"]
-                        glyph_irs[idx_ir] = new_ir
-                        cache_root.mkdir(parents=True, exist_ok=True)
-                        cfile.write_text(json.dumps(new_ir, ensure_ascii=False), encoding="utf-8")
-                        counts["style_transfer_applied"] += 1
-        except Exception as exc:  # noqa: BLE001 - additive transfer must not break font build
-            logger.debug("tiered style-fit skipped for %s/%s (%s): %s", master_id, ch, tier, exc)
+        new_ir, status = _style_fit_ir_cached(
+            cfg,
+            runner=runner,
+            cache_root=cache_root,
+            master_id=master_id,
+            script=script,
+            style_pack=style_pack,
+            ir_doc=g_ir,
+            tier=tier,
+        )
+        if new_ir is None:
             counts["style_transfer_skipped"] += 1
+            continue
+        glyph_irs[idx_ir] = new_ir
+        if status == "cached":
+            counts["style_transfer_cached"] += 1
+        counts["style_transfer_applied"] += 1
     return counts
 
 
@@ -1913,6 +1985,13 @@ def run_font_pipeline(
                 physics_prior = style_pack["physics_prior"]
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             logger.warning("style_pack physics_prior ignored for %s: %s", master_id, exc)
+        runner_ctx = _prepare_tiered_style_context(
+            cfg,
+            master_id=master_id,
+            style_pack=style_pack if isinstance(style_pack, dict) else None,
+            fit_bin=yanshi_qa_fit_bin,
+            style_transfer_enabled=enable_style_transfer_fill,
+        )
         tier_stats = _apply_tiered_style_transfer_fill(
             cfg,
             master_id=master_id,
@@ -1921,7 +2000,24 @@ def run_font_pipeline(
             style_pack=style_pack if isinstance(style_pack, dict) else None,
             fit_bin=yanshi_qa_fit_bin,
             style_transfer_enabled=enable_style_transfer_fill,
+            runner_ctx=runner_ctx,
         )
+        _tf_runner, _tf_cache_root, _tf_can_transfer = runner_ctx
+
+        def _builder_style_transfer(ir_doc: dict[str, Any], ch: str, tier: str) -> dict[str, Any] | None:
+            if not _tf_can_transfer or _tf_runner is None:
+                return None
+            styled, _status = _style_fit_ir_cached(
+                cfg,
+                runner=_tf_runner,
+                cache_root=_tf_cache_root,
+                master_id=master_id,
+                script=resolved_style,
+                style_pack=style_pack if isinstance(style_pack, dict) else None,
+                ir_doc=ir_doc,
+                tier=tier,
+            )
+            return styled
         sm.transition(
             "outline_building",
             payload={
@@ -1942,6 +2038,7 @@ def run_font_pipeline(
             homogenize=homogenize,
             alt_glyph_irs=alt_glyph_irs or None,
             fallback_glyph_irs=skeleton_fallback_irs,
+            style_transfer_fn=_builder_style_transfer if _tf_can_transfer else None,
             corner_dwell_gain=float(corner_dwell_gain or 0.0),
             chisel=chisel,
             decarve=decarve,
