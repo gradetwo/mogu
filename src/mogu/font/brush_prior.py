@@ -39,6 +39,9 @@ _KIND_ALIASES: dict[str, str] = {
     "wan": "zhe",
     "gou": "zhe",
     "heng_zhe": "zhe",
+    "zhe_gou": "zhe",
+    "heng_zhe_gou": "zhe",
+    "shu_wan_gou": "zhe",
     "shu_gou": "zhe",
     "heng_gou": "zhe",
     "lian": "heng",
@@ -46,12 +49,28 @@ _KIND_ALIASES: dict[str, str] = {
 }
 
 _ENTRY_DOMAIN = {"lufeng", "cangfeng", "cantou", "zhufeng", "qiefeng", "xuanzhen", "chuilu"}
-_EXIT_DOMAIN = {"chufeng", "huifeng", "chuilu", "xuanzhen", "yanwei", "zhuan_round", "dunbi"}
-_ENTRY_STYLE_ALIASES = {"heavy_press": "cangfeng", "tapered_light": "lufeng", "balanced": "cangfeng"}
-_EXIT_STYLE_ALIASES = {"heavy_press": "huifeng", "sharp_taper": "chufeng", "balanced": "huifeng"}
+_EXIT_DOMAIN = {"chufeng", "huifeng", "chuilu", "xuanzhen", "yanwei", "zhuan_round", "dunbi", "qiefeng"}
+# Normalise yanshi/Stage1/script-specific spellings into the canonical domains above.
+# Shoujin scripts emit ``lu_feng`` / ``qie_feng`` / ``xuan_zhen`` / ``chu_feng`` with
+# underscores and ``sharp_tip`` / ``needle_tip`` / ``oblique_cut_exposed`` geometry
+# labels; missing these aliases silently fell back to script defaults.
+_ENTRY_STYLE_ALIASES = {
+    "heavy_press": "cangfeng", "tapered_light": "lufeng", "balanced": "cangfeng",
+    "lu_feng": "lufeng", "qie_feng": "qiefeng", "xuan_zhen": "xuanzhen",
+    "chu_feng": "lufeng", "cantou_bi": "cantou", "zhufeng_bi": "zhufeng",
+    "sharp_tip": "lufeng", "needle_tip": "lufeng", "oblique_cut_exposed": "qiefeng",
+    "heavy_pause_hook": "cangfeng", "tapered": "lufeng", "round": "cangfeng",
+}
+_EXIT_STYLE_ALIASES = {
+    "heavy_press": "huifeng", "sharp_taper": "chufeng", "balanced": "huifeng",
+    "lu_feng": "chufeng", "qie_feng": "qiefeng", "xuan_zhen": "xuanzhen",
+    "chu_feng": "chufeng", "yan_wei": "yanwei",
+    "sharp_tip": "chufeng", "needle_tip": "xuanzhen", "oblique_cut_exposed": "qiefeng",
+    "heavy_pause_hook": "huifeng", "tapered": "chufeng", "round": "huifeng",
+}
 
-_SCRIPT_DEFAULT_ENTRY = {"kai": "cangfeng", "running": "lufeng", "cursive": "lufeng", "clerical": "cangfeng", "seal": "cangfeng"}
-_SCRIPT_DEFAULT_EXIT = {"kai": "huifeng", "running": "chufeng", "cursive": "chufeng", "clerical": "huifeng", "seal": "huifeng"}
+_SCRIPT_DEFAULT_ENTRY = {"kai": "cangfeng", "running": "lufeng", "cursive": "lufeng", "clerical": "cangfeng", "seal": "cangfeng", "shoujin": "lufeng"}
+_SCRIPT_DEFAULT_EXIT = {"kai": "huifeng", "running": "chufeng", "cursive": "chufeng", "clerical": "huifeng", "seal": "huifeng", "shoujin": "chufeng"}
 
 # Damping for higher-order Legendre terms: keeps the measured primary gesture while
 # avoiding noisy interpolation ringing on 5-coefficient median profiles.
@@ -450,12 +469,18 @@ def _kind_prior(
         entry_wr = None
     if exit_wr is not None and not (0.15 <= exit_wr <= 2.0):
         exit_wr = None
+    thick_thin = _median(tok.get("thick_thin_ratio"))
+    if thick_thin is None:
+        thick_thin = _median(st.get("thick_thin_ratio"))
+    if thick_thin is not None and not (0.08 <= thick_thin <= 1.0):
+        thick_thin = None
     return {
         "token_kind": token_kind,
         "entry_style": entry_style,
         "exit_style": exit_style,
         "entry_width_ratio": entry_wr,
         "exit_width_ratio": exit_wr,
+        "thick_thin_ratio": thick_thin,
         "width_mean_em": width_med,
         "dryness_mean": _median(tok.get("dryness_mean")),
         "flying_silk_strength": _median(tok.get("flying_silk_strength")),
@@ -491,6 +516,40 @@ def _kind_prior(
         "logw": logw if len(logw) == 5 else [],
         "asym": asym if len(asym) == 5 else [],
     }
+
+
+def _match_thick_thin_contrast(shape: np.ndarray, target: float | None) -> np.ndarray:
+    """Match p10/p90 width contrast to the measured L2/L1 thick-thin ratio.
+
+    The Legendre median is heavily damped (and noisy higher orders are clipped), so
+    the reconstructed profile was much flatter than the master's real strokes:
+    e.g. running heng target 0.44 vs reconstructed 0.86, na 0.40 vs 0.95.  Rescale
+    multiplicative deviations around the mean to the measured percentile ratio while
+    preserving the profile mean width.
+    """
+    if target is None or shape.size < 5:
+        return shape
+    try:
+        t = float(target)
+    except (TypeError, ValueError):
+        return shape
+    if not math.isfinite(t) or not (0.08 <= t <= 1.0):
+        return shape
+    cur = float(np.percentile(shape, 10) / max(1e-9, np.percentile(shape, 90)))
+    if not math.isfinite(cur) or cur <= 1e-6:
+        return shape
+    cur = max(0.12, min(1.0, cur))
+    if abs(cur - t) <= 0.03:
+        return shape
+    # log target / log current: >1 increases contrast, <1 flattens it.
+    gamma = math.log(max(0.05, min(0.995, t))) / math.log(max(0.05, min(0.995, cur)))
+    gamma = max(0.35, min(16.0, gamma))
+    mean = max(1e-9, float(np.mean(shape)))
+    rel = np.maximum(0.05, shape / mean)
+    out = np.exp(gamma * np.log(rel))
+    out = np.maximum(0.10, out)
+    out *= mean / max(1e-9, float(np.mean(out)))
+    return out
 
 
 def _match_face_asymmetry(asym: np.ndarray, target: float | None) -> np.ndarray:
@@ -730,6 +789,8 @@ def apply_brush_prior_to_glyph_irs(
                 base = np.interp(np.linspace(0.0, 1.0, n), np.linspace(0.0, 1.0, base.size), base)
             shape = _reconstruct_profile(kp.get("logw") or [], n, exp=True)
             shape = np.maximum(0.15, shape)
+            shape = shape / max(1e-9, float(np.mean(shape)))
+            shape = _match_thick_thin_contrast(shape, kp.get("thick_thin_ratio"))
             shape = shape / max(1e-9, float(np.mean(shape)))
             total = base * shape
             # Preserve stroke mean width so glyph ink weight stays within QA gates.

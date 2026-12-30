@@ -587,3 +587,65 @@ def test_l2_advanced_per_kind_legendre_preferred_and_aggregated(tmp_path):
     adv = agg["style_tokens"]["advanced"]["by_stroke_kind"]["heng"]
     assert adv["log_width_legendre"][0]["median"] == 0.12
     assert adv["asymmetry_legendre"][0]["median"] == 0.18
+
+
+def test_brush_prior_normalizes_shoujin_underscore_style_labels(tmp_path):
+    from mogu.font.brush_prior import derive_brush_prior
+
+    pack = {"style_tokens": {"by_stroke_kind": {"heng": {
+        "entry_style": {"lu_feng": 0.7, "qie_feng": 0.2, "cangfeng": 0.1},
+        "exit_style": {"xuan_zhen": 0.6, "chu_feng": 0.3, "huifeng": 0.1},
+    }}}}
+    kp = derive_brush_prior(pack, tmp_path, "shoujin")["by_kind"]["heng"]
+    assert kp["entry_style"] == "lufeng"
+    assert kp["exit_style"] == "xuanzhen"
+
+
+def test_brush_prior_aliases_zhe_gou_and_matches_thick_thin_contrast(tmp_path):
+    import numpy as np
+    from mogu.font.brush_prior import _match_thick_thin_contrast, derive_brush_prior
+
+    pack = {"style_tokens": {
+        "by_stroke_kind": {"zhe": {
+            "entry_style": {"cangfeng": 1.0}, "exit_style": {"huifeng": 1.0},
+            "thick_thin_ratio": {"median": 0.45},
+        }},
+        "advanced": {"by_stroke_kind": {"zhe": {
+            "log_width_legendre": [{"median": 0.0}, {"median": 0.1}, {"median": 0.0}, {"median": 0.0}, {"median": 0.0}],
+        }}},
+    }}
+    prior = derive_brush_prior(pack, tmp_path, "shoujin")
+    assert prior["by_kind"]["zhe_gou"]["token_kind"] == "zhe"
+    assert prior["by_kind"]["zhe_gou"]["thick_thin_ratio"] == 0.45
+
+    flat = np.linspace(0.95, 1.05, 17)
+    out = _match_thick_thin_contrast(flat, 0.45)
+    assert abs(float(np.mean(out)) - float(np.mean(flat))) < 1e-6
+    before = np.percentile(flat, 10) / np.percentile(flat, 90)
+    after = np.percentile(out, 10) / np.percentile(out, 90)
+    assert after < before and abs(after - 0.45) < 0.03
+
+
+def test_brush_prior_applies_thick_thin_contrast_to_synthetic_stroke(tmp_path):
+    from mogu.font.brush_prior import apply_brush_prior_to_glyph_irs, derive_brush_prior
+
+    pack = {"style_tokens": {
+        "by_stroke_kind": {"heng": {
+            "entry_style": {"cangfeng": 1.0}, "exit_style": {"huifeng": 1.0},
+            "entry_width_ratio": {"median": 1.0}, "exit_width_ratio": {"median": 1.0},
+            "thick_thin_ratio": {"median": 0.45},
+        }},
+        "advanced": {"by_stroke_kind": {"heng": {
+            "log_width_legendre": [{"median": 0.0}, {"median": 0.12}, {"median": 0.0}, {"median": 0.0}, {"median": 0.0}],
+        }}},
+    }}
+    prior = derive_brush_prior(pack, tmp_path, "shoujin")
+    ir = _synthetic_ir()
+    out = apply_brush_prior_to_glyph_irs([ir], prior, frozenset({"永"}))[0]
+    st = out["strokes"][0]
+    assert st["brush_prior_applied"] is True
+    assert st["entry_style"] == "cangfeng"
+    ws = st["widths_em"]
+    # Flat 60 -> contrast-matched profile around the same mean width.
+    assert max(ws) - min(ws) > 8.0
+    assert abs(sum(ws) / len(ws) - 60.0) < 1.0
