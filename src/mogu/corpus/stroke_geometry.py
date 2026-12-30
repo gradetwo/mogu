@@ -50,6 +50,17 @@ class _Branch:
     length: float
 
 
+def _resolution_scale(shape_or_arr: object) -> float:
+    """Pixel-scale factor relative to the legacy 128px Stage-1 canvas."""
+    shape = getattr(shape_or_arr, "shape", shape_or_arr)
+    try:
+        h = int(shape[0])
+        w = int(shape[1])
+    except Exception:
+        return 1.0
+    return max(0.25, min(16.0, max(h, w) / 128.0))
+
+
 def _dist(a: Point, b: Point) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
@@ -609,38 +620,81 @@ def _trace_branches(
     return branches
 
 
-def _prune_spurs(branches: list[_Branch], min_spur_len: float = 2.5) -> tuple[list[_Branch], int]:
+def _prune_spurs(
+    branches: list[_Branch],
+    min_spur_len: float = 2.5,
+    *,
+    stroke_radius_px: float | None = None,
+) -> tuple[list[_Branch], int]:
     incident: dict[int, int] = {}
     for br in branches:
         if br.a_node is not None:
             incident[br.a_node] = incident.get(br.a_node, 0) + 1
         if br.b_node is not None and br.b_node != br.a_node:
             incident[br.b_node] = incident.get(br.b_node, 0) + 1
-    out: list[_Branch] = []
-    pruned = 0
+
+    def _is_leaf_spur(br: _Branch) -> tuple[bool, int | None, Point | None]:
+        if br.a_node is not None and br.b_node is not None and br.a_node == br.b_node:
+            return True, None, None
+        da = 0 if br.a_node is None else incident.get(br.a_node, 0)
+        db = 0 if br.b_node is None else incident.get(br.b_node, 0)
+        if da <= 1 and db >= 2:
+            return True, br.b_node, br.points[0]
+        if db <= 1 and da >= 2:
+            return True, br.a_node, br.points[-1]
+        return False, None, None
+
+    # A thick stroke tip skeletonises into a Y-shaped cap fork: two very short leaf
+    # branches at the same junction whose free ends sit inside the stroke cap.  A real
+    # short stroke / dot / ligature also ends in a leaf branch, so a radius-sized single
+    # spur must NOT be deleted blindly (running/cursive lose real dots and ligatures).
+    radius = float(stroke_radius_px or 0.0)
+    leaf_by_node: dict[int, list[tuple[_Branch, Point]]] = {}
     for br in branches:
-        if br.length < min_spur_len:
-            ends_free = (br.a_node is not None and incident.get(br.a_node, 0) <= 1) or (
-                br.b_node is not None and incident.get(br.b_node, 0) <= 1
-            )
-            # Tiny isolated dots/components are kept; tiny spurs hanging from a stroke are removed.
-            if ends_free and br.a_node is not None and br.b_node is not None and br.a_node != br.b_node:
-                pruned += 1
-                continue
-            if br.a_node is not None and br.b_node is not None and br.a_node == br.b_node:
-                pruned += 1
-                continue
-        out.append(br)
-    return out, pruned
+        if br.length >= min_spur_len:
+            continue
+        is_leaf, node, endpt = _is_leaf_spur(br)
+        if is_leaf and node is not None and endpt is not None:
+            leaf_by_node.setdefault(node, []).append((br, endpt))
 
+    prune_ids: set[int] = set()
+    cap_len = max(min_spur_len, 2.0 * radius) if radius > 0 else min_spur_len
+    cap_end_dist = max(2.8 * radius, min_spur_len * 1.2) if radius > 0 else 0.0
+    for br in branches:
+        if br.length >= min_spur_len:
+            continue
+        if br.a_node is not None and br.b_node is not None and br.a_node == br.b_node:
+            prune_ids.add(br.branch_id)
+            continue
+        is_leaf, node, endpt = _is_leaf_spur(br)
+        if not is_leaf:
+            continue
+        if node is not None and endpt is not None:
+            siblings = leaf_by_node.get(node, [])
+            if br.length < cap_len and any(
+                other.branch_id != br.branch_id
+                and other.length < cap_len
+                and _dist(endpt, oend) <= cap_end_dist
+                for other, oend in siblings
+            ):
+                prune_ids.add(br.branch_id)
+                continue
+        # Single fringe hair at a junction: only remove truly tiny hairs (<= ~one
+        # stroke radius), never a radius-scale real short stroke.
+        tiny = 0.95 * radius if radius > 0 else min_spur_len
+        if br.length < min(min_spur_len, max(tiny, 1e-6)):
+            prune_ids.add(br.branch_id)
 
-def _direction_from_end(br: _Branch, side: int, span: float | None = None) -> Point:
+    out = [br for br in branches if br.branch_id not in prune_ids]
+    return out, len(prune_ids)
+
+def _direction_from_end(br: _Branch, side: int, span: float | None = None, *, scale: float = 1.0) -> Point:
     pts = br.points if side == 0 else list(reversed(br.points))
     p0 = pts[0]
-    # Sample beyond the pixel staircase / corner hook right at a junction; a short 6px
-    # span follows the diagonal hook and mis-estimates the true stroke tangent.
+    # Sample beyond the pixel staircase / corner hook right at a junction; a short span
+    # follows the diagonal hook and mis-estimates the true stroke tangent.
     if span is None:
-        span = max(5.0, min(14.0, br.length * 0.35))
+        span = max(5.0, min(14.0, br.length * 0.35)) * scale
     target = pts[-1]
     acc = 0.0
     for i in range(1, len(pts)):
@@ -651,9 +705,9 @@ def _direction_from_end(br: _Branch, side: int, span: float | None = None) -> Po
     return _unit((target[0] - p0[0], target[1] - p0[1]))
 
 
-def _pair_cost(br_a: _Branch, side_a: int, br_b: _Branch, side_b: int) -> float:
-    da = _direction_from_end(br_a, side_a)
-    db = _direction_from_end(br_b, side_b)
+def _pair_cost(br_a: _Branch, side_a: int, br_b: _Branch, side_b: int, *, scale: float = 1.0) -> float:
+    da = _direction_from_end(br_a, side_a, scale=scale)
+    db = _direction_from_end(br_b, side_b, scale=scale)
     # Straight continuation: outward dirs should be opposite.
     dot = max(-1.0, min(1.0, -(da[0] * db[0] + da[1] * db[1])))
     angle = math.degrees(math.acos(dot))
@@ -666,6 +720,8 @@ def _pair_branches(
     branches: list[_Branch],
     nodes: list[_Node],
     script: str | None,
+    *,
+    scale: float = 1.0,
 ) -> tuple[dict[tuple[int, int], tuple[int, int]], list[tuple[int, int]]]:
     max_angle = {
         "kai": 72.0,
@@ -691,7 +747,7 @@ def _pair_branches(
             for j in range(i + 1, n):
                 if ends[i][0] == ends[j][0]:
                     continue
-                cost = _pair_cost(ends[i][2], ends[i][1], ends[j][2], ends[j][1])
+                cost = _pair_cost(ends[i][2], ends[i][1], ends[j][2], ends[j][1], scale=scale)
                 if cost <= max_angle:
                     candidate_pairs.append((cost, i, j))
         candidate_pairs.sort()
@@ -723,11 +779,16 @@ def _trim_path_end(points: list[Point], at_start: bool, trim_px: float) -> list[
     return out if at_start else list(reversed(out))
 
 
-def _traverse_chains(branches: list[_Branch], connections: dict[tuple[int, int], tuple[int, int]]) -> list[dict[str, Any]]:
+def _traverse_chains(
+    branches: list[_Branch],
+    connections: dict[tuple[int, int], tuple[int, int]],
+    *,
+    trim_px: float = 2.5,
+    scale: float = 1.0,
+) -> list[dict[str, Any]]:
     visited: set[int] = set()
     by_id = {b.branch_id: b for b in branches}
     chains: list[dict[str, Any]] = []
-    trim_px = 2.5
 
     def trace(start_bid: int, entry_side: int) -> dict[str, Any]:
         cur_bid, side = start_bid, entry_side
@@ -764,7 +825,7 @@ def _traverse_chains(branches: list[_Branch], connections: dict[tuple[int, int],
             "points": pts2,
             "length": _path_length(pts2),
             "merged_from": merged_from,
-            "closed": len(pts2) > 2 and _dist(pts2[0], pts2[-1]) < 1.5,
+            "closed": len(pts2) > 2 and _dist(pts2[0], pts2[-1]) < 1.5 * scale,
         }
 
     # Start from unpaired ends first.
@@ -785,8 +846,9 @@ def _traverse_chains(branches: list[_Branch], connections: dict[tuple[int, int],
     return chains
 
 
-def _end_direction(pts: Sequence[Point], side: int, span: float = 9.0) -> Point:
+def _end_direction(pts: Sequence[Point], side: int, span: float = 9.0, *, scale: float = 1.0) -> Point:
     p = pts if side == 0 else list(reversed(pts))
+    span = span * scale
     p0 = p[0]
     target = p[-1]
     acc = 0.0
@@ -807,6 +869,7 @@ def _merge_chain_pair(
     max_gap: float = 5.0,
     max_angle: float = 55.0,
     junction_angle: float = 95.0,
+    scale: float = 1.0,
 ) -> tuple[dict[str, Any] | None, float]:
     """Merge chains ``a`` and ``b`` if end ``da`` of a meets end ``db`` of b."""
     a_pts = a["points"]
@@ -816,17 +879,17 @@ def _merge_chain_pair(
     gap = math.hypot(end_a[0] - end_b[0], end_a[1] - end_b[1])
     if gap > max_gap:
         return None, float("inf")
-    dir_a = _end_direction(a_pts, da)
-    dir_b = _end_direction(b_pts, db)
+    dir_a = _end_direction(a_pts, da, scale=scale)
+    dir_b = _end_direction(b_pts, db, scale=scale)
     cosang = max(-1.0, min(1.0, -(dir_a[0] * dir_b[0] + dir_a[1] * dir_b[1])))
     angle = math.degrees(math.acos(cosang))
-    threshold = junction_angle if gap <= 1.5 else max_angle
+    threshold = junction_angle if gap <= 1.5 * scale else max_angle
     if angle > threshold:
         return None, float("inf")
     pa = list(a_pts) if da == 1 else list(reversed(a_pts))
     pb = list(b_pts) if db == 0 else list(reversed(b_pts))
     merged_pts = pa + (pb[1:] if gap < 1e-4 else pb)
-    merged_pts = _dedupe_points(merged_pts)
+    merged_pts = _dedupe_points(merged_pts, eps=max(1e-4, 0.25 * scale))
     return {
         "points": merged_pts,
         "length": _path_length(merged_pts),
@@ -835,12 +898,95 @@ def _merge_chain_pair(
     }, gap * 6.0 + angle
 
 
+def _point_to_polyline_distance(pt: Point, pts: Sequence[Point]) -> float:
+    px, py = pt
+    best = float("inf")
+    for i in range(len(pts) - 1):
+        ax, ay = pts[i]
+        bx, by = pts[i + 1]
+        vx, vy = bx - ax, by - ay
+        den = vx * vx + vy * vy
+        if den <= 1e-12:
+            dist = math.hypot(px - ax, py - ay)
+        else:
+            t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / den))
+            dist = math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+        if dist < best:
+            best = dist
+    if best == float("inf") and pts:
+        best = math.hypot(px - pts[0][0], py - pts[0][1])
+    return best
+
+
+def _merge_overlapping_chains(chains: list[dict[str, Any]], *, scale: float = 1.0) -> tuple[list[dict[str, Any]], int]:
+    """Drop near-duplicate chains tracing the same physical stroke.
+
+    Thick strokes can skeletonise into two parallel chains connected at both ends
+    (e.g. 三 produced duplicate horizontal chains).  The graph pruning only drops
+    short spurs, so these duplicates reached classification as extra strokes.  Two
+    chains are considered duplicates only when they are nearly collinear, overlap
+    along their length, and their mean centreline distance is within ~2.2 legacy px
+    (≈2% em at 512px).  Distinct parallel strokes remain far apart and are kept.
+    """
+    if len(chains) < 2:
+        return chains, 0
+    work = sorted(chains, key=lambda c: float(c.get("length") or 0.0), reverse=True)
+    kept: list[dict[str, Any]] = []
+    merged = 0
+    dist_tol = 2.2 * scale
+    for c in work:
+        cpts = c.get("points") or []
+        if len(cpts) < 2:
+            kept.append(c)
+            continue
+        c_len = float(c.get("length") or _path_length(cpts))
+        cvx, cvy = cpts[-1][0] - cpts[0][0], cpts[-1][1] - cpts[0][1]
+        cn = math.hypot(cvx, cvy)
+        duplicate = False
+        for k in kept:
+            kpts = k.get("points") or []
+            if len(kpts) < 2:
+                continue
+            kvx, kvy = kpts[-1][0] - kpts[0][0], kpts[-1][1] - kpts[0][1]
+            kn = math.hypot(kvx, kvy)
+            if cn < 1e-6 or kn < 1e-6:
+                # Closed loop: compare centroid closeness conservatively.
+                if cn < 1e-6 and kn < 1e-6:
+                    continue
+                continue
+            cos_sim = abs(cvx * kvx + cvy * kvy) / (cn * kn)
+            if cos_sim < 0.84:  # >~33 deg direction difference
+                continue
+            samples = _resample_polyline(cpts, 12) if len(cpts) > 12 else list(cpts)
+            dists = [_point_to_polyline_distance(pt, kpts) for pt in samples]
+            dists.sort()
+            med_d = dists[len(dists) // 2]
+            if med_d > dist_tol:
+                continue
+            ux, uy = kvx / kn, kvy / kn
+            projc = [(pt[0] - kpts[0][0]) * ux + (pt[1] - kpts[0][1]) * uy for pt in samples]
+            klo, khi = 0.0, kn
+            clo, chi = min(projc), max(projc)
+            overlap = max(0.0, min(khi, chi) - max(klo, clo))
+            k_len = float(k.get("length") or _path_length(kpts))
+            if overlap < 0.35 * max(1.0, min(c_len, k_len)):
+                continue
+            duplicate = True
+            break
+        if duplicate:
+            merged += 1
+        else:
+            kept.append(c)
+    return kept, merged
+
+
 def _enforce_stroke_count(
     chains: list[dict[str, Any]],
     expected: int | None,
     script: str | None,
     *,
     max_merge_rounds: int = 64,
+    scale: float = 1.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     meta: dict[str, Any] = {
         "expected_stroke_count": expected,
@@ -849,7 +995,7 @@ def _enforce_stroke_count(
         "splits": 0,
         "drops": 0,
     }
-    work = [c for c in chains if c["length"] >= 1.0]
+    work = [c for c in chains if c["length"] >= max(1.0, 1.0 * scale)]
     meta["drops"] += len(chains) - len(work)
 
     if expected is None or expected <= 0:
@@ -866,7 +1012,7 @@ def _enforce_stroke_count(
         "seal": 7.0,
         "running": 10.0,
         "cursive": 14.0,
-    }.get(eff, 7.0)
+    }.get(eff, 7.0) * scale
 
     # Drop brush flecks / disconnected binarisation fragments before merging.  A real
     # dot stroke is normally much longer than 3 px on the 128px normalised canvas.
@@ -877,7 +1023,7 @@ def _enforce_stroke_count(
             # Absolute floor (2 px on the 128 px canvas == ~18 UPM) so short dot/ti
             # strokes of a narrow left radical (钅/亻/扌) are never deleted merely because
             # the right half of the character is long.
-            tiny_limit = 2.0
+            tiny_limit = 2.0 * scale
             if work[smallest]["length"] > tiny_limit:
                 break
             work.pop(smallest)
@@ -895,7 +1041,7 @@ def _enforce_stroke_count(
     # Prior-guided merging: when a strict chassis stroke count is known, allow wider
     # gaps at junction crossings so one physical stroke is not split by the tracer,
     # while enforcing near-continuation tangents to avoid gluing distinct strokes.
-    merge_passes = ((4.5, 55.0, 95.0), (gap_limit, 38.0, 95.0))
+    merge_passes = ((4.5 * scale, 55.0, 95.0), (gap_limit, 38.0, 95.0))
     if strict and expected and expected > 0:
         merge_passes = merge_passes + (
             (gap_limit * 1.8, 60.0, 100.0),
@@ -915,7 +1061,7 @@ def _enforce_stroke_count(
                         for dj in (0, 1):
                             merged, cost = _merge_chain_pair(
                                 work[i], work[j], di, dj,
-                                max_gap=mg, max_angle=ma, junction_angle=ja,
+                                max_gap=mg, max_angle=ma, junction_angle=ja, scale=scale,
                             )
                             if merged is not None and cost < best[0]:
                                 best = (cost, i, j, di, dj, merged)
@@ -930,7 +1076,7 @@ def _enforce_stroke_count(
         if pass_idx < len(merge_passes) - 1:
             # Drop tiny residual fragments before trying the relaxed gap pass.
             while len(work) > max_target:
-                if work[-1]["length"] > 3.0:
+                if work[-1]["length"] > 3.0 * scale:
                     break
                 work.pop()
                 meta["drops"] += 1
@@ -941,7 +1087,7 @@ def _enforce_stroke_count(
         while len(work) > max_target and len(work) > 1:
             # Never discard a chain long enough to be a real short stroke (dot, ti,
             # short heng ~ 20-40 UPM); only 3 px (~28 UPM) noise flecks may go.
-            stop_len = 3.0
+            stop_len = 3.0 * scale
             if work[-1]["length"] > stop_len:
                 break
             work.pop()
@@ -959,7 +1105,7 @@ def _enforce_stroke_count(
             for ci, ch in enumerate(work):
                 pts = ch["points"]
                 m = len(pts)
-                if m < 3 or ch["length"] < 16.0:
+                if m < 3 or ch["length"] < 16.0 * scale:
                     continue
                 # Precompute cumulative arc lengths in O(M) instead of O(M^2) per split.
                 cum = [0.0] * m
@@ -971,15 +1117,15 @@ def _enforce_stroke_count(
                     cum[idx] = acc
                     px0, py0 = px1, py1
                 total_len = acc
-                if total_len < 14.0:
+                if total_len < 14.0 * scale:
                     continue
                 # Find the sharpest turn among interior points with enough leg length.
                 for k in range(1, m - 1):
                     ll = cum[k]
-                    if ll < 7.0:
+                    if ll < 7.0 * scale:
                         continue
                     rl = total_len - ll
-                    if rl < 7.0:
+                    if rl < 7.0 * scale:
                         break
                     pk = pts[k]
                     v1x = pk[0] - pts[k - 1][0]
@@ -1069,9 +1215,20 @@ def extract_merged_strokes(
     *,
     expected_strokes: int | None = None,
     script: str | None = None,
-    min_spur_len: float = 2.5,
+    min_spur_len: float | None = None,
+    stroke_radius_px: float | None = None,
+    pixel_scale: float | None = None,
 ) -> tuple[list[list[Point]], dict[str, Any]]:
-    """Trace and merge a pixel skeleton into ordered stroke centrelines in pixel coords."""
+    """Trace and merge a pixel skeleton into ordered stroke centrelines in pixel coords.
+
+    All pixel thresholds scale with the skeleton canvas relative to the legacy 128px
+    canvas so 512px extraction is invariant to resolution rather than changing its
+    effective spur/gap tolerances by 4x.
+    """
+    scale = float(pixel_scale) if pixel_scale and pixel_scale > 0 else _resolution_scale(skeleton.shape)
+    if min_spur_len is None:
+        min_spur_len = max(2.5 * scale, 1.8 * float(stroke_radius_px or 0.0))
+        min_spur_len = min(min_spur_len, 8.0 * scale)
     nat_traced = None
     try:
         from mogu._native import trace_skeleton_branches_native
@@ -1096,11 +1253,45 @@ def extract_merged_strokes(
             return [], {"branches": 0, "nodes": 0, "chains_before_normalize": 0, "chains_after_normalize": 0}
         nodes, pix_to_node = _cluster_nodes(pts, adj)
         branches = _trace_branches(nodes, adj, pix_to_node)
-    branches = _contract_junction_clusters(branches, nodes)
-    branches, pruned = _prune_spurs(branches, min_spur_len=min_spur_len)
-    connections, _ = _pair_branches(branches, nodes, script)
-    chains = _traverse_chains(branches, connections)
-    chains2, meta = _enforce_stroke_count(chains, expected_strokes, script)
+    branches = _contract_junction_clusters(branches, nodes, max_contract_len=8.0 * scale)
+    branches, pruned = _prune_spurs(
+        branches, min_spur_len=min_spur_len, stroke_radius_px=stroke_radius_px
+    )
+    connections, _ = _pair_branches(branches, nodes, script, scale=scale)
+    # Junction zones of thick strokes contaminate the skeleton for roughly one stroke
+    # radius on each side; trim enough to bridge straight through the crossing.
+    trim_px = max(2.5 * scale, min(5.0 * scale, 0.85 * float(stroke_radius_px or 0.0)))
+    chains = _traverse_chains(branches, connections, trim_px=trim_px, scale=scale)
+    chains, overlap_pruned = _merge_overlapping_chains(chains, scale=scale)
+    # Reconnect truly collinear fragments across small binarisation gaps even when the
+    # current chain count already matches the expected count (fixes broken 横 misread
+    # as 点).  Conservative: tiny gap + strict tangent alignment + same line.
+    reconnected = 0
+    changed_reconnect = True
+    while changed_reconnect and len(chains) > 1:
+        changed_reconnect = False
+        best = (float("inf"), -1, -1, 0, 0, None)
+        for i in range(len(chains)):
+            for j in range(i + 1, len(chains)):
+                for di in (0, 1):
+                    for dj in (0, 1):
+                        merged, cost = _merge_chain_pair(
+                            chains[i], chains[j], di, dj,
+                            max_gap=3.0 * scale,
+                            max_angle=26.0,
+                            junction_angle=30.0,
+                            scale=scale,
+                        )
+                        if merged is not None and cost < best[0]:
+                            best = (cost, i, j, di, dj, merged)
+        if best[5] is not None:
+            _, i, j, _, _, merged = best
+            chains = [c for k, c in enumerate(chains) if k not in (i, j)] + [merged]
+            reconnected += 1
+            changed_reconnect = True
+    chains2, meta = _enforce_stroke_count(chains, expected_strokes, script, scale=scale)
+    meta["overlap_merges"] = overlap_pruned
+    meta["collinear_reconnects"] = reconnected
     out = [c["points"] for c in chains2 if len(c["points"]) >= 1]
     meta.update({
         "branches": len(branches),

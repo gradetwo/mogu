@@ -497,6 +497,10 @@ def stage2_row_to_glyph_ir(
             )
             and conf >= float(min_confidence)
         )
+        if str(geom_metrics.get("resolution_tier") or "").lower() == "coarse_only":
+            # Coarse crops remain in Stage 1 for topology/retrieval only; they do not
+            # enter Stage 2/GlyphIR fine geometry.
+            accepted = False
     if detect_traditional_in_simplified(ch, len(strokes)):
         quality_metrics["variant_mismatch"] = True
         accepted = False

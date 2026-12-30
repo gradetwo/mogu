@@ -28,6 +28,10 @@ import numpy as np
 
 from mogu.store.db import connect, init_db
 from mogu.corpus.geometry_confidence import score_stage1_geometry
+from mogu.corpus.resolution import (
+    classify_resolution_tier,
+    build_resolution_meta,
+)
 from mogu.corpus.stage0_repair import (
     detect_stripe_or_grid_artifact,
     enhance_gray,
@@ -83,9 +87,14 @@ THRESHOLDS = {
 }
 
 # ---- Stage 1 normalisation constants ----
-CANVAS = 128
-INNER = 108
+# Unified high-resolution normalisation canvas (512x512 with a 480px tight-ink box).
+# All pixel-based skeleton thresholds are expressed relative to the legacy 128px
+# canvas via RES_SCALE so behaviour remains resolution-invariant.
+CANVAS = 512
+INNER = 480
 PAD = (CANVAS - INNER) // 2
+RES_SCALE = INNER / 108.0
+MASK_MAX_SIDE = 512
 SAMPLE_TS = [i / 11.0 for i in range(12)]
 BODY_TS = [i / 9.0 for i in range(1, 9)]
 MAX_STROKES = 16
@@ -307,13 +316,25 @@ def _select_ink_mask_details(
 ) -> tuple[np.ndarray, np.ndarray, float, float, str, dict[str, Any]]:
     """Like :func:`_select_ink_mask` but also report binarisation diagnostics."""
     h, w = gray.shape[:2]
-    if max(h, w) > 192:
-        sc = 192.0 / max(h, w)
+    if max(h, w) > MASK_MAX_SIDE:
+        sc = MASK_MAX_SIDE / max(h, w)
         nw, nh = max(1, int(round(w * sc))), max(1, int(round(h * sc)))
         mg = cv2.resize(gray, (nw, nh), interpolation=cv2.INTER_AREA)
     else:
         mg = gray
-    blur = float(cv2.Laplacian(mg, cv2.CV_64F).var())
+    # Keep the sharpness threshold calibrated to the legacy 192px metric scale;
+    # otherwise raising MASK_MAX_SIDE to 512 changes Laplacian variance purely due
+    # to sampling density and shifts Stage-0 grades.
+    if max(gray.shape[:2]) > 192:
+        bsc = 192.0 / max(gray.shape[:2])
+        mg_blur = cv2.resize(
+            gray,
+            (max(1, int(round(gray.shape[1] * bsc))), max(1, int(round(gray.shape[0] * bsc)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        mg_blur = gray
+    blur = float(cv2.Laplacian(mg_blur, cv2.CV_64F).var())
     contrast = float(mg.std())
     if float(mg.max()) - float(mg.min()) < 8.0:
         return mg, np.zeros(mg.shape, dtype=bool), blur, contrast, "flat", {"binarization": "flat"}
@@ -764,8 +785,15 @@ def _stage0_assemble(
     damage = 0.45 * min(1.0, bbox_clip_ratio) + 0.35 * min(1.0, max(0.0, edge_ratio - 0.02) / 0.30) + 0.20 * min(1.0, max(0, sig_comps - 1) / 6.0)
     damage = max(0.0, min(1.0, damage))
 
+    res_meta = build_resolution_meta(max(w, h), min(w, h))
     metrics_payload = {
         "thresholds_version": "stage0-v1",
+        "native_max_side": res_meta["native_max_side"],
+        "native_min_side": res_meta["native_min_side"],
+        "native_px_per_em": res_meta["native_px_per_em"],
+        "resolution_tier": res_meta["resolution_tier"],
+        "resolution_weight": res_meta["resolution_weight"],
+        "detail_confidence": res_meta["detail_confidence"],
         "polarity": polarity,
         "binarization": mask_meta.get("binarization", "otsu"),
         "polarity_guard": mask_meta.get("polarity_guard"),
@@ -841,7 +869,15 @@ def _stage0_run_pass(
             changed = changed or sp_info.get("removed", 0) > 0
         close_k = int(mask_repair.get("close_ksize", 0) or 0)
         if close_k >= 2:
-            mask, cl_info = repair_mask_close_fragments(mask, ksize=close_k)
+            # Recalibrate the legacy 192px-mask closing kernel to the current mask scale.
+            k_scale = max(1.0, max(mask.shape[:2]) / 192.0)
+            eff_k = max(3, int(round(close_k * k_scale)))
+            if eff_k % 2 == 0:
+                eff_k += 1
+            mask, cl_info = repair_mask_close_fragments(mask, ksize=eff_k)
+            cl_info = dict(cl_info or {})
+            cl_info["ksize_requested"] = close_k
+            cl_info["ksize_effective"] = eff_k
             mask_repair_info["close"] = cl_info
             changed = changed or bool(cl_info.get("closed"))
         if changed:
@@ -1152,13 +1188,35 @@ def _normalize_mask(mask_raw: np.ndarray) -> tuple[np.ndarray, int, int, int, in
     scale = INNER / float(max(tw, th))
     nw = max(2, int(round(tw * scale)))
     nh = max(2, int(round(th * scale)))
-    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
-    resized = cv2.resize(tight, (nw, nh), interpolation=interp)
-    resized = (resized > 100).astype(np.uint8)
+    if scale < 1.0:
+        resized_f = cv2.resize(tight.astype(np.float32), (nw, nh), interpolation=cv2.INTER_AREA)
+        resized = (resized_f >= 127.0).astype(np.uint8)
+    else:
+        resized_f = cv2.resize(tight.astype(np.float32), (nw, nh), interpolation=cv2.INTER_CUBIC)
+        resized = (resized_f >= 127.0).astype(np.uint8)
+    if int(resized.sum()) == 0:
+        resized = (tight > 0).astype(np.uint8)
     canvas = np.zeros((CANVAS, CANVAS), dtype=np.uint8)
     ox = (CANVAS - nw) // 2
     oy = (CANVAS - nh) // 2
     canvas[oy : oy + nh, ox : ox + nw] = resized
+    # Boundary smoothing scaled to local stroke thickness: 512px skeletons otherwise
+    # retain paper grain, JPEG blocks and upsampling staircases as loops/spurs (e.g.
+    # 65 junctions where the real glyph has ~5).  Thick strokes tolerate sigma <=5px;
+    # hairline strokes automatically use a smaller sigma and the ink-area guard prevents
+    # any stroke from disappearing.
+    ink_mask = canvas > 0
+    if int(ink_mask.sum()) > 0:
+        dt_ink = cv2.distanceTransform(canvas, cv2.DIST_L2, 5)
+        med_r = float(np.median(dt_ink[ink_mask]))
+        sigma = min(5.0, max(0.9, 0.50 * med_r + 0.8))
+        sm = cv2.GaussianBlur(canvas.astype(np.float32) * 255.0, (0, 0), sigma)
+        smoothed = (sm >= 127.0).astype(np.uint8)
+        if int(smoothed.sum()) < 0.85 * int(canvas.sum()):
+            sm = cv2.GaussianBlur(canvas.astype(np.float32) * 255.0, (0, 0), max(0.6, sigma * 0.55))
+            smoothed = (sm >= 127.0).astype(np.uint8)
+        if int(smoothed.sum()) > 0:
+            canvas = smoothed
     return canvas, tw, th, nw, nh, ox, oy, scale
 
 
@@ -1267,7 +1325,7 @@ def _normal_radii_px(
     pts_px: list[tuple[float, float]],
     *,
     step: float = 0.5,
-    max_r: float = 26.0,
+    max_r: float | None = None,
     dist: np.ndarray | None = None,
     max_dist_factor: float = 1.5,
 ) -> tuple[list[float], list[float]]:
@@ -1281,6 +1339,8 @@ def _normal_radii_px(
     is capped at ``max_dist_factor * dist[y, x]`` so a ray that enters a crossing or
     neighbouring stroke cannot run away to ``max_r`` and fabricate a 4x-wide stroke.
     """
+    if max_r is None:
+        max_r = 26.0 * (max(canvas.shape[:2]) / 128.0)
     if not pts_px:
         return [], []
     try:
@@ -1367,10 +1427,14 @@ def _extract_skeleton_strokes(
     rdp_eps = {"kai": 10.0, "clerical": 10.0, "seal": 10.0, "running": 11.0, "cursive": 12.0}.get(eff_script, 10.0)
     bez_err = {"kai": 16.0, "clerical": 16.0, "seal": 16.0, "running": 18.0, "cursive": 20.0}.get(eff_script, 16.0)
 
+    skel_radii = dist[skeleton] if int(skeleton.sum()) else np.zeros((0,), dtype=np.float32)
+    stroke_radius_px = float(np.median(skel_radii)) if skel_radii.size else None
     paths_px, merge_meta = extract_merged_strokes(
         skeleton,
         expected_strokes=expected_strokes,
         script=eff_script,
+        stroke_radius_px=stroke_radius_px,
+        pixel_scale=RES_SCALE,
     )
     if n_junc > 0 and os.environ.get("MOGU_STAGE1_JUNCTION_DIAG") == "1":
         try:
@@ -1437,15 +1501,19 @@ def _extract_skeleton_strokes(
             c_y = 0.0 if sy < 0.0 else (max_c if sy > max_c else sy)
             rs.append(float(dist[int(round(c_y)), int(round(c_x))]))
         # 保真稠密中心线：RDP 简化版(centerline_simplified)保留给上游契约，
-        # 另输出 20 点平滑轨迹供桥接生成轮廓，避免弯折/弧线被压成直线段。
-        fine = _resample_polyline(pts_em, 20)
+        # 另输出 32 点平滑轨迹供桥接生成轮廓（512 画布下保留更细节的弯折/弧线）。
+        fine = _resample_polyline(pts_em, 32)
         rmean = (sum(rs) / len(rs)) if rs else 1.0
         inv_rmean = 1.0 / max(1.0, rmean)
         press = [round(v * inv_rmean, 3) for v in rs] if rs else [1.0] * 12
         # 沿笔画法线分别测量左右墨迹半径，保留侧锋/提按/钩挑的非对称宽度。
         rl12, rr12 = _normal_radii_px(canvas, sample_px, dist=dist)
-        rl_mean = max(0.5, (sum(rl12) / len(rl12)) if rl12 else rmean)
-        rr_mean = max(0.5, (sum(rr12) / len(rr12)) if rr12 else rmean)
+        # r_left_mean / r_right_mean are a legacy pixel contract consumed by bridge.py
+        # and stage3.py with the 108-unit inner box; keep them in legacy-canvas units
+        # while width_*_em carry the true 512px-sampled em widths.
+        legacy_px_scale = 108.0 / INNER
+        rl_mean = max(0.5, (sum(rl12) / len(rl12)) if rl12 else rmean) * legacy_px_scale
+        rr_mean = max(0.5, (sum(rr12) / len(rr12)) if rr12 else rmean) * legacy_px_scale
         simp_px = []
         for ex, ey in fine:
             vx = ex * px_per_em + PAD
@@ -1558,8 +1626,13 @@ def extract_stage1_from_mask(
     script: str | None,
     chassis: dict[str, Any] | None,
     prior_decision: dict[str, Any] | None = None,
+    resolution_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Extract Stage 1 keypoints from an ink mask. Returns None when mask is empty."""
+    """Extract Stage 1 keypoints from an ink mask. Returns None when mask is empty.
+
+    ``resolution_meta`` carries the native crop dimensions so each row records its
+    true source resolution independently of the 512px normalisation canvas.
+    """
     norm = _normalize_mask(mask_raw)
     if norm is None:
         return None
@@ -1658,6 +1731,34 @@ def extract_stage1_from_mask(
     wobble_rms = round(float(np.median(wobble_vals_filtered)), 2) if wobble_vals_filtered else 0.0
 
     stage1_st = stage1_prior_status(prior_decision, sc)
+    rmeta = resolution_meta if isinstance(resolution_meta, dict) else {}
+    native_max_side = rmeta.get("native_max_side")
+    native_min_side = rmeta.get("native_min_side")
+    if native_max_side is None:
+        native_max_side = int(max(mask_raw.shape[:2]))
+    if native_min_side is None:
+        native_min_side = int(min(mask_raw.shape[:2]))
+    native_stroke_px = None
+    all_widths_em: list[float] = []
+    for st in stroke_kps:
+        for wv in st.get("width_samples_em") or []:
+            try:
+                fv = float(wv)
+            except (TypeError, ValueError):
+                continue
+            if fv > 0.0:
+                all_widths_em.append(fv)
+    if all_widths_em:
+        all_widths_em.sort()
+        med_w = all_widths_em[len(all_widths_em) // 2]
+        native_stroke_px = med_w * float(native_max_side) / 1000.0
+    res_info = build_resolution_meta(
+        float(native_max_side),
+        float(native_min_side),
+        native_stroke_px=native_stroke_px,
+        upscale_factor=max(1.0, INNER / max(1.0, float(native_max_side))),
+    )
+    res_info["resolution_tier_crop"] = classify_resolution_tier(float(native_max_side))
     structural = {
         "ink_bbox": [round(bx0, 1), round(by0, 1), round(bx1, 1), round(by1, 1)],
         "optical_centroid": [round(cen_x, 1), round(cen_y, 1)],
@@ -1673,6 +1774,7 @@ def extract_stage1_from_mask(
         "stroke_count_delta": (sc - ref_sc) if ref_sc is not None else None,
         "prior_decision": stage1_st,
         "prior_under_stroke": bool(stage1_st.get("stage1_under_stroke", False)),
+        "resolution": res_info,
     }
     ligature_rate = min(1.0, float(n_junc) / max(1.0, float(sc)))
     style = {
@@ -2049,7 +2151,15 @@ def _process_source(
                     m0 = {}
                 prior_decision = {k: v for k, v in m0.items() if k.startswith("prior_") or k == "char_prior_applied"}
                 features = extract_stage1_from_mask(
-                    mask_raw, c["char"], c["script"], chassis_entry, prior_decision=prior_decision
+                    mask_raw,
+                    c["char"],
+                    c["script"],
+                    chassis_entry,
+                    prior_decision=prior_decision,
+                    resolution_meta={
+                        "native_max_side": max(crop.shape[:2]),
+                        "native_min_side": min(crop.shape[:2]),
+                    },
                 )
             except Exception as exc:  # noqa: BLE001
                 errors += 1

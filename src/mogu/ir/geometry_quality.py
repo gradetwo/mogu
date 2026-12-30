@@ -47,12 +47,36 @@ def geometry_metrics_from_structural(structural: dict[str, Any] | None) -> dict[
     """
     if not isinstance(structural, dict):
         return {}
+    out: dict[str, Any] = {}
+    res = structural.get("resolution")
+    if isinstance(res, dict):
+        tier = str(res.get("resolution_tier") or "").strip().lower()
+        if tier in ("high_detail", "medium_detail", "low_detail", "coarse_only"):
+            out["resolution_tier"] = tier
+        for src_key, dst_key in (
+            ("native_max_side", "resolution_native_max_side"),
+            ("native_min_side", "resolution_native_min_side"),
+            ("native_stroke_px", "resolution_native_stroke_px"),
+            ("detail_confidence", "resolution_detail_confidence"),
+            ("resolution_weight", "resolution_weight"),
+            ("upscale_factor", "resolution_upscale_factor"),
+        ):
+            val = _finite(res.get(src_key))
+            if val is not None:
+                if dst_key == "resolution_native_stroke_px":
+                    out[dst_key] = round(val, 3)
+                elif dst_key in ("resolution_weight", "resolution_detail_confidence"):
+                    out[dst_key] = round(val, 4)
+                elif dst_key.startswith("resolution_native_"):
+                    out[dst_key] = int(round(val))
+                else:
+                    out[dst_key] = round(val, 3)
     gc = structural.get("geometry_confidence")
     if not isinstance(gc, dict):
-        return {}
+        return out
     score = _finite(gc.get("score"))
     if score is None:
-        return {}
+        return out
     level = str(gc.get("level") or "").strip().lower()
     if level not in ("high", "medium", "low"):
         level = "high" if score >= 0.78 else ("medium" if score >= 0.58 else "low")
@@ -67,10 +91,10 @@ def geometry_metrics_from_structural(structural: dict[str, Any] | None) -> dict[
     except (TypeError, ValueError):
         actual_i = None
     reasons = gc.get("reasons") if isinstance(gc.get("reasons"), list) else []
-    out: dict[str, Any] = {
+    out.update({
         "geometry_score": round(_clamp(score), 4),
         "geometry_level": level,
-    }
+    })
     if expected_i is not None and expected_i > 0 and actual_i is not None:
         out["geometry_expected_strokes"] = expected_i
         out["geometry_actual_strokes"] = actual_i
@@ -152,6 +176,24 @@ def is_geometry_acceptable(
     return score >= float(min_score)
 
 
+def is_resolution_acceptable_for_font(ir_doc: dict[str, Any] | None) -> bool:
+    """Low/coarse resolution glyphs stay available for topology/L1 retrieval, but are
+    excluded from fine font/style priors (native crop < 192px or low stroke sampling)."""
+    if not isinstance(ir_doc, dict):
+        return True
+    # Resolution metadata must be readable even when geometry_score is absent (older
+    # or synthetic IR documents); ir_geometry_metrics requires geometry_score.
+    quality = ir_doc.get("quality") if isinstance(ir_doc.get("quality"), dict) else {}
+    metrics = quality.get("metrics") if isinstance(quality.get("metrics"), dict) else {}
+    if "resolution_tier" not in metrics:
+        top = ir_doc.get("metrics") if isinstance(ir_doc.get("metrics"), dict) else {}
+        metrics = top
+    tier = str(metrics.get("resolution_tier") or "").strip().lower()
+    if not tier:
+        return True
+    return tier in ("high_detail", "medium_detail")
+
+
 def is_geometry_acceptable_for_font(
     ir_doc: dict[str, Any] | None,
     *,
@@ -168,6 +210,8 @@ def is_geometry_acceptable_for_font(
     overall geometry evidence is weak (score below _COUNT_MISMATCH_MIN_SCORE).
     """
     if not is_geometry_acceptable(ir_doc, min_score=min_score):
+        return False
+    if not is_resolution_acceptable_for_font(ir_doc):
         return False
     sc = str(script or (ir_doc or {}).get("script") or "").strip().lower()
     if sc not in STRICT_COUNT_SCRIPTS:
