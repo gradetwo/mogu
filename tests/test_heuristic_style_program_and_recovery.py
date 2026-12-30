@@ -1,0 +1,166 @@
+"""Tests for compact style_program reflex cache and two-stage heuristic recovery."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from mogu.compose.style_program import (
+    adapt_style_program_residual,
+    compile_style_program,
+    program_byte_size,
+)
+from mogu.config import load_config
+from mogu.orchestrator.pipelines import _apply_tiered_style_transfer_fill
+
+
+def _tmp_cfg(tmp_path: Path):
+    root = tmp_path / "os_v2"
+    cfg_path = tmp_path / "mogu.toml"
+    cfg_path.write_text(f'[paths]\nroot = "{root.as_posix()}"\n', encoding="utf-8")
+    cfg = load_config(cfg_path)
+    cfg.ensure_dirs()
+    return cfg
+
+
+def _sample_style_pack(name: str, glyph_count: int, tilt: float, tt: float) -> dict:
+    return {
+        "display_name": name,
+        "created_from": {"glyph_count": glyph_count, "authentic_glyphs": glyph_count},
+        "posture_cage": {
+            "top_bottom_ratio": 0.92,
+            "left_right_taper": 0.98,
+            "global_tilt_deg": tilt,
+        },
+        "arch_bowing_coeff": {"median": 0.015, "mad": 0.06},
+        "style_tokens": {
+            "by_stroke_kind": {
+                "heng": {
+                    "n": glyph_count,
+                    "thick_thin_ratio": {"median": tt},
+                    "entry_width_ratio": {"median": 0.62},
+                    "exit_width_ratio": {"median": 0.91},
+                    "angle_deg": {"median": -5.5},
+                },
+                "shu": {
+                    "n": glyph_count,
+                    "thick_thin_ratio": {"median": tt + 0.02},
+                    "entry_width_ratio": {"median": 0.60},
+                    "exit_width_ratio": {"median": 1.05},
+                    "angle_deg": {"median": 89.2},
+                },
+            }
+        },
+    }
+
+
+def test_compile_and_adapt_style_program_compact() -> None:
+    base_sp = _sample_style_pack("base_kai", 9000, tilt=-0.5, tt=0.45)
+    target_sp = _sample_style_pack("small_kai", 120, tilt=-1.7, tt=0.33)
+
+    prog = compile_style_program(base_sp, master_id="m_base_kai", script="kai")
+    size_b = program_byte_size(prog)
+    assert size_b < 2048
+    assert prog["script"] == "kai"
+    assert prog["stroke_primitives"]["heng"]["thick_thin"] == 0.45
+
+    adapted, deltas, elapsed_ms = adapt_style_program_residual(
+        prog, target_sp, target_master_id="m_small_kai", shrinkage_k=120.0
+    )
+    assert adapted["shrinkage_alpha"] == 0.5
+    assert deltas["posture"]["global_tilt_deg"] == -0.6
+    assert adapted["posture"]["global_tilt_deg"] == -1.1
+    assert elapsed_ms < 100.0
+
+
+class _FakeStyleFitRunner:
+    def __init__(self, succeed_from_strength: float) -> None:
+        self.calls: list[tuple[str, float]] = []
+        self.succeed_from_strength = succeed_from_strength
+
+    def style_fit(self, req: dict, run_dir: Path) -> None:
+        strength = float(req.get("style_strength", 0.82))
+        ch = str(req.get("text") or "永")
+        self.calls.append((ch, strength))
+        out_dir = run_dir / "style-fit_out"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ir = {
+            "char": ch,
+            "script": req.get("script", "kai"),
+            "strokes": [
+                {
+                    "kind": "heng",
+                    "centerline_em": [[150, 500], [850, 500]],
+                    "widths_em": [30, 34],
+                }
+            ],
+            "provenance": {"mock_strength": strength},
+        }
+        (out_dir / "ir.json").write_text(json.dumps({"glyphs": [ir]}), encoding="utf-8")
+
+
+def test_apply_tiered_style_transfer_t3_annealing_and_program_cache(tmp_path: Path) -> None:
+    cfg = _tmp_cfg(tmp_path)
+    sp = _sample_style_pack("kai_master", 500, tilt=-1.0, tt=0.38)
+    cache_root = tmp_path / "cache"
+    runner = _FakeStyleFitRunner(succeed_from_strength=0.48)
+    glyph_irs = [
+        {
+            "char": "风",
+            "script": "kai",
+            "strokes": [{"kind": "pie", "centerline_em": [[200, 200], [200, 800]], "widths_em": [20, 20]}],
+            "provenance": {"generated_from": "mogu_l1_category_skeleton"},
+        }
+    ]
+
+    def _probe(ir_doc: dict) -> bool:
+        return float((ir_doc.get("provenance") or {}).get("style_transfer_strength", 1.0)) <= 0.48
+
+    stats = _apply_tiered_style_transfer_fill(
+        cfg,
+        master_id="m_kai_master",
+        script="kai",
+        glyph_irs=glyph_irs,
+        style_pack=sp,
+        runner_ctx=(runner, cache_root, True),
+        guard_probe=_probe,
+        enable_heuristic_recovery=True,
+    )
+    assert stats["style_program_bytes"] > 0
+    assert (cache_root / "m_kai_master_style_program.json").exists()
+    assert stats["heuristic_t3_recovered"] == 1
+    assert stats["heuristic_t4_recovered"] == 0
+    assert glyph_irs[0]["provenance"]["heuristic_recovery"] == "t3_retry:0.48"
+
+
+def test_apply_tiered_style_transfer_falls_through_to_t4_topo_recovery(tmp_path: Path) -> None:
+    cfg = _tmp_cfg(tmp_path)
+    sp = _sample_style_pack("kai_master", 500, tilt=-1.0, tt=0.38)
+    cache_root = tmp_path / "cache"
+    runner = _FakeStyleFitRunner(succeed_from_strength=0.80)
+    glyph_irs = [
+        {
+            "char": "永",
+            "script": "kai",
+            "strokes": [{"kind": "dian", "centerline_em": [[200, 200], [200, 800]], "widths_em": [20, 20]}],
+            "provenance": {"generated_from": "mogu_l1_category_skeleton"},
+        }
+    ]
+
+    def _probe(ir_doc: dict) -> bool:
+        return (ir_doc.get("provenance") or {}).get("generation_tier") == "tier4_canonical_stylefit"
+
+    stats = _apply_tiered_style_transfer_fill(
+        cfg,
+        master_id="m_kai_master",
+        script="kai",
+        glyph_irs=glyph_irs,
+        style_pack=sp,
+        runner_ctx=(runner, cache_root, True),
+        guard_probe=_probe,
+        enable_heuristic_recovery=True,
+    )
+    assert stats["heuristic_t3_recovered"] == 0
+    assert stats["heuristic_t4_recovered"] == 1
+    assert glyph_irs[0]["provenance"]["generation_tier"] == "tier4_canonical_stylefit"
+    assert glyph_irs[0]["provenance"]["heuristic_recovery"] == "t4_topo:0.80"

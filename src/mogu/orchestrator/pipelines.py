@@ -1628,6 +1628,7 @@ def _style_fit_ir_cached(
     style_pack: dict[str, Any] | None,
     ir_doc: dict[str, Any],
     tier: str,
+    style_strength_override: float | None = None,
 ) -> tuple[dict[str, Any] | None, str]:
     """Run (or reuse cached) yanshi style-fit transfer for one non-authentic IR.
 
@@ -1635,7 +1636,11 @@ def _style_fit_ir_cached(
     """
     if runner is None or tier == "tier1_authentic":
         return None, "skipped"
-    strength = _TIERED_STYLE_STRENGTHS.get(tier)
+    strength = (
+        float(style_strength_override)
+        if style_strength_override is not None
+        else _TIERED_STYLE_STRENGTHS.get(tier)
+    )
     if strength is None:
         return None, "skipped"
     ch = str(ir_doc.get("char") or "")
@@ -1704,6 +1709,106 @@ def _style_fit_ir_cached(
         return None, "skipped"
 
 
+_HEURISTIC_T3_RETRY_STRENGTHS: tuple[float, ...] = (0.65, 0.48, 0.35, 0.22)
+_HEURISTIC_T4_RETRY_STRENGTHS: tuple[float, ...] = (0.80, 0.60, 0.42, 0.28)
+
+
+def _build_canonical_topology_ir(ch: str, script: str) -> dict[str, Any] | None:
+    """Build a clean canonical scaffold enhanced with script_topology grammar."""
+    try:
+        from mogu.corpus.bridge import skeleton_row_to_glyph_ir
+        from mogu.stats.canonical_medians import canonical_skeleton_strokes
+        from mogu.stats.script_topology import apply_script_topology_grammar
+
+        raw = canonical_skeleton_strokes(ch)
+        if not raw:
+            return None
+        try:
+            topo_res = apply_script_topology_grammar(raw, script=script)
+            topo_strokes = topo_res.get("strokes") if isinstance(topo_res, dict) else topo_res
+            if not topo_strokes:
+                topo_strokes = raw
+        except Exception:  # noqa: BLE001
+            topo_strokes = raw
+        row = {
+            "char": ch,
+            "source": "canonical_scaffold",
+            "strokes": topo_strokes,
+            "builder_version": "heuristic-t4",
+        }
+        ir, reason = skeleton_row_to_glyph_ir(row, script=script)
+        if reason is not None or ir is None:
+            row["strokes"] = raw
+            ir, reason = skeleton_row_to_glyph_ir(row, script=script)
+            if reason is not None or ir is None:
+                return None
+        ir["glyph_id"] = f"canonical_topo/{script}/{ch}"
+        prov = ir.setdefault("provenance", {})
+        prov["generation_tier"] = "tier4_canonical_stylefit"
+        prov["generated_from"] = "canonical_medians_topology"
+        return ir
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _heuristic_recover_style_fit_ir(
+    cfg: MoguConfig,
+    *,
+    runner: Any | None,
+    cache_root: Path,
+    master_id: str,
+    script: str,
+    style_pack: dict[str, Any] | None,
+    base_ir: dict[str, Any],
+    tier: str,
+    guard_probe: Any,
+) -> tuple[dict[str, Any] | None, str | None, float | None]:
+    """Two-stage heuristic recovery for a glyph that failed builder guards.
+
+    Stage 1: Anneal style_strength on the original Tier 2/3 IR.
+    Stage 2: Rebuild a clean canonical + script_topology scaffold and search
+             Tier-4 style_strength values from highest style fidelity down.
+    """
+    ch = str(base_ir.get("char") or "")
+    if runner is None or len(ch) != 1:
+        return None, None, None
+    for st_val in _HEURISTIC_T3_RETRY_STRENGTHS:
+        cand_ir, _ = _style_fit_ir_cached(
+            cfg,
+            runner=runner,
+            cache_root=cache_root,
+            master_id=master_id,
+            script=script,
+            style_pack=style_pack,
+            ir_doc=base_ir,
+            tier=tier,
+            style_strength_override=st_val,
+        )
+        if cand_ir is not None and guard_probe(cand_ir):
+            cand_ir.setdefault("provenance", {})["heuristic_recovery"] = f"t3_retry:{st_val:.2f}"
+            return cand_ir, "t3_retry", st_val
+
+    t4_base = _build_canonical_topology_ir(ch, script)
+    if t4_base is None:
+        return None, None, None
+    for st_val in _HEURISTIC_T4_RETRY_STRENGTHS:
+        cand_ir, _ = _style_fit_ir_cached(
+            cfg,
+            runner=runner,
+            cache_root=cache_root,
+            master_id=master_id,
+            script=script,
+            style_pack=style_pack,
+            ir_doc=t4_base,
+            tier="tier4_canonical_stylefit",
+            style_strength_override=st_val,
+        )
+        if cand_ir is not None and guard_probe(cand_ir):
+            cand_ir.setdefault("provenance", {})["heuristic_recovery"] = f"t4_topo:{st_val:.2f}"
+            return cand_ir, "t4_topo", st_val
+    return None, None, None
+
+
 def _apply_tiered_style_transfer_fill(
     cfg: MoguConfig,
     *,
@@ -1714,11 +1819,14 @@ def _apply_tiered_style_transfer_fill(
     fit_bin: str | None = None,
     style_transfer_enabled: bool = True,
     runner_ctx: tuple[Any | None, Path, bool] | None = None,
+    guard_probe: Any | None = None,
+    enable_heuristic_recovery: bool = True,
 ) -> dict[str, int]:
     """Tag Tier 1..4 provenance and run style-fit transfer for Tiers 2..4 when available.
 
-    Gracefully skips transfer (keeping original IRs and tagging their tier) when
-    disabled, when no master style_pack exists, or when yanshi-fit lacks style-fit.
+    Also compiles a compact ``style_program.json`` reflex cache when a style_pack
+    is present, and when ``guard_probe`` is supplied runs two-stage heuristic
+    recovery (T3 annealing -> T4 canonical+script_topology+style-fit) on failures.
     """
     counts = {
         "tier1_authentic": 0,
@@ -1728,6 +1836,9 @@ def _apply_tiered_style_transfer_fill(
         "style_transfer_applied": 0,
         "style_transfer_cached": 0,
         "style_transfer_skipped": 0,
+        "heuristic_t3_recovered": 0,
+        "heuristic_t4_recovered": 0,
+        "style_program_bytes": 0,
     }
     if runner_ctx is None:
         runner, cache_root, can_transfer = _prepare_tiered_style_context(
@@ -1739,6 +1850,20 @@ def _apply_tiered_style_transfer_fill(
         )
     else:
         runner, cache_root, can_transfer = runner_ctx
+    if isinstance(style_pack, dict) and style_pack:
+        try:
+            from mogu.compose.style_program import compile_style_program, program_byte_size
+
+            prog = compile_style_program(style_pack, master_id=master_id, script=script)
+            prog_bytes = program_byte_size(prog)
+            counts["style_program_bytes"] = prog_bytes
+            cache_root.mkdir(parents=True, exist_ok=True)
+            (cache_root / f"{master_id}_style_program.json").write_text(
+                json.dumps(prog, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+        except Exception as exc:  # noqa: BLE001 - cache artifact must not block pipeline
+            logger.debug("style_program compile skipped for %s: %s", master_id, exc)
     for idx_ir, g_ir in enumerate(glyph_irs):
         tier = _classify_generation_tier(g_ir)
         prov = g_ir.setdefault("provenance", {})
@@ -1761,6 +1886,28 @@ def _apply_tiered_style_transfer_fill(
         if new_ir is None:
             counts["style_transfer_skipped"] += 1
             continue
+        if (
+            enable_heuristic_recovery
+            and guard_probe is not None
+            and not guard_probe(new_ir)
+        ):
+            rec_ir, rec_stage, _ = _heuristic_recover_style_fit_ir(
+                cfg,
+                runner=runner,
+                cache_root=cache_root,
+                master_id=master_id,
+                script=script,
+                style_pack=style_pack,
+                base_ir=g_ir,
+                tier=tier,
+                guard_probe=guard_probe,
+            )
+            if rec_ir is not None and rec_stage is not None:
+                new_ir = rec_ir
+                if rec_stage == "t3_retry":
+                    counts["heuristic_t3_recovered"] += 1
+                elif rec_stage == "t4_topo":
+                    counts["heuristic_t4_recovered"] += 1
         glyph_irs[idx_ir] = new_ir
         if status == "cached":
             counts["style_transfer_cached"] += 1
