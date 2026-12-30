@@ -245,6 +245,11 @@ def _kind_prior(
         "width_mean_em": width_med,
         "dryness_mean": _median(tok.get("dryness_mean")),
         "flying_silk_strength": _median(tok.get("flying_silk_strength")),
+        "face_state": (
+            ("cefeng" if float(tok["face_state"].get("cefeng", 0.0) or 0.0) > 0.5 else "zhongfeng")
+            if isinstance(tok.get("face_state"), dict) and tok.get("face_state")
+            else None
+        ),
         "logw": logw if len(logw) == 5 else [],
         "asym": asym if len(asym) == 5 else [],
     }
@@ -462,7 +467,7 @@ def apply_brush_prior_to_glyph_irs(
                 new_st.setdefault("entry_width_ratio", round(float(kp["entry_width_ratio"]), 3))
             if kp.get("exit_width_ratio") is not None:
                 new_st.setdefault("exit_width_ratio", round(float(kp["exit_width_ratio"]), 3))
-            face_state = "cefeng" if float(np.mean(np.abs(asym))) > 0.10 else "zhongfeng"
+            face_state = kp.get("face_state") or ("cefeng" if float(np.mean(np.abs(asym))) > 0.10 else "zhongfeng")
             new_st["face_state"] = face_state
             new_st["face_asymmetry"] = round(float(np.mean(asym)), 4)
             new_st["face_abs_asymmetry"] = round(float(np.mean(np.abs(asym))), 4)

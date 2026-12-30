@@ -534,7 +534,10 @@ def build_master_style_pack(
                     silk_vals.append(max(0.0, min(1.0, fx)))
                     silk_wts.append(w)
             fprof = st.get("brush_face_profile")
-            if isinstance(fprof, list) and fprof:
+            real_face_asym = st.get("face_asymmetry")
+            if isinstance(real_face_asym, (int, float)) and not isinstance(real_face_asym, bool) and math.isfinite(float(real_face_asym)):
+                fa = abs(float(real_face_asym))
+            elif isinstance(fprof, list) and fprof:
                 fvals = []
                 for x in fprof:
                     try:
@@ -553,10 +556,10 @@ def build_master_style_pack(
                 fa = 0.0
             face_abs_vals.append(max(0.0, min(1.0, fa if math.isfinite(fa) else 0.0)))
             face_abs_wts.append(w)
+            # Only consume real Stage 1 ink-based face_state (preserved by Bridge).
+            # Do not infer 侧锋 from width-profile noise when the field is absent.
             fstate = str(st.get("face_state") or "").strip().lower()
-            if not fstate:
-                fstate = "cefeng" if fa >= 0.06 else "zhongfeng"
-            if fstate:
+            if fstate in ("zhongfeng", "cefeng"):
                 face_counts[fstate] += w
             ident = st.get("identified") or {}
             if "nib_angle_deg" in st and st["nib_angle_deg"] is not None:

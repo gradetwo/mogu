@@ -343,6 +343,15 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
         val = stroke.get(style_key)
         if isinstance(val, str) and val.strip():
             out[style_key] = val.strip()
+    # Preserve Stage 1 ink-based side-brush classification and asymmetry.  Previously
+    # only the medial-axis width profile reached L2/fonts, so real 侧锋 measurements
+    # were dropped at the Bridge boundary.
+    fstate = stroke.get("face_state")
+    if isinstance(fstate, str) and fstate.strip().lower() in ("zhongfeng", "cefeng"):
+        out["face_state"] = fstate.strip().lower()
+    face_asym = stroke.get("face_asymmetry")
+    if isinstance(face_asym, (int, float)) and not isinstance(face_asym, bool) and math.isfinite(float(face_asym)):
+        out["face_asymmetry"] = round(max(-1.0, min(1.0, float(face_asym))), 4)
     for num_key in ("nib_angle_deg", "tilt_roll"):
         val = stroke.get(num_key)
         if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
@@ -392,11 +401,25 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
     # If no explicit pressure_profile but pressure_envelope existed, keep normalized envelope.
     if "pressure_profile" not in out and kept_press:
         out["pressure_profile"] = [round(max(0.0, min(1.0, v / 2.5)), 4) for v in kept_press]
-    # Side-brush (侧锋) prior is directly measurable from the real left/right widths.
-    out["brush_face_profile"] = [
-        round((wl - wr) / max(1e-6, wl + wr), 4)
+    # Side-brush (侧锋) prior: left/right width asymmetry gives per-sample shape;
+    # when Stage 1 measured an ink-based face_asymmetry, blend its mean offset so the
+    # real 侧锋 measurement is not overwritten by width-estimation noise.
+    face_prof = [
+        max(-1.0, min(1.0, (wl - wr) / max(1e-6, wl + wr)))
         for wl, wr in zip(widths_l, widths_r)
     ]
+    ink_face = out.get("face_asymmetry")
+    if isinstance(ink_face, (int, float)) and not isinstance(ink_face, bool):
+        try:
+            ink_f = float(ink_face)
+            if math.isfinite(ink_f) and face_prof:
+                delta = max(-1.0, min(1.0, ink_f)) - (sum(face_prof) / len(face_prof))
+                face_prof = [
+                    max(-1.0, min(1.0, v + 0.5 * delta)) for v in face_prof
+                ]
+        except (TypeError, ValueError):
+            pass
+    out["brush_face_profile"] = [round(v, 4) for v in face_prof]
     # A flattened nib (nib_ar < 1) implies a flatter contact patch when no explicit
     # per-sample flatness profile exists; keep this conservative and optional.
     if "nib_flatness_profile" not in out and isinstance(out.get("nib_ar"), (int, float)):

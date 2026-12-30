@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from mogu.compose.request_builder import _ENTRY_STYLE_MAP, _ENTRY_STYLE_VALID, _domain_dominant_style
+from mogu.corpus.bridge import _stroke_ir
 from mogu.corpus.stage2 import _reverse_stroke
 from mogu.corpus.stage3 import _row_quality_weight
 from mogu.font.brush_prior import (
@@ -199,3 +200,23 @@ def test_request_builder_domain_dominant_style_filters_cross_domain():
         fallback={"lufeng": 4, "huifeng": 9},
     ) == "lufeng"
     assert _domain_dominant_style({"huifeng": 1.0}, _ENTRY_STYLE_MAP, _ENTRY_STYLE_VALID, "default") == "default"
+
+
+def test_bridge_preserves_ink_face_state_and_calibrates_profile():
+    st = {
+        "centerline_fine": [[100, 100], [200, 110], [300, 120]],
+        "width_samples_em": [50, 55, 45],
+        "face_state": "cefeng",
+        "face_asymmetry": -0.12,
+        "entry_style": "lufeng",
+        "exit_style": "chufeng",
+    }
+    out = _stroke_ir(st, 0)
+    assert out is not None
+    assert out["face_state"] == "cefeng"
+    assert out["face_asymmetry"] == -0.12
+    prof = out["brush_face_profile"]
+    assert len(prof) == len(out["centerline_em"])
+    assert all(-1.0 <= float(v) <= 1.0 for v in prof)
+    # Widths are symmetric, but the measured ink side-brush offset must reach the profile.
+    assert sum(prof) / len(prof) < -0.01

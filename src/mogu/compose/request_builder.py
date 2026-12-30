@@ -511,6 +511,26 @@ def convert_mogu_style_pack_to_yanshi_ir(
     # complete glyph set could estimate. Never lowers priors and never touches
     # topology or morphology fields.
     side_brush_prior = min(1.0, max(0.0, _mf("side_brush_ratio", 0.0)))
+    # Complete-glyph per-kind face_state distribution (Stage 1 ink-based 侧锋 measure
+    # preserved through Bridge -> L2). Weighted by n_eff across stroke kinds.
+    _l2_by_kind = (sp.get("style_tokens") or {}).get("by_stroke_kind") if isinstance(sp.get("style_tokens"), dict) else None
+    if isinstance(_l2_by_kind, dict):
+        _l2_side_num = 0.0
+        _l2_side_den = 0.0
+        for _raw_k in _l2_by_kind.values():
+            if not isinstance(_raw_k, dict):
+                continue
+            _fs = _raw_k.get("face_state")
+            try:
+                _wk = float(_raw_k.get("n_eff") or _raw_k.get("n") or 0.0)
+            except (TypeError, ValueError):
+                _wk = 0.0
+            if isinstance(_fs, dict) and _fs and _wk > 0.0:
+                _cs = float(_fs.get("cefeng", 0.0) or 0.0)
+                _l2_side_num += max(0.0, min(1.0, _cs)) * _wk
+                _l2_side_den += _wk
+        if _l2_side_den > 0.0:
+            side_brush_prior = max(side_brush_prior, min(1.0, _l2_side_num / _l2_side_den))
     side_ratio_pe = partial_ev.get("face_state_counts") if isinstance(partial_ev, dict) else None
     if isinstance(side_ratio_pe, dict):
         _pe_tot = sum(float(v) for v in side_ratio_pe.values() if isinstance(v, (int, float)) and float(v) > 0)
