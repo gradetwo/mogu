@@ -237,7 +237,7 @@ def test_category_font_style_pack_aggregates_per_kind_brush_stats(tmp_path):
         pack = {
             "master_id": mid,
             "scripts": ["running"],
-            "sample_size": n,
+            "sample_size": {"glyph_count": int(n), "effective_sample_size": n},
             "effective_sample_size": n,
             "style_tokens": {
                 "global": {
@@ -247,6 +247,7 @@ def test_category_font_style_pack_aggregates_per_kind_brush_stats(tmp_path):
                 },
                 "by_stroke_kind": {
                     "heng": {
+                        "n": int(n * 10),
                         "entry_style": {"lufeng": 1.0},
                         "exit_style": {"chufeng": 1.0},
                         "width_mean_em": {"median": 0.08},
@@ -268,6 +269,7 @@ def test_category_font_style_pack_aggregates_per_kind_brush_stats(tmp_path):
     assert heng["face_state"]["cefeng"] == 0.3
     assert heng["face_state"]["zhongfeng"] == 0.7
     assert abs(heng["entry_width_ratio"]["median"] - 0.5) < 1e-6
+    assert heng["n"] == 40  # 30 + 10 strokes across packs
     glob = agg["style_tokens"]["global"]
     assert abs(glob["aspect_ratio"]["median"] - 1.0) < 1e-6  # (0.9*3 + 1.3*1)/4
     assert abs(glob["zhonggong_ratio"]["median"] - 0.575) < 1e-6

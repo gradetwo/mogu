@@ -99,7 +99,13 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                     continue
             elif not str(d.get("master_id") or p.parent.name).lower().endswith(sc):
                 continue
-            n = float(d.get("effective_sample_size") or d.get("sample_size") or 1.0)
+            ssize = d.get("sample_size")
+            if isinstance(ssize, dict):
+                ssize = ssize.get("effective_sample_size") or ssize.get("glyph_count")
+            try:
+                n = float(d.get("effective_sample_size") or ssize or 1.0)
+            except (TypeError, ValueError):
+                n = 1.0
             n = max(1.0, n) if math.isfinite(n) else 1.0
             packs.append((d, n))
     if not packs:
@@ -156,6 +162,10 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                     "corner": [], "edge": [], "nib_angle": [], "nib_ar": [],
                 },
             )
+            try:
+                acc["n_total"] = acc.get("n_total", 0) + int(tok.get("n") or 0)
+            except (TypeError, ValueError):
+                pass
             w = n / total
             ent = tok.get("entry_style") if isinstance(tok.get("entry_style"), dict) else {}
             ext = tok.get("exit_style") if isinstance(tok.get("exit_style"), dict) else {}
@@ -187,7 +197,7 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                 if isinstance(dist, dict) and dist:
                     acc[key].append((dist, w))
     for kind, acc in kind_acc.items():
-        tok_out: dict[str, Any] = {"n": next((int(d.get("sample_size") or 0) for d, _ in packs), 0)}
+        tok_out: dict[str, Any] = {"n": int(acc.get("n_total", 0) or 0)}
         for field, key in (("entry_style", "w_entry"), ("exit_style", "w_exit")):
             merged: dict[str, float] = {}
             for dist, w in acc[key]:
