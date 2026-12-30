@@ -1867,6 +1867,49 @@ def build_ttf_font(
                 logger.debug("style_program compile in builder skipped: %s", exc)
         if isinstance(_prog_for_prior, dict) and _prog_for_prior.get("stroke_primitives"):
             style_program_manifest["available"] = True
+            # Direct ``font build`` / builder callers can hand in a raw compiled
+            # program and a small style pack without going through the tiered
+            # pipeline.  Perform the same same-script residual adaptation here so
+            # those builds consume the larger family prior instead of noisy
+            # small-sample measurements.  Already-adapted programs pass through.
+            try:
+                if (
+                    _prog_for_prior.get("base_master_id") is None
+                    and _prog_for_prior.get("shrinkage_alpha") is None
+                    and isinstance(_sp_for_prior, dict)
+                    and _sp_for_prior
+                ):
+                    target_n = int(_prog_for_prior.get("glyph_count") or 0)
+                    low_sample = bool(
+                        (style_pack or {}).get("low_sample")
+                        if isinstance(style_pack, dict)
+                        else False
+                    ) or bool(_sp_for_prior.get("low_sample"))
+                    if target_n > 0 and (target_n < 500 or low_sample):
+                        from mogu.compose.style_program import (
+                            adapt_style_program_residual,
+                            resolve_base_style_program,
+                        )
+
+                        base_prog = resolve_base_style_program(
+                            master_id=master_id,
+                            script=_sc_for_prior,
+                            layer2_dir=Path(cfg.paths.layer2_dir),
+                        )
+                        try:
+                            base_n = int((base_prog or {}).get("glyph_count") or 0)
+                        except (TypeError, ValueError):
+                            base_n = 0
+                        if isinstance(base_prog, dict) and base_n > target_n:
+                            adapted_prog, _deltas, _ms = adapt_style_program_residual(
+                                base_prog,
+                                _sp_for_prior,
+                                target_master_id=master_id,
+                            )
+                            adapted_prog["script"] = _sc_for_prior
+                            _prog_for_prior = adapted_prog
+            except Exception as exc:  # noqa: BLE001 - adaptation is optional prior
+                logger.debug("builder style_program residual adaptation skipped: %s", exc)
             try:
                 from mogu.compose.style_program import merge_style_program_into_style_pack
 

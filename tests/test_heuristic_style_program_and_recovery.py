@@ -617,3 +617,106 @@ def test_adapted_program_supersedes_noisy_target_style_pack_fields() -> None:
     assert -0.05 < merged["arch_bowing_coeff"]["median"] < 0.01
     assert merged["arch_bowing_coeff"]["q10"] == -0.2
     assert 0.95 < merged["style_tokens"]["global"]["aspect_ratio"]["median"] < 1.20
+
+
+def test_resolve_base_style_program_follows_adapted_proxy_to_raw_base(tmp_path: Path) -> None:
+    from mogu.compose.style_program import resolve_base_style_program
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    base = compile_style_program(
+        _sample_style_pack("base_kai", 9000, tilt=-0.5, tt=0.45),
+        master_id="m_base_kai", script="kai",
+    )
+    small_sp = _sample_style_pack("tiny_kai", 120, tilt=-1.7, tt=0.33)
+    adapted, _d, _ = adapt_style_program_residual(
+        base, small_sp, target_master_id="m_tiny_kai", shrinkage_k=120.0
+    )
+    (cache / "m_base_kai_style_program.json").write_text(json.dumps(base), encoding="utf-8")
+    (cache / "m_tiny_kai_style_program.json").write_text(json.dumps(adapted), encoding="utf-8")
+    # A new target must use the raw 9000-glyph base, not the 120-glyph proxy.
+    found = resolve_base_style_program(
+        master_id="m_new_kai", script="kai", cache_root=cache, layer2_dir=None
+    )
+    assert found is not None
+    assert found["master_id"] == "m_base_kai"
+    assert found["glyph_count"] == 9000
+
+
+def test_direct_builder_adapts_small_master_from_layer2_family_program(tmp_path: Path) -> None:
+    from mogu.font.builder import build_ttf_font
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+
+    cfg = _tmp_cfg(tmp_path)
+    base_pack = _sample_style_pack("base_kai", 9000, tilt=-0.5, tt=0.45)
+    base_dir = cfg.paths.layer2_dir / "m_base_kai"
+    base_dir.mkdir(parents=True, exist_ok=True)
+    (base_dir / "style_pack.json").write_text(json.dumps(base_pack), encoding="utf-8")
+    small_pack = _sample_style_pack("small_kai", 20, tilt=-1.7, tt=0.33)
+    ir = {
+        "char": "永",
+        "script": "kai",
+        "glyph_id": "r21-test/永",
+        "strokes": canonical_skeleton_strokes("永"),
+        "provenance": {"generated_from": "mogu_canonical_medians_fallback", "canonical_fallback": True},
+    }
+    res = build_ttf_font(
+        cfg,
+        master_id="m_small_kai",
+        glyph_irs=[ir],
+        style_pack=small_pack,
+        charset="永",
+        script="kai",
+        build_id="b_direct_adapt",
+        fallback_glyph_irs={},
+    )
+    manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+    sp_m = manifest["style_program"]
+    assert sp_m["adapted"] is True
+    assert sp_m["base_master_id"] == "m_base_kai"
+    assert 0.0 < sp_m["shrinkage_alpha"] < 1.0
+    assert sp_m["merged_for_prior"] is True
+
+
+def test_style_program_carries_partial_evidence_priors() -> None:
+    from mogu.compose.style_program import merge_style_program_into_style_pack
+
+    sp = _sample_style_pack("kai_partial", 40, tilt=-1.0, tt=0.4)
+    sp["partial_evidence"] = {
+        "metrics": {
+            "partial_dryness_mean": {"mean": 0.32, "n": 12, "n_eff": 10.5},
+            "partial_flying_silk_mean": {"mean": 0.11, "n": 12, "n_eff": 10.5},
+        },
+        "entry_style_counts": {"cangfeng": 3, "lufeng": 1},
+        "face_state_counts": {"cefeng": 2, "zhongfeng": 2},
+    }
+    prog = compile_style_program(sp, master_id="m_partial_kai", script="kai")
+    part = prog["partial"]
+    assert part["metrics"]["partial_dryness_mean"]["mean"] == 0.32
+    assert part["counts"]["entry_style_counts"]["cangfeng"] == 0.75
+
+    sparse = {"style_tokens": {"by_stroke_kind": {"heng": {"n": 4}}}}
+    merged = merge_style_program_into_style_pack(sparse, prog)
+    pe = merged["partial_evidence"]
+    assert pe["metrics"]["partial_dryness_mean"]["mean"] == 0.32
+    assert pe["entry_style_counts"]["cangfeng"] == 0.75
+    assert pe["schema_version"]
+
+    # Adapted program blends partial metrics and supersedes noisy target values.
+    base = {
+        "schema_version": "style-program/1.0",
+        "master_id": "base", "script": "kai", "glyph_count": 900,
+        "posture": {}, "bowing": {}, "stroke_primitives": {},
+        "partial": {"metrics": {"partial_dryness_mean": {"mean": 0.10, "n": 100}}},
+    }
+    target = {
+        "created_from": {"glyph_count": 100},
+        "style_tokens": {"by_stroke_kind": {"heng": {"n": 100, "thick_thin_ratio": {"median": 0.4}}}},
+        "partial_evidence": {"metrics": {"partial_dryness_mean": {"mean": 0.50, "n": 8, "n_eff": 8}}},
+    }
+    adapted, _d, _ = adapt_style_program_residual(
+        base, target, target_master_id="target", shrinkage_k=100.0
+    )
+    assert adapted["partial"]["metrics"]["partial_dryness_mean"]["mean"] == 0.30
+    merged_adapted = merge_style_program_into_style_pack(target, adapted)
+    assert merged_adapted["partial_evidence"]["metrics"]["partial_dryness_mean"]["mean"] == 0.30

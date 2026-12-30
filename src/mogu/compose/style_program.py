@@ -51,6 +51,9 @@ _ADVANCED_FIELDS: tuple[tuple[str, str], ...] = (
 _GLOBAL_FIELDS: tuple[str, ...] = (
     "aspect_ratio", "zhonggong_ratio", "ink_fill_ratio", "bbox_area_ratio",
 )
+_PARTIAL_COUNT_KEYS: tuple[str, ...] = (
+    "entry_style_counts", "exit_style_counts", "face_state_counts",
+)
 
 
 def _round_val(v: Any, ndigits: int = 4) -> float:
@@ -295,6 +298,48 @@ def compile_style_program(
         except (TypeError, ValueError):
             pass
 
+    partial_out: dict[str, Any] = {}
+    pe = style_pack.get("partial_evidence") if isinstance(style_pack.get("partial_evidence"), dict) else {}
+    pe_metrics = pe.get("metrics") if isinstance(pe.get("metrics"), dict) else {}
+    pe_metrics_out: dict[str, dict[str, float]] = {}
+    for mkey, mval in pe_metrics.items():
+        if not isinstance(mval, dict):
+            continue
+        try:
+            mean = float(mval.get("mean"))
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(mean):
+            continue
+        try:
+            n_eff = float(mval.get("n_eff", mval.get("n", 0.0)) or 0.0)
+        except (TypeError, ValueError):
+            n_eff = 0.0
+        pe_metrics_out[str(mkey)] = {"mean": round(mean, 4), "n": round(n_eff, 2)}
+    if pe_metrics_out:
+        partial_out["metrics"] = pe_metrics_out
+    pe_counts_out: dict[str, dict[str, float]] = {}
+    for ckey in _PARTIAL_COUNT_KEYS:
+        raw_counts = pe.get(ckey)
+        if not isinstance(raw_counts, dict) or not raw_counts:
+            continue
+        clean: dict[str, float] = {}
+        total = 0.0
+        for lbl, val in raw_counts.items():
+            try:
+                fv = float(val)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv) and fv > 0.0:
+                clean[str(lbl).strip().lower()] = clean.get(str(lbl).strip().lower(), 0.0) + fv
+                total += fv
+        if total > 0.0:
+            top = sorted(clean.items(), key=lambda kv: kv[1], reverse=True)[:4]
+            kept_sum = sum(v for _, v in top) or 1.0
+            pe_counts_out[ckey] = {k: round(v / kept_sum, 3) for k, v in top if v / kept_sum >= 0.01}
+    if pe_counts_out:
+        partial_out["counts"] = pe_counts_out
+
     program: dict[str, Any] = {
         "schema_version": "style-program/1.0",
         "master_id": master_id,
@@ -314,6 +359,8 @@ def compile_style_program(
     }
     if global_out:
         program["global"] = global_out
+    if partial_out:
+        program["partial"] = partial_out
     return program
 
 def load_style_program(cache_root: Path, master_id: str) -> dict[str, Any] | None:
@@ -563,6 +610,59 @@ def merge_style_program_into_style_pack(
                 pass
         tokens_now["global"] = gtokens
         base["style_tokens"] = tokens_now
+    partial_prog = program.get("partial") if isinstance(program.get("partial"), dict) else {}
+    if partial_prog:
+        pe_in = base.get("partial_evidence")
+        pe = dict(pe_in) if isinstance(pe_in, dict) else {}
+        pe_changed = False
+        p_metrics_in = pe.get("metrics")
+        p_metrics = dict(p_metrics_in) if isinstance(p_metrics_in, dict) else {}
+        p_metrics_prog = partial_prog.get("metrics") if isinstance(partial_prog.get("metrics"), dict) else {}
+        for mkey, stat in p_metrics_prog.items():
+            if p_metrics.get(mkey) is not None and not is_adapted:
+                continue
+            if not isinstance(stat, dict):
+                continue
+            try:
+                mean = float(stat.get("mean"))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(mean):
+                continue
+            try:
+                n_eff = float(stat.get("n", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                n_eff = 0.0
+            p_metrics[str(mkey)] = {
+                "mean": round(mean, 4),
+                "n": round(n_eff, 2),
+                "n_eff": round(n_eff, 2),
+                "source": "style_program",
+            }
+            pe_changed = True
+        if p_metrics:
+            pe["metrics"] = p_metrics
+        p_counts_prog = partial_prog.get("counts") if isinstance(partial_prog.get("counts"), dict) else {}
+        for ckey, dist in p_counts_prog.items():
+            if not isinstance(dist, dict) or not dist:
+                continue
+            if isinstance(pe.get(ckey), dict) and pe.get(ckey) and not is_adapted:
+                continue
+            clean: dict[str, float] = {}
+            for lbl, val in dist.items():
+                try:
+                    fv = float(val)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv) and fv > 0.0:
+                    clean[str(lbl)] = round(fv, 4)
+            if clean:
+                pe[str(ckey)] = clean
+                pe_changed = True
+        if pe_changed:
+            pe.setdefault("schema_version", "mogu-corpus-stage3/1.0")
+            pe.setdefault("consumption_mode", "style_evidence_only_excluded_from_topology")
+            base["partial_evidence"] = pe
     base["style_program_master_id"] = program.get("master_id")
     try:
         payload = json.dumps(program, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -572,6 +672,129 @@ def merge_style_program_into_style_pack(
         pass
     return base
 
+
+
+def resolve_base_style_program(
+    *,
+    master_id: str,
+    script: str,
+    layer2_dir: Path | None = None,
+    cache_root: Path | None = None,
+) -> dict[str, Any] | None:
+    """Find a larger same-script reference style program for residual adaptation.
+
+    Cache programs are preferred (raw programs before adapted proxies, and an
+    adapted program's declared base is followed when its raw cache file exists).
+    When the cache has no larger same-script program, the largest same-script L2
+    style pack is compiled on the fly.  ``master_id`` itself is always excluded.
+    """
+    sc = str(script or "kai").strip().lower()
+
+    def _script_of(doc: dict[str, Any]) -> str:
+        raw = doc.get("script")
+        if raw:
+            return str(raw).strip().lower()
+        scripts = doc.get("scripts")
+        if isinstance(scripts, list) and scripts:
+            return str(scripts[0]).strip().lower()
+        return ""
+
+    def _count(doc: dict[str, Any]) -> int:
+        for key in ("glyph_count", "target_glyph_count", "effective_sample_size"):
+            try:
+                iv = int(float(doc.get(key) or 0))
+                if iv > 0:
+                    return iv
+            except (TypeError, ValueError):
+                continue
+        return 0
+
+    def _load_cache_doc(mid: str) -> dict[str, Any] | None:
+        if cache_root is None:
+            return None
+        path = Path(cache_root) / f"{mid}_style_program.json"
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+        if not isinstance(d, dict) or not isinstance(d.get("stroke_primitives"), dict):
+            return None
+        return d
+
+    cache_docs: list[tuple[dict[str, Any], int, bool]] = []
+    if cache_root is not None and Path(cache_root).exists():
+        try:
+            for p in sorted(Path(cache_root).glob("*_style_program.json")):
+                try:
+                    doc = json.loads(p.read_text(encoding="utf-8"))
+                except Exception:  # noqa: BLE001
+                    continue
+                if not isinstance(doc, dict) or not isinstance(doc.get("stroke_primitives"), dict):
+                    continue
+                if doc.get("master_id") == master_id:
+                    continue
+                if str(doc.get("script") or "").strip().lower() != sc:
+                    continue
+                n = _count(doc)
+                if n <= 0:
+                    continue
+                is_adapted = bool(doc.get("base_master_id") or doc.get("shrinkage_alpha") is not None)
+                cache_docs.append((doc, n, is_adapted))
+        except Exception:  # noqa: BLE001
+            pass
+    # Resolve adapted proxies to their declared raw base when cached; pick the
+    # candidate with the largest effective sample count (raw glyph_count).
+    effective_docs: list[tuple[dict[str, Any], int]] = []
+    for doc, n, is_adapted in cache_docs:
+        if is_adapted:
+            base_id = str(doc.get("base_master_id") or "")
+            if base_id and base_id != master_id:
+                base_doc = _load_cache_doc(base_id)
+                if (
+                    base_doc is not None
+                    and base_doc.get("master_id") != master_id
+                    and str(base_doc.get("script") or "").strip().lower() == sc
+                ):
+                    base_n = _count(base_doc)
+                    if base_n >= n:
+                        effective_docs.append((base_doc, base_n))
+                        continue
+        effective_docs.append((doc, n))
+    if effective_docs:
+        return max(effective_docs, key=lambda x: x[1])[0]
+
+    # Fall back to the largest same-script L2 style pack and compile its program.
+    try:
+        best_pack: dict[str, Any] | None = None
+        best_pid = ""
+        best_pack_n = 0
+        if layer2_dir is not None:
+            layer2 = Path(layer2_dir)
+            if layer2.exists():
+                for p in sorted(layer2.glob("*/style_pack.json")):
+                    try:
+                        d = json.loads(p.read_text(encoding="utf-8"))
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if not isinstance(d, dict):
+                        continue
+                    pid = str(d.get("master_id") or p.parent.name)
+                    if pid == master_id:
+                        continue
+                    scripts = d.get("scripts")
+                    if isinstance(scripts, list) and scripts:
+                        if sc not in {str(x).strip().lower() for x in scripts}:
+                            continue
+                    elif not str(pid).lower().endswith(sc):
+                        continue
+                    n_pack = _glyph_count(d)
+                    if n_pack > best_pack_n:
+                        best_pack, best_pid, best_pack_n = d, pid, n_pack
+        if best_pack is not None:
+            return compile_style_program(best_pack, master_id=best_pid, script=sc)
+    except Exception:  # noqa: BLE001
+        pass
+    return None
 
 def adapt_style_program_residual(
     base_program: dict[str, Any],
@@ -811,6 +1034,51 @@ def adapt_style_program_residual(
         except (TypeError, ValueError):
             pass
 
+    adapted_partial: dict[str, Any] = {}
+    base_part = base_program.get("partial") if isinstance(base_program.get("partial"), dict) else {}
+    tgt_part = raw_target.get("partial") if isinstance(raw_target.get("partial"), dict) else {}
+    b_metrics = base_part.get("metrics") if isinstance(base_part.get("metrics"), dict) else {}
+    t_metrics = tgt_part.get("metrics") if isinstance(tgt_part.get("metrics"), dict) else {}
+    partial_metrics_out: dict[str, dict[str, float]] = {}
+    for mkey in sorted({*b_metrics.keys(), *t_metrics.keys()}):
+        bm = b_metrics.get(mkey)
+        tm = t_metrics.get(mkey)
+        try:
+            bmean = float(bm.get("mean")) if isinstance(bm, dict) else None
+            tmean = float(tm.get("mean")) if isinstance(tm, dict) else None
+        except (TypeError, ValueError):
+            continue
+        if bmean is not None and not math.isfinite(bmean):
+            bmean = None
+        if tmean is not None and not math.isfinite(tmean):
+            tmean = None
+        if bmean is None and tmean is None:
+            continue
+        if bmean is not None and tmean is not None:
+            mean_out = bmean + alpha * (tmean - bmean)
+        else:
+            mean_out = tmean if tmean is not None else bmean
+        src_stat = tm if isinstance(tm, dict) and tmean is not None else (bm if isinstance(bm, dict) else {})
+        try:
+            n_out = float(src_stat.get("n", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            n_out = 0.0
+        partial_metrics_out[str(mkey)] = {
+            "mean": round(float(mean_out), 4),
+            "n": round(n_out, 2),
+        }
+    if partial_metrics_out:
+        adapted_partial["metrics"] = partial_metrics_out
+    b_counts = base_part.get("counts") if isinstance(base_part.get("counts"), dict) else {}
+    t_counts = tgt_part.get("counts") if isinstance(tgt_part.get("counts"), dict) else {}
+    partial_counts_out: dict[str, dict[str, float]] = {}
+    for ckey in sorted({*b_counts.keys(), *t_counts.keys()}):
+        blended = _blend_dist(b_counts.get(ckey), t_counts.get(ckey), alpha)
+        if blended:
+            partial_counts_out[str(ckey)] = blended
+    if partial_counts_out:
+        adapted_partial["counts"] = partial_counts_out
+
     adapted = {
         "schema_version": "style-program-adapted/1.0",
         "master_id": target_master_id,
@@ -826,6 +1094,8 @@ def adapt_style_program_residual(
     }
     if adapted_global:
         adapted["global"] = adapted_global
+    if adapted_partial:
+        adapted["partial"] = adapted_partial
     deltas = {
         "posture": posture_delta,
         "bowing": bow_delta,

@@ -1830,69 +1830,18 @@ def _resolve_base_style_program(
     cache_root: Path,
 ) -> dict[str, Any] | None:
     """Find a larger same-script reference style program for residual adaptation."""
-    sc = str(script or "kai").strip().lower()
-    best: dict[str, Any] | None = None
-    best_n = 0
-    try:
-        if cache_root.exists():
-            for p in sorted(cache_root.glob("*_style_program.json")):
-                try:
-                    doc = json.loads(p.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if not isinstance(doc, dict) or doc.get("master_id") == master_id:
-                    continue
-                if str(doc.get("script") or "").strip().lower() != sc:
-                    continue
-                try:
-                    n = int(doc.get("glyph_count") or doc.get("target_glyph_count") or 0)
-                except (TypeError, ValueError):
-                    n = 0
-                if n > best_n:
-                    best, best_n = doc, n
-    except Exception:  # noqa: BLE001
-        pass
-    if isinstance(best, dict):
-        return best
-    # Fall back to the largest same-script L2 style pack and compile its program.
-    try:
-        from mogu.compose.style_program import compile_style_program
+    from mogu.compose.style_program import resolve_base_style_program
 
-        best_pack: dict[str, Any] | None = None
-        best_pid = ""
-        layer2 = Path(cfg.paths.layer2_dir)
-        if layer2.exists():
-            for p in sorted(layer2.glob("*/style_pack.json")):
-                try:
-                    d = json.loads(p.read_text(encoding="utf-8"))
-                except Exception:
-                    continue
-                if not isinstance(d, dict):
-                    continue
-                pid = str(d.get("master_id") or p.parent.name)
-                if pid == master_id:
-                    continue
-                scripts = d.get("scripts")
-                if isinstance(scripts, list) and scripts:
-                    if sc not in {str(x).strip().lower() for x in scripts}:
-                        continue
-                elif not pid.lower().endswith(sc):
-                    continue
-                ssize = d.get("sample_size")
-                if isinstance(ssize, dict):
-                    ssize = ssize.get("effective_sample_size") or ssize.get("glyph_count")
-                try:
-                    n = float(d.get("effective_sample_size") or ssize or 0.0)
-                except (TypeError, ValueError):
-                    n = 0.0
-                if n > best_n:
-                    best_pack, best_pid, best_n = d, pid, n
-        if best_pack is not None:
-            return compile_style_program(best_pack, master_id=best_pid, script=sc)
+    try:
+        return resolve_base_style_program(
+            master_id=master_id,
+            script=script,
+            layer2_dir=Path(cfg.paths.layer2_dir),
+            cache_root=cache_root,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.debug("base style program resolution skipped: %s", exc)
-    return None
-
+        return None
 
 def _apply_tiered_style_transfer_fill(
     cfg: MoguConfig,
