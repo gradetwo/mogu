@@ -735,6 +735,9 @@ def test_canonical_fallback_glyphs_receive_brush_prior_and_are_counted(tmp_path:
         "provenance": {"generated_from": "mogu_canonical_medians_fallback", "canonical_fallback": True},
     }
     sp = _sample_style_pack("kai_style", 20, tilt=-1.0, tt=0.38)
+    sp["style_tokens"]["global"] = {"aspect_ratio": {"median": 1.12}, "zhonggong_ratio": {"median": 0.57}}
+    sp["style_tokens"]["by_stroke_kind"]["heng"]["width_mean_em"] = {"median": 75.0}
+    sp["style_tokens"]["by_stroke_kind"]["shu"]["width_mean_em"] = {"median": 78.0}
     res = build_ttf_font(
         cfg,
         master_id="m_kai_style",
@@ -751,3 +754,44 @@ def test_canonical_fallback_glyphs_receive_brush_prior_and_are_counted(tmp_path:
     assert bp["canonical_fallback"]["strokes"] >= 3
     assert bp["glyphs_injected"] >= bp["canonical_fallback"]["glyphs"]
     assert bp["strokes_injected"] >= bp["canonical_fallback"]["strokes"]
+    fg = manifest["fallback_glyphs"][0]
+    assert fg["fallback_source"] == "canonical_medians"
+    fsp = fg["fallback_script_profile"]
+    # Caller-supplied style_pack must drive canonical fallback geometry/weight even
+    # when no layer2 style pack exists on disk.
+    assert fsp["source"] == "style_pack"
+    assert abs(float(fsp["mean_width_em"]) - 76.5) < 0.1
+    assert abs(float(fsp["aspect_target"]) - 1.12) < 1e-3
+    assert abs(float(fsp["zhonggong"]) - 0.57) < 1e-3
+
+
+def test_script_flavor_canonical_ir_restores_measured_mean_width() -> None:
+    from mogu.font.builder import _script_flavor_canonical_ir
+
+    ir = {
+        "char": "永",
+        "script": "kai",
+        "strokes": [
+            {
+                "kind": "heng",
+                "centerline_em": [[100.0, 300.0], [500.0, 300.0], [900.0, 300.0]],
+                "widths_em": [62.0, 62.0, 62.0],
+                "width_mean_em": 62.0,
+            },
+            {
+                "kind": "shu",
+                "centerline_em": [[500.0, 100.0], [500.0, 500.0], [500.0, 900.0]],
+                "widths_em": [62.0, 62.0, 62.0],
+                "width_mean_em": 62.0,
+            },
+        ],
+    }
+    profile = {"script": "kai", "width_scale": 0.92, "tip_floor": 0.72, "mean_width_em": 70.94}
+    out = _script_flavor_canonical_ir(ir, "kai", profile=profile)
+    means = [sum(st["widths_em"]) / len(st["widths_em"]) for st in out["strokes"]]
+    got = sum(means) / len(means)
+    assert abs(got - 70.94) < 0.8
+    # Taper shape is preserved: terminals narrower than interior.
+    for st in out["strokes"]:
+        assert st["widths_em"][0] < st["widths_em"][1]
+        assert abs(st["width_mean_em"] - sum(st["widths_em"]) / len(st["widths_em"])) < 0.1

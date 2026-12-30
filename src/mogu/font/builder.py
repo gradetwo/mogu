@@ -1402,9 +1402,63 @@ def _script_flavor_canonical_ir(
             profile = {}
     base_scale = float(profile.get("width_scale", {"kai": 0.92, "running": 0.88, "cursive": 0.84, "clerical": 0.96, "seal": 0.86, "shoujin": 0.46}.get(sc, 0.92)))
     tip_floor = float(profile.get("tip_floor", {"kai": 0.72, "running": 0.66, "cursive": 0.60, "clerical": 0.78, "seal": 0.88, "shoujin": 0.42}.get(sc, 0.72)))
+    target_mean: float | None = None
+    try:
+        tm = float(profile.get("mean_width_em")) if profile.get("mean_width_em") is not None else None
+        if tm is not None and math.isfinite(tm) and 8.0 <= tm <= 220.0:
+            target_mean = tm
+    except (TypeError, ValueError):
+        target_mean = None
+
+    def _raw_width_mean(st: dict[str, Any]) -> float | None:
+        ws = st.get("widths_em")
+        if isinstance(ws, list) and ws:
+            vals = [float(x) for x in ws if isinstance(x, (int, float)) and math.isfinite(float(x))]
+            if vals:
+                return sum(vals) / len(vals)
+        wl, wr = st.get("width_left_em"), st.get("width_right_em")
+        if isinstance(wl, list) and isinstance(wr, list) and wl and wr:
+            m = min(len(wl), len(wr))
+            vals = [float(wl[i]) + float(wr[i]) for i in range(m)]
+            if vals:
+                return sum(vals) / len(vals)
+        wm = st.get("width_mean_em")
+        if isinstance(wm, (int, float)) and math.isfinite(float(wm)):
+            return float(wm)
+        return None
+
+    raw_strokes = [st for st in (ir_doc.get("strokes") or []) if isinstance(st, dict)]
+    width_correction = 1.0
+    if target_mean is not None:
+        # Static per-script width_scale under-weights canonical fallbacks relative
+        # to the live master pack (measured mean_width_em).  Restore the measured
+        # mean ink weight while keeping per-stroke taper shape intact.
+        raw_vals = [v for v in (_raw_width_mean(st) for st in raw_strokes) if v is not None]
+        proj_vals: list[float] = []
+        for st, rv in zip(raw_strokes, [_raw_width_mean(st) for st in raw_strokes]):
+            if rv is None:
+                continue
+            pts = st.get("centerline_em") or st.get("centerline_mean_em") or []
+            n = len(pts)
+            if n < 2:
+                proj_vals.append(rv * base_scale)
+                continue
+            fs = [
+                base_scale * (tip_floor + (1.0 - tip_floor) * min(1.0, min(i, n - 1 - i) / max(1.0, (n - 1) * 0.22)))
+                for i in range(n)
+            ]
+            proj_vals.append(rv * (sum(fs) / len(fs)))
+        if raw_vals and proj_vals:
+            raw_mean = sum(raw_vals) / len(raw_vals)
+            proj_mean = sum(proj_vals) / len(proj_vals)
+            if raw_mean > 1e-6 and proj_mean > 1e-6:
+                width_correction = max(0.5, min(2.2, target_mean / proj_mean))
     out = dict(ir_doc)
     new_strokes: list[dict[str, Any]] = []
     for st in ir_doc.get("strokes") or []:
+        if not isinstance(st, dict):
+            new_strokes.append(st)
+            continue
         st2 = dict(st)
         pts = st.get("centerline_em") or st.get("centerline_mean_em") or []
         n = len(pts)
@@ -1413,15 +1467,20 @@ def _script_flavor_canonical_ir(
             for i in range(n):
                 t = min(i, n - 1 - i) / max(1.0, (n - 1) * 0.22)
                 taper = tip_floor + (1.0 - tip_floor) * min(1.0, t)
-                factors.append(base_scale * taper)
+                factors.append(base_scale * width_correction * taper)
+            scaled_any = False
             for key in ("widths_em", "width_left_em", "width_right_em"):
                 arr = st.get(key)
                 if isinstance(arr, list) and len(arr) == n:
                     st2[key] = [round(max(12.0, float(w) * float(f)), 2) for w, f in zip(arr, factors)]
+                    scaled_any = True
             wmean = st.get("width_mean_em")
             if wmean is not None:
                 try:
-                    st2["width_mean_em"] = round(max(12.0, float(wmean) * base_scale), 2)
+                    if scaled_any and isinstance(st2.get("widths_em"), list) and st2["widths_em"]:
+                        st2["width_mean_em"] = round(sum(st2["widths_em"]) / len(st2["widths_em"]), 2)
+                    else:
+                        st2["width_mean_em"] = round(max(12.0, float(wmean) * base_scale * width_correction), 2)
                 except (TypeError, ValueError):
                     pass
         new_strokes.append(st2)
@@ -1832,6 +1891,7 @@ def build_ttf_font(
     _prog_for_prior: dict[str, Any] | None = (
         style_program if isinstance(style_program, dict) and style_program else None
     )
+    _sp_for_prior: dict[str, Any] | None = None
     try:
         from mogu.font.brush_prior import (
             apply_brush_prior_to_glyph_irs,
@@ -2370,21 +2430,36 @@ def build_ttf_font(
             skeleton_row_to_glyph_ir = None  # type: ignore[assignment]
             profile_from_style_pack = None  # type: ignore[assignment]
         if skeleton_row_to_glyph_ir is not None:
-            _script_pack = _load_script_style_pack(cfg, master_id, script)
-            if isinstance(_prog_for_prior, dict) and _prog_for_prior.get("stroke_primitives"):
-                try:
-                    from mogu.compose.style_program import merge_style_program_into_style_pack
+            # Reuse the effective pack already built for brush prior (respects a
+            # caller-supplied style_pack and its adapted/residual program) instead
+            # of reloading a raw disk pack and losing that adaptation.
+            _effective_pack = (
+                _sp_for_prior
+                if isinstance(_sp_for_prior, dict) and _sp_for_prior.get("style_tokens")
+                else None
+            )
+            if _effective_pack is not None:
+                _script_pack = _effective_pack
+            else:
+                _script_pack = _load_script_style_pack(cfg, master_id, script)
+                if isinstance(_prog_for_prior, dict) and _prog_for_prior.get("stroke_primitives"):
+                    try:
+                        from mogu.compose.style_program import merge_style_program_into_style_pack
 
-                    _script_pack = merge_style_program_into_style_pack(_script_pack, _prog_for_prior)
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("style_program merge skipped for script profile: %s", exc)
+                        _script_pack = merge_style_program_into_style_pack(_script_pack, _prog_for_prior)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("style_program merge skipped for script profile: %s", exc)
             _script_stroke_stats = _load_script_stroke_stats(cfg, script)
             _script_profile = (
                 profile_from_style_pack(_script_pack, script)
                 if profile_from_style_pack is not None
                 else {}
             )
-            _profile_source = "style_pack" if _script_pack else "script_constant"
+            _profile_source = (
+                "style_pack"
+                if isinstance(_script_pack, dict) and _script_pack.get("style_tokens")
+                else "script_constant"
+            )
             for cp in sorted(need_canonical):
                 ch_k = chr(cp)
                 if not ch_k or ch_k not in _canon_counts:
@@ -2486,7 +2561,10 @@ def build_ttf_font(
                     "script": str(script or "kai").strip().lower(),
                     "source": _profile_source,
                     "aspect_target": _script_profile.get("aspect_target"),
+                    "zhonggong": _script_profile.get("zhonggong"),
                     "width_scale": _script_profile.get("width_scale"),
+                    "mean_width_em": _script_profile.get("mean_width_em"),
+                    "thick_thin_ratio": _script_profile.get("thick_thin_ratio"),
                     "tip_floor": _script_profile.get("tip_floor"),
                     "geometry": _gram,
                 }
@@ -2939,15 +3017,17 @@ def build_ttf_font(
             vmtx[gname] = (upm, tsb)
             source_ir_hashes.append(cand["ir_hash"])
             if str(cand["gid"]) != str(entry["gid"]):
-                fallback_glyphs.append(
-                    {
-                        "char": ch,
-                        "primary_glyph_id": str(entry["gid"]),
-                        "selected_glyph_id": str(cand["gid"]),
-                        "fallback_source": str(cand.get("fallback_source") or "duplicate_variant"),
-                        "primary_errors": candidate_failures,
-                    }
-                )
+                _fb_rec: dict[str, Any] = {
+                    "char": ch,
+                    "primary_glyph_id": str(entry["gid"]),
+                    "selected_glyph_id": str(cand["gid"]),
+                    "fallback_source": str(cand.get("fallback_source") or "duplicate_variant"),
+                    "primary_errors": candidate_failures,
+                }
+                _sel_prov = (cand.get("ir") or {}).get("provenance") or {}
+                if isinstance(_sel_prov.get("fallback_script_profile"), dict):
+                    _fb_rec["fallback_script_profile"] = dict(_sel_prov["fallback_script_profile"])
+                fallback_glyphs.append(_fb_rec)
             compiled = True
             break
         if not compiled and deferred_area:

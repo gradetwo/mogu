@@ -786,6 +786,62 @@ def apply_brush_prior_to_glyph_irs(
             dry_m_f = 0.0
         silk_valid = silk_m_f is not None and math.isfinite(silk_m_f)
         silk_v = max(0.0, min(1.0, silk_m_f)) if silk_valid else 0.0
+        # Relative per-kind stroke weight prior.  Canonical/L1 skeletons carry
+        # nearly uniform widths (or L1 medians), while a master's real L2 tokens
+        # can be much thicker on heng/shu than pie/na/ti.  Target each kind's
+        # measured width, then renormalize by total stroke length so the glyph's
+        # overall ink weight is preserved (QA/ink-norm invariant) while relative
+        # stroke weights follow the master pack rather than a monoline default.
+        _target_width_by_stroke: dict[int, float] = {}
+        _ink_weight_scale = 1.0
+        if synthetic_ir:
+            _raw_weight = 0.0
+            _target_weight = 0.0
+            for _st in strokes:
+                if not isinstance(_st, dict) or not _is_synthetic_unstyled_stroke(_st):
+                    continue
+                _kind = str(_st.get("kind") or "unknown").strip().lower()
+                _kp = _lookup_kind(by_kind, _kind) or by_kind.get("shu")
+                if not isinstance(_kp, dict):
+                    continue
+                _ws = _st.get("widths_em")
+                if not isinstance(_ws, list) or len(_ws) < 2:
+                    _wl, _wr = _st.get("width_left_em"), _st.get("width_right_em")
+                    if isinstance(_wl, list) and isinstance(_wr, list) and _wl and _wr:
+                        _m = min(len(_wl), len(_wr))
+                        _ws = [float(_wl[_i]) + float(_wr[_i]) for _i in range(_m)]
+                if not isinstance(_ws, list) or len(_ws) < 2:
+                    continue
+                try:
+                    _raw = float(np.mean(np.asarray(_ws, dtype=np.float64)))
+                except (TypeError, ValueError):
+                    continue
+                if not math.isfinite(_raw) or _raw <= 1e-6:
+                    continue
+                _tw = _raw
+                try:
+                    _tw_raw = _kp.get("width_mean_em")
+                    if _tw_raw is not None:
+                        _tw_f = float(_tw_raw)
+                        if math.isfinite(_tw_f) and 8.0 <= _tw_f <= 220.0:
+                            _tw = _tw_f
+                except (TypeError, ValueError):
+                    pass
+                _target_width_by_stroke[id(_st)] = _tw
+                _pts = _st.get("centerline_em") or _st.get("centerline") or []
+                _length = 0.0
+                if isinstance(_pts, list) and len(_pts) >= 2:
+                    for _a, _b in zip(_pts, _pts[1:]):
+                        try:
+                            _length += math.hypot(float(_b[0]) - float(_a[0]), float(_b[1]) - float(_a[1]))
+                        except (TypeError, ValueError, IndexError):
+                            continue
+                if _length <= 1e-6:
+                    _length = 100.0
+                _raw_weight += _raw * _length
+                _target_weight += _tw * _length
+            if _raw_weight > 1e-6 and _target_weight > 1e-6:
+                _ink_weight_scale = max(0.5, min(2.0, _raw_weight / _target_weight))
         new_strokes: list[dict[str, Any]] = []
         for stroke_idx, st in enumerate(strokes):
             # Gate by provenance as well as stroke shape: a real observed stroke that
@@ -858,6 +914,12 @@ def apply_brush_prior_to_glyph_irs(
             if not np.allclose(env, 1.0):
                 total = total * env
                 total *= mean_base / max(1e-9, float(np.mean(total)))
+            _tw_target = _target_width_by_stroke.get(id(st))
+            if _tw_target is not None and _tw_target > 0.0:
+                _cur_w = max(1e-9, float(np.mean(total)))
+                _ratio_w = max(0.35, min(2.8, (_tw_target * _ink_weight_scale) / _cur_w))
+                if abs(_ratio_w - 1.0) > 1e-3:
+                    total = total * _ratio_w
             total = np.maximum(1.5, total)
             asym = _reconstruct_profile(kp.get("asym") or [], n, exp=False)
             asym = _match_face_asymmetry(asym, kp.get("face_abs_asymmetry"))
@@ -869,8 +931,9 @@ def apply_brush_prior_to_glyph_irs(
             new_st["widths_em"] = [round(float(v), 2) for v in total]
             new_st["width_left_em"] = [round(float(v), 2) for v in wl]
             new_st["width_right_em"] = [round(float(v), 2) for v in wr]
+            new_st["width_mean_em"] = round(float(np.mean(total)), 2)
             # Normalised pressure envelope consumed by outlines/chisel pressure terms.
-            press = total / max(1e-9, float(np.mean(base)))
+            press = total / max(1e-9, float(np.mean(total)))
             # Keep schema-valid [0, 1] pressure envelope (bridge/outlines interpret
             # relative width strength; >1 previously caused GlyphIR schema failures).
             new_st["pressure_profile"] = [round(float(v), 3) for v in np.clip(0.5 * press, 0.15, 1.0)]

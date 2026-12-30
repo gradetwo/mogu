@@ -744,3 +744,35 @@ def test_reverse_stroke_mirrors_micro_tip_lateral_geometry():
     assert em["shoulder_bulge_left"] == -0.1 and em["shoulder_bulge_right"] == 0.3
     assert xm["apex_lateral_offset"] == 0.2 and xm["cut_angle_deg"] == 10.0
     assert xm["shoulder_bulge_left"] == 0.25 and xm["shoulder_bulge_right"] == 0.05
+
+
+def test_brush_prior_uses_measured_relative_per_kind_widths_preserving_ink_weight(tmp_path):
+    pack = {
+        "master_id": "m_width_pack",
+        "style_tokens": {"by_stroke_kind": {
+            "heng": {"width_mean_em": {"median": 90.0, "n": 20},
+                     "thick_thin_ratio": {"median": 0.45, "n": 20}},
+            "pie": {"width_mean_em": {"median": 45.0, "n": 20},
+                    "thick_thin_ratio": {"median": 0.30, "n": 20}},
+        }},
+    }
+    prior = derive_brush_prior(pack, tmp_path, "kai")
+    ir = {
+        "char": "人",
+        "script": "kai",
+        "provenance": {"generated_from": "mogu_l1_category_skeleton"},
+        "strokes": [
+            {"kind": "heng", "centerline_em": [[100, 300], [500, 300], [900, 300]],
+             "widths_em": [60.0, 60.0, 60.0]},
+            {"kind": "pie", "centerline_em": [[100, 700], [500, 700], [900, 700]],
+             "widths_em": [60.0, 60.0, 60.0]},
+        ],
+    }
+    out = apply_brush_prior_to_glyph_irs([ir], prior)[0]
+    w_heng = sum(out["strokes"][0]["widths_em"]) / 3.0
+    w_pie = sum(out["strokes"][1]["widths_em"]) / 3.0
+    assert abs(w_heng - 80.0) < 1.0
+    assert abs(w_pie - 40.0) < 1.0
+    assert w_heng > w_pie * 1.8
+    assert abs((w_heng + w_pie) / 2.0 - 60.0) < 1.0
+    assert out["strokes"][0]["width_mean_em"] == round(w_heng, 2)
