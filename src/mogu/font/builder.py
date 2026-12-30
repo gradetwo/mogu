@@ -1317,18 +1317,77 @@ def _fit_canonical_strokes_to_em(
     return out
 
 
-def _script_flavor_canonical_ir(ir_doc: dict[str, Any], script: str | None) -> dict[str, Any]:
-    """Add light script-aware brush weight/taper to canonical-median fallback IRs.
+def _load_script_style_pack(cfg: MoguConfig, master_id: str) -> dict[str, Any] | None:
+    try:
+        p = cfg.paths.layer2_dir / str(master_id) / "style_pack.json"
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return None
 
-    The raw canonical medians are uniform single-line skeletons; used as a fallback
-    for Simplified/Traditional or structurally broken glyphs they can look like
-    hard-pen geometry next to brush calligraphy.  This applies only width profile
-    changes (never centerline topology): script scale + tapered stroke tips.
+
+def _load_script_stroke_stats(cfg: MoguConfig, script: str | None) -> dict[str, Any] | None:
+    sc = str(script or "kai").strip().lower()
+    try:
+        p = cfg.paths.layer1_dir / sc / "stroke_stats.json"
+        if p.exists():
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        pass
+    return None
+
+
+def _apply_script_geometry_to_ir(ir_doc: dict[str, Any], profile: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Apply script geometry grammar to a GlyphIR without adding non-schema keys."""
+    try:
+        from mogu.stats.script_grammar import apply_script_geometry_grammar
+
+        tmp = {
+            "char": str(ir_doc.get("char") or ""),
+            "script": str(ir_doc.get("script") or profile.get("script") or "kai"),
+            "source": "assembled",
+            "strokes": ir_doc.get("strokes") or [],
+            "layout": (ir_doc.get("metrics") or {}).get("layout") or {},
+            "evidence": {},
+        }
+        apply_script_geometry_grammar(tmp, profile=profile, force=True)
+        ir_doc = dict(ir_doc)
+        ir_doc["strokes"] = tmp["strokes"]
+        if tmp.get("layout"):
+            ir_doc.setdefault("metrics", {})["layout"] = tmp["layout"]
+        gram = (tmp.get("evidence") or {}).get("script_grammar") or {}
+        return ir_doc, gram
+    except Exception:  # noqa: BLE001 - geometry prior is additive
+        return ir_doc, {}
+
+
+def _script_flavor_canonical_ir(
+    ir_doc: dict[str, Any],
+    script: str | None,
+    *,
+    profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Add script-aware brush weight/taper to canonical-median fallback IRs.
+
+    The raw canonical medians are uniform single-line skeletons with Kai
+    proportions; used as a fallback for Simplified/Traditional or structurally
+    broken glyphs they can look like hard-pen geometry next to brush calligraphy.
+    ``profile`` comes from the live L2 style pack (aspect/zhonggong/width) and falls
+    back to measured per-script constants.  Geometry (aspect/center) is applied by
+    :func:`_apply_script_geometry_to_ir`; this only applies width/taper changes.
     """
     sc = str(script or "kai").strip().lower()
-    scales = {"kai": 0.92, "running": 0.88, "cursive": 0.84, "clerical": 0.96, "seal": 0.86}
-    base_scale = scales.get(sc, 0.92)
-    tip_floor = {"kai": 0.72, "running": 0.66, "cursive": 0.60, "clerical": 0.78, "seal": 0.88}.get(sc, 0.72)
+    if not isinstance(profile, dict) or not profile:
+        try:
+            from mogu.stats.script_grammar import SCRIPT_FALLBACK_PROFILES
+            profile = dict(SCRIPT_FALLBACK_PROFILES.get(sc, SCRIPT_FALLBACK_PROFILES["kai"]))
+        except Exception:  # noqa: BLE001
+            profile = {}
+    base_scale = float(profile.get("width_scale", {"kai": 0.92, "running": 0.88, "cursive": 0.84, "clerical": 0.96, "seal": 0.86}.get(sc, 0.92)))
+    tip_floor = float(profile.get("tip_floor", {"kai": 0.72, "running": 0.66, "cursive": 0.60, "clerical": 0.78, "seal": 0.88}.get(sc, 0.72)))
     out = dict(ir_doc)
     new_strokes: list[dict[str, Any]] = []
     for st in ir_doc.get("strokes") or []:
@@ -1959,9 +2018,19 @@ def build_ttf_font(
     if need_canonical:
         try:
             from mogu.corpus.bridge import skeleton_row_to_glyph_ir
+            from mogu.stats.script_grammar import profile_from_style_pack
         except Exception:  # noqa: BLE001
             skeleton_row_to_glyph_ir = None  # type: ignore[assignment]
+            profile_from_style_pack = None  # type: ignore[assignment]
         if skeleton_row_to_glyph_ir is not None:
+            _script_pack = _load_script_style_pack(cfg, master_id)
+            _script_stroke_stats = _load_script_stroke_stats(cfg, script)
+            _script_profile = (
+                profile_from_style_pack(_script_pack, script)
+                if profile_from_style_pack is not None
+                else {}
+            )
+            _profile_source = "style_pack" if _script_pack else "script_constant"
             for cp in sorted(need_canonical):
                 ch_k = chr(cp)
                 if not ch_k or ch_k not in _canon_counts:
@@ -1969,7 +2038,9 @@ def build_ttf_font(
                 if allowed_chars is not None and ch_k not in allowed_chars:
                     continue
                 try:
-                    canon_strokes = canonical_skeleton_strokes(ch_k, width_scale=0.9)
+                    canon_strokes = canonical_skeleton_strokes(
+                        ch_k, _script_stroke_stats, width_scale=1.0
+                    )
                     if not canon_strokes:
                         continue
                     canon_strokes = _fit_canonical_strokes_to_em(canon_strokes)
@@ -1991,7 +2062,17 @@ def build_ttf_font(
                 prov["generated_from"] = "mogu_canonical_medians_fallback"
                 prov["skeleton_source"] = "canonical_medians"
                 prov["canonical_fallback"] = True
-                fb_ir = _script_flavor_canonical_ir(fb_ir, script)
+                fb_ir, _gram = _apply_script_geometry_to_ir(fb_ir, _script_profile)
+                fb_ir = _script_flavor_canonical_ir(fb_ir, script, profile=_script_profile)
+                prov = fb_ir.setdefault("provenance", {})
+                prov["fallback_script_profile"] = {
+                    "script": str(script or "kai").strip().lower(),
+                    "source": _profile_source,
+                    "aspect_target": _script_profile.get("aspect_target"),
+                    "width_scale": _script_profile.get("width_scale"),
+                    "tip_floor": _script_profile.get("tip_floor"),
+                    "geometry": _gram,
+                }
                 if physics_prior:
                     try:
                         fb_ir = inject_physics_prior_tips([fb_ir], physics_prior)[0]

@@ -670,6 +670,32 @@ def skeleton_row_to_glyph_ir(
         },
         "quality": {"accepted": True, "confidence": round(conf, 4)},
     }
+    # Canonical-median rows skipping the L1 grammar pass (source=observed replaced
+    # by canonical scaffold, or scripts without legacy aspect bounds) still carry
+    # Kai proportions.  Apply the script-specific geometry prior once here so the
+    # bridged L1 fallback never looks like a Kai glyph in Running/Cursive/Clerical/Seal.
+    _ev = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
+    if isinstance(_ev.get("canonical_medians"), dict) and not isinstance(_ev.get("script_grammar"), dict):
+        try:
+            from mogu.stats.script_grammar import apply_script_geometry_grammar
+
+            _tmp = {
+                "char": ch,
+                "script": sc,
+                "source": source,
+                "strokes": ir["strokes"],
+                "layout": ir.get("metrics", {}).get("layout") or {},
+                "evidence": {},
+            }
+            apply_script_geometry_grammar(_tmp, force=True)
+            ir["strokes"] = _tmp["strokes"]
+            if _tmp.get("layout"):
+                ir.setdefault("metrics", {})["layout"] = _tmp["layout"]
+            _gram = (_tmp.get("evidence") or {}).get("script_grammar")
+            if _gram:
+                ir["provenance"]["script_geometry_grammar"] = _gram
+        except Exception:  # noqa: BLE001 - grammar is an additive geometry prior
+            pass
     if validate:
         try:
             validate_ir(ir)
