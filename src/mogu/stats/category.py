@@ -350,7 +350,10 @@ OP_SLOT_LAYOUTS: dict[str, list[list[float]]] = {
     "⿻": [[120.0, 120.0, 880.0, 880.0], [180.0, 180.0, 820.0, 820.0]],
 }
 
-_STROKE_FIELDS = ("chord_angle_deg", "arc_chord_ratio", "thick_thin_ratio", "width_mean_em")
+_STROKE_FIELDS = (
+    "chord_angle_deg", "arc_chord_ratio", "thick_thin_ratio", "width_mean_em",
+    "entry_width_ratio", "exit_width_ratio",
+)
 _ADV_WIDTH_KEYS = {
     "hierarchy_stroke_contrast_vh_log", "hierarchy_primary_dominance",
     "tip_entry_slope", "tip_exit_decay", "tip_corner_overshoot", "tip_max_turn_deg",

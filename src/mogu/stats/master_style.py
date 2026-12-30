@@ -602,6 +602,8 @@ def build_master_style_pack(
                 ("arc_chord_ratio", arc_sum),
                 ("thick_thin_ratio", tt_sum),
                 ("width_mean_em", width_sum),
+                ("entry_width_ratio", en_w),
+                ("exit_width_ratio", ex_w),
             ):
                 if field_name in cat_k and "median" in cat_k[field_name]:
                     prior_val = float(cat_k[field_name]["median"])

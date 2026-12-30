@@ -393,3 +393,19 @@ def test_brush_prior_missing_silk_does_not_disable_dry(tmp_path):
     out = apply_brush_prior_to_glyph_irs([ir], prior, frozenset({"永"}))
     dry_hits = [st for st in out[0]["strokes"] if "dryness_profile" in st]
     assert dry_hits, "dry prior must remain active when only flying_silk_mean is absent"
+
+
+def test_l1_category_stroke_fields_include_entry_exit_width_ratios(tmp_path):
+    from mogu.stats.category import _STROKE_FIELDS
+    assert "entry_width_ratio" in _STROKE_FIELDS
+    assert "exit_width_ratio" in _STROKE_FIELDS
+    from mogu.font.brush_prior import derive_brush_prior
+    # No L2 style pack: terminal width ratios must fall back to L1 category stats.
+    (tmp_path / "running").mkdir()
+    (tmp_path / "running" / "stroke_stats.json").write_text(
+        '{"heng": {"entry_width_ratio": {"median": 0.82}, "exit_width_ratio": {"median": 0.64}}}',
+        encoding="utf-8",
+    )
+    prior = derive_brush_prior(None, tmp_path, "running")
+    assert prior["by_kind"]["heng"]["entry_width_ratio"] == 0.82
+    assert prior["by_kind"]["heng"]["exit_width_ratio"] == 0.64

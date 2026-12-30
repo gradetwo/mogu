@@ -342,12 +342,22 @@ def _kind_prior(
     width_med = _median(tok.get("width_mean_em"))
     if width_med is None:
         width_med = _median(st.get("width_mean_em"))
+    entry_wr = _median(tok.get("entry_width_ratio"))
+    if entry_wr is None:
+        entry_wr = _median(st.get("entry_width_ratio"))
+    exit_wr = _median(tok.get("exit_width_ratio"))
+    if exit_wr is None:
+        exit_wr = _median(st.get("exit_width_ratio"))
+    if entry_wr is not None and not (0.15 <= entry_wr <= 2.0):
+        entry_wr = None
+    if exit_wr is not None and not (0.15 <= exit_wr <= 2.0):
+        exit_wr = None
     return {
         "token_kind": token_kind,
         "entry_style": entry_style,
         "exit_style": exit_style,
-        "entry_width_ratio": _median(tok.get("entry_width_ratio")),
-        "exit_width_ratio": _median(tok.get("exit_width_ratio")),
+        "entry_width_ratio": entry_wr,
+        "exit_width_ratio": exit_wr,
         "width_mean_em": width_med,
         "dryness_mean": _median(tok.get("dryness_mean")),
         "flying_silk_strength": _median(tok.get("flying_silk_strength")),
