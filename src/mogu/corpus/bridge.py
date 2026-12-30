@@ -378,10 +378,13 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
                     found = vals
                     break
         if found is not None:
-            # pressure_envelope is typically 0.25..2.5; normalise if it is the source.
-            if out_key == "pressure_profile" and not isinstance(stroke.get("pressure_profile"), list):
+            # pressure_profile is schema-bounded to [0, 1]. Stage 1
+            # pressure_envelope (or an explicit list) is relative width and can
+            # exceed 1.0 slightly (1.005..1.043 observed); normalise whenever
+            # max > 1.0 instead of leaving invalid >1 samples to fail bridge.
+            if out_key == "pressure_profile":
                 mx = max(found) or 1.0
-                if mx > 1.05:
+                if mx > 1.0:
                     found = [round(max(0.0, min(1.0, v / mx)), 4) for v in found]
             sampled = [found[idx] for idx in kept_idx]
             if len(sampled) == len(pts):

@@ -1518,6 +1518,9 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                 repair_agent_out_dir=(
                     Path(args.repair_agent_out_dir) if getattr(args, "repair_agent_out_dir", None) else None
                 ),
+                visual_grades_path=(
+                    Path(args.visual_grades) if getattr(args, "visual_grades", None) else None
+                ),
             )
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2176,6 +2179,11 @@ def build_parser() -> argparse.ArgumentParser:
             help="Enable Vision repair agent visual review and agent-participatory Stage0 repair (noise curator + repair critic)",
         )
         p_st.add_argument("--repair-agent-out-dir", default=None)
+        p_st.add_argument(
+            "--visual-grades",
+            default=None,
+            help="Path to visual_source_grades.jsonl registry (auto-detected next to DB when omitted)",
+        )
         p_st.set_defaults(func=_cmd_corpus)
 
     p_snap = corpus_sub.add_parser(

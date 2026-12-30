@@ -56,7 +56,7 @@ def _decode_strokes(raw: Any) -> list[dict[str, Any]]:
 
 def _stroke_points(st: dict[str, Any]) -> list[tuple[float, float]]:
     pts: list[tuple[float, float]] = []
-    for key in ("centerline_simplified", "body_samples", "turn_pts", "centerline_bezier"):
+    for key in ("centerline_fine", "centerline_simplified", "body_samples", "turn_pts", "centerline_bezier"):
         seq = st.get(key)
         if isinstance(seq, list):
             for p in seq:
@@ -219,7 +219,11 @@ def _detail_samples(strokes: list[dict[str, Any]], style_json: dict[str, Any] | 
                 pass
     sj = style_json or {}
     ink_tone = {}
-    for k in ("ink_density", "ink_tone_mean", "ink_tone_std", "ink_tone_contrast", "flying_white_ratio", "dry_brush_ratio", "thick_thin_ratio"):
+    for k in (
+        "ink_density", "ink_tone_mean", "ink_tone_std", "ink_tone_contrast",
+        "flying_white_ratio", "dry_brush_ratio", "thick_thin_ratio",
+        "dryness_mean", "flying_silk_mean",
+    ):
         if sj.get(k) is not None:
             try:
                 ink_tone[k] = round(float(sj[k]), 5)

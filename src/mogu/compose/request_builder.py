@@ -417,6 +417,25 @@ def convert_mogu_style_pack_to_yanshi_ir(
     if not style_pack:
         return None
     sp = style_pack
+    partial_ev = sp.get("partial_evidence") if isinstance(sp.get("partial_evidence"), dict) else None
+    pe_metrics = partial_ev.get("metrics") if isinstance(partial_ev, dict) and isinstance(partial_ev.get("metrics"), dict) else {}
+
+    def _pe_mean(key: str) -> float | None:
+        raw = pe_metrics.get(key)
+        if isinstance(raw, dict) and raw.get("mean") is not None:
+            try:
+                return float(raw["mean"])
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def _pe_ratio(counts_key: str, key: str) -> float | None:
+        counts = partial_ev.get(counts_key) if isinstance(partial_ev, dict) and isinstance(partial_ev.get(counts_key), dict) else {}
+        total = sum(float(v) for v in counts.values() if isinstance(v, (int, float)) and float(v) > 0)
+        if total <= 0:
+            return None
+        return max(0.0, min(1.0, float(counts.get(key, 0) or 0) / total))
+
     created = sp.get("created_from") or {}
     total_glyphs = int(created.get("total_glyphs", created.get("glyph_count", 0)) or 0)
     accepted_glyphs = int(created.get("accepted_glyphs", created.get("glyph_count", total_glyphs)) or 0)
@@ -446,12 +465,26 @@ def convert_mogu_style_pack_to_yanshi_ir(
     else:
         brush_name = _dominant_label(brush_src, "maobi-jianhao")
     paper_kind = str(mat_med.get("paper_kind") or "xuan_half")
+    # Partial-source evidence only raises conservative material priors when real
+    # partial glyphs show stronger side-brush / dry-edge behavior than the small
+    # complete glyph set could estimate. Never lowers priors and never touches
+    # topology or morphology fields.
+    side_brush_prior = min(1.0, max(0.0, _mf("side_brush_ratio", 0.0)))
+    side_ratio_pe = partial_ev.get("face_state_counts") if isinstance(partial_ev, dict) else None
+    if isinstance(side_ratio_pe, dict):
+        _pe_tot = sum(float(v) for v in side_ratio_pe.values() if isinstance(v, (int, float)) and float(v) > 0)
+        if _pe_tot > 0:
+            side_brush_prior = max(side_brush_prior, min(1.0, float(side_ratio_pe.get("cefeng", 0) or 0) / _pe_tot))
+    dry_crisp_prior = min(1.0, max(0.0, _mf("dry_edge_crispness", 0.35)))
+    dry_pe = _pe_mean("partial_dryness_mean")
+    if dry_pe is not None:
+        dry_crisp_prior = max(dry_crisp_prior, min(1.0, max(0.0, dry_pe)))
     material: dict[str, Any] = {
         "fitted_material": {
             "brush_name": brush_name,
             "paper_kind": paper_kind,
             "water_load": min(0.90, max(0.15, _mf("water_load", 0.45))),
-            "dry_edge_crispness": min(1.0, max(0.0, _mf("dry_edge_crispness", 0.35))),
+            "dry_edge_crispness": dry_crisp_prior,
             "ink_floor_luma": min(1.0, max(0.0, _mf("ink_floor_luma", 0.0))),
             "tip_ink": min(1.0, max(0.25, _mf("tip_ink", 0.88))),
             "belly_ink": min(0.95, max(0.20, _mf("belly_ink", 0.72))),
@@ -463,7 +496,7 @@ def convert_mogu_style_pack_to_yanshi_ir(
         "fitted_nib_ar": normalize_nib_ar(float(mat_med["fitted_nib_ar"]))[0]
         if mat_med.get("fitted_nib_ar") is not None
         else None,
-        "side_brush_ratio": min(1.0, max(0.0, _mf("side_brush_ratio", 0.0))),
+        "side_brush_ratio": side_brush_prior,
         "confidence": min(1.0, max(0.0, mat_n_eff / (mat_n_eff + 3.0))) if mat_n_eff > 0 else 0.0,
     }
 

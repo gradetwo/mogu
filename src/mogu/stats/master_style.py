@@ -251,6 +251,7 @@ def build_master_style_pack(
     for _sc in ("kai", "running", "cursive", "clerical", "seal"):
         for _fn in ("meta.json", "stroke_stats.json", "component_stats.json", "skeleton.jsonl", "advanced_stats.json"):
             _l1_deps.append(cfg.paths.layer1_dir / _sc / _fn)
+        _l1_deps.append(cfg.paths.layer1_dir / "corpus_stage3" / _sc / "master_skeleton.json")
     for dep in _l1_deps:
         try:
             st = dep.stat()
@@ -365,6 +366,23 @@ def build_master_style_pack(
     cat_layout_prior = _cached_json(skel_p, lambda: _load_category_layout_prior(skel_p), {})
     cat_advanced_prior = _cached_json(
         adv_p, lambda: _load_category_advanced_prior(adv_p), None
+    )
+    # Partial-source visual-grade evidence (Stage 3 ``partial_evidence``) is
+    # style-only evidence: it never contributes topology/morphology/exemplars,
+    # but its measured width/ink/dryness/entry/exit/face distributions should
+    # still reach L2 style packs and downstream request material priors.
+    cat_payload_p = cfg.paths.layer1_dir / "corpus_stage3" / primary_script / "master_skeleton.json"
+    cat_payload = _cached_json(
+        cat_payload_p,
+        lambda: json.loads(cat_payload_p.read_text(encoding="utf-8")),
+        {},
+    )
+    raw_partial_ev = cat_payload.get("partial_evidence") if isinstance(cat_payload, dict) else None
+    partial_evidence = (
+        raw_partial_ev
+        if isinstance(raw_partial_ev, dict)
+        and raw_partial_ev.get("consumption_mode") == "style_evidence_only_excluded_from_topology"
+        else None
     )
     kept_adv_docs: list[dict[str, Any]] = []
     kept_adv_weights: list[float] = [w_k for _r, _ir_k, w_k, _gm_k in kept]
@@ -863,6 +881,7 @@ def build_master_style_pack(
             "token_distance": 0.8,
         },
         "outliers": outliers,
+        "partial_evidence": partial_evidence,
         "quality_summary": {
             "mean_agent_overall": round(float(np.mean(agent_scores)), 2) if agent_scores else 0.0,
             "mean_soft_iou": round(float(np.mean(soft_ious)), 4) if soft_ious else 0.0,

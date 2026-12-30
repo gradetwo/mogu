@@ -257,6 +257,208 @@ def _metric_stats(metrics: dict[str, WStat]) -> dict[str, dict[str, Any]]:
     return {k: (metrics[k].to_dict() if k in metrics else {"mean": 0.0, "var": 0.0, "n": 0, "n_eff": 0.0}) for k in _METRIC_KEYS}
 
 
+def _blank_partial_evidence() -> dict[str, Any]:
+    return {
+        "partial_stroke_glyphs": 0,
+        "partial_detail_glyphs": 0,
+        "usable_strokes": 0,
+        "metrics": defaultdict(WStat),
+        "stroke_class": Counter(),
+        "entry_style": Counter(),
+        "exit_style": Counter(),
+        "face_state": Counter(),
+        "fields_consumed": set(),
+    }
+
+
+def _partial_evidence_to_dict(ev: dict[str, Any] | None) -> dict[str, Any]:
+    if not ev:
+        return {}
+    metrics = {k: v.to_dict() for k, v in (ev.get("metrics") or {}).items() if getattr(v, "n", 0) > 0}
+    used = sorted(ev.get("fields_consumed") or [])
+    if not (ev.get("partial_stroke_glyphs") or ev.get("partial_detail_glyphs")):
+        return {}
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "consumption_mode": "style_evidence_only_excluded_from_topology",
+        "partial_stroke_glyphs": int(ev.get("partial_stroke_glyphs", 0)),
+        "partial_detail_glyphs": int(ev.get("partial_detail_glyphs", 0)),
+        "usable_strokes": int(ev.get("usable_strokes", 0)),
+        "fields_consumed": used,
+        "metrics": metrics,
+        "stroke_class_counts": dict(ev.get("stroke_class") or {}),
+        "entry_style_counts": dict(ev.get("entry_style") or {}),
+        "exit_style_counts": dict(ev.get("exit_style") or {}),
+        "face_state_counts": dict(ev.get("face_state") or {}),
+    }
+
+
+def _accumulate_partial_evidence(
+    cat_aggs: dict[str, dict[str, Any]],
+    master_aggs: dict[tuple[str, str], dict[str, Any]],
+    *,
+    cat: str,
+    callig: str,
+    src: str,
+    style: dict[str, Any],
+    strokes: list[dict[str, Any]],
+    vsg: dict[str, Any],
+    w: float,
+) -> tuple[str, int]:
+    """Consume declared partial usable fields without touching topology aggregates."""
+    from mogu.corpus.partial_usage import derive_usable_scope
+    grade = str(vsg.get("visual_grade") or "")
+    if grade not in ("partial_stroke", "partial_detail"):
+        return grade, 0
+    scope = derive_usable_scope(
+        str(vsg.get("record_id") or ""),
+        char=str(vsg.get("char") or ""),
+        script=vsg.get("script") or cat,
+        visual_grade=grade,
+        strokes=strokes,
+        style_json=style,
+        explicit_stroke_ids=vsg.get("usable_stroke_ids"),
+        explicit_bboxes=vsg.get("usable_bboxes_em"),
+    )
+    targets = [cat_aggs.get(cat)]
+    if callig:
+        targets.append(master_aggs.get((callig, cat)))
+    used_n = 0
+    detail = scope.get("detail_samples") or {}
+    usable_ids = scope.get("usable_stroke_ids") or []
+    # Numeric detail measurements declared usable for both partial grades.
+    # Dedup by metric name: detail.ink_tone is copied from style_json, so appending
+    # both sources would count partial_ink_density/dryness twice (observed n=88 for
+    # 44 partial glyphs before this guard).
+    detail_metric_map: dict[str, float] = {}
+    wm = (detail.get("width_samples") or {}).get("mean")
+    ws_std = (detail.get("width_samples") or {}).get("std")
+    if wm is not None:
+        detail_metric_map["partial_width_mean"] = float(wm)
+    if ws_std is not None:
+        detail_metric_map["partial_width_std"] = float(ws_std)
+    pm = (detail.get("pressure_profile") or {}).get("mean")
+    if pm is not None:
+        detail_metric_map["partial_pressure_mean"] = float(pm)
+    ink_tone = detail.get("ink_tone") or {}
+    for key in (
+        "ink_density", "ink_tone_mean", "ink_tone_std", "ink_tone_contrast",
+        "flying_white_ratio", "dry_brush_ratio", "dryness_mean", "flying_silk_mean",
+    ):
+        if ink_tone.get(key) is not None:
+            detail_metric_map[f"partial_{key}"] = float(ink_tone[key])
+    for key in ("dryness_mean", "flying_silk_mean", "ink_density", "flying_white_ratio", "dry_brush_ratio"):
+        if style.get(key) is not None:
+            detail_metric_map.setdefault(f"partial_{key}", float(style[key]))
+    detail_metrics: list[tuple[str, float]] = list(detail_metric_map.items())
+    # Partial-stroke usable geometry: centerline/width/pressure only for declared ids.
+    stroke_metrics: dict[str, list[float]] = {
+        "partial_stroke_width_mean": [],
+        "partial_stroke_pressure_mean": [],
+        "partial_stroke_length": [],
+    }
+    labels: dict[str, Counter] = {k: Counter() for k in ("stroke_class", "entry_style", "exit_style", "face_state")}
+    for idx in usable_ids:
+        if not isinstance(idx, int) or idx < 0 or idx >= len(strokes):
+            continue
+        st = strokes[idx]
+        if not isinstance(st, dict):
+            continue
+        used_n += 1
+        for k, c in labels.items():
+            val = str(st.get(k) or "")
+            if val:
+                c[val] += 1
+        widths = [float(x) for x in (st.get("width_samples_em") or []) if isinstance(x, (int, float)) and x > 0]
+        if widths:
+            stroke_metrics["partial_stroke_width_mean"].append(sum(widths) / len(widths))
+        pres = [float(x) for x in (st.get("pressure_envelope") or []) if isinstance(x, (int, float))]
+        if pres:
+            stroke_metrics["partial_stroke_pressure_mean"].append(sum(pres) / len(pres))
+        try:
+            e = st.get("entry_pt") or []; x = st.get("exit_pt") or []
+            stroke_metrics["partial_stroke_length"].append(math.hypot(float(x[0]) - float(e[0]), float(x[1]) - float(e[1])))
+        except Exception:
+            pass
+        for key, field in (("dryness_mean", "partial_dryness_mean"), ("flying_silk_strength", "partial_flying_silk_mean")):
+            if st.get(key) is not None:
+                try:
+                    detail_metrics.append((field, float(st[key])))
+                except (TypeError, ValueError):
+                    pass
+    if grade == "partial_stroke" and not usable_ids:
+        # No usable stroke ids declared: only detail fields may be consumed.
+        grade_for_fields = "partial_detail"
+    else:
+        grade_for_fields = grade
+    for target in targets:
+        if target is None:
+            continue
+        ev = target.get("partial_evidence")
+        if ev is None:
+            ev = _blank_partial_evidence()
+            target["partial_evidence"] = ev
+        if grade == "partial_stroke":
+            ev["partial_stroke_glyphs"] += 1
+            if usable_ids:
+                ev["fields_consumed"].update({"stroke_centerline", "stroke_width", "pressure"})
+        else:
+            ev["partial_detail_glyphs"] += 1
+        ev["usable_strokes"] += used_n
+        for k, c in labels.items():
+            ev[k].update(c)
+        for name, val in detail_metrics:
+            if math.isfinite(val):
+                ev["metrics"][name].add(val, w)
+                if name.startswith("partial_width") or name.startswith("partial_pressure") or name in {"partial_ink_density", "partial_flying_white_ratio", "partial_dry_brush_ratio"}:
+                    ev["fields_consumed"].add(name.removeprefix("partial_").split("_mean")[0])
+        for name, vals in stroke_metrics.items():
+            for val in vals:
+                if math.isfinite(val):
+                    ev["metrics"][name].add(val, w)
+                    ev["fields_consumed"].add(name.removeprefix("partial_").split("_mean")[0].split("_stress")[0])
+    return grade, used_n
+
+
+def _iter_partial_rows_sqlite(conn: sqlite3.Connection):
+    cur = conn.execute(
+        """SELECT s2.record_id, s2.source_id, s2.char, s2.effective_script, s2.calligrapher,
+                  s2.style_json, s2.strokes_z, s0.metrics_json
+           FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id
+           WHERE s2.status='ok'
+             AND s2.effective_script IN ('kai','running','cursive','clerical','seal')
+             AND json_extract(s0.metrics_json, '$.visual_source_grade.visual_grade')
+                 IN ('partial_stroke','partial_detail')"""
+    )
+    cols = [d[0] for d in (cur.description or [])]
+    for row in cur:
+        yield dict(zip(cols, row))
+
+
+def _iter_partial_rows_lake(lake_dir: Path):
+    from mogu.store.analytics import connect_duckdb
+    con = connect_duckdb(lake_dir, read_only=True)
+    try:
+        cur = con.execute(
+            """SELECT s2.record_id, s2.source_id, s2.char, s2.effective_script, s2.calligrapher,
+                      s2.style_json, s2.strokes_z, s0.metrics_json
+               FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id
+               WHERE s2.status='ok'
+                 AND s2.effective_script IN ('kai','running','cursive','clerical','seal')
+                 AND json_extract_string(s0.metrics_json, '$.visual_source_grade.visual_grade')
+                     IN ('partial_stroke','partial_detail')"""
+        )
+        cols = [d[0] for d in (cur.description or [])]
+        while True:
+            batch = cur.fetchmany(1000)
+            if not batch:
+                break
+            for row in batch:
+                yield dict(zip(cols, row))
+    finally:
+        con.close()
+
+
 def _all_metric_stats(metrics: dict[str, WStat]) -> dict[str, dict[str, Any]]:
     """Generic WStat summary for expert-morphology keys (outside the 11 base metrics)."""
     return {str(k): (v.to_dict() if v is not None else {"mean": 0.0, "var": 0.0, "n": 0, "n_eff": 0.0}) for k, v in (metrics or {}).items()}
@@ -347,12 +549,39 @@ def _push_exemplar(lst: list[dict[str, Any]], item: dict[str, Any], limit: int, 
 
 
 def _exemplar_score(chassis_sc: int, stroke_count: int, style: dict[str, Any], structural: dict[str, Any]) -> float:
+    """Rank an exemplar using topology fit AND measured geometry/style reliability.
+
+    Previously only stroke-count/ink-density/zhonggong deviations from hardcoded
+    defaults were scored, so a low-geometry-confidence, heavily-wobbled glyph with
+    an average ink density could outrank a clean glyph.  Stage 1 already records
+    geometry_confidence.score/level and wobble_rms_px; consume them here so the
+    exemplar chosen for a character is the most geometrically trustworthy one.
+    """
     sc_pen = abs(stroke_count - max(1, chassis_sc)) / max(3.0, float(max(1, chassis_sc)))
     ink = _f(style.get("ink_density"))
     ink_pen = abs((ink if ink is not None else 0.22) - 0.22)
     zg = _f(structural.get("zhonggong_ratio"))
     zg_pen = abs((zg if zg is not None else 0.42) - 0.42)
-    return round(1.0 - 0.25 * min(1.0, sc_pen) - 0.20 * min(1.0, ink_pen) - 0.15 * min(1.0, zg_pen), 4)
+    gc = structural.get("geometry_confidence") if isinstance(structural.get("geometry_confidence"), dict) else {}
+    gc_score = _f(gc.get("score"))
+    if gc_score is None:
+        gc_pen = 0.45
+    else:
+        gc_pen = max(0.0, min(1.0, 1.0 - gc_score))
+    level = str(gc.get("level") or "").strip().lower()
+    level_pen = 0.0 if level == "high" else (0.32 if level == "medium" else (0.85 if level == "low" else 0.45))
+    wobble = _f(style.get("wobble_rms_px"))
+    wobble_pen = max(0.0, min(1.0, (wobble if wobble is not None else 0.0) / 15.0))
+    score = (
+        1.0
+        - 0.22 * min(1.0, sc_pen)
+        - 0.15 * min(1.0, ink_pen)
+        - 0.12 * min(1.0, zg_pen)
+        - 0.24 * gc_pen
+        - 0.10 * level_pen
+        - 0.06 * wobble_pen
+    )
+    return round(max(0.0, min(1.0, score)), 4)
 
 
 def _stroke_geom(stroke: dict[str, Any]) -> tuple[float, float, float, float, list[float] | None]:
@@ -1291,6 +1520,10 @@ def _build_category_master(
             "master_count": n_masters,
         },
     }
+    _pe = _partial_evidence_to_dict(agg.get("partial_evidence"))
+    if _pe:
+        payload["partial_evidence"] = _pe
+        payload["source_stats"]["partial_glyphs_consumed"] = int(_pe.get("partial_stroke_glyphs", 0)) + int(_pe.get("partial_detail_glyphs", 0))
     row = {
         "script_category": cat,
         "glyph_count": n,
@@ -1661,6 +1894,67 @@ def run_stage3(
         if progress:
             print(f"[Stage 3] aggregated {input_counts['rows']} eligible rows in {time.time() - t0:.1f}s", flush=True)
 
+        # Consume visually graded partial glyphs as style/brush evidence only.  They
+        # never enter topology/morphology/exemplar aggregates above, but their declared
+        # usable strokes/details (width, pressure, ink tone, dryness, entry/exit tags,
+        # stroke class counts) are aggregated per category and master at reduced weight.
+        partial_counts: Counter[str] = Counter()
+        partial_consumed = {"glyphs": 0, "usable_strokes": 0, "detail_only_glyphs": 0, "stroke_subset_glyphs": 0}
+        partial_error: str | None = None
+        try:
+            if lake_path is not None:
+                _p_iter = _iter_partial_rows_lake(lake_path)
+            else:
+                _p_iter = _iter_partial_rows_sqlite(conn)
+            for pr in _p_iter:
+                try:
+                    p_cat = str(pr.get("effective_script") or "")
+                    if p_cat not in cat_aggs:
+                        continue
+                    p_style = json.loads(pr.get("style_json") or "{}") if pr.get("style_json") else {}
+                    p_strokes = json.loads(zlib.decompress(pr["strokes_z"]).decode("utf-8")) if pr.get("strokes_z") else []
+                    p_metrics = json.loads(pr.get("metrics_json") or "{}") if pr.get("metrics_json") else {}
+                    p_vsg = p_metrics.get("visual_source_grade") if isinstance(p_metrics, dict) else None
+                    if not isinstance(p_vsg, dict):
+                        continue
+                    p_vsg = dict(p_vsg)
+                    p_vsg.setdefault("record_id", pr.get("record_id"))
+                    p_vsg.setdefault("char", pr.get("char"))
+                    p_vsg.setdefault("script", p_cat)
+                    p_callig = str(pr.get("calligrapher") or "").strip()
+                    # Reduced weight: page-balanced base weight x 0.35 evidence factor.
+                    p_w = float(weights.get(str(pr.get("source_id") or ""), 1.0)) * 0.35
+                    p_grade, p_used = _accumulate_partial_evidence(
+                        cat_aggs, master_aggs,
+                        cat=p_cat, callig=p_callig, src=str(pr.get("source_id") or ""),
+                        style=p_style, strokes=p_strokes if isinstance(p_strokes, list) else [],
+                        vsg=p_vsg, w=p_w,
+                    )
+                    partial_counts[p_grade] += 1
+                    partial_consumed["glyphs"] += 1
+                    partial_consumed["usable_strokes"] += int(p_used)
+                    if p_grade == "partial_stroke" and p_used > 0:
+                        partial_consumed["stroke_subset_glyphs"] += 1
+                    else:
+                        partial_consumed["detail_only_glyphs"] += 1
+                except Exception:
+                    partial_counts["decode_error"] += 1
+                    continue
+        except Exception as exc:  # noqa: BLE001
+            partial_error = f"{type(exc).__name__}: {exc}"[:200]
+            if progress:
+                print(f"[Stage 3] WARN partial evidence pass failed: {partial_error}", flush=True)
+        input_counts["partial_evidence"] = {
+            "by_grade": dict(partial_counts),
+            **partial_consumed,
+            "error": partial_error,
+        }
+        if progress:
+            print(
+                f"[Stage 3] partial evidence consumed: {partial_consumed} by_grade={dict(partial_counts)}",
+                flush=True,
+            )
+
         # Resolve export locations: default to gitignored layer1/layer2 dirs next to the DB.
         if export_dir is None:
             export_root = db_path.parent
@@ -1924,6 +2218,9 @@ def run_stage3(
                 "radical_bank": _radical_list(mg["radicals"], 30, confidence=mconf),
                 "exemplars": mg["exemplars"][:8],
             }
+            _mpe = _partial_evidence_to_dict(mg.get("partial_evidence"))
+            if _mpe:
+                asset["partial_evidence"] = _mpe
             master_key = "m_" + hashlib.sha1(f"{callig}|{cat}".encode("utf-8")).hexdigest()[:12] + "_" + cat
             asset["master_key"] = master_key
             row = {
@@ -2086,6 +2383,7 @@ def _build_stage3_summary(
             "rows_with_morphology": int(input_counts.get("rows_with_morphology", 0)),
             "unlabeled_skipped": int(input_counts["unlabeled_skipped"]),
             "non_canonical_skipped": int(input_counts["non_canonical_skipped"]),
+            "partial_evidence": input_counts.get("partial_evidence"),
         },
         "coverage": {
             "stage3_bank_rows": stage3_rows,

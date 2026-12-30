@@ -120,6 +120,19 @@ def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
     out["body_samples"] = [list(p) for p in reversed(body)]
     env = stroke.get("pressure_envelope") or []
     out["pressure_envelope"] = list(reversed(env))
+    for prof_key in (
+        "dryness_profile", "pressure_profile", "speed_profile",
+        "nib_flatness_profile", "nib_angle_profile", "dryness_envelope", "speed_envelope",
+    ):
+        prof = stroke.get(prof_key)
+        if isinstance(prof, list):
+            out[prof_key] = list(reversed(prof))
+    if "entry_width_ratio" in out or "exit_width_ratio" in out:
+        out["entry_width_ratio"], out["exit_width_ratio"] = (
+            out.get("exit_width_ratio"), out.get("entry_width_ratio")
+        )
+    if isinstance(out.get("face_asymmetry"), (int, float)) and not isinstance(out.get("face_asymmetry"), bool):
+        out["face_asymmetry"] = -float(out["face_asymmetry"])
     rl = stroke.get("r_left_mean")
     rr = stroke.get("r_right_mean")
     if rl is not None or rr is not None:

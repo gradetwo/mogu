@@ -110,6 +110,9 @@ MAX_STROKES = 16
 PROVENANCE_ELIGIBLE = ("authentic", "copy_A")
 
 _WORKER: dict[str, Any] = {}
+# Populated once in the parent before forking Stage-0/1 workers so a 750k-row visual
+# grade registry is parsed only once and inherited copy-on-write on Linux.
+_STAGE0_VISUAL_GRADE_MAP: dict[str, dict[str, Any]] = {}
 
 
 def _utc_now() -> str:
@@ -1591,6 +1594,201 @@ def _normal_radii_px(
     return _ray_batch(+1.0), _ray_batch(-1.0)
 
 
+
+def _infer_brushwork_fields(
+    scls: str,
+    script: str | None,
+    widths_l: list[float],
+    widths_r: list[float],
+) -> dict[str, Any]:
+    """Infer discrete brush priors + asymmetry from measured left/right widths.
+
+    These labels mirror the yanshi EntryStyle/ExitStyle vocabulary consumed by
+    bridge.py / font outlines.  They are deterministic pixel-geometry measurements
+    (heavy=head -> cantou/cangfeng, pointed/tapered -> lufeng/chufeng, flared
+    na -> yanwei, trailing shu tip -> xuanzhen, dewdrop shu -> chuilu) rather than
+    guessed calligraphic labels, and the raw ratios stay attached for audit.
+    """
+    if len(widths_l) < 3 or len(widths_r) < 3:
+        return {}
+    eff_script = (script or "kai").strip().lower()
+    totals = [max(0.5, float(a) + float(b)) for a, b in zip(widths_l, widths_r)]
+    n = len(totals)
+    interior = totals[1:-1] if n >= 4 else totals
+    srt = sorted(interior)
+    med = srt[len(srt) // 2] if srt else 1.0
+    med = max(1e-3, float(med))
+    k = min(2, max(1, n // 8))
+    entry_w = sum(totals[:k]) / k
+    exit_w = sum(totals[-k:]) / k
+    entry_ratio = entry_w / med
+    exit_ratio = exit_w / med
+    asym = []
+    for a, b in zip(widths_l, widths_r):
+        denom = max(1e-6, float(a) + float(b))
+        asym.append((float(a) - float(b)) / denom)
+    face_asym = float(sum(asym) / max(1, len(asym)))
+    face_abs = float(sum(abs(x) for x in asym) / max(1, len(asym)))
+    # Entry: pointed exposed tip (lufeng), heavy pressed head (cantou/cangfeng), or
+    # balanced/rounded hidden tip (cangfeng).
+    if entry_ratio <= 0.62:
+        entry_style = "lufeng"
+    elif eff_script == "clerical" and scls == "heng" and entry_ratio >= 1.18:
+        entry_style = "cantou"
+    elif entry_ratio >= 1.20 and eff_script in ("clerical", "seal"):
+        entry_style = "cantou"
+    else:
+        entry_style = "cangfeng"
+    # Exit: script/shape-aware vocabulary.
+    if eff_script == "seal":
+        exit_style = "zhuan_round" if exit_ratio >= 0.70 else "chufeng"
+    elif eff_script == "clerical" and scls == "na" and exit_ratio >= 1.12:
+        exit_style = "yanwei"
+    elif scls == "shu" and exit_ratio <= 0.55:
+        exit_style = "xuanzhen"
+    elif scls == "shu" and exit_ratio >= 1.14:
+        exit_style = "chuilu"
+    elif exit_ratio <= 0.62:
+        exit_style = "chufeng"
+    elif exit_ratio >= 1.12:
+        exit_style = "huifeng"
+    else:
+        exit_style = "huifeng" if exit_ratio >= 0.88 else "chufeng"
+    face_state = "zhongfeng" if face_abs <= 0.20 else "cefeng"
+    return {
+        "entry_style": entry_style,
+        "exit_style": exit_style,
+        "entry_width_ratio": round(entry_ratio, 4),
+        "exit_width_ratio": round(exit_ratio, 4),
+        "face_state": face_state,
+        "face_asymmetry": round(face_asym, 4),
+        "face_abs_asymmetry": round(face_abs, 4),
+        "tips": {
+            "entry": {"style": entry_style, "width_ratio": round(entry_ratio, 4)},
+            "exit": {"style": exit_style, "width_ratio": round(exit_ratio, 4)},
+        },
+    }
+
+
+def _annotate_stroke_dryness(
+    stroke_kps: list[dict[str, Any]],
+    gray_crop: np.ndarray,
+    mask_raw: np.ndarray,
+    norm_meta: tuple[Any, ...],
+) -> None:
+    """Attach centerline darkness / dryness / flying-silk priors from the crop gray.
+
+    The normalized 512px skeleton is mapped back to the original crop pixels so
+    dry-brush gaps and ink load are measured from the real image, not inferred
+    from binary width alone.
+    """
+    if gray_crop is None or not isinstance(gray_crop, np.ndarray) or gray_crop.ndim != 2:
+        return
+    ys, xs = np.nonzero(mask_raw > 0)
+    if len(xs) < 2:
+        return
+    x0, x1, y0, y1 = int(xs.min()), int(xs.max()) + 1, int(ys.min()), int(ys.max()) + 1
+    tw = max(1, x1 - x0)
+    th = max(1, y1 - y0)
+    _, _, _, nw, nh, ox, oy, _scale = norm_meta
+    gh, gw = gray_crop.shape[:2]
+    sx = float(nw) / float(tw)
+    sy = float(nh) / float(th)
+    # Darkness calibration from actual ink vs paper pixels in this crop.
+    m = mask_raw > 0
+    dark_all = 1.0 - gray_crop.astype(np.float32) / 255.0
+    ink_vals = dark_all[m]
+    paper_vals = dark_all[~m] if (~m).any() else ink_vals
+    ink_hi = float(np.percentile(ink_vals, 90)) if ink_vals.size else 1.0
+    paper_lo = float(np.percentile(paper_vals, 20)) if paper_vals.size else 0.0
+    span = max(0.05, ink_hi - paper_lo)
+    px_per_em = INNER / 1000.0
+    try:
+        dist_orig = cv2.distanceTransform((mask_raw > 0).astype(np.uint8), cv2.DIST_L2, 5)
+    except Exception:
+        dist_orig = None
+    for st in stroke_kps:
+        fine = st.get("centerline_fine") or []
+        if not isinstance(fine, list) or len(fine) < 2:
+            continue
+        grays: list[float] = []
+        for pt in fine:
+            try:
+                ex, ey = float(pt[0]), float(pt[1])
+            except (TypeError, ValueError):
+                grays.append(float(ink_hi))
+                continue
+            cx = ex * px_per_em + PAD
+            cy = ey * px_per_em + PAD
+            gx = x0 + (cx - ox) / max(1e-6, sx)
+            gy = y0 + (cy - oy) / max(1e-6, sy)
+            ix = int(round(max(0.0, min(gw - 1.0, gx))))
+            iy = int(round(max(0.0, min(gh - 1.0, gy))))
+            # 3x3 mean darkness suppresses JPEG noise but keeps thin dry streaks.
+            ya, yb = max(0, iy - 1), min(gh, iy + 2)
+            xa, xb = max(0, ix - 1), min(gw, ix + 2)
+            grays.append(float(dark_all[ya:yb, xa:xb].mean()))
+        if not grays:
+            continue
+        wetness = [max(0.0, min(1.0, (v - paper_lo) / span)) for v in grays]
+        dryness = [round(1.0 - w, 4) for w in wetness]
+        st["dryness_profile"] = dryness
+        st["wetness_mean"] = round(float(sum(wetness) / len(wetness)), 4)
+        st["dryness_mean"] = round(float(sum(dryness) / len(dryness)), 4)
+        # Flying-silk proxy: fraction of centreline samples that are notably dry.
+        st["flying_silk_strength"] = round(float(sum(1 for w in wetness if w < 0.55) / len(wetness)), 4)
+        # Side-brush (侧锋) proxy from real ink density asymmetry across the
+        # centreline normal.  Binary skeleton medial-axis widths are symmetric by
+        # construction (almost all strokes looked zhongfeng before); gray ink
+        # distribution on the two sides of the stroke carries the true loading.
+        if dist_orig is not None and len(fine) >= 5:
+            side_vals: list[float] = []
+            em_pts = [(float(p[0]), float(p[1])) for p in fine]
+            for i in range(2, len(em_pts) - 2):
+                ex0, ey0 = em_pts[i]
+                tx = em_pts[i + 1][0] - em_pts[i - 1][0]
+                ty = em_pts[i + 1][1] - em_pts[i - 1][1]
+                tn = math.hypot(tx, ty)
+                if tn < 1e-6:
+                    continue
+                nx, ny = -ty / tn, tx / tn
+                cx = ex0 * px_per_em + PAD
+                cy = ey0 * px_per_em + PAD
+                gx = x0 + (cx - ox) / max(1e-6, sx)
+                gy = y0 + (cy - oy) / max(1e-6, sy)
+                ix = int(round(max(0.0, min(gw - 1.0, gx))))
+                iy = int(round(max(0.0, min(gh - 1.0, gy))))
+                r_here = float(dist_orig[iy, ix])
+                if r_here < 2.0:
+                    continue
+                d = max(2.0, 0.55 * r_here)
+                dcx = nx * d * px_per_em / max(1e-6, sx)
+                dcy = ny * d * px_per_em / max(1e-6, sy)
+                dn = math.hypot(dcx, dcy)
+                if dn < 1e-6:
+                    continue
+                dcx, dcy = dcx / dn * d, dcy / dn * d
+                vals = []
+                ok = True
+                for sign in (-1.0, 1.0):
+                    jx = int(round(gx + sign * dcx))
+                    jy = int(round(gy + sign * dcy))
+                    if jx < 0 or jy < 0 or jx >= gw or jy >= gh or mask_raw[jy, jx] <= 0:
+                        ok = False
+                        break
+                    vals.append(float(dark_all[max(0, jy - 1):min(gh, jy + 2), max(0, jx - 1):min(gw, jx + 2)].mean()))
+                if not ok:
+                    continue
+                dl, dr = vals
+                if dl + dr > 1e-4:
+                    side_vals.append((dl - dr) / (dl + dr))
+            if len(side_vals) >= 3:
+                side_asym = float(sum(side_vals) / len(side_vals))
+                st["face_width_asymmetry"] = st.get("face_asymmetry", 0.0)
+                st["face_asymmetry"] = round(side_asym, 4)
+                st["face_ink_asymmetry"] = round(side_asym, 4)
+                st["face_state"] = "cefeng" if abs(side_asym) >= 0.06 else "zhongfeng"
+
 def _extract_skeleton_strokes(
     canvas: np.ndarray,
     dist: np.ndarray,
@@ -1732,10 +1930,14 @@ def _extract_skeleton_strokes(
         if scls in ("heng", "shu") and chord >= 75.0 and arc_ratio < 1.12:
             wobble_vals.append(max(0.0, arc_ratio - 1.0) * chord)
 
+        _bw = _infer_brushwork_fields(
+            scls, eff_script, width_left_samples_em, width_right_samples_em
+        )
         stroke_kps.append(
             {
                 "stroke_idx": len(stroke_kps),
                 "stroke_class": scls,
+                **_bw,
                 "entry_pt": [round(first[0], 1), round(first[1], 1)],
                 "body_samples": [[round(x, 1), round(y, 1)] for x, y in simp[1:-1]],
                 "turn_pts": fit.get("turn_pts") or [],
@@ -1809,6 +2011,134 @@ def deg_junction_ratio(n_junc: int, n_strokes: int) -> float:
     return float(n_junc) / max(1, n_strokes)
 
 
+def _blur_mask_canvas(canvas: np.ndarray, sigma: float, threshold: float = 127.0) -> np.ndarray:
+    """Gaussian boundary smoothing on a 512px normalized ink canvas."""
+    sm = cv2.GaussianBlur(canvas.astype(np.float32) * 255.0, (0, 0), float(sigma))
+    return (sm >= float(threshold)).astype(np.uint8)
+
+
+def _stage1_scan(canvas: np.ndarray, *, expected_strokes: int | None, script: str | None):
+    """Run the Stage-1 skeleton extraction once on a normalized canvas."""
+    dist = cv2.distanceTransform(canvas, cv2.DIST_L2, 5)
+    skeleton = _skeletonize(canvas > 0)
+    if int(skeleton.sum()) == 0:
+        return None
+    result = _extract_skeleton_strokes(
+        canvas, dist, skeleton, expected_strokes=expected_strokes, script=script
+    )
+    return canvas, dist, skeleton, result
+
+
+def _refine_over_segmented_canvas(
+    canvas: np.ndarray,
+    dist: np.ndarray,
+    skeleton: np.ndarray,
+    result: tuple[Any, ...],
+    *,
+    expected_strokes: int | None,
+    script: str | None,
+):
+    """Adaptive topology-preserving boundary smoothing for over-segmented glyphs.
+
+    Stage-1 operates on a 512px canvas, so coarse source glyphs (47-64px native) have
+    thick, staircase-like edges after upscaling.  The fixed sigma<=5px in
+    ``_normalize_mask`` removes pixel noise but cannot suppress the *junction spurs*
+    that split one brush stroke into several skeleton branches.  When the initial
+    trace overshoots the canonical stroke count by a wide margin, try progressively
+    stronger Gaussian boundary smoothing and accept the candidate whose stroke count
+    is closer to the prior, as long as >=86% of ink area is retained, junction
+    clusters do not increase, ink connected components do not merge, and >=82% of
+    skeleton length survives.  Those last two guards are essential because the corpus
+    labels traditional/variant forms as the simplified character (e.g. 雲 labelled 云,
+    喬 labelled 乔, 開 labelled 开): heavy blur can collapse their legitimate 10-13
+    strokes to the simplified canonical count 4-6 and silently destroy real strokes.
+    Only over-segmented rows pay the extra skeletonization cost.
+    """
+    if not expected_strokes or expected_strokes <= 0:
+        return canvas, dist, skeleton, result, {}
+    stroke_kps = result[0]
+    cur_n = len(stroke_kps)
+    trigger = max(expected_strokes + 2, int(math.ceil(expected_strokes * 1.45)))
+    if cur_n < trigger:
+        return canvas, dist, skeleton, result, {}
+    ink_mask = canvas > 0
+    if not ink_mask.any():
+        return canvas, dist, skeleton, result, {}
+    med_r = float(np.median(dist[ink_mask])) if ink_mask.any() else 1.0
+    base_sigma = min(5.0, max(0.9, 0.50 * med_r + 0.8))
+    orig_area = float(canvas.sum())
+    try:
+        _orig_cc = int(cv2.connectedComponents((ink_mask).astype(np.uint8), connectivity=8)[0]) - 1
+    except Exception:
+        _orig_cc = 0
+    orig_skel_px = int(np.count_nonzero(skeleton > 0))
+    cur_junc = int(result[8])
+    cur_err = abs(cur_n - expected_strokes)
+    best = None
+    evaluated: list[dict[str, Any]] = []
+    seen_sigma: set[float] = set()
+    for factor in (1.8, 2.8, 3.8):
+        sigma = round(min(26.0, max(6.0, base_sigma * factor)), 2)
+        if sigma in seen_sigma:
+            continue
+        seen_sigma.add(sigma)
+        cand = _blur_mask_canvas(canvas, sigma)
+        if int(cand.sum()) == 0:
+            continue
+        retention = float(cand.sum()) / max(1.0, orig_area)
+        if retention < 0.86 or retention > 1.18:
+            evaluated.append({"sigma": sigma, "retention": round(retention, 3), "rejected": "area_guard"})
+            continue
+        scan = _stage1_scan(cand, expected_strokes=expected_strokes, script=script)
+        if scan is None:
+            evaluated.append({"sigma": sigma, "retention": round(retention, 3), "rejected": "empty_skeleton"})
+            continue
+        c_canvas, c_dist, c_skel, c_res = scan
+        cand_n = len(c_res[0])
+        cand_junc = int(c_res[8])
+        err = abs(cand_n - expected_strokes)
+        try:
+            _cand_cc = int(cv2.connectedComponents((c_canvas > 0).astype(np.uint8), connectivity=8)[0]) - 1
+        except Exception:
+            _cand_cc = _orig_cc
+        cand_skel_px = int(np.count_nonzero(c_skel > 0))
+        skel_len_ratio = float(cand_skel_px) / max(1.0, float(orig_skel_px))
+        # Traditional/variant forms (萬/雲/書/無/喬/開 ...) legitimately have far
+        # more strokes than the simplified canonical chassis count.  Heavy blur
+        # can merge their real strokes into 3-5 branches while still passing the
+        # global ink-area guard.  Reject any candidate that merges ink components
+        # or loses >18% of skeleton length (spur removal keeps >90%).
+        guard = ""
+        if cand_skel_px <= 0:
+            guard = "empty_skeleton"
+        elif _cand_cc < _orig_cc:
+            guard = "component_merge_guard"
+        elif skel_len_ratio < 0.82:
+            guard = "skeleton_length_guard"
+        ok = (not guard) and (err < cur_err) and (cand_n >= 1) and (cand_junc <= cur_junc + 1)
+        evaluated.append({
+            "sigma": sigma, "retention": round(retention, 3),
+            "stroke_count": cand_n, "junctions": cand_junc,
+            "components": _cand_cc, "skeleton_len_ratio": round(skel_len_ratio, 3),
+            "rejected": guard or None, "accepted": bool(ok),
+        })
+        if ok and (best is None or (err, -retention) < (best[0], -best[1])):
+            best = (err, retention, sigma, c_canvas, c_dist, c_skel, c_res, cand_n)
+    if best is None:
+        return canvas, dist, skeleton, result, {"applied": False, "base_sigma": round(base_sigma, 2), "candidates": evaluated}
+    _, retention, sigma, c_canvas, c_dist, c_skel, c_res, cand_n = best
+    return c_canvas, c_dist, c_skel, c_res, {
+        "applied": True,
+        "base_sigma": round(base_sigma, 2),
+        "sigma": sigma,
+        "ink_retention": round(retention, 3),
+        "stroke_count_before": cur_n,
+        "stroke_count_after": cand_n,
+        "expected_strokes": expected_strokes,
+        "candidates": evaluated,
+    }
+
+
 def extract_stage1_from_mask(
     mask_raw: np.ndarray,
     char: str,
@@ -1816,11 +2146,14 @@ def extract_stage1_from_mask(
     chassis: dict[str, Any] | None,
     prior_decision: dict[str, Any] | None = None,
     resolution_meta: dict[str, Any] | None = None,
+    gray_crop: np.ndarray | None = None,
 ) -> dict[str, Any] | None:
     """Extract Stage 1 keypoints from an ink mask. Returns None when mask is empty.
 
     ``resolution_meta`` carries the native crop dimensions so each row records its
     true source resolution independently of the 512px normalisation canvas.
+    ``gray_crop`` optionally supplies the aligned grayscale crop for dryness /
+    flying-silk brush priors.
     """
     norm = _normalize_mask(mask_raw)
     if norm is None:
@@ -1828,11 +2161,14 @@ def extract_stage1_from_mask(
     canvas, tw, th, nw, nh, ox, oy, _scale = norm
     if int(canvas.sum()) == 0:
         return None
-    dist = cv2.distanceTransform(canvas, cv2.DIST_L2, 5)
-    skeleton = _skeletonize(canvas > 0)
-    if int(skeleton.sum()) == 0:
-        return None
     ref_sc_pre = int(chassis["stroke_count"]) if chassis and chassis.get("stroke_count") is not None else None
+    scan0 = _stage1_scan(canvas, expected_strokes=ref_sc_pre, script=script)
+    if scan0 is None:
+        return None
+    canvas, dist, skeleton, _res0 = scan0
+    canvas, dist, skeleton, _res0, _smooth_meta = _refine_over_segmented_canvas(
+        canvas, dist, skeleton, _res0, expected_strokes=ref_sc_pre, script=script
+    )
     (
         stroke_kps,
         heng_angles,
@@ -1844,9 +2180,17 @@ def extract_stage1_from_mask(
         n_end,
         n_junc,
         merge_meta,
-    ) = _extract_skeleton_strokes(
-        canvas, dist, skeleton, expected_strokes=ref_sc_pre, script=script
-    )
+    ) = _res0
+    if _smooth_meta:
+        merge_meta = dict(merge_meta)
+        merge_meta["adaptive_boundary_smoothing"] = _smooth_meta
+    if gray_crop is not None:
+        try:
+            _annotate_stroke_dryness(
+                stroke_kps, gray_crop, mask_raw, (canvas, tw, th, nw, nh, ox, oy, _scale)
+            )
+        except Exception:
+            pass
 
     # structural features on normalised canvas
     ys_c, xs_c = np.nonzero(canvas)
@@ -1965,7 +2309,30 @@ def extract_stage1_from_mask(
         "prior_under_stroke": bool(stage1_st.get("stage1_under_stroke", False)),
         "resolution": res_info,
     }
+    _smoothing_meta = merge_meta.get("adaptive_boundary_smoothing") if isinstance(merge_meta, dict) else None
+    if _smoothing_meta:
+        structural["boundary_smoothing"] = _smoothing_meta
     ligature_rate = min(1.0, float(n_junc) / max(1.0, float(sc)))
+    _entry_counts: dict[str, int] = {}
+    _exit_counts: dict[str, int] = {}
+    _face_counts: dict[str, int] = {}
+    _dry_vals: list[float] = []
+    _silk_vals: list[float] = []
+    for _st in stroke_kps:
+        for _key, _cnt in (("entry_style", _entry_counts), ("exit_style", _exit_counts), ("face_state", _face_counts)):
+            _val = str(_st.get(_key) or "")
+            if _val:
+                _cnt[_val] = _cnt.get(_val, 0) + 1
+        if _st.get("dryness_mean") is not None:
+            try:
+                _dry_vals.append(float(_st["dryness_mean"]))
+            except (TypeError, ValueError):
+                pass
+        if _st.get("flying_silk_strength") is not None:
+            try:
+                _silk_vals.append(float(_st["flying_silk_strength"]))
+            except (TypeError, ValueError):
+                pass
     style = {
         "kangjian_deg": kang_deg,
         "arch_ratio": arch_ratio,
@@ -1978,6 +2345,11 @@ def extract_stage1_from_mask(
         "wobble_rms_px": wobble_rms,
         "has_horizontal_stroke": has_heng,
         "kangjian_deg_raw": kang_deg if has_heng else None,
+        "entry_style_distribution": _entry_counts,
+        "exit_style_distribution": _exit_counts,
+        "face_state_distribution": _face_counts,
+        "dryness_mean": round(float(sum(_dry_vals) / len(_dry_vals)), 4) if _dry_vals else None,
+        "flying_silk_mean": round(float(sum(_silk_vals) / len(_silk_vals)), 4) if _silk_vals else None,
     }
     return {
         "schema_version": FEATURE_SCHEMA_VERSION,
@@ -2139,6 +2511,7 @@ def _worker_init(
     repair_agent: bool = False,
     vision_config: Any | None = None,
     repair_agent_out_dir: str | None = None,
+    visual_grades_path: str | None = None,
 ) -> None:
     cv2.setNumThreads(1)
     dbp = Path(db_path).resolve()
@@ -2146,10 +2519,15 @@ def _worker_init(
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
     _WORKER.clear()
+    visual_map = _STAGE0_VISUAL_GRADE_MAP
+    if not visual_map and visual_grades_path:
+        from mogu.corpus.source_grading import build_stage0_visual_grade_map
+        visual_map = build_stage0_visual_grade_map(visual_grades_path)
     agent_provider = _create_repair_agent_provider(vision_config) if repair_agent else None
     _WORKER.update(
         {
             "conn": conn,
+            "visual_grade_map": visual_map,
             "cache_dir": Path(cache_dir),
             "mode": mode,
             "skip_existing": bool(skip_existing),
@@ -2421,8 +2799,32 @@ def _process_source(
                     )
                     if _neighbor_safe and _k0(exp_fields) < _k0(fields0):
                         crop, clip_ratio, bbox = exp_crop, exp_clip, exp_bbox
-                        fields0, mask_raw = exp_fields, exp_mask
+                        fields0, _mgray, mask_raw = exp_fields, _exp_gray, exp_mask
                         grade0 = fields0["quality_grade"]
+        # Re-apply the audited per-glyph visual grade after deterministic Stage-0
+        # gates/repair.  Without this, rerunning Stage 0 silently discards every
+        # manual/visual decision in visual_source_grades.jsonl (partial_stroke and
+        # partial_detail rows become production-eligible A again and poison Stage 2/3).
+        _vg_map = st.get("visual_grade_map") or {}
+        _vg_record = None
+        if _vg_map:
+            try:
+                from mogu.corpus.source_grading import compact_stage0_lookup, apply_visual_grade_to_stage0_row
+                _vg_record = compact_stage0_lookup(
+                    {
+                        "record_id": c["record_id"],
+                        "source_id": c["source_id"],
+                        "char": c["char"],
+                        "script": c["script"],
+                    },
+                    _vg_map,
+                )
+                if _vg_record is not None:
+                    fields0 = apply_visual_grade_to_stage0_row(fields0, _vg_record)
+                    grade0 = fields0["quality_grade"]
+            except Exception as exc:  # noqa: BLE001
+                # Never lose the row if a legacy registry entry is malformed.
+                print(f"[stage01] WARN visual grade apply failed for {c['record_id']}: {exc}", file=sys.stderr, flush=True)
         if mode in ("stage0", "stage01"):
             row0 = dict(fields0)
             row0.update(
@@ -2439,6 +2841,11 @@ def _process_source(
 
         if mode in ("stage1", "stage01"):
             _dtags = fields0.get("defect_tags_json") or ""
+            if _vg_record is not None and _vg_record.get("visual_grade") == "unusable":
+                # Explicitly discarded at visual grading: keep the registered Stage-0
+                # decision but spend no Stage-1 work and emit no geometry for it.
+                out1.append(_stage1_stub_row(c, "visual_unusable", "C", now))
+                continue
             if "empty_ink" in _dtags or "solid_or_blank_ink" in _dtags or "flat_or_empty_image" in _dtags:
                 out1.append(_stage1_stub_row(c, "no_ink", grade0, now))
                 continue
@@ -2458,6 +2865,7 @@ def _process_source(
                         "native_max_side": max(crop.shape[:2]),
                         "native_min_side": min(crop.shape[:2]),
                     },
+                    gray_crop=_mgray,
                 )
             except Exception as exc:  # noqa: BLE001
                 errors += 1
@@ -2616,6 +3024,21 @@ def _build_summary(
             defects = []
         for tag in defects:
             s0["defect_counts"][tag] = s0["defect_counts"].get(tag, 0) + 1
+    _vg_counts: dict[str, int] = {}
+    if s0.get("defect_counts"):
+        for _tag, _cnt in s0["defect_counts"].items():
+            if _tag == "visual_partial_stroke":
+                _vg_counts["partial_stroke"] = int(_cnt)
+            elif _tag == "visual_partial_detail":
+                _vg_counts["partial_detail"] = int(_cnt)
+            elif _tag.startswith("visual_unusable"):
+                _vg_counts["unusable"] = _vg_counts.get("unusable", 0) + int(_cnt)
+        # Any remaining rows without a partial/unusable visual defect tag are full_*.
+        # We cannot split full_clean vs full_minor from defect tags alone; report the
+        # combined full grade count so the summary matches Stage-0 eligibility totals.
+        _n_vg_partial = _vg_counts.get("partial_stroke", 0) + _vg_counts.get("partial_detail", 0) + _vg_counts.get("unusable", 0)
+        _vg_counts["full_clean_or_minor"] = max(0, int(s0_total) - _n_vg_partial)
+        s0["by_visual_grade"] = _vg_counts
     summary["stage0"] = s0
 
     s1: dict[str, Any] = {
@@ -2734,6 +3157,7 @@ def run_stage01(
     repair_agent: bool = False,
     vision_config: Any | None = None,
     repair_agent_out_dir: str | Path | None = None,
+    visual_grades_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run Stage 0 / Stage 1 processing over all harvested characters.
 
@@ -2761,6 +3185,25 @@ def run_stage01(
         char_prior_snapshot_path = default_snap if default_snap.exists() else None
     if workers is None:
         workers = max(1, min(4, os.cpu_count() or 1))
+
+    # Auto-discover the audited visual-grade sidecar next to the corpus DB / cwd.
+    if visual_grades_path is None and mode in ("stage0", "stage01"):
+        _vg_candidates = [
+            db.parent / "visual_source_grades.jsonl",
+            db.parent / "os_v2" / "visual_source_grades.jsonl",
+            Path.cwd() / "os" / "v2" / "visual_source_grades.jsonl",
+            Path.cwd() / "visual_source_grades.jsonl",
+        ]
+        for _cand in _vg_candidates:
+            if _cand.exists():
+                visual_grades_path = _cand
+                break
+    _vg_map_loaded: dict[str, dict[str, Any]] = {}
+    if visual_grades_path and Path(visual_grades_path).exists() and mode in ("stage0", "stage01"):
+        from mogu.corpus.source_grading import build_stage0_visual_grade_map
+        _vg_map_loaded = build_stage0_visual_grade_map(visual_grades_path)
+    global _STAGE0_VISUAL_GRADE_MAP
+    _STAGE0_VISUAL_GRADE_MAP = _vg_map_loaded
 
     t0 = time.perf_counter()
     conn = connect(db)
@@ -2858,6 +3301,7 @@ def run_stage01(
                 repair_agent=bool(repair_agent),
                 vision_config=vision_config,
                 repair_agent_out_dir=str(repair_agent_out_dir) if repair_agent_out_dir else None,
+                visual_grades_path=str(visual_grades_path) if visual_grades_path else None,
             )
             iterator = map(_process_source_task, tasks)
             pool = None
@@ -2872,6 +3316,7 @@ def run_stage01(
                     bool(repair_agent),
                     vision_config,
                     str(repair_agent_out_dir) if repair_agent_out_dir else None,
+                    str(visual_grades_path) if visual_grades_path else None,
                 ),
             )
             map_chunksize = int(chunksize) if chunksize and int(chunksize) > 0 else max(
@@ -2952,6 +3397,11 @@ def run_stage01(
         summary["repair_agent"] = {
             "enabled": bool(repair_agent),
             "out_dir": str(repair_agent_out_dir) if repair_agent_out_dir else str(db.parent / "repair_agent_evidence"),
+        }
+        summary["visual_grades"] = {
+            "path": str(visual_grades_path) if visual_grades_path else None,
+            "entries_loaded": len(_vg_map_loaded),
+            "applied": mode in ("stage0", "stage01") and bool(_vg_map_loaded),
         }
     return summary
 

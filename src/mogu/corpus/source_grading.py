@@ -237,6 +237,10 @@ def apply_visual_grade_to_stage0_row(row: dict[str, Any], grade_record: dict[str
         out["production_eligible"] = 0
         out["reference_only"] = 1
         out["visual_gate_status"] = "REVIEW"
+        # A partial glyph is explicitly usable evidence, but never an A-grade
+        # whole-glyph exemplar: mark B so summaries cannot mistake it for clean data.
+        if str(out.get("quality_grade") or "") == "A":
+            out["quality_grade"] = "B"
         tag = f"visual_{grade}"
         if tag not in defects:
             defects.append(tag)
@@ -253,6 +257,108 @@ def apply_visual_grade_to_stage0_row(row: dict[str, Any], grade_record: dict[str
     out["defect_tags_json"] = json.dumps(defects, ensure_ascii=False, separators=(",", ":"))
     return out
 
+
+
+def compact_visual_grade_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Return the minimal normalized grade record needed by Stage-0 eligibility.
+
+    Streaming the registry for Stage 0 must not retain per-row evidence payloads or
+    unused provenance fields: the full corpus registry has 750k+ rows.  Keeping
+    only the decision + declared partial scope keeps the lookup compact enough to
+    inherit across forked Stage-0 workers while preserving every field consumed by
+    ``apply_visual_grade_to_stage0_row``.
+    """
+    rec = normalize_visual_grade(record)
+    keep = (
+        "visual_grade", "usable_scope", "usable_parts", "usable_features",
+        "usable_stroke_ids", "usable_bboxes_em", "discard_reasons",
+        "reviewed_by", "reviewed_at", "evidence",
+    )
+    return {k: rec[k] for k in keep if k in rec}
+
+
+def build_stage0_visual_grade_map(
+    path: str | Path | None,
+    *,
+    record_ids: Iterable[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Stream a visual-grade registry into a compact Stage-0 lookup map.
+
+    Primary key is ``record_id`` (every visual grading pass writes one).  A
+    ``source_id|char|script`` fallback is also indexed when a row lacks
+    ``record_id`` so legacy registries remain usable.  ``record_ids`` optionally
+    restricts the map to the current DB to bound memory for small experiments.
+    """
+    if not path:
+        return {}
+    p = Path(path)
+    if not p.exists():
+        return {}
+    wanted = {str(x) for x in record_ids} if record_ids is not None else None
+    out: dict[str, dict[str, Any]] = {}
+    with p.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            try:
+                raw = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            rid = str(raw.get("record_id") or "").strip()
+            if wanted is not None:
+                # Rows without record_id can only be filtered by source fallback.
+                sid = str(raw.get("source_id") or "").strip()
+                ch = str(raw.get("char") or "").strip()
+                # Filter cheaply by record_id; registry rows with source-only keys are rare.
+                if rid and rid not in wanted:
+                    continue
+                if not rid and not (sid and ch):
+                    continue
+            try:
+                compact = compact_visual_grade_record(raw)
+            except Exception:
+                continue
+            if rid:
+                # Keep the primary key so re-normalizing inside apply_* passes validation.
+                compact["record_id"] = rid
+                out[rid] = compact
+            else:
+                sid = str(raw.get("source_id") or "").strip()
+                ch = str(raw.get("char") or "").strip()
+                sc = str(raw.get("script") or raw.get("effective_script") or "").strip().lower()
+                if sid and ch:
+                    # Synthetic identity for legacy source-only rows (normalize requires a key).
+                    compact["record_id"] = f"__source__|{sid}|{ch}|{sc}"
+                    key = f"__s|{sid}|{ch}|{sc}" if sc else f"__s|{sid}|{ch}"
+                    out[key] = compact
+    return out
+
+
+def compact_stage0_lookup(
+    row: dict[str, Any],
+    grade_map: dict[str, dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Lookup helper matching ``lookup_visual_grade`` against a compact map."""
+    rid = str(row.get("record_id") or "").strip()
+    if rid:
+        hit = grade_map.get(rid)
+        if hit is not None:
+            return hit
+    sid = str(row.get("source_id") or "").strip()
+    ch = str(row.get("char") or "").strip()
+    sc = str(row.get("script") or row.get("effective_script") or "").strip().lower()
+    if sid and ch:
+        if sc:
+            hit = grade_map.get(f"__s|{sid}|{ch}|{sc}")
+            if hit is not None:
+                return hit
+        return grade_map.get(f"__s|{sid}|{ch}")
+    if sid:
+        return grade_map.get(f"__s|{sid}")
+    return None
 
 def summarize_visual_grades(records: Iterable[dict[str, Any]]) -> dict[str, Any]:
     counts: Counter[str] = Counter()

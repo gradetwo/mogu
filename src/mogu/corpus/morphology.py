@@ -208,6 +208,25 @@ def _pt(v: Any) -> list[float] | None:
 
 
 def _stroke_points_compact(st: dict[str, Any]) -> tuple[list[list[float]], list[float]]:
+    """Return the best available ordered centreline for morphology metrics.
+
+    Stage 1 emits both a 2-4 point RDP ``centerline_simplified`` (exposed as
+    entry/body/exit) and a dense 32-point ``centerline_fine``.  Reading only
+    entry+body_samples+exit collapsed curvature/turn angles to 2-3 segments and
+    massively distorted curvature, turn counts and entry/exit angles.  Prefer the
+    dense fine centreline whenever present; fall back to simplified then legacy
+    entry/body/exit.  Returned body is the interior polyline used by angle checks.
+    """
+    for key in ("centerline_fine", "centerline_simplified"):
+        raw = st.get(key)
+        if isinstance(raw, list) and len(raw) >= 2:
+            pts = [_pt(p) for p in raw]
+            pts = [p for p in pts if p is not None]
+            if len(pts) >= 2:
+                if key == "centerline_fine" and len(pts) >= 8:
+                    pts = _smooth_polyline_tri5(pts)
+                body = pts[1:-1] if len(pts) >= 3 else []
+                return pts, body
     entry = _pt(st.get("entry_pt"))
     exit_ = _pt(st.get("exit_pt"))
     body = [_pt(p) for p in (st.get("body_samples") or [])]
@@ -219,6 +238,31 @@ def _stroke_points_compact(st: dict[str, Any]) -> tuple[list[list[float]], list[
     if exit_ is not None:
         pts.append(exit_)
     return pts, body
+
+
+def _smooth_polyline_tri5(pts: list[list[float]]) -> list[list[float]]:
+    """Light triangular [1,2,3,2,1]/9 smoothing for dense skeleton centreline.
+
+    512px Zhang-Suen skeletons carry 1px staircase jitter; differentiating a
+    32-point dense trace directly inflated curvature ~6x vs the true stroke arc.
+    Endpoints are preserved because entry/exit/tip metrics depend on them.
+    """
+    n = len(pts)
+    if n < 5:
+        return pts
+    k = (1.0, 2.0, 3.0, 2.0, 1.0)
+    denom = 9.0
+    # Preserve exact endpoints; smooth only interior samples.
+    out = [list(p) for p in pts]
+    for i in range(2, n - 2):
+        x = 0.0
+        y = 0.0
+        for j, w in enumerate(k):
+            q = pts[i - 2 + j]
+            x += w * q[0]
+            y += w * q[1]
+        out[i] = [x / denom, y / denom]
+    return out
 
 
 def _pressure_env(st: dict[str, Any]) -> list[float]:
