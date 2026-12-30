@@ -410,3 +410,210 @@ def test_style_fit_cache_key_includes_program_fingerprint(tmp_path: Path) -> Non
     assert out1 is not None and out2 is not None
     assert (st1, st2) == ("applied", "applied")
     assert len(runner.calls) == 2
+
+
+def test_style_program_carries_extended_brush_and_advanced_priors() -> None:
+    from mogu.compose.style_program import merge_style_program_into_style_pack
+
+    sp = {
+        "created_from": {"glyph_count": 64},
+        "style_tokens": {
+            "global": {
+                "aspect_ratio": {"median": 0.91},
+                "zhonggong_ratio": {"median": 0.62},
+                "optical_centroid": {"median": [480.0, 515.0]},
+            },
+            "by_stroke_kind": {
+                "zhe_gou": {
+                    "n": 20,
+                    "thick_thin_ratio": {"median": 0.42},
+                    "entry_width_ratio": {"median": 1.15},
+                    "exit_width_ratio": {"median": 0.35},
+                    "chord_angle_deg": {"median": 38.0},
+                    "width_mean_em": {"median": 76.0},
+                    "arc_chord_ratio": {"median": 1.08},
+                    "dryness_mean": {"median": 0.31},
+                    "flying_silk_strength": {"median": 0.22},
+                    "face_asymmetry_abs": {"median": 0.12},
+                    "nib_angle_deg": {"median": 52.0, "identified_rate": 0.8},
+                    "nib_ar": {"median": 0.72, "identified_rate": 0.8},
+                    "entry_style": {"lufeng": 0.7, "cangfeng": 0.3},
+                    "exit_style": {"chufeng": 0.8, "huifeng": 0.2},
+                    "corner_style": {"round": 0.6, "square_chisel": 0.4},
+                    "edge_mode": {"smooth": 0.75, "rough": 0.25},
+                    "face_state": {"cefeng": 0.65, "zhongfeng": 0.35},
+                }
+            },
+            "advanced": {
+                "by_stroke_kind": {
+                    "zhe_gou": {
+                        "log_width_legendre": [{"median": v} for v in (0.1, 0.2, 0.3, 0.4, 0.5)],
+                        "asymmetry_legendre": [{"median": v} for v in (-0.1, 0.0, 0.05, 0.02, -0.01)],
+                        "curvature_legendre": [{"median": v} for v in (0.2, -0.3, 0.1, 0.0, 0.05)],
+                    }
+                }
+            },
+        },
+    }
+    prog = compile_style_program(sp, master_id="m_ext", script="shoujin")
+    assert program_byte_size(prog) < 4096
+    prim = prog["stroke_primitives"]["zhe"]
+    assert prim["width"] == 76.0
+    assert prim["dry"] == 0.31
+    assert prim["silk"] == 0.22
+    assert prim["nib_angle"] == 52.0
+    assert prim["nib_rate"] == 0.8
+    assert prim["entry_style"]["lufeng"] == 0.7
+    assert prim["advanced"]["logw"] == [0.1, 0.2, 0.3, 0.4, 0.5]
+    assert prog["global"]["aspect_ratio"] == 0.91
+    assert prog["global"]["optical_centroid"] == [480.0, 515.0]
+
+    sparse = {"style_tokens": {"by_stroke_kind": {"zhe_gou": {
+        "n": 2,
+        "thick_thin_ratio": {"median": 0.99},
+    }}}}
+    merged = merge_style_program_into_style_pack(sparse, prog)
+    tok = merged["style_tokens"]["by_stroke_kind"]["zhe"]
+    assert tok["thick_thin_ratio"]["median"] == 0.99  # measured value wins
+    assert tok["width_mean_em"]["median"] == 76.0
+    assert tok["dryness_mean"]["median"] == 0.31
+    assert tok["entry_style"] == {"lufeng": 0.7, "cangfeng": 0.3}
+    assert tok["corner_style"] == {"round": 0.6, "square_chisel": 0.4}
+    assert tok["nib_angle_deg"]["identified_rate"] == 0.8
+    adv = merged["style_tokens"]["advanced"]["by_stroke_kind"]["zhe"]
+    assert [item["median"] for item in adv["log_width_legendre"]] == [0.1, 0.2, 0.3, 0.4, 0.5]
+    gtok = merged["style_tokens"]["global"]
+    assert gtok["aspect_ratio"]["median"] == 0.91
+    assert gtok["optical_centroid"]["median"] == [480.0, 515.0]
+    # Repeated merge remains idempotent and keeps the program fingerprint.
+    merged2 = merge_style_program_into_style_pack(merged, prog)
+    assert merged2["style_program_fingerprint"] == merged["style_program_fingerprint"]
+
+
+def test_adapt_style_program_shrinks_extended_primitives_and_global_priors() -> None:
+    base = {
+        "master_id": "base", "script": "running", "display_name": "base running",
+        "posture": {"global_tilt_deg": 0.0},
+        "bowing": {"median": 0.0, "mad": 0.0},
+        "global": {"aspect_ratio": 1.0, "zhonggong_ratio": 0.5},
+        "stroke_primitives": {
+            "heng": {
+                "thick_thin": 0.4, "entry_w": 0.8, "exit_w": 0.8, "angle": -5.0,
+                "width": 80.0, "dry": 0.2, "silk": 0.2,
+                "entry_style": {"lufeng": 0.8, "cangfeng": 0.2},
+                "advanced": {"logw": [0.1, 0.2, 0.3, 0.4, 0.5]},
+                "n": 100,
+            }
+        },
+    }
+    target = {
+        "display_name": "tiny running",
+        "created_from": {"glyph_count": 100},
+        "style_tokens": {
+            "global": {"aspect_ratio": {"median": 1.1}, "zhonggong_ratio": {"median": 0.6}},
+            "by_stroke_kind": {
+                "heng": {
+                    "n": 100,
+                    "thick_thin_ratio": {"median": 0.6},
+                    "entry_width_ratio": {"median": 1.0},
+                    "exit_width_ratio": {"median": 0.6},
+                    "chord_angle_deg": {"median": 5.0},
+                    "width_mean_em": {"median": 100.0},
+                    "dryness_mean": {"median": 0.4},
+                    "flying_silk_strength": {"median": 0.4},
+                    "entry_style": {"lufeng": 0.2, "cangfeng": 0.8},
+                }
+            },
+            "advanced": {
+                "by_stroke_kind": {
+                    "heng": {
+                        "log_width_legendre": [{"median": v} for v in (0.2, 0.4, 0.6, 0.8, 1.0)],
+                    }
+                }
+            },
+        },
+    }
+    adapted, deltas, _ = adapt_style_program_residual(base, target, target_master_id="t", shrinkage_k=100.0)
+    assert adapted["shrinkage_alpha"] == 0.5
+    assert adapted["display_name"] == "tiny running"
+    heng = adapted["stroke_primitives"]["heng"]
+    # Both sides have n=100 -> a_k = 100/(100+40) = 0.7143; residual is shrunk.
+    assert 0.4 < heng["width"] < 100.0
+    assert 0.2 < heng["dry"] < 0.4
+    assert 0.2 < heng["silk"] < 0.4
+    assert heng["entry_style"]["cangfeng"] > 0.2
+    assert heng["entry_style"]["lufeng"] < 0.8
+    assert [round(v, 1) for v in heng["advanced"]["logw"]] == [0.2, 0.3, 0.5, 0.7, 0.9]
+    assert deltas["global"]["aspect_ratio"] == 0.05
+    assert adapted["global"]["aspect_ratio"] == 1.05
+
+
+def test_adapted_program_supersedes_noisy_target_style_pack_fields() -> None:
+    from mogu.compose.style_program import merge_style_program_into_style_pack
+
+    base = {
+        "schema_version": "style-program/1.0",
+        "master_id": "base", "script": "running", "glyph_count": 900,
+        "posture": {"top_bottom_ratio": 0.95, "left_right_taper": 0.90, "global_tilt_deg": -1.0},
+        "bowing": {"median": 0.01, "mad": 0.04},
+        "global": {"aspect_ratio": 0.95, "zhonggong_ratio": 0.60, "optical_centroid": [490.0, 500.0]},
+        "stroke_primitives": {
+            "heng": {
+                "thick_thin": 0.40, "entry_w": 0.80, "exit_w": 0.80, "angle": -5.0,
+                "width": 80.0, "dry": 0.20, "silk": 0.30,
+                "entry_style": {"lufeng": 0.8, "cangfeng": 0.2},
+                "advanced": {"logw": [0.1, 0.2, 0.3, 0.4, 0.5]},
+                "n": 900,
+            }
+        },
+    }
+    target = {
+        "created_from": {"glyph_count": 20},
+        "posture_cage": {
+            "tl": [0.0, 0.0], "tr": [0.0, 0.0], "br": [0.0, 0.0], "bl": [0.0, 0.0],
+            "top_bottom_ratio": 1.20, "left_right_taper": 1.30, "global_tilt_deg": 4.0,
+            "sample_count": 20,
+        },
+        "arch_bowing_coeff": {"median": -0.05, "mad": 0.10, "q10": -0.2, "q90": 0.1},
+        "style_tokens": {
+            "global": {"aspect_ratio": {"median": 1.20}, "zhonggong_ratio": {"median": 0.40}},
+            "by_stroke_kind": {
+                "heng": {
+                    "n": 20,
+                    "thick_thin_ratio": {"median": 0.80},
+                    "entry_width_ratio": {"median": 0.40},
+                    "exit_width_ratio": {"median": 1.20},
+                    "chord_angle_deg": {"median": 8.0},
+                    "width_mean_em": {"median": 120.0},
+                    "dryness_mean": {"median": 0.50},
+                    "flying_silk_strength": {"median": 0.60},
+                    "entry_style": {"lufeng": 0.1, "cangfeng": 0.9},
+                    "entry_style_posterior": {"mean": {"lufeng": 0.1, "cangfeng": 0.9}, "alpha": 20.0},
+                }
+            },
+            "advanced": {
+                "by_stroke_kind": {
+                    "heng": {"log_width_legendre": [{"median": v} for v in (0.9, 0.9, 0.9, 0.9, 0.9)]}
+                }
+            },
+        },
+    }
+    adapted, _deltas, _ = adapt_style_program_residual(
+        base, target, target_master_id="target", shrinkage_k=80.0
+    )
+    merged = merge_style_program_into_style_pack(target, adapted)
+    tok = merged["style_tokens"]["by_stroke_kind"]["heng"]
+    # Adapted shrunk values supersede noisy measured values from the small master.
+    assert 0.40 < tok["thick_thin_ratio"]["median"] < 0.80
+    assert 0.40 < tok["entry_width_ratio"]["median"] < 0.80
+    assert 80.0 < tok["width_mean_em"]["median"] < 120.0
+    assert 0.20 < tok["dryness_mean"]["median"] < 0.50
+    assert tok["entry_style"]["cangfeng"] < 0.9
+    assert tok["entry_style_posterior"]["mean"] == tok["entry_style"]
+    adv = merged["style_tokens"]["advanced"]["by_stroke_kind"]["heng"]
+    assert all(item["median"] < 0.9 for item in adv["log_width_legendre"])
+    assert 0.95 < merged["posture_cage"]["top_bottom_ratio"] < 1.20
+    assert merged["posture_cage"]["tl"] == [0.0, 0.0]  # measured cage corners preserved
+    assert -0.05 < merged["arch_bowing_coeff"]["median"] < 0.01
+    assert merged["arch_bowing_coeff"]["q10"] == -0.2
+    assert 0.95 < merged["style_tokens"]["global"]["aspect_ratio"]["median"] < 1.20

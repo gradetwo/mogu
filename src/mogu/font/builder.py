@@ -1879,6 +1879,10 @@ def build_ttf_font(
                 style_program_manifest["stroke_kinds"] = sorted(
                     (_prog_for_prior.get("stroke_primitives") or {}).keys()
                 )
+                if _prog_for_prior.get("base_master_id") or _prog_for_prior.get("shrinkage_alpha") is not None:
+                    style_program_manifest["adapted"] = True
+                    style_program_manifest["base_master_id"] = _prog_for_prior.get("base_master_id")
+                    style_program_manifest["shrinkage_alpha"] = _prog_for_prior.get("shrinkage_alpha")
             except Exception as exc:  # noqa: BLE001
                 logger.debug("style_program merge skipped: %s", exc)
         brush_prior = derive_brush_prior(_sp_for_prior, cfg.paths.layer1_dir, _sc_for_prior)

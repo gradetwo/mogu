@@ -1,15 +1,16 @@
 """Compact executable style program ('reflex cache') and residual adaptation.
 
 Inspired by heuristic program search: compile a bulky master style_pack.json
-(1-2 MB) into a tiny deterministic JSON program (~1-2 KB) capturing only the
-actionable stroke/posture/curvature primitives, and adapt small-sample masters
-by computing residual deltas against a large same-script base program.
+(1-2 MB) into a compact deterministic JSON program (typically a few KB) capturing
+the actionable stroke/posture/curvature/advanced-shape primitives, and adapt
+small-sample masters by computing residual deltas against a large same-script base program.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,36 @@ _KIND_ALIASES = {
     "heng_zhe_gou": "zhe", "shu_wan_gou": "zhe", "shu_gou": "zhe",
     "heng_gou": "zhe", "lian": "heng",
 }
+# Numeric brush primitives carried in the compact program.  Existing four
+# fields keep their short names for backward compatibility; the rest preserve
+# measured width/dryness/silk/nib/arc information that request_builder and
+# brush_prior already consume from full style packs.
+_NUMERIC_FIELDS: tuple[tuple[str, str], ...] = (
+    ("thick_thin", "thick_thin_ratio"),
+    ("entry_w", "entry_width_ratio"),
+    ("exit_w", "exit_width_ratio"),
+    ("angle", "chord_angle_deg"),
+    ("width", "width_mean_em"),
+    ("length", "length_em"),
+    ("arc", "arc_chord_ratio"),
+    ("dry", "dryness_mean"),
+    ("silk", "flying_silk_strength"),
+    ("face_asym", "face_asymmetry_abs"),
+    ("nib_angle", "nib_angle_deg"),
+    ("nib_ar", "nib_ar"),
+)
+_NUMERIC_KEYS: tuple[str, ...] = tuple(k for k, _ in _NUMERIC_FIELDS)
+_DISTRIBUTION_FIELDS: tuple[str, ...] = (
+    "entry_style", "exit_style", "corner_style", "edge_mode", "face_state",
+)
+_ADVANCED_FIELDS: tuple[tuple[str, str], ...] = (
+    ("logw", "log_width_legendre"),
+    ("asym", "asymmetry_legendre"),
+    ("curv", "curvature_legendre"),
+)
+_GLOBAL_FIELDS: tuple[str, ...] = (
+    "aspect_ratio", "zhonggong_ratio", "ink_fill_ratio", "bbox_area_ratio",
+)
 
 
 def _round_val(v: Any, ndigits: int = 4) -> float:
@@ -40,7 +71,9 @@ def _median(v: Any) -> float | None:
 
 
 def _glyph_count(style_pack: dict[str, Any]) -> int:
-    cf = style_pack.get("created_from") or {}
+    cf = style_pack.get("created_from")
+    if not isinstance(cf, dict):
+        cf = {}
     candidates = [cf.get("glyph_count"), style_pack.get("effective_sample_size")]
     ss = style_pack.get("sample_size")
     if isinstance(ss, dict):
@@ -57,20 +90,52 @@ def _glyph_count(style_pack: dict[str, Any]) -> int:
     return 0
 
 
+def _style_dist_mean(tok: dict[str, Any], field: str) -> dict[str, Any]:
+    post = tok.get(f"{field}_posterior")
+    if isinstance(post, dict):
+        mean = post.get("mean")
+        if isinstance(mean, dict) and mean:
+            return mean
+    dist = tok.get(field)
+    return dist if isinstance(dist, dict) else {}
+
+
+def _lookup_alias_kind(mapping: Any, raw_kind: str) -> dict[str, Any] | None:
+    if not isinstance(mapping, dict):
+        return None
+    if isinstance(mapping.get(raw_kind), dict):
+        return mapping[raw_kind]
+    canon = _KIND_ALIASES.get(raw_kind.strip().lower(), raw_kind.strip().lower())
+    if isinstance(mapping.get(canon), dict):
+        return mapping[canon]
+    for alias, target in _KIND_ALIASES.items():
+        if target == canon and isinstance(mapping.get(alias), dict):
+            return mapping[alias]
+    return None
+
+
 def compile_style_program(
     style_pack: dict[str, Any],
     *,
     master_id: str,
     script: str,
 ) -> dict[str, Any]:
-    """Compile a full style_pack dict into a compact ~1.5 KB style_program."""
+    """Compile a full style_pack dict into a compact deterministic style_program.
+
+    The program carries all actionable stroke/posture/curvature primitives that
+    downstream request_builder/brush_prior consume (measured widths, dryness,
+    flying-silk, nib angle/AR, endpoint style distributions, advanced Legendre
+    profiles, global proportions and posture/bowing) so low-sample masters and
+    style-pack-less builds do not silently fall back to flat script defaults.
+    """
     cage = style_pack.get("posture_cage") or {}
     bow = style_pack.get("arch_bowing_coeff") or {}
-    bsk = (style_pack.get("style_tokens") or {}).get("by_stroke_kind") or {}
+    tokens_in = style_pack.get("style_tokens") if isinstance(style_pack.get("style_tokens"), dict) else {}
+    bsk = tokens_in.get("by_stroke_kind") or {}
 
     # Merge alias stroke tokens (e.g. shoujin ``zhe_gou``) into the canonical
     # token vocabulary so primitives are not silently dropped or split.
-    merged_kinds: dict[str, list[tuple[dict[str, Any], float]]] = {}
+    merged_kinds: dict[str, list[tuple[str, dict[str, Any], float]]] = {}
     for raw_kind, tok in bsk.items():
         if not isinstance(tok, dict):
             continue
@@ -81,44 +146,156 @@ def compile_style_program(
             n_tok = max(0.0, float(tok.get("n", 0) or 0))
         except (TypeError, ValueError):
             n_tok = 0.0
-        merged_kinds.setdefault(kind, []).append((tok, n_tok))
+        merged_kinds.setdefault(kind, []).append((str(raw_kind).strip().lower(), tok, n_tok))
 
-    def _weighted(field: str, key: str | None = None) -> float | None:
+    def _weighted(kind: str, src_key: str) -> float | None:
         vals: list[tuple[float, float]] = []
-        for tok, n_tok in merged_kinds.get(field, []):
-            raw = tok.get(key or field)
-            if raw is None and key == "chord_angle_deg":
+        for _raw_kind, tok, n_tok in merged_kinds.get(kind, []):
+            raw = tok.get(src_key)
+            if raw is None and src_key == "chord_angle_deg":
                 raw = tok.get("angle_deg")
+            if raw is None:
+                continue
+            if src_key in ("nib_angle_deg", "nib_ar") and isinstance(raw, dict):
+                try:
+                    if float(raw.get("identified_rate", 1.0) or 0.0) <= 0.0:
+                        continue
+                except (TypeError, ValueError):
+                    continue
             if isinstance(raw, dict):
                 raw = raw.get("median", raw.get("angle_deg"))
             val = _median(raw)
-            if val is not None:
-                vals.append((val, max(1.0, n_tok)))
+            if val is None or not math.isfinite(val):
+                continue
+            if src_key == "nib_ar" and not (0.25 <= val <= 1.0):
+                continue
+            vals.append((val, max(1.0, n_tok)))
         if not vals:
             return None
         sw = sum(w for _, w in vals)
         return _round_val(sum(v * w for v, w in vals) / sw)
+
+    def _weighted_dist(kind: str, field: str) -> dict[str, float] | None:
+        merged: dict[str, float] = {}
+        sw_sum = 0.0
+        for _raw_kind, tok, n_tok in merged_kinds.get(kind, []):
+            dist = _style_dist_mean(tok, field)
+            if not dist:
+                continue
+            w = max(1.0, n_tok)
+            sw_sum += w
+            for raw_label, raw_prob in dist.items():
+                lbl = str(raw_label).strip().lower()
+                if not lbl:
+                    continue
+                try:
+                    prob = float(raw_prob)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(prob) and prob > 0.0:
+                    merged[lbl] = merged.get(lbl, 0.0) + prob * w
+        total = sum(merged.values())
+        if total <= 0.0:
+            return None
+        # Keep the dominant mass only: top-4 labels with >=1% share, renormalised.
+        ranked = sorted(merged.items(), key=lambda kv: kv[1], reverse=True)[:4]
+        kept = [(k, v / total) for k, v in ranked if v / total >= 0.01]
+        if not kept:
+            return None
+        kept_sum = sum(v for _, v in kept) or 1.0
+        return {k: round(v / kept_sum, 3) for k, v in kept}
+
+    def _advanced(kind: str) -> dict[str, list[float]]:
+        adv_map = (tokens_in.get("advanced") or {}).get("by_stroke_kind") if isinstance(tokens_in.get("advanced"), dict) else None
+        if not isinstance(adv_map, dict):
+            return {}
+        out: dict[str, list[float]] = {}
+        for out_key, src_key in _ADVANCED_FIELDS:
+            vals_acc: list[tuple[list[float], float]] = []
+            seen_raw: set[str] = set()
+            candidates = [(rk, tok, n_tok) for rk, tok, n_tok in merged_kinds.get(kind, [])]
+            for raw_kind, tok, n_tok in candidates:
+                # Prefer the exact raw alias advanced entry; fall back to canonical.
+                adv_tok = _lookup_alias_kind(adv_map, raw_kind)
+                if adv_tok is None:
+                    continue
+                key_id = str(id(adv_tok))
+                if key_id in seen_raw:
+                    continue
+                seen_raw.add(key_id)
+                raw = adv_tok.get(src_key)
+                if not isinstance(raw, list) or len(raw) < 5:
+                    continue
+                coefs: list[float] = []
+                for item in raw[:5]:
+                    m = _median(item)
+                    if m is None or not math.isfinite(m):
+                        coefs = []
+                        break
+                    coefs.append(float(m))
+                if len(coefs) == 5:
+                    vals_acc.append((coefs, max(1.0, n_tok)))
+            if not vals_acc:
+                continue
+            sw = sum(w for _, w in vals_acc)
+            out[out_key] = [round(sum(c[i] * w for c, w in vals_acc) / sw, 4) for i in range(5)]
+        return out
 
     stroke_primitives: dict[str, dict[str, Any]] = {}
     for k in _CORE_STROKE_KINDS:
         entries = merged_kinds.get(k) or []
         if not entries:
             continue
-        n_sum = int(sum(n for _, n in entries))
+        n_sum = int(sum(n for _, _, n in entries))
         prim: dict[str, Any] = {}
-        for out_key, src_key in (
-            ("thick_thin", "thick_thin_ratio"),
-            ("entry_w", "entry_width_ratio"),
-            ("exit_w", "exit_width_ratio"),
-            ("angle", "chord_angle_deg"),
-        ):
+        for out_key, src_key in _NUMERIC_FIELDS:
             val = _weighted(k, src_key)
             if val is not None:
                 prim[out_key] = val
+        # Record how often nib identification actually succeeded so consumers do
+        # not treat copied nib medians as fully observed when identified_rate=0.
+        nib_rates: list[tuple[float, float]] = []
+        for _raw_kind, tok, n_tok in entries:
+            for nk in ("nib_angle_deg", "nib_ar"):
+                raw = tok.get(nk)
+                if isinstance(raw, dict) and _median(raw) is not None:
+                    try:
+                        rate = float(raw.get("identified_rate", 1.0) or 0.0)
+                    except (TypeError, ValueError):
+                        rate = 0.0
+                    if rate > 0.0:
+                        nib_rates.append((min(1.0, rate), max(1.0, n_tok)))
+        if nib_rates:
+            sw = sum(w for _, w in nib_rates)
+            prim["nib_rate"] = round(sum(r * w for r, w in nib_rates) / sw, 4)
+        for field in _DISTRIBUTION_FIELDS:
+            dist = _weighted_dist(k, field)
+            if dist:
+                prim[field] = dist
+        adv = _advanced(k)
+        if adv:
+            prim["advanced"] = adv
         prim["n"] = n_sum
         stroke_primitives[k] = prim
 
-    return {
+    global_out: dict[str, Any] = {}
+    global_tokens = tokens_in.get("global") if isinstance(tokens_in.get("global"), dict) else {}
+    for field in _GLOBAL_FIELDS:
+        val = _median(global_tokens.get(field))
+        if val is not None and math.isfinite(val):
+            global_out[field] = round(val, 4)
+    oc = global_tokens.get("optical_centroid")
+    if isinstance(oc, dict):
+        oc = oc.get("median")
+    if isinstance(oc, (list, tuple)) and len(oc) >= 2:
+        try:
+            cx, cy = float(oc[0]), float(oc[1])
+            if math.isfinite(cx) and math.isfinite(cy):
+                global_out["optical_centroid"] = [round(cx, 4), round(cy, 4)]
+        except (TypeError, ValueError):
+            pass
+
+    program: dict[str, Any] = {
         "schema_version": "style-program/1.0",
         "master_id": master_id,
         "display_name": str(style_pack.get("display_name") or style_pack.get("style_id") or master_id),
@@ -135,7 +312,9 @@ def compile_style_program(
         },
         "stroke_primitives": stroke_primitives,
     }
-
+    if global_out:
+        program["global"] = global_out
+    return program
 
 def load_style_program(cache_root: Path, master_id: str) -> dict[str, Any] | None:
     """Read a cached ``<master>_style_program.json``; return None when unavailable."""
@@ -155,11 +334,13 @@ def merge_style_program_into_style_pack(
 ) -> dict[str, Any]:
     """Merge compact style-program primitives into a full style pack (copy).
 
-    Existing measured tokens always win; the program fills only absent per-kind
-    tokens/fields and supplies canonical alias kinds such as ``zhe``.  When no
-    style pack exists at all, a minimal token-only pack is synthesized so brush
-    priors can still consume the compiled program instead of falling back to
-    flat script defaults.
+    For a raw compiled program, existing measured tokens win and the program
+    only fills absent per-kind tokens/fields while supplying canonical alias
+    kinds such as ``zhe``.  For a residual-adapted program (small-sample master
+    shrunk toward a larger same-script base), its adapted numeric/style/global
+    values supersede the noisy target measurements.  When no style pack exists
+    at all, a minimal token-only pack is synthesized so brush priors can still
+    consume the compiled program instead of falling back to flat script defaults.
     """
     if not isinstance(program, dict) or not isinstance(program.get("stroke_primitives"), dict):
         return style_pack if isinstance(style_pack, dict) else {}
@@ -176,12 +357,23 @@ def merge_style_program_into_style_pack(
         for k, v in (bsk_in.items() if isinstance(bsk_in, dict) else [])
     }
     program_prims = program.get("stroke_primitives") or {}
-    field_map = (
-        ("thick_thin", "thick_thin_ratio"),
-        ("entry_w", "entry_width_ratio"),
-        ("exit_w", "exit_width_ratio"),
-        ("angle", "chord_angle_deg"),
+    # A residual-adapted program is a shrunk Bayesian estimate for a small-sample
+    # master: its numeric/style fields must supersede the noisy raw measurements
+    # already present in that master's style pack.  Raw compiled programs only
+    # fill missing fields so measured values always win.
+    is_adapted = (
+        str(program.get("schema_version") or "").startswith("style-program-adapted")
+        or program.get("base_master_id") is not None
+        or program.get("shrinkage_alpha") is not None
     )
+    field_map = _NUMERIC_FIELDS
+    adv_in = tokens.get("advanced")
+    adv_by_kind = (
+        dict((adv_in or {}).get("by_stroke_kind") or {})
+        if isinstance(adv_in, dict) and isinstance((adv_in or {}).get("by_stroke_kind"), dict)
+        else {}
+    )
+    adv_changed = False
     for raw_kind, prim in program_prims.items():
         if not isinstance(prim, dict):
             continue
@@ -197,19 +389,90 @@ def merge_style_program_into_style_pack(
                     break
         if target is None:
             target = {}
+        prog_n = int(prim.get("n", 0) or 0) if isinstance(prim.get("n", 0), (int, float)) else 0
         for prog_key, token_key in field_map:
-            if target.get(token_key) is None:
+            if target.get(token_key) is None or is_adapted:
                 try:
                     val = float(prim.get(prog_key))
                 except (TypeError, ValueError):
                     continue
-                if val == val:
-                    target[token_key] = {"median": round(val, 4), "source": "style_program"}
+                if math.isfinite(val):
+                    stat: dict[str, Any] = {
+                        "median": round(val, 4),
+                        "source": "style_program",
+                        "n": prog_n,
+                    }
+                    if prog_key in ("nib_angle", "nib_ar"):
+                        rate = prim.get("nib_rate")
+                        stat["identified_rate"] = (
+                            round(float(rate), 4) if isinstance(rate, (int, float)) else 1.0
+                        )
+                    target[token_key] = stat
+        for dist_key in _DISTRIBUTION_FIELDS:
+            if not is_adapted and isinstance(target.get(dist_key), dict) and target.get(dist_key):
+                continue
+            dist = prim.get(dist_key)
+            if not isinstance(dist, dict) or not dist:
+                continue
+            clean: dict[str, float] = {}
+            for lbl, prob in dist.items():
+                try:
+                    fp = float(prob)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fp) and fp > 0.0:
+                    clean[str(lbl)] = round(fp, 4)
+            if clean:
+                target[dist_key] = clean
+                # Consumers prefer the hierarchical posterior mean for entry/exit
+                # styles; keep it in sync when an adapted distribution overrides.
+                if is_adapted and dist_key in ("entry_style", "exit_style"):
+                    post_key = f"{dist_key}_posterior"
+                    post = target.get(post_key)
+                    if isinstance(post, dict):
+                        post = dict(post)
+                        post["mean"] = clean
+                        post["source"] = "style_program_adapted"
+                        target[post_key] = post
+        adv_prim = prim.get("advanced") if isinstance(prim.get("advanced"), dict) else {}
+        if adv_prim:
+            adv_tok = (
+                dict(adv_by_kind.get(kind))
+                if isinstance(adv_by_kind.get(kind), dict)
+                else {}
+            )
+            adv_tok_changed = False
+            for short_key, full_key in _ADVANCED_FIELDS:
+                coefs = adv_prim.get(short_key)
+                if not isinstance(coefs, list) or len(coefs) < 5:
+                    continue
+                existing = adv_tok.get(full_key)
+                if not is_adapted and isinstance(existing, list) and len(existing) >= 5:
+                    continue
+                entries: list[dict[str, Any]] = []
+                for val in coefs[:5]:
+                    try:
+                        fv = float(val)
+                    except (TypeError, ValueError):
+                        entries = []
+                        break
+                    if not math.isfinite(fv):
+                        entries = []
+                        break
+                    entries.append({"median": round(fv, 4), "n": prog_n, "source": "style_program"})
+                if len(entries) == 5:
+                    adv_tok[full_key] = entries
+                    adv_tok_changed = True
+            if adv_tok_changed:
+                adv_by_kind[kind] = adv_tok
+                adv_changed = True
+                for existing_kind in list(bsk.keys()):
+                    if existing_kind == kind:
+                        continue
+                    if _KIND_ALIASES.get(existing_kind.strip().lower(), existing_kind.strip().lower()) == kind:
+                        adv_by_kind[existing_kind] = adv_tok
         if not target.get("n"):
-            try:
-                target["n"] = int(prim.get("n", 0) or 0)
-            except (TypeError, ValueError):
-                target["n"] = 0
+            target["n"] = prog_n
         bsk[kind] = target
         # Keep alias keys pointing at the same enriched token so repeated merges
         # never leave a stale alias copy behind.
@@ -219,6 +482,12 @@ def merge_style_program_into_style_pack(
             if _KIND_ALIASES.get(existing_kind.strip().lower(), existing_kind.strip().lower()) == kind:
                 bsk[existing_kind] = target
     tokens["by_stroke_kind"] = bsk
+    if adv_changed:
+        if not isinstance(adv_in, dict):
+            adv_in = {}
+        adv_out = dict(adv_in)
+        adv_out["by_stroke_kind"] = adv_by_kind
+        tokens["advanced"] = adv_out
     base["style_tokens"] = tokens
     # Fill global posture/bowing priors when the full style pack lacks them so
     # request_builder/yanshi can consume the compact program's global geometry.
@@ -229,7 +498,7 @@ def merge_style_program_into_style_pack(
     else:
         bow_raw = dict(bow_raw)
     for bk in ("median", "mad"):
-        if bow_raw.get(bk) is None and bow_prog.get(bk) is not None:
+        if (bow_raw.get(bk) is None or is_adapted) and bow_prog.get(bk) is not None:
             try:
                 bow_raw[bk] = round(float(bow_prog[bk]), 4)
                 bow_raw.setdefault("source", "style_program")
@@ -246,7 +515,7 @@ def merge_style_program_into_style_pack(
             cage[ck] = [0.0, 0.0]
             cage_changed = True
     for pk in ("top_bottom_ratio", "left_right_taper", "global_tilt_deg"):
-        if cage.get(pk) is None and posture_prog.get(pk) is not None:
+        if (cage.get(pk) is None or is_adapted) and posture_prog.get(pk) is not None:
             try:
                 cage[pk] = round(float(posture_prog[pk]), 3 if pk == "global_tilt_deg" else 4)
                 cage_changed = True
@@ -262,6 +531,38 @@ def merge_style_program_into_style_pack(
         if "source" not in cage and not isinstance(cage_in, dict):
             cage["source"] = "style_program"
         base["posture_cage"] = cage
+    global_prog = program.get("global") if isinstance(program.get("global"), dict) else {}
+    if global_prog:
+        tokens_now = base.get("style_tokens") if isinstance(base.get("style_tokens"), dict) else {}
+        tokens_now = dict(tokens_now)
+        gtokens_in = tokens_now.get("global")
+        gtokens = dict(gtokens_in) if isinstance(gtokens_in, dict) else {}
+        glyph_n = int(program.get("glyph_count") or 0) if isinstance(program.get("glyph_count"), (int, float)) else 0
+        for gk in _GLOBAL_FIELDS:
+            if gtokens.get(gk) is not None and not is_adapted:
+                continue
+            try:
+                val = float(global_prog.get(gk))
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(val):
+                gtokens[gk] = {"median": round(val, 4), "source": "style_program", "n": glyph_n}
+        oc = global_prog.get("optical_centroid")
+        if (gtokens.get("optical_centroid") is None or is_adapted) and isinstance(oc, (list, tuple)) and len(oc) >= 2:
+            try:
+                cx, cy = float(oc[0]), float(oc[1])
+                if math.isfinite(cx) and math.isfinite(cy):
+                    prev_oc = gtokens.get("optical_centroid") if isinstance(gtokens.get("optical_centroid"), dict) else {}
+                    gtokens["optical_centroid"] = {
+                        "median": [round(cx, 4), round(cy, 4)],
+                        "mad": prev_oc.get("mad") if isinstance(prev_oc.get("mad"), (list, tuple)) else [0.0, 0.0],
+                        "source": "style_program",
+                        "n": glyph_n or prev_oc.get("n", 0),
+                    }
+            except (TypeError, ValueError):
+                pass
+        tokens_now["global"] = gtokens
+        base["style_tokens"] = tokens_now
     base["style_program_master_id"] = program.get("master_id")
     try:
         payload = json.dumps(program, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -294,11 +595,21 @@ def adapt_style_program_residual(
 
     posture_delta: dict[str, float] = {}
     adapted_posture: dict[str, float] = {}
-    for k, base_v in (base_program.get("posture") or {}).items():
-        tgt_v = float((raw_target.get("posture") or {}).get(k, base_v))
-        d = alpha * (tgt_v - float(base_v))
+    base_posture = base_program.get("posture") if isinstance(base_program.get("posture"), dict) else {}
+    target_posture = raw_target.get("posture") if isinstance(raw_target.get("posture"), dict) else {}
+    for k in sorted({*base_posture.keys(), *target_posture.keys()}):
+        b_raw = base_posture.get(k, target_posture.get(k, 0.0))
+        t_raw = target_posture.get(k, b_raw)
+        try:
+            base_v = float(b_raw)
+            tgt_v = float(t_raw)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(base_v) or not math.isfinite(tgt_v):
+            continue
+        d = alpha * (tgt_v - base_v)
         posture_delta[k] = round(d, 4)
-        adapted_posture[k] = round(float(base_v) + d, 4)
+        adapted_posture[k] = round(base_v + d, 4)
 
     bow_delta: dict[str, float] = {}
     adapted_bow: dict[str, float] = {}
@@ -313,11 +624,71 @@ def adapt_style_program_residual(
         bow_delta[k] = round(d, 4)
         adapted_bow[k] = round(base_v + d, 4)
 
+    def _blend_dist(base_d: Any, tgt_d: Any, a: float) -> dict[str, float] | None:
+        if not isinstance(base_d, dict) or not base_d:
+            if isinstance(tgt_d, dict) and tgt_d:
+                return {str(k): round(float(v), 4) for k, v in tgt_d.items()}
+            return None
+        if not isinstance(tgt_d, dict) or not tgt_d:
+            return {str(k): round(float(v), 4) for k, v in base_d.items()}
+        keys = {str(k) for k in base_d} | {str(k) for k in tgt_d}
+        out: dict[str, float] = {}
+        total = 0.0
+        for k in sorted(keys):
+            try:
+                bv = float(base_d.get(k, 0.0) or 0.0)
+                tv = float(tgt_d.get(k, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            val = max(0.0, (1.0 - a) * bv + a * tv)
+            if math.isfinite(val) and val > 0.0:
+                out[k] = val
+                total += val
+        if total <= 0.0:
+            return None
+        return {k: round(v / total, 4) for k, v in sorted(out.items())}
+
+    def _blend_advanced(base_a: Any, tgt_a: Any, a: float) -> dict[str, list[float]]:
+        if not isinstance(base_a, dict) and not isinstance(tgt_a, dict):
+            return {}
+        base_a = base_a if isinstance(base_a, dict) else {}
+        tgt_a = tgt_a if isinstance(tgt_a, dict) else {}
+        out: dict[str, list[float]] = {}
+        for short_key, _full_key in _ADVANCED_FIELDS:
+            bv_list = base_a.get(short_key)
+            tv_list = tgt_a.get(short_key)
+            b_ok = isinstance(bv_list, list) and len(bv_list) >= 5
+            t_ok = isinstance(tv_list, list) and len(tv_list) >= 5
+            if not b_ok and not t_ok:
+                continue
+            if b_ok and t_ok:
+                coefs: list[float] = []
+                for i in range(5):
+                    try:
+                        bv = float(bv_list[i])
+                        tv = float(tv_list[i])
+                    except (TypeError, ValueError):
+                        coefs = []
+                        break
+                    if not math.isfinite(bv) or not math.isfinite(tv):
+                        coefs = []
+                        break
+                    coefs.append(round(bv + a * (tv - bv), 4))
+                if len(coefs) == 5:
+                    out[short_key] = coefs
+            else:
+                src = tv_list if t_ok else bv_list
+                try:
+                    out[short_key] = [round(float(src[i]), 4) for i in range(5)]
+                except (TypeError, ValueError):
+                    pass
+        return out
+
     base_strokes = base_program.get("stroke_primitives") or {}
     target_strokes = raw_target.get("stroke_primitives") or {}
-    stroke_deltas: dict[str, dict[str, float]] = {}
-    adapted_strokes: dict[str, dict[str, float]] = {}
-    fields = ("thick_thin", "entry_w", "exit_w", "angle")
+    stroke_deltas: dict[str, dict[str, Any]] = {}
+    adapted_strokes: dict[str, dict[str, Any]] = {}
+    fields = _NUMERIC_KEYS
     for kind in sorted({*base_strokes.keys(), *target_strokes.keys()}):
         base_p = base_strokes.get(kind)
         tgt_p = target_strokes.get(kind)
@@ -325,30 +696,125 @@ def adapt_style_program_residual(
             # No base family prior for this kind (e.g. shoujin-only zhe_gou):
             # copy target primitives unchanged instead of dropping the kind.
             src = dict(tgt_p or {})
-            stroke_deltas[kind] = {f: 0.0 for f in fields}
-            adapted_strokes[kind] = {
-                **{f: round(float(src.get(f, 0.0)), 4) for f in fields},
-                "n": int(src.get("n", 0) or 0),
-            }
+            d_map: dict[str, Any] = {f: 0.0 for f in fields}
+            new_map: dict[str, Any] = {"n": int(src.get("n", 0) or 0)}
+            for f in fields:
+                if src.get(f) is not None:
+                    try:
+                        new_map[f] = round(float(src[f]), 4)
+                    except (TypeError, ValueError):
+                        pass
+            if src.get("nib_rate") is not None:
+                new_map["nib_rate"] = round(float(src["nib_rate"]), 4)
+            for dist_key in _DISTRIBUTION_FIELDS:
+                if isinstance(src.get(dist_key), dict) and src.get(dist_key):
+                    new_map[dist_key] = dict(src[dist_key])
+            adv = _blend_advanced({}, src.get("advanced"), 0.0)
+            if adv:
+                new_map["advanced"] = adv
+            stroke_deltas[kind] = d_map
+            adapted_strokes[kind] = new_map
             continue
         if tgt_p is None:
             tgt_p = base_p
+        n_tgt_kind = max(0, int((target_strokes.get(kind) or {}).get("n", 0) or 0))
         n_k = max(0, int(tgt_p.get("n", 0) or 0))
-        a_k = (n_k / (n_k + 40.0)) if n_k > 0 else alpha
-        d_map: dict[str, float] = {}
-        new_map: dict[str, float] = {"n": n_k}
+        a_k = (n_tgt_kind / (n_tgt_kind + 40.0)) if n_tgt_kind > 0 else (
+            (n_k / (n_k + 40.0)) if n_k > 0 else alpha
+        )
+        d_map = {}
+        new_map = {"n": n_k}
         for f in fields:
-            bv = float(base_p.get(f, 0.0))
-            tv = float(tgt_p.get(f, bv))
+            b_raw = base_p.get(f)
+            t_raw = tgt_p.get(f)
+            if b_raw is None and t_raw is None:
+                continue
+            if b_raw is None:
+                # Target-only primitive: no base family prior to shrink toward.
+                try:
+                    new_map[f] = round(float(t_raw), 4)
+                except (TypeError, ValueError):
+                    pass
+                continue
+            try:
+                bv = float(b_raw)
+            except (TypeError, ValueError):
+                continue
+            if t_raw is None:
+                new_map[f] = round(bv, 4)
+                continue
+            try:
+                tv = float(t_raw)
+            except (TypeError, ValueError):
+                tv = bv
             dv = a_k * (tv - bv)
             d_map[f] = round(dv, 4)
             new_map[f] = round(bv + dv, 4)
+        # Preserve nib identification confidence if either side carried it.
+        if base_p.get("nib_rate") is not None or tgt_p.get("nib_rate") is not None:
+            b_rate = float(base_p.get("nib_rate", 0.0) or 0.0)
+            t_rate = float(tgt_p.get("nib_rate", b_rate) or 0.0)
+            new_map["nib_rate"] = round(b_rate + a_k * (t_rate - b_rate), 4)
+        for dist_key in _DISTRIBUTION_FIELDS:
+            blended = _blend_dist(base_p.get(dist_key), tgt_p.get(dist_key), a_k)
+            if blended:
+                new_map[dist_key] = blended
+        adv = _blend_advanced(base_p.get("advanced"), tgt_p.get("advanced"), a_k)
+        if adv:
+            new_map["advanced"] = adv
         stroke_deltas[kind] = d_map
         adapted_strokes[kind] = new_map
+
+    global_delta: dict[str, float] = {}
+    adapted_global: dict[str, Any] = {}
+    base_glob = base_program.get("global") if isinstance(base_program.get("global"), dict) else {}
+    tgt_glob = raw_target.get("global") if isinstance(raw_target.get("global"), dict) else {}
+    for gk in _GLOBAL_FIELDS:
+        bv_raw = base_glob.get(gk)
+        tv_raw = tgt_glob.get(gk)
+        if bv_raw is None and tv_raw is None:
+            continue
+        try:
+            bv = float(bv_raw) if bv_raw is not None else None
+            tv = float(tv_raw) if tv_raw is not None else None
+        except (TypeError, ValueError):
+            continue
+        if bv is None and tv is not None and math.isfinite(tv):
+            adapted_global[gk] = round(tv, 4)
+        elif bv is not None and math.isfinite(bv):
+            if tv is None or not math.isfinite(tv):
+                adapted_global[gk] = round(bv, 4)
+            else:
+                d = alpha * (tv - bv)
+                global_delta[gk] = round(d, 4)
+                adapted_global[gk] = round(bv + d, 4)
+    b_oc = base_glob.get("optical_centroid")
+    t_oc = tgt_glob.get("optical_centroid")
+    if isinstance(b_oc, (list, tuple)) and len(b_oc) >= 2 and isinstance(t_oc, (list, tuple)) and len(t_oc) >= 2:
+        try:
+            bx, by = float(b_oc[0]), float(b_oc[1])
+            tx, ty = float(t_oc[0]), float(t_oc[1])
+            adapted_global["optical_centroid"] = [
+                round(bx + alpha * (tx - bx), 4),
+                round(by + alpha * (ty - by), 4),
+            ]
+        except (TypeError, ValueError):
+            pass
+    elif isinstance(t_oc, (list, tuple)) and len(t_oc) >= 2:
+        try:
+            adapted_global["optical_centroid"] = [round(float(t_oc[0]), 4), round(float(t_oc[1]), 4)]
+        except (TypeError, ValueError):
+            pass
+    elif isinstance(b_oc, (list, tuple)) and len(b_oc) >= 2:
+        try:
+            adapted_global["optical_centroid"] = [round(float(b_oc[0]), 4), round(float(b_oc[1]), 4)]
+        except (TypeError, ValueError):
+            pass
 
     adapted = {
         "schema_version": "style-program-adapted/1.0",
         "master_id": target_master_id,
+        "display_name": raw_target.get("display_name") or base_program.get("display_name") or target_master_id,
         "base_master_id": base_program.get("master_id"),
         "script": base_program.get("script"),
         "glyph_count": n_target,
@@ -358,7 +824,14 @@ def adapt_style_program_residual(
         "bowing": adapted_bow,
         "stroke_primitives": adapted_strokes,
     }
-    deltas = {"posture": posture_delta, "bowing": bow_delta, "stroke_primitives": stroke_deltas}
+    if adapted_global:
+        adapted["global"] = adapted_global
+    deltas = {
+        "posture": posture_delta,
+        "bowing": bow_delta,
+        "global": global_delta,
+        "stroke_primitives": stroke_deltas,
+    }
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return adapted, deltas, round(elapsed_ms, 3)
 
