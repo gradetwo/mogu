@@ -60,15 +60,23 @@ def test_brush_prior_applies_only_to_synthetic_uniform_strokes(tmp_path):
     }), encoding="utf-8")
     sp = {
         "master_id": "m_running",
+        "partial_evidence": {"metrics": {
+            "partial_dryness_mean": {"mean": 0.12, "n": 10},
+            "partial_flying_silk_mean": {"mean": 0.03, "n": 10},
+        }},
         "style_tokens": {"by_stroke_kind": {"heng": {
             "entry_style": {"huifeng": 0.6, "lufeng": 0.3, "cangfeng": 0.1},
             "exit_style": {"huifeng": 0.7, "lufeng": 0.2, "chufeng": 0.1},
+            "dryness_mean": {"median": 0.20},
+            "flying_silk_strength": {"median": 0.04},
         }}},
     }
     prior = derive_brush_prior(sp, l1, "running")
     kp = prior["by_kind"]["heng"]
     assert kp["entry_style"] == "lufeng"  # invalid exit-domain huifeng ignored
     assert kp["exit_style"] == "huifeng"
+    assert kp["dryness_mean"] == 0.20  # per-kind prior overrides global fallback
+    assert kp["flying_silk_strength"] == 0.04
 
     synth, real = _synthetic_ir(), _real_ir()
     out = apply_brush_prior_to_glyph_irs([synth, real], prior)
@@ -76,6 +84,28 @@ def test_brush_prior_applies_only_to_synthetic_uniform_strokes(tmp_path):
     assert out[0]["provenance"]["brush_prior_injected"] is True
     assert st_s["brush_prior_applied"] is True
     assert all(0.0 <= float(v) <= 1.0 for v in st_s["pressure_profile"])
+    assert len(st_s["brush_face_profile"]) == len(st_s["widths_em"])
+    assert all(-1.0 <= float(v) <= 1.0 for v in st_s["brush_face_profile"])
+    assert all(0.0 <= float(v) <= 1.0 for v in st_s["nib_flatness_profile"])
+    # Dry brush is deterministic and occasional: check over a synthetic batch.
+    batch = []
+    for i, ch in enumerate("永和山月风天九丽出欢书上下左右春夏秋冬东西南北"):
+        ir = _synthetic_ir()
+        ir["char"] = ch
+        batch.append(ir)
+    bout = apply_brush_prior_to_glyph_irs(batch, prior)
+    dry_hits = [g for g in bout if "dryness_profile" in g["strokes"][0]]
+    assert 3 <= len(dry_hits) <= len(batch) - 3
+    for g in dry_hits:
+        prof = g["strokes"][0]["dryness_profile"]
+        assert all(0.0 <= float(v) <= 1.0 for v in prof)
+        assert max(prof) > 0.18
+        assert g["strokes"][0]["flying_silk_strength"] == 0.04
+    # Same char reproduces identical selection.
+    again = apply_brush_prior_to_glyph_irs(batch, prior)
+    assert [("dryness_profile" in g["strokes"][0]) for g in bout] == [
+        ("dryness_profile" in g["strokes"][0]) for g in again
+    ]
     assert st_s["entry_style"] == "lufeng"
     assert st_s["exit_style"] == "huifeng"
     assert len(set(st_s["widths_em"])) > 1
@@ -112,6 +142,19 @@ def test_load_style_pack_for_font_aggregates_same_script(tmp_path):
     assert tok["width_mean_em"]["median"] == 55.0  # weighted 1*40 + 3*60
     assert abs(tok["entry_style"]["cangfeng"] - 0.8) < 0.02
     assert abs(tok["entry_style"]["lufeng"] - 0.2) < 0.02
+    # Partial dry/silk evidence should be aggregated too, not only style_tokens.
+    for name, dry in [("m1_running", 0.10), ("m2_running", 0.20)]:
+        p = layer2 / name / "style_pack.json"
+        d = json.loads(p.read_text(encoding="utf-8"))
+        d["partial_evidence"] = {"metrics": {
+            "partial_dryness_mean": {"mean": dry, "n": 5, "n_eff": 5.0},
+            "partial_flying_silk_mean": {"mean": dry / 4, "n": 5, "n_eff": 5.0},
+        }}
+        p.write_text(json.dumps(d), encoding="utf-8")
+    agg2 = load_style_pack_for_font(cfg, "unattributed_running", "running")
+    pm = agg2["partial_evidence"]["metrics"]
+    assert abs(pm["partial_dryness_mean"]["mean"] - 0.175) < 0.01  # weights 1:3 -> 17.5%
+    assert abs(pm["partial_flying_silk_mean"]["mean"] - 0.04375) < 0.005
 
 
 def test_stage2_reverse_style_labels_map_domains():

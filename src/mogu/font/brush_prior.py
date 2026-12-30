@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import math
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +107,24 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
     total = sum(n for _, n in packs)
     by_kind_out: dict[str, dict[str, Any]] = {}
     kind_acc: dict[str, dict[str, list[Any]]] = {}
+    partial_acc: dict[str, list[float]] = {}
+    for d, pack_w in packs:
+        pe = d.get("partial_evidence") if isinstance(d.get("partial_evidence"), dict) else {}
+        mets = pe.get("metrics") if isinstance(pe.get("metrics"), dict) else {}
+        for key in ("partial_dryness_mean", "partial_flying_silk_mean"):
+            mv = mets.get(key)
+            if not isinstance(mv, dict):
+                continue
+            try:
+                mean = float(mv.get("mean"))
+                neff = max(1.0, float(mv.get("n_eff") or mv.get("n") or 1.0))
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(mean) or not 0.0 <= mean <= 1.0:
+                continue
+            acc_p = partial_acc.setdefault(key, [0.0, 0.0])
+            acc_p[0] += mean * neff * pack_w
+            acc_p[1] += neff * pack_w
     for d, n in packs:
         tokens = d.get("style_tokens") if isinstance(d.get("style_tokens"), dict) else {}
         by_kind = tokens.get("by_stroke_kind") if isinstance(tokens.get("by_stroke_kind"), dict) else {}
@@ -148,13 +167,22 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                 med = sum(v * w for v, w in vals) / max(1e-9, sw)
                 tok_out[field] = {"median": round(med, 4), "n": len(vals), "n_eff": round(sw * len(vals), 2)}
         by_kind_out[kind] = tok_out
-    return {
+    out_pack: dict[str, Any] = {
         "schema_version": "aggregate-style-pack-for-font/1.0",
         "master_id": str(master_id),
         "scripts": [sc],
         "aggregated_master_count": len(packs),
         "style_tokens": {"by_stroke_kind": by_kind_out},
     }
+    if partial_acc:
+        out_pack["partial_evidence"] = {
+            "schema_version": "mogu-aggregate-partial/1.0",
+            "metrics": {
+                key: {"mean": round(vals[0] / max(1e-9, vals[1]), 4), "n": round(vals[1], 2)}
+                for key, vals in partial_acc.items()
+            },
+        }
+    return out_pack
 
 
 def _dirichlet_choice(dist: dict[str, Any] | None, valid: set[str], default: str) -> str:
@@ -215,6 +243,8 @@ def _kind_prior(
         "entry_width_ratio": _median(tok.get("entry_width_ratio")),
         "exit_width_ratio": _median(tok.get("exit_width_ratio")),
         "width_mean_em": width_med,
+        "dryness_mean": _median(tok.get("dryness_mean")),
+        "flying_silk_strength": _median(tok.get("flying_silk_strength")),
         "logw": logw if len(logw) == 5 else [],
         "asym": asym if len(asym) == 5 else [],
     }
@@ -242,6 +272,30 @@ def derive_brush_prior(
             resolved[alias] = by_kind[target]
     for alias in ("dian", "heng", "pie", "na", "shu", "ti", "zhe"):
         resolved.setdefault(alias, by_kind[alias])
+    pe = style_pack.get("partial_evidence") if isinstance(style_pack, dict) and isinstance(style_pack.get("partial_evidence"), dict) else {}
+    pmet = pe.get("metrics") if isinstance(pe.get("metrics"), dict) else {}
+    dry_mean = None
+    silk_mean = None
+    for key in ("partial_dryness_mean", "dryness_mean"):
+        mv = pmet.get(key)
+        if isinstance(mv, dict):
+            try:
+                v = float(mv.get("mean"))
+                if math.isfinite(v) and 0.0 <= v <= 1.0:
+                    dry_mean = v
+                    break
+            except (TypeError, ValueError):
+                pass
+    for key in ("partial_flying_silk_mean", "flying_silk_strength"):
+        mv = pmet.get(key)
+        if isinstance(mv, dict):
+            try:
+                v = float(mv.get("mean"))
+                if math.isfinite(v) and 0.0 <= v <= 1.0:
+                    silk_mean = v
+                    break
+            except (TypeError, ValueError):
+                pass
     return {
         "schema_version": "mogu-brush-prior/1.0",
         "script": sc,
@@ -250,7 +304,11 @@ def derive_brush_prior(
             "style_pack_master": (style_pack or {}).get("master_id") if isinstance(style_pack, dict) else None,
             "has_l1_advanced_stats": bool(adv_kinds),
             "has_l1_stroke_stats": bool(sstats),
+            "dryness_mean": dry_mean,
+            "flying_silk_mean": silk_mean,
         },
+        "dryness_mean": dry_mean,
+        "flying_silk_mean": silk_mean,
         "by_kind": resolved,
     }
 
@@ -331,8 +389,22 @@ def apply_brush_prior_to_glyph_irs(
             out.append(ir)
             continue
         changed = False
+        # Dry-brush (飞白) is an occasional per-stroke event, not applied to every
+        # stroke. Use the measured global or per-kind dryness mean to pick a
+        # deterministic fraction of strokes that carry dry bristle ribbons; the rest
+        # stay clean so a page does not look uniformly hatched while the mean holds.
+        dry_m_ir = prior.get("dryness_mean")
+        try:
+            dry_m_f = float(dry_m_ir) if dry_m_ir is not None else 0.0
+            silk_m_ir = float(prior.get("flying_silk_mean"))
+        except (TypeError, ValueError):
+            dry_m_f, silk_m_ir = 0.0, 0.0
+        if not math.isfinite(dry_m_f):
+            dry_m_f = 0.0
+        silk_valid = math.isfinite(silk_m_ir)
+        silk_v = max(0.0, min(1.0, silk_m_ir)) if silk_valid else 0.0
         new_strokes: list[dict[str, Any]] = []
-        for st in strokes:
+        for stroke_idx, st in enumerate(strokes):
             if not isinstance(st, dict) or not _is_synthetic_unstyled_stroke(st):
                 new_strokes.append(st)
                 continue
@@ -394,6 +466,40 @@ def apply_brush_prior_to_glyph_irs(
             new_st["face_state"] = face_state
             new_st["face_asymmetry"] = round(float(np.mean(asym)), 4)
             new_st["face_abs_asymmetry"] = round(float(np.mean(np.abs(asym))), 4)
+            # Outline-level profiles consumed by font/outlines.py (dry-brush bristle
+            # ribbons & side-brush flattening). Previously only scalar face_asymmetry
+            # was injected, leaving these profile channels at defaults on fallback IRs.
+            new_st["brush_face_profile"] = [round(float(max(-1.0, min(1.0, v))), 4) for v in asym]
+            new_st["nib_flatness_profile"] = [round(float(max(0.0, min(1.0, abs(v) * 1.5))), 4) for v in asym]
+            kp_dry_raw = kp.get("dryness_mean")
+            try:
+                dry_m_s = float(kp_dry_raw) if kp_dry_raw is not None else dry_m_f
+            except (TypeError, ValueError):
+                dry_m_s = dry_m_f
+            if not math.isfinite(dry_m_s):
+                dry_m_s = dry_m_f
+            kp_silk_raw = kp.get("flying_silk_strength")
+            try:
+                silk_s = float(kp_silk_raw) if kp_silk_raw is not None else silk_v
+            except (TypeError, ValueError):
+                silk_s = silk_v
+            if not math.isfinite(silk_s):
+                silk_s = silk_v
+            silk_s = max(0.0, min(1.0, silk_s))
+            dry_peak_s = max(0.0, min(0.65, 0.42 + silk_s * 1.2))
+            dry_frac_s = 0.0
+            if dry_m_s > 0.01 and dry_peak_s > 0:
+                dry_frac_s = max(0.0, min(0.65, dry_m_s / max(0.01, dry_peak_s * 0.70)))
+            _dry_key = f"{prior.get('script')}|{ir.get('char')}|{stroke_idx}|{kind}|brush_dry".encode("utf-8")
+            dry_selected = (zlib.crc32(_dry_key) & 0xFFFFFFFF) / 4294967296.0 < dry_frac_s
+            if dry_selected:
+                tt = np.linspace(0.0, 1.0, n)
+                # Wet terminals, drier interior: keeps caps clean and creates only
+                # gentle bristle separation on wide strokes when measured dryness is real.
+                env_d = 0.25 + 0.75 * np.power(np.sin(np.pi * tt), 0.7)
+                new_st["dryness_profile"] = [round(float(v), 4) for v in np.clip(dry_peak_s * env_d, 0.0, 1.0)]
+                if silk_valid or kp_silk_raw is not None:
+                    new_st["flying_silk_strength"] = round(float(silk_s), 4)
             new_st["brush_prior_applied"] = True
             new_strokes.append(new_st)
             changed = True

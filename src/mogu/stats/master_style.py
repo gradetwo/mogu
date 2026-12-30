@@ -492,6 +492,13 @@ def build_master_style_pack(
         nib_a_id: list[float] = []
         nib_ar_id: list[float] = []
         tilt_id: list[float] = []
+        dry_vals: list[float] = []
+        dry_wts: list[float] = []
+        silk_vals: list[float] = []
+        silk_wts: list[float] = []
+        face_counts: dict[str, float] = defaultdict(float)
+        face_abs_vals: list[float] = []
+        face_abs_wts: list[float] = []
 
         for st, tok, w in items:
             en_lbl, ex_lbl, en_inf, ex_inf = _infer_entry_exit_styles(st, tok)
@@ -501,6 +508,56 @@ def build_master_style_pack(
             if ex_lbl:
                 exit_counts[ex_lbl] += w
                 exit_sources.add("inferred" if ex_inf else "explicit")
+            # Per-kind ink dryness / flying-silk / side-brush priors measured from
+            # real bridged GlyphIR strokes (profiles or scalar aggregates).
+            dprof = st.get("dryness_profile")
+            if isinstance(dprof, list) and dprof:
+                dvals = []
+                for x in dprof:
+                    try:
+                        fx = float(x)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(fx):
+                        dvals.append(max(0.0, min(1.0, fx)))
+                if dvals:
+                    dry_vals.append(sum(dvals) / len(dvals))
+                    dry_wts.append(w)
+            elif isinstance(st.get("dryness_mean"), (int, float)) and not isinstance(st.get("dryness_mean"), bool):
+                fx = float(st["dryness_mean"])
+                if math.isfinite(fx):
+                    dry_vals.append(max(0.0, min(1.0, fx)))
+                    dry_wts.append(w)
+            if isinstance(st.get("flying_silk_strength"), (int, float)) and not isinstance(st.get("flying_silk_strength"), bool):
+                fx = float(st["flying_silk_strength"])
+                if math.isfinite(fx):
+                    silk_vals.append(max(0.0, min(1.0, fx)))
+                    silk_wts.append(w)
+            fprof = st.get("brush_face_profile")
+            if isinstance(fprof, list) and fprof:
+                fvals = []
+                for x in fprof:
+                    try:
+                        fx = float(x)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(fx):
+                        fvals.append(abs(max(-1.0, min(1.0, fx))))
+                if fvals:
+                    fa = sum(fvals) / len(fvals)
+                else:
+                    fa = 0.0
+            elif isinstance(st.get("face_abs_asymmetry"), (int, float)) and not isinstance(st.get("face_abs_asymmetry"), bool):
+                fa = abs(float(st["face_abs_asymmetry"]))
+            else:
+                fa = 0.0
+            face_abs_vals.append(max(0.0, min(1.0, fa if math.isfinite(fa) else 0.0)))
+            face_abs_wts.append(w)
+            fstate = str(st.get("face_state") or "").strip().lower()
+            if not fstate:
+                fstate = "cefeng" if fa >= 0.06 else "zhongfeng"
+            if fstate:
+                face_counts[fstate] += w
             ident = st.get("identified") or {}
             if "nib_angle_deg" in st and st["nib_angle_deg"] is not None:
                 nib_angles.append(float(st["nib_angle_deg"]))
@@ -583,6 +640,19 @@ def build_master_style_pack(
             "tilt_roll": {
                 "identified_rate": tilt_rate,
                 "weight_in_style_fit": round(min(1.0, tilt_rate * 0.5), 3),
+            },
+            "dryness_mean": {
+                **(robust_summary(dry_vals, dry_wts) if dry_vals else {}),
+                "identified_rate": round(len(dry_vals) / max(1, len(items)), 3),
+            },
+            "flying_silk_strength": {
+                **(robust_summary(silk_vals, silk_wts) if silk_vals else {}),
+                "identified_rate": round(len(silk_vals) / max(1, len(items)), 3),
+            },
+            "face_asymmetry_abs": robust_summary(face_abs_vals, face_abs_wts) if face_abs_vals else {},
+            "face_state": {
+                k: round(v / max(1e-9, sum(face_counts.values())), 4)
+                for k, v in sorted(face_counts.items())
             },
         }
 
