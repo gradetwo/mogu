@@ -74,6 +74,17 @@ def _load_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _style_dist(tok: dict[str, Any], field: str) -> dict[str, Any]:
+    """Prefer the hierarchical Dirichlet posterior mean when available."""
+    post = tok.get(f"{field}_posterior")
+    if isinstance(post, dict):
+        mean = post.get("mean")
+        if isinstance(mean, dict) and mean:
+            return mean
+    dist = tok.get(field)
+    return dist if isinstance(dist, dict) else {}
+
+
 def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str, Any] | None:
     """Resolve a master style pack, aggregating same-script packs for category fonts.
 
@@ -167,8 +178,8 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
             except (TypeError, ValueError):
                 pass
             w = n / total
-            ent = tok.get("entry_style") if isinstance(tok.get("entry_style"), dict) else {}
-            ext = tok.get("exit_style") if isinstance(tok.get("exit_style"), dict) else {}
+            ent = _style_dist(tok, "entry_style")
+            ext = _style_dist(tok, "exit_style")
             if ent:
                 acc["w_entry"].append((ent, w))
             if ext:
@@ -327,8 +338,8 @@ def _kind_prior(
     adv = adv if isinstance(adv, dict) else {}
     st = stroke_stats.get(token_kind) if isinstance(stroke_stats, dict) else None
     st = st if isinstance(st, dict) else {}
-    entry_dist = tok.get("entry_style") if isinstance(tok.get("entry_style"), dict) else {}
-    exit_dist = tok.get("exit_style") if isinstance(tok.get("exit_style"), dict) else {}
+    entry_dist = _style_dist(tok, "entry_style")
+    exit_dist = _style_dist(tok, "exit_style")
     entry_style = _dirichlet_choice(entry_dist, _ENTRY_DOMAIN, _SCRIPT_DEFAULT_ENTRY.get(script, "cangfeng"))
     exit_style = _dirichlet_choice(exit_dist, _EXIT_DOMAIN, _SCRIPT_DEFAULT_EXIT.get(script, "huifeng"))
     logw: list[float] = []

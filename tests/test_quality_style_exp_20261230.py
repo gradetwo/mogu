@@ -409,3 +409,40 @@ def test_l1_category_stroke_fields_include_entry_exit_width_ratios(tmp_path):
     prior = derive_brush_prior(None, tmp_path, "running")
     assert prior["by_kind"]["heng"]["entry_width_ratio"] == 0.82
     assert prior["by_kind"]["heng"]["exit_width_ratio"] == 0.64
+
+
+def test_posterior_entry_exit_style_consumed_by_brush_prior_and_request_builder(tmp_path):
+    import json
+    from mogu.font.brush_prior import derive_brush_prior
+    from mogu.compose.request_builder import _preferred_style_dist
+
+    layer2 = tmp_path / "layer2" / "m1_running"
+    layer2.mkdir(parents=True)
+    pack = {
+        "schema_version": "style-pack/2.0",
+        "master_id": "m1_running",
+        "scripts": ["running"],
+        "sample_size": {"glyph_count": 2, "effective_sample_size": 2.0, "tier": "very_small"},
+        "style_tokens": {
+            "global": {"aspect_ratio": {"median": 1.0}},
+            "by_stroke_kind": {
+                "heng": {
+                    "n": 2,
+                    "entry_style": {"lufeng": 0.6, "cangfeng": 0.4},
+                    "entry_style_posterior": {"mean": {"cangfeng": 0.8, "lufeng": 0.2}},
+                    "exit_style": {"lufeng": 0.6, "huifeng": 0.4},
+                    "exit_style_posterior": {"mean": {"huifeng": 0.85, "lufeng": 0.15}},
+                    "width_mean_em": {"median": 50.0},
+                }
+            },
+        },
+    }
+    (layer2 / "style_pack.json").write_text(json.dumps(pack), encoding="utf-8")
+    (tmp_path / "layer1" / "running").mkdir(parents=True)
+    prior = derive_brush_prior(pack, tmp_path / "layer1", "running")
+    kp = prior["by_kind"]["heng"]
+    assert kp["entry_style"] == "cangfeng"
+    assert kp["exit_style"] == "huifeng"
+    assert _preferred_style_dist(pack["style_tokens"]["by_stroke_kind"]["heng"], "entry_style") == {
+        "cangfeng": 0.8, "lufeng": 0.2,
+    }

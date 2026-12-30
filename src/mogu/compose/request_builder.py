@@ -266,6 +266,16 @@ _EXIT_STYLE_VALID = {
 }
 
 
+def _preferred_style_dist(raw: dict[str, Any], field: str) -> Any:
+    """Use the L2 hierarchical Dirichlet posterior mean for entry/exit style when present."""
+    post = raw.get(f"{field}_posterior")
+    if isinstance(post, dict):
+        mean = post.get("mean")
+        if isinstance(mean, dict) and mean:
+            return mean
+    return raw.get(field)
+
+
 def _domain_dominant_style(
     raw: Any,
     mapping: dict[str, str],
@@ -596,11 +606,11 @@ def convert_mogu_style_pack_to_yanshi_ir(
             "nib_angle_deg": nib_angle,
             "nib_ar": nib_ar,
             "dominant_entry_style": phys_entry or _domain_dominant_style(
-                raw.get("entry_style"), _ENTRY_STYLE_MAP, _ENTRY_STYLE_VALID, "default",
+                _preferred_style_dist(raw, "entry_style"), _ENTRY_STYLE_MAP, _ENTRY_STYLE_VALID, "default",
                 fallback=partial_ev.get("entry_style_counts") if isinstance(partial_ev, dict) else None,
             ),
             "dominant_exit_style": phys_exit or _domain_dominant_style(
-                raw.get("exit_style"), _EXIT_STYLE_MAP, _EXIT_STYLE_VALID, "default",
+                _preferred_style_dist(raw, "exit_style"), _EXIT_STYLE_MAP, _EXIT_STYLE_VALID, "default",
                 fallback=partial_ev.get("exit_style_counts") if isinstance(partial_ev, dict) else None,
             ),
             "dominant_corner_style": phys_corner or _map_style_label(raw.get("corner_style"), _CORNER_STYLE_MAP, "round"),
