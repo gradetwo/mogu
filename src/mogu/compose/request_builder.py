@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -60,19 +61,98 @@ def _find_skeleton_entry(cfg: MoguConfig, script: str, char: str) -> tuple[dict[
 _STYLE_PACK_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
 
 
-def _load_style_pack(cfg: MoguConfig, master_id: str) -> dict[str, Any] | None:
-    sp_path = cfg.paths.layer2_dir / master_id / "style_pack.json"
-    if not sp_path.exists():
+def _load_json_cached(cache: dict[Path, tuple[int, int, dict[str, Any]]], path: Path, max_entries: int = 128) -> dict[str, Any] | None:
+    try:
+        st = path.stat()
+    except OSError:
         return None
-    st = sp_path.stat()
-    cached = _STYLE_PACK_CACHE.get(sp_path)
+    cached = cache.get(path)
     if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
         return cached[2]
-    doc = json.loads(sp_path.read_text(encoding="utf-8"))
-    if len(_STYLE_PACK_CACHE) >= 128:
-        _STYLE_PACK_CACHE.clear()
-    _STYLE_PACK_CACHE[sp_path] = (st.st_mtime_ns, st.st_size, doc)
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if len(cache) >= max_entries:
+        cache.clear()
+    cache[path] = (st.st_mtime_ns, st.st_size, doc)
     return doc
+
+
+def _load_style_pack(cfg: MoguConfig, master_id: str) -> dict[str, Any] | None:
+    sp_path = cfg.paths.layer2_dir / master_id / "style_pack.json"
+    return _load_json_cached(_STYLE_PACK_CACHE, sp_path)
+
+
+_PHYSICS_PRIOR_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
+
+
+def _load_physics_prior(cfg: MoguConfig, master_id: str) -> dict[str, Any] | None:
+    """Load the master physics prior artifact emitted by the physics-prior stage.
+
+    Older style packs did not embed ``physics_prior``; the real corpus stores it as a
+    sibling artifact under ``layer2_masters/<master>/physics_prior_runs/physics_prior.json``.
+    Without this loader material/nib/pressure priors stayed inert in every style-fit request.
+    """
+    base = cfg.paths.layer2_dir / master_id
+    for rel in (
+        Path("physics_prior_runs") / "physics_prior.json",
+        Path("physics_prior.json"),
+    ):
+        doc = _load_json_cached(_PHYSICS_PRIOR_CACHE, base / rel, max_entries=64)
+        if doc is not None:
+            return doc
+    return None
+
+
+def _valid_frame_stat(raw: Any, *, require_positive: bool = False) -> bool:
+    """Whether a token prior field carries real observations (not zero-filled placeholders)."""
+    if not isinstance(raw, dict):
+        return False
+    n = raw.get("sample_count", raw.get("n", 0))
+    try:
+        n_val = int(n or 0)
+    except (TypeError, ValueError):
+        n_val = 0
+    if n_val <= 0:
+        return False
+    id_rate = raw.get("identified_rate", 1.0)
+    try:
+        if float(id_rate or 0.0) <= 0.0:
+            return False
+    except (TypeError, ValueError):
+        pass
+    med = raw.get("median")
+    if not isinstance(med, (int, float)) or isinstance(med, bool) or med != med:
+        return False
+    if require_positive and float(med) <= 0.0:
+        return False
+    return True
+
+
+def _physics_frame_stat(raw: Any) -> dict[str, Any] | None:
+    """Convert a physics-prior robust stat to a yanshi token-prior robust stat."""
+    if not isinstance(raw, dict):
+        return None
+    med = raw.get("median")
+    if not isinstance(med, (int, float)) or isinstance(med, bool) or med != med:
+        return None
+    n = raw.get("n", raw.get("sample_count", 0))
+    try:
+        n_val = int(n or 0)
+    except (TypeError, ValueError):
+        n_val = 0
+    if n_val <= 0:
+        return None
+    out = _robust_stat(raw, fallback_n=n_val)
+    out["identified_rate"] = 1.0
+    out["source"] = "physics_prior_master"
+    # Master physics prior is the only observed nib source when style-pack nib stats are
+    # zero-filled; give it a meaningful pull (0.75) rather than a 0.3 toe-drag.
+    out["nib_weight"] = 0.75
+    return out
 
 
 
@@ -142,6 +222,159 @@ def _dominant_label(raw: Any, default: str = "round") -> str:
     return default
 
 
+# mogu Stage-2B width-ratio labels -> yanshi renderer vocabulary.
+# Previously labels such as "balanced"/"heavy_press"/"tapered_light" were forwarded
+# verbatim and silently fell back to EntryStyle::Default in yanshi, so every observed
+# entry/exit style token was inert.
+_ENTRY_STYLE_MAP = {
+    "balanced": "default",
+    "heavy_press": "cangfeng",
+    "tapered_light": "lufeng",
+    "cangfeng": "cangfeng",
+    "lufeng": "lufeng",
+    "qiefeng": "qiefeng",
+    "cantou": "cantou",
+}
+_EXIT_STYLE_MAP = {
+    "balanced": "default",
+    "heavy_press": "huifeng",
+    "sharp_taper": "chufeng",
+    "huifeng": "huifeng",
+    "chufeng": "chufeng",
+    "xuanzhen": "xuanzhen",
+    "chuilu": "chuilu",
+    "yanwei": "yanwei",
+    "zhuan_round": "zhuan_round",
+}
+_CORNER_STYLE_MAP = {
+    "round": "round",
+    "square_chisel": "square_chisel",
+    "auto": "auto",
+    "zhuan_uniform": "zhuan_uniform",
+}
+
+
+def _map_style_label(raw: Any, mapping: dict[str, str], default: str) -> str:
+    label = _dominant_label(raw, default)
+    return mapping.get(label.lower(), label if label else default)
+
+
+def _physics_style_dominant(raw: Any, *, min_ratio: float = 0.55, min_count: int = 3) -> str | None:
+    """Return a physics-prior style label when its dominant share is trustworthy."""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    best_label = None
+    best_ratio = 0.0
+    best_count = 0
+    for label, val in raw.items():
+        if isinstance(val, dict):
+            ratio = float(val.get("ratio", 0.0) or 0.0)
+            count = int(val.get("count", 0) or 0)
+        else:
+            try:
+                ratio = float(val)
+            except (TypeError, ValueError):
+                ratio = 0.0
+            count = 0
+        if ratio > best_ratio:
+            best_ratio, best_label, best_count = ratio, str(label), count
+    if best_label and best_ratio >= min_ratio and best_count >= min_count:
+        return best_label
+    return None
+
+
+def _centroid_stat(raw: Any, idx: int, fallback_n: float = 0.0) -> dict[str, Any] | None:
+    """Convert physics/style-pack 2D optical_centroid {median:[x,y],mad:[x,y]} to RobustStat."""
+    if not isinstance(raw, dict):
+        return None
+    med = raw.get("median")
+    mad = raw.get("mad")
+    if not isinstance(med, (list, tuple)) or len(med) <= idx:
+        return None
+    try:
+        m = float(med[idx])
+        md = float(mad[idx]) if isinstance(mad, (list, tuple)) and len(mad) > idx else 0.0
+    except (TypeError, ValueError):
+        return None
+    n = raw.get("sample_count", raw.get("n", raw.get("n_eff", 0)))
+    try:
+        n_val = int(n or 0)
+    except (TypeError, ValueError):
+        n_val = 0
+    if n_val <= 0:
+        n_val = max(1, int(round(float(fallback_n or 0.0))))
+    return {
+        "median": m,
+        "mad": abs(md),
+        "q10": m - 1.2816 * abs(md),
+        "q90": m + 1.2816 * abs(md),
+        "sample_count": n_val,
+        "rejected_outliers": 0,
+        "n_eff": float(raw.get("n_eff", n_val) or 0.0),
+    }
+
+
+def _aggregate_slot_stats(raw_slots: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """Aggregate per-component style-token buckets into slot-level distributions.
+
+    by_component_slot keys are ``{component_id}@slot``. The previous implementation keyed the
+    output only by integer slot, so 1,800+ component buckets silently overwrote each other and
+    only the last component per slot survived. Aggregate with sample-count weighting instead.
+    """
+    buckets: dict[int, list[tuple[dict[str, Any], float]]] = {}
+    for idx, (key, raw) in enumerate(sorted(raw_slots.items())):
+        if not isinstance(raw, dict):
+            continue
+        slot = _slot_id_from_key(key, raw, fallback=idx)
+        n = raw.get("n", raw.get("sample_count", raw.get("n_eff", 0)))
+        try:
+            w = float(n or 0.0)
+        except (TypeError, ValueError):
+            w = 0.0
+        if w <= 0.0:
+            w = 1.0
+        buckets.setdefault(slot, []).append((raw, w))
+    out: dict[int, dict[str, Any]] = {}
+    for slot, items in buckets.items():
+        total_w = sum(w for _, w in items)
+        agg: dict[str, Any] = {
+            "slot": slot,
+            "n": int(round(total_w)),
+            "n_eff": sum(float(r.get("n_eff", w) or 0.0) for r, w in items),
+        }
+        for field in ("stroke_count", "width_ratio", "height_ratio", "center_x_em", "center_y_em"):
+            vals: list[tuple[float, float, float]] = []
+            for raw, w in items:
+                stat = raw.get(field)
+                if not isinstance(stat, dict):
+                    continue
+                med = stat.get("median")
+                if isinstance(med, (int, float)) and not isinstance(med, bool):
+                    mad = stat.get("mad", 0.0)
+                    try:
+                        mad_f = abs(float(mad or 0.0))
+                    except (TypeError, ValueError):
+                        mad_f = 0.0
+                    vals.append((float(med), mad_f, w))
+            if not vals:
+                continue
+            wt = sum(w for _, _, w in vals)
+            mean = sum(med * w for med, _, w in vals) / wt
+            # Law of total variance: within-bucket MAD + spread between bucket medians.
+            var = sum(w * ((mad_f * 1.4826) ** 2 + (med - mean) ** 2) for med, mad_f, w in vals) / wt
+            mad_agg = math.sqrt(max(0.0, var)) / 1.4826
+            agg[field] = {
+                "median": round(mean, 6),
+                "mad": round(mad_agg, 6),
+                "q10": round(mean - 1.2816 * mad_agg, 6),
+                "q90": round(mean + 1.2816 * mad_agg, 6),
+                "n": int(round(wt)),
+                "n_eff": round(wt, 2),
+            }
+        out[slot] = agg
+    return out
+
+
 def _slot_id_from_key(key: Any, value: Any = None, fallback: int = 0) -> int:
     if isinstance(value, dict):
         for k in ("slot", "component_slot"):
@@ -174,6 +407,7 @@ def convert_mogu_style_pack_to_yanshi_ir(
     *,
     master_id: str,
     script: str,
+    physics_prior: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Convert mogu L2 style_pack.json into a complete yanshi StylePackIr, or None if absent.
 
@@ -198,7 +432,19 @@ def convert_mogu_style_pack_to_yanshi_ir(
         except (TypeError, ValueError):
             return float(default)
 
-    brush_name = _dominant_label(mat_dist.get("brush_name"), "maobi-jianhao")
+    phys_mat = physics_prior.get("material") if isinstance(physics_prior, dict) and isinstance(physics_prior.get("material"), dict) else {}
+    phys_brush_dist = phys_mat.get("brush_names") if isinstance(phys_mat.get("brush_names"), dict) else {}
+    brush_src = mat_dist.get("brush_name") or phys_brush_dist
+    if isinstance(brush_src, dict) and brush_src and any(isinstance(v, dict) for v in brush_src.values()):
+        brush_name = str(
+            max(
+                brush_src.items(),
+                key=lambda kv: float(kv[1].get("ratio", kv[1].get("count", 0.0)) or 0.0)
+                if isinstance(kv[1], dict) else 0.0,
+            )[0]
+        )
+    else:
+        brush_name = _dominant_label(brush_src, "maobi-jianhao")
     paper_kind = str(mat_med.get("paper_kind") or "xuan_half")
     material: dict[str, Any] = {
         "fitted_material": {
@@ -224,6 +470,11 @@ def convert_mogu_style_pack_to_yanshi_ir(
     tokens = sp.get("style_tokens") if isinstance(sp.get("style_tokens"), dict) else {}
     global_tokens = tokens.get("global") if isinstance(tokens.get("global"), dict) else {}
     by_kind = tokens.get("by_stroke_kind") if isinstance(tokens.get("by_stroke_kind"), dict) else {}
+    phys_styles = physics_prior.get("styles") if isinstance(physics_prior, dict) and isinstance(physics_prior.get("styles"), dict) else {}
+    phys_entry = _physics_style_dominant(phys_styles.get("entry"))
+    phys_exit = _physics_style_dominant(phys_styles.get("exit"))
+    phys_corner = _physics_style_dominant(phys_styles.get("corner"))
+    phys_connection = _physics_style_dominant(phys_styles.get("connection"))
     stroke_kind_distributions: dict[str, Any] = {}
     for kind, raw in by_kind.items():
         if not isinstance(raw, dict):
@@ -237,9 +488,9 @@ def convert_mogu_style_pack_to_yanshi_ir(
             "length_em": _robust_stat(raw.get("length_em")),
             "nib_angle_deg": nib_angle,
             "nib_ar": nib_ar,
-            "dominant_entry_style": _dominant_label(raw.get("entry_style"), "round"),
-            "dominant_exit_style": _dominant_label(raw.get("exit_style"), "round"),
-            "dominant_corner_style": _dominant_label(raw.get("corner_style"), "round"),
+            "dominant_entry_style": phys_entry or _map_style_label(raw.get("entry_style"), _ENTRY_STYLE_MAP, "default"),
+            "dominant_exit_style": phys_exit or _map_style_label(raw.get("exit_style"), _EXIT_STYLE_MAP, "default"),
+            "dominant_corner_style": phys_corner or _map_style_label(raw.get("corner_style"), _CORNER_STYLE_MAP, "round"),
             "dominant_edge_mode": _dominant_label(raw.get("edge_mode"), "smooth"),
             "chord_angle_deg": _robust_stat(raw.get("chord_angle_deg")),
             "arc_chord_ratio": _robust_stat(raw.get("arc_chord_ratio")),
@@ -250,17 +501,14 @@ def convert_mogu_style_pack_to_yanshi_ir(
 
     by_slot = tokens.get("by_component_slot") if isinstance(tokens.get("by_component_slot"), dict) else {}
     slot_distributions: dict[str, Any] = {}
-    for idx, (key, raw) in enumerate(sorted(by_slot.items())):
-        if not isinstance(raw, dict):
-            continue
-        slot = _slot_id_from_key(key, raw, fallback=idx)
+    for slot, agg in _aggregate_slot_stats(by_slot).items():
         slot_distributions[str(slot)] = {
             "slot": slot,
-            "stroke_count": _robust_stat(raw.get("stroke_count")),
-            "width_ratio": _robust_stat(raw.get("width_ratio")),
-            "height_ratio": _robust_stat(raw.get("height_ratio")),
-            "center_x_em": _robust_stat(raw.get("center_x_em")),
-            "center_y_em": _robust_stat(raw.get("center_y_em")),
+            "stroke_count": _robust_stat(agg.get("stroke_count")),
+            "width_ratio": _robust_stat(agg.get("width_ratio")),
+            "height_ratio": _robust_stat(agg.get("height_ratio")),
+            "center_x_em": _robust_stat(agg.get("center_x_em")),
+            "center_y_em": _robust_stat(agg.get("center_y_em")),
         }
 
     radical_prototypes: list[dict[str, Any]] = []
@@ -357,6 +605,31 @@ def convert_mogu_style_pack_to_yanshi_ir(
         "aspect_ratio": _robust_stat(global_tokens.get("aspect_ratio")),
         "ink_fill_ratio": _robust_stat(global_tokens.get("ink_fill_ratio")),
         "bbox_area_ratio": _robust_stat(global_tokens.get("bbox_area_ratio")),
+        "optical_centroid_x": _centroid_stat(
+            global_tokens.get("optical_centroid"),
+            0,
+            fallback_n=float(sp.get("effective_sample_size", 0.0) or 0.0),
+        )
+        or _robust_stat(None),
+        "optical_centroid_y": _centroid_stat(
+            global_tokens.get("optical_centroid"),
+            1,
+            fallback_n=float(sp.get("effective_sample_size", 0.0) or 0.0),
+        )
+        or _robust_stat(None),
+        "shrinkage_weights": {
+            str(k): round(float(v.get("master_weight", 1.0)), 4)
+            for k, v in (sp.get("shrinkage_to_category") or {}).items()
+            if isinstance(v, dict) and isinstance(v.get("master_weight"), (int, float))
+        },
+        "connection_style": phys_connection or "independent",
+        "low_sample": bool(sp.get("low_sample", False)),
+        "sample_size_tier": str(sp.get("sample_size_tier") or ""),
+        "effective_sample_size": float(sp.get("effective_sample_size", 0.0) or 0.0),
+        "quality_mean_confidence": float(
+            ((sp.get("quality_summary") or {}).get("mean_confidence", 0.0) or 0.0)
+            if isinstance(sp.get("quality_summary"), dict) else 0.0
+        ),
         "material": material,
         "stroke_kind_distributions": stroke_kind_distributions,
         "slot_distributions": slot_distributions,
@@ -428,6 +701,9 @@ def build_style_fit_request(
     else:
         skeleton_entry, skeleton_version = _find_skeleton_entry(cfg, script, char)
     style_pack = style_pack_doc if style_pack_doc is not None else _load_style_pack(cfg, master_id)
+    physics_prior = style_pack.get("physics_prior") if isinstance(style_pack, dict) else None
+    if not isinstance(physics_prior, dict):
+        physics_prior = _load_physics_prior(cfg, master_id)
 
     morphology_prior = build_morphology_prior(
         cfg, script=script, char=char, master_id=master_id
@@ -471,6 +747,7 @@ def build_style_fit_request(
         allow_imitation=allow_imitation,
         morphology_prior=morphology_prior,
         script=script,
+        style_pack=style_pack,
     )
 
     sample_count = 0
@@ -482,12 +759,17 @@ def build_style_fit_request(
     has_direct_radical = bool(retrieval.get("radical_available", False))
     small_sample = sample_count < cfg.gates.shrinkage_prior_strength
 
+    # Explicit full yanshi six-term energy contract + material-prior share. Previously
+    # layout/smooth were omitted and silently fell back to yanshi defaults (0.25/0.10),
+    # while material was not parsed at all; now every weight is declared and normalized.
     weights = {
-        "radical": 0.45 if has_direct_radical else 0.20,
-        "stroke": 0.40 if small_sample else 0.30,
-        "struct": 0.15 if small_sample else 0.30,
-        "material": 0.15,
-        "morphology": 0.18 if morphology_prior else 0.0,
+        "radical": 0.42 if has_direct_radical else 0.20,
+        "stroke": 0.34 if small_sample else 0.26,
+        "struct": 0.16 if small_sample else 0.24,
+        "layout": 0.12,
+        "smooth": 0.06,
+        "material": 0.12,
+        "morphology": 0.16 if morphology_prior else 0.0,
     }
     total_w = sum(weights.values())
     weights = {k: round(v / total_w, 4) for k, v in weights.items()}
@@ -500,6 +782,29 @@ def build_style_fit_request(
                 id_rate = float(v.get("identified_rate", 1.0))
                 effective_weight = round(max(0.1, min(1.0, id_rate)), 4)
                 token_priors[k] = {**v, "constraint_weight": effective_weight}
+
+    # The L2 style-pack nib fields are often zero-filled placeholders (sample_count=0,
+    # identified_rate=0). Forwarding them makes yanshi pull every stroke's nib angle/AR
+    # toward 0. Fill missing per-kind nib priors from the master physics prior instead.
+    phys_material = physics_prior.get("material") if isinstance(physics_prior, dict) else None
+    phys_angle = _physics_frame_stat((phys_material or {}).get("nib_angle_deg")) if isinstance(phys_material, dict) else None
+    phys_ar = _physics_frame_stat((phys_material or {}).get("nib_ar")) if isinstance(phys_material, dict) else None
+    token_by_kind = token_priors.get("by_stroke_kind") if isinstance(token_priors.get("by_stroke_kind"), dict) else None
+    if token_by_kind:
+        for kind_stat in token_by_kind.values():
+            if not isinstance(kind_stat, dict):
+                continue
+            if phys_angle is not None and not _valid_frame_stat(kind_stat.get("nib_angle_deg")):
+                kind_stat["nib_angle_deg"] = dict(phys_angle)
+            if phys_ar is not None and not _valid_frame_stat(kind_stat.get("nib_ar"), require_positive=True):
+                kind_stat["nib_ar"] = dict(phys_ar)
+    elif (phys_angle is not None or phys_ar is not None) and token_priors:
+        # Keep master-level fallback tokens available even if by_stroke_kind is absent.
+        token_priors["master_physics"] = {
+            "nib_angle_deg": dict(phys_angle) if phys_angle is not None else {},
+            "nib_ar": dict(phys_ar) if phys_ar is not None else {},
+            "constraint_weight": 0.6,
+        }
 
     # Material bounds (median ± 2 * MAD, never locked)
     material_bounds: dict[str, Any] = {}
@@ -531,7 +836,6 @@ def build_style_fit_request(
                 }
 
     # Explicit normalized multi-source prior blending (style_pack=0.45, morphology=0.25, physics=0.30).
-    physics_prior = style_pack.get("physics_prior") if isinstance(style_pack, dict) else None
     morph_hints = (morphology_prior.get("material_hints") or {}) if isinstance(morphology_prior, dict) else {}
     phys_hints = (physics_prior.get("material_hints") or {}) if isinstance(physics_prior, dict) else {}
     all_mat_keys = list(dict.fromkeys([*material_bounds.keys(), *morph_hints.keys(), *phys_hints.keys()]))
@@ -571,7 +875,9 @@ def build_style_fit_request(
                 merged["physics_median"] = round(med, 4)
         material_bounds[k] = merged
 
-    yanshi_style_pack = convert_mogu_style_pack_to_yanshi_ir(style_pack, master_id=master_id, script=script)
+    yanshi_style_pack = convert_mogu_style_pack_to_yanshi_ir(
+        style_pack, master_id=master_id, script=script, physics_prior=physics_prior
+    )
     payload: dict[str, Any] = {
         "schema_version": "style-fit-request/1.0",
         "text": char,
@@ -600,6 +906,14 @@ def build_style_fit_request(
             "source": (physics_prior.get("sources") or {}).get("method"),
             "sample_count": (physics_prior.get("sources") or {}).get("sample_count"),
             "material_hints": physics_prior.get("material_hints") or {},
+            "material": physics_prior.get("material") or {},
+            "kinematics": physics_prior.get("kinematics") or {},
+            "styles": physics_prior.get("styles") or {},
+            "bristle_physics": physics_prior.get("bristle_physics") or {},
+            "tip_micro": physics_prior.get("tip_micro") or {},
+            "reservoir": physics_prior.get("reservoir") or {},
+            "quality": physics_prior.get("quality") or {},
+            "carrier_summary": physics_prior.get("carrier_summary") or {},
             "nib_angle_deg": ((physics_prior.get("material") or {}).get("nib_angle_deg") or {}),
             "nib_ar": ((physics_prior.get("material") or {}).get("nib_ar") or {}),
             "pressure": ((physics_prior.get("kinematics") or {}).get("pressure") or {}),

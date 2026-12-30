@@ -69,7 +69,28 @@ def _normalize_target_components(chassis_rec: dict[str, Any]) -> list[dict[str, 
     return out
 
 
+def _slot_id_from_key(key: Any, fallback: int = 0) -> int:
+    text = str(key)
+    if "@" in text:
+        suffix = text.rsplit("@", 1)[1]
+        try:
+            return int(suffix)
+        except (TypeError, ValueError):
+            text = suffix
+    if text.isdigit():
+        return int(text)
+    low = text.lower()
+    if low in ("left", "top", "outer", "single", "left_top", "左上"):
+        return 0
+    if low in ("right", "bottom", "inner", "right_bottom", "右下"):
+        return 1
+    if low in ("third", "middle", "center", "中"):
+        return 2
+    return int(fallback)
+
+
 _STAGE3_JSON_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
+_STYLE_PACK_JSON_CACHE: dict[Path, tuple[int, int, dict[str, Any]]] = {}
 
 
 def _load_json_cached(path: Path) -> dict[str, Any] | None:
@@ -90,6 +111,116 @@ def _load_json_cached(path: Path) -> dict[str, Any] | None:
         _STAGE3_JSON_CACHE.clear()
     _STAGE3_JSON_CACHE[path] = (st.st_mtime_ns, st.st_size, doc)
     return doc
+
+
+def _load_style_pack_cached(path: Path) -> dict[str, Any] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    cached = _STYLE_PACK_JSON_CACHE.get(path)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    if len(_STYLE_PACK_JSON_CACHE) >= 32:
+        _STYLE_PACK_JSON_CACHE.clear()
+    _STYLE_PACK_JSON_CACHE[path] = (st.st_mtime_ns, st.st_size, doc)
+    return doc
+
+
+def _style_pack_radical_prototypes(style_pack: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Convert L2 style_pack canonical radical prototypes into retrieval bank entries.
+
+    The corpus stage-3 radical banks only retain 30-50 high-frequency components, while
+    style_pack.radical_prototypes carries up to 128 geometric prototypes. Retrieval used
+    to ignore the latter, leaving many compounds (e.g. running 欢's left 又) unmatched.
+    """
+    if not isinstance(style_pack, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for idx, raw in enumerate(style_pack.get("radical_prototypes") or []):
+        if not isinstance(raw, dict):
+            continue
+        comp = str(raw.get("component_id") or raw.get("radical_key") or "").strip()
+        if not comp or comp.startswith("{"):
+            continue
+        centerlines = raw.get("canonical_centerlines_em")
+        if not isinstance(centerlines, list) or not centerlines:
+            continue
+        widths = raw.get("canonical_widths_em")
+        if not isinstance(widths, list):
+            widths = []
+        kinds = [str(x) for x in (raw.get("stroke_kinds") or [])]
+        slot_name = str(raw.get("component_slot_name") or raw.get("slot") or "").strip()
+        if not slot_name:
+            raw_slot = raw.get("component_slot", 0)
+            try:
+                slot_idx = int(raw_slot)
+            except (TypeError, ValueError):
+                slot_name = str(raw_slot or "single")
+            else:
+                if isinstance(raw.get("component_slot"), str) and not str(raw.get("component_slot")).lstrip("-").isdigit():
+                    slot_name = str(raw.get("component_slot"))
+                else:
+                    op = str(style_pack.get("structure_op") or raw.get("structure_op") or "")
+                    names = _SLOT_NAMES.get(op) or _SLOT_NAMES["single"]
+                    slot_name = names[slot_idx] if 0 <= slot_idx < len(names) else "single"
+        strokes: list[dict[str, Any]] = []
+        xs: list[float] = []
+        ys: list[float] = []
+        for si, cl in enumerate(centerlines):
+            if not isinstance(cl, list) or len(cl) < 2:
+                continue
+            pts: list[list[float]] = []
+            for p in cl:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    x, y = float(p[0]), float(p[1])
+                    pts.append([x, y])
+                    xs.append(x)
+                    ys.append(y)
+            if len(pts) < 2:
+                continue
+            w = float(widths[si]) if si < len(widths) and isinstance(widths[si], (int, float)) else 36.0
+            strokes.append({
+                "kind": kinds[si] if si < len(kinds) else "heng",
+                "centerline_em": pts,
+                "widths_em": [w] * len(pts),
+            })
+        if not strokes:
+            continue
+        bbox = [round(min(xs), 2), round(min(ys), 2), round(max(xs), 2), round(max(ys), 2)] if xs else None
+        sample_count = int(raw.get("sample_count", raw.get("n", 1)) or 1)
+        mean_iou = raw.get("mean_iou", raw.get("mean_soft_iou", 0.8))
+        try:
+            confidence = float(mean_iou) if mean_iou is not None else 0.8
+        except (TypeError, ValueError):
+            confidence = 0.8
+        # Keep single-exemplar style-pack prototypes below multi-observation stage3 master
+        # prototypes, but above unrelated zero-hit candidates (which are now filtered out).
+        confidence = max(0.35, min(0.88, confidence))
+        out.append({
+            "schema_version": "radical-proto/2.0",
+            "master_id": str(style_pack.get("master_id") or ""),
+            "source_glyph_id": f"{style_pack.get('master_id') or 'style_pack'}:style_pack:{comp}:{idx}",
+            "component_id": comp,
+            "slot": slot_name,
+            "provenance_grade": "authentic",
+            "confidence": confidence,
+            "stroke_kind_signature": kinds,
+            "bbox_em": bbox,
+            "width_ratio": raw.get("width_ratio"),
+            "height_ratio": raw.get("height_ratio"),
+            "aspect_ratio": raw.get("aspect_ratio"),
+            "strokes": strokes,
+            "_prototype_tier": "style_pack",
+            "_sample_count": sample_count,
+        })
+    return out
 
 
 def _stage3_bank_prototypes(cfg: MoguConfig, master_id: str, script: str | None) -> list[dict[str, Any]]:
@@ -205,6 +336,74 @@ def _build_prototype_geometry(proto: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _target_component_shapes(chassis_rec: dict[str, Any]) -> tuple[dict[int, dict[str, float]], dict[str, float]]:
+    """Extract normalized target component bbox shape targets from L1 chassis layout."""
+    layout = chassis_rec.get("layout") if isinstance(chassis_rec.get("layout"), dict) else {}
+    boxes = layout.get("component_boxes_em")
+    comps = chassis_rec.get("components") or []
+    per_slot: dict[int, dict[str, float]] = {}
+    all_boxes: list[tuple[float, float, float, float]] = []
+    if isinstance(boxes, list):
+        for i, box in enumerate(boxes):
+            if not isinstance(box, (list, tuple)) or len(box) < 4:
+                continue
+            try:
+                x0, y0, x1, y1 = (float(box[j]) for j in range(4))
+            except (TypeError, ValueError):
+                continue
+            w = max(1e-3, (x1 - x0) / 1000.0)
+            h = max(1e-3, (y1 - y0) / 1000.0)
+            if w <= 1e-3 or h <= 1e-3:
+                continue
+            all_boxes.append((x0, y0, x1, y1))
+            slot = None
+            if i < len(comps) and isinstance(comps[i], dict):
+                slot = comps[i].get("slot", comps[i].get("component_slot"))
+            if slot is not None:
+                try:
+                    slot_id = _slot_id_from_key(slot, fallback=i)
+                except Exception:  # noqa: BLE001
+                    slot_id = i
+                per_slot.setdefault(slot_id, {"width": w, "height": h, "aspect": w / h})
+    global_shape: dict[str, float] = {}
+    if all_boxes:
+        x0 = min(b[0] for b in all_boxes)
+        y0 = min(b[1] for b in all_boxes)
+        x1 = max(b[2] for b in all_boxes)
+        y1 = max(b[3] for b in all_boxes)
+        gw = max(1e-3, (x1 - x0) / 1000.0)
+        gh = max(1e-3, (y1 - y0) / 1000.0)
+        global_shape = {"width": gw, "height": gh, "aspect": gw / gh}
+    return per_slot, global_shape
+
+
+def _ratio_similarity(a: Any, b: float, *, log_tol: float = 0.75) -> float | None:
+    """Smooth 0..1 similarity between two positive geometric ratios."""
+    if isinstance(a, bool) or not isinstance(a, (int, float)) or b <= 0.0 or a <= 0.0:
+        return None
+    try:
+        av = float(a)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(av) or av <= 0.0:
+        return None
+    return max(0.0, 1.0 - abs(math.log(av / b)) / max(1e-3, log_tol))
+
+
+def _structure_similarity(target_op: str, proto_op: str) -> float:
+    t = str(target_op or "").strip()
+    p = str(proto_op or "").strip()
+    if not t or not p:
+        return 0.5
+    if t == p:
+        return 1.0
+    # Both are compound operators (different split direction) still share compound structure.
+    compound = {"⿰", "⿱", "⿲", "⿳", "⿴", "⿵", "⿶", "⿷", "⿸", "⿹", "⿺", "⿻"}
+    if t in compound and p in compound:
+        return 0.6
+    return 0.2
+
+
 def retrieve_for_char(
     cfg: MoguConfig,
     master_id: str,
@@ -215,6 +414,7 @@ def retrieve_for_char(
     allow_cross_slot: bool = True,
     morphology_prior: dict[str, Any] | None = None,
     script: str | None = None,
+    style_pack: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Retrieve top-k radical prototypes with explicit score breakdown and provenance flags."""
     bank_path = cfg.paths.layer2_dir / master_id / "radical_bank.jsonl"
@@ -223,9 +423,45 @@ def retrieve_for_char(
     if not prototypes:
         prototypes = _stage3_bank_prototypes(cfg, master_id, script)
         prototype_source = "corpus_stage3_radical_bank" if prototypes else "none"
+    # Supplement with the richer 128-entry style_pack radical prototypes, preserving the
+    # existing stage3 master/category entries for the same (component, slot) pairs.
+    sp_doc = style_pack
+    if sp_doc is None:
+        sp_doc = _load_style_pack_cached(cfg.paths.layer2_dir / master_id / "style_pack.json")
+    sp_protos = _style_pack_radical_prototypes(sp_doc)
+    if sp_protos:
+        covered = {
+            (str(p.get("component_id") or ""), str(p.get("slot") or "single"))
+            for p in prototypes
+        }
+        extra = [
+            p for p in sp_protos
+            if (str(p.get("component_id") or ""), str(p.get("slot") or "single")) not in covered
+        ]
+        if extra:
+            if prototypes:
+                prototype_source = prototype_source + "+style_pack_radical_prototypes"
+            else:
+                prototype_source = "style_pack_radical_prototypes"
+            prototypes = list(prototypes) + extra
 
     target_comps = _normalize_target_components(chassis_rec)
     target_sig = chassis_rec.get("stroke_order_priors") or []
+    target_slot_shapes, target_global_shape = _target_component_shapes(chassis_rec)
+    target_op = str(chassis_rec.get("ids_operator") or "")
+    # style_pack.retrieval_weights declares the importance of each retrieval dimension
+    # (kind_sequence/component_id/structure/aspect/width_ratio/token_distance). Use it
+    # instead of leaving the harvested weights inert.
+    raw_rw = (sp_doc or {}).get("retrieval_weights") if isinstance(sp_doc, dict) else {}
+    rw: dict[str, float] = {}
+    for key in ("component_id", "kind_sequence", "structure", "aspect", "width_ratio", "token_distance"):
+        try:
+            val = float((raw_rw or {}).get(key, 1.0))
+        except (TypeError, ValueError):
+            val = 1.0
+        rw[key] = val if math.isfinite(val) and val >= 0.0 else 1.0
+    # Keep an explicit mild quality prior so provenance confidence is never discarded.
+    w_quality = 0.25
 
     scored: list[tuple[float, dict[str, Any], dict[str, Any]]] = []
     morphology_active = bool(
@@ -259,6 +495,10 @@ def retrieve_for_char(
                     matched_slot = tc["slot"]
                     migrated = True
 
+        # Never pad top-k with component-mismatched radicals: they used to leak 艹/女/讠
+        # etc. into requests for 欢/九 and could even mis-seed skeleton fallback.
+        if comp_hit <= 0.0:
+            continue
         sig_sim = stroke_signature_similarity(target_sig, proto.get("stroke_kind_signature", []))
         _raw_q = proto.get("confidence", 0.5)
         try:
@@ -271,9 +511,32 @@ def retrieve_for_char(
         morph_residuals: dict[str, float] = {}
         if morphology_active:
             morph_sim, morph_residuals = morphology_similarity(morphology_prior, proto)
-            raw_score = 0.38 * comp_hit + 0.24 * sig_sim + 0.18 * qual + 0.20 * morph_sim
-        else:
-            raw_score = 0.45 * comp_hit + 0.30 * sig_sim + 0.25 * qual
+        # Shape/structure similarities against the target L1 chassis component box.
+        slot_shape = target_slot_shapes.get(_slot_id_from_key(matched_slot, fallback=0)) or target_global_shape
+        proto_aspect = proto.get("aspect_ratio")
+        if proto_aspect is None and isinstance(proto.get("width_ratio"), (int, float)) and isinstance(proto.get("height_ratio"), (int, float)):
+            if float(proto["height_ratio"]) > 1e-6:
+                proto_aspect = float(proto["width_ratio"]) / float(proto["height_ratio"])
+        aspect_sim_raw = _ratio_similarity(proto_aspect, slot_shape.get("aspect", 0.0)) if slot_shape else None
+        width_sim_raw = _ratio_similarity(proto.get("width_ratio"), slot_shape.get("width", 0.0)) if slot_shape else None
+        aspect_sim = 0.5 if aspect_sim_raw is None else aspect_sim_raw
+        width_sim = 0.5 if width_sim_raw is None else width_sim_raw
+        struct_sim = _structure_similarity(
+            target_op,
+            str(proto.get("structure_op") or proto.get("ids_operator") or ""),
+        )
+        token_sim = morph_sim if morphology_active else 0.5
+        num = (
+            rw["component_id"] * comp_hit
+            + rw["kind_sequence"] * sig_sim
+            + rw["structure"] * struct_sim
+            + rw["aspect"] * aspect_sim
+            + rw["width_ratio"] * width_sim
+            + rw["token_distance"] * token_sim
+            + w_quality * qual
+        )
+        den = sum(rw.values()) + w_quality
+        raw_score = num / den if den > 1e-9 else 0.0
         if grade == "imitation_A":
             raw_score *= 0.5  # Section 5.4 hard penalty for imitation materials
         if (not math.isfinite(raw_score)) or raw_score <= 0.05:
@@ -281,6 +544,10 @@ def retrieve_for_char(
         breakdown = {
             "component_hit": round(comp_hit, 3),
             "signature_similarity": round(sig_sim, 3),
+            "structure_similarity": round(struct_sim, 3),
+            "aspect_similarity": round(aspect_sim, 3),
+            "width_similarity": round(width_sim, 3),
+            "token_similarity": round(token_sim, 3),
             "quality": round(qual, 3),
             "imitation_penalty": 0.5 if grade == "imitation_A" else 1.0,
         }
