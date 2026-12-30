@@ -240,6 +240,11 @@ def test_category_font_style_pack_aggregates_per_kind_brush_stats(tmp_path):
             "sample_size": n,
             "effective_sample_size": n,
             "style_tokens": {
+                "global": {
+                    "aspect_ratio": {"median": 0.9 if n == 3.0 else 1.3},
+                    "zhonggong_ratio": {"median": 0.6 if n == 3.0 else 0.5},
+                    "optical_centroid": {"median": [480.0 if n == 3.0 else 520.0, 500.0]},
+                },
                 "by_stroke_kind": {
                     "heng": {
                         "entry_style": {"lufeng": 1.0},
@@ -263,6 +268,15 @@ def test_category_font_style_pack_aggregates_per_kind_brush_stats(tmp_path):
     assert heng["face_state"]["cefeng"] == 0.3
     assert heng["face_state"]["zhongfeng"] == 0.7
     assert abs(heng["entry_width_ratio"]["median"] - 0.5) < 1e-6
+    glob = agg["style_tokens"]["global"]
+    assert abs(glob["aspect_ratio"]["median"] - 1.0) < 1e-6  # (0.9*3 + 1.3*1)/4
+    assert abs(glob["zhonggong_ratio"]["median"] - 0.575) < 1e-6
+    assert glob["optical_centroid"]["median"][0] == 490.0
+    # Category fallback font grammar must derive geometry from aggregated global tokens.
+    from mogu.stats.script_grammar import profile_from_style_pack
+    prof = profile_from_style_pack(agg, "running")
+    assert abs(prof["aspect_target"] - 1.0) < 1e-6
+    assert abs(prof["zhonggong"] - 0.575) < 1e-6
 
 
 def test_stage2_reverse_flips_all_face_asymmetry_fields_and_profile():
@@ -323,3 +337,53 @@ def test_request_builder_consumes_l2_per_kind_face_and_dry():
     # Request must keep yanshi's strict per-kind schema (no unknown keys).
     assert "face_state" not in ir["stroke_kind_distributions"]["heng"]
     assert "dryness_mean" not in ir["stroke_kind_distributions"]["heng"]
+
+
+def test_brush_prior_injects_corner_edge_nib_and_flatness(tmp_path):
+    from mogu.font.brush_prior import apply_brush_prior_to_glyph_irs, derive_brush_prior
+    pack = {"style_tokens": {"by_stroke_kind": {"heng": {
+        "entry_style": {"cangfeng": 1.0}, "exit_style": {"huifeng": 1.0},
+        "corner_style": {"square_chisel": 0.8, "round": 0.2},
+        "edge_mode": {"crisp": 1.0},
+        "nib_angle_deg": {"median": 42.0, "identified_rate": 0.8},
+        "nib_ar": {"median": 0.6, "identified_rate": 0.8},
+        "face_state": {"zhongfeng": 0.9, "cefeng": 0.1},
+    }}}}
+    prior = derive_brush_prior(pack, tmp_path, "running")
+    ir = {"char": "永", "provenance": {"generated_from": "mogu_l1_category_skeleton"},
+          "strokes": [{"kind": "heng", "centerline_em": [[100, 100], [500, 100], [900, 100]],
+                       "entry_style": "", "exit_style": "",
+                       "widths_em": [40, 40, 40]}]}
+    out = apply_brush_prior_to_glyph_irs([ir], prior, frozenset({"永"}))
+    st = out[0]["strokes"][0]
+    assert st["entry_style"] == "cangfeng"
+    assert st["exit_style"] == "huifeng"
+    assert st["corner_style"] == "square_chisel"
+    assert st["edge_mode"] == "crisp"
+    assert st["nib_angle_deg"] == 42.0
+    assert st["nib_ar"] == 0.6
+    assert all(abs(v - 0.4) < 1e-6 for v in st["nib_flatness_profile"])
+    assert st["face_state"] == "zhongfeng"
+    assert st["face_asymmetry"] == 0.0
+    assert all(v == 0.0 for v in st["brush_face_profile"])
+
+
+def test_brush_prior_missing_silk_does_not_disable_dry(tmp_path):
+    from mogu.font.brush_prior import apply_brush_prior_to_glyph_irs, derive_brush_prior
+    pack = {
+        "style_tokens": {"by_stroke_kind": {"heng": {
+            "entry_style": {"cangfeng": 1.0}, "exit_style": {"huifeng": 1.0},
+            "dryness_mean": {"median": 0.35}, "flying_silk_strength": {"median": 0.15},
+        }}},
+        "partial_evidence": {"metrics": {"partial_dryness_mean": {"mean": 0.35, "n": 10}}},
+    }
+    prior = derive_brush_prior(pack, tmp_path, "running")
+    assert prior["dryness_mean"] == 0.35
+    strokes = [
+        {"kind": "heng", "centerline_em": [[100, 100], [500, 100 + i], [900, 100 + i]], "widths_em": [40, 40, 40]}
+        for i in range(30)
+    ]
+    ir = {"char": "永", "provenance": {"generated_from": "mogu_l1_category_skeleton"}, "strokes": strokes}
+    out = apply_brush_prior_to_glyph_irs([ir], prior, frozenset({"永"}))
+    dry_hits = [st for st in out[0]["strokes"] if "dryness_profile" in st]
+    assert dry_hits, "dry prior must remain active when only flying_silk_mean is absent"

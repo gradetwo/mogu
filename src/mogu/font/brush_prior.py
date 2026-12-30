@@ -108,7 +108,24 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
     by_kind_out: dict[str, dict[str, Any]] = {}
     kind_acc: dict[str, dict[str, list[Any]]] = {}
     partial_acc: dict[str, list[float]] = {}
+    global_acc: dict[str, list[tuple[float, float]]] = {}
+    centroid_acc: list[tuple[list[float], float]] = []
     for d, pack_w in packs:
+        g = (d.get("style_tokens") or {}).get("global") if isinstance(d.get("style_tokens"), dict) else {}
+        if isinstance(g, dict):
+            for gk in ("aspect_ratio", "zhonggong_ratio", "ink_fill_ratio", "bbox_area_ratio"):
+                gm = _median(g.get(gk))
+                if gm is not None:
+                    global_acc.setdefault(gk, []).append((gm, pack_w))
+            oc = g.get("optical_centroid")
+            oc_med = oc.get("median") if isinstance(oc, dict) else oc
+            if (isinstance(oc_med, list) and len(oc_med) >= 2):
+                try:
+                    cx, cy = float(oc_med[0]), float(oc_med[1])
+                    if math.isfinite(cx) and math.isfinite(cy):
+                        centroid_acc.append(([cx, cy], pack_w))
+                except (TypeError, ValueError):
+                    pass
         pe = d.get("partial_evidence") if isinstance(d.get("partial_evidence"), dict) else {}
         mets = pe.get("metrics") if isinstance(pe.get("metrics"), dict) else {}
         for key in ("partial_dryness_mean", "partial_flying_silk_mean"):
@@ -136,6 +153,7 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                 {
                     "w_entry": [], "w_exit": [], "width": [], "thick": [],
                     "ewr": [], "xwr": [], "dry": [], "silk": [], "face": [],
+                    "corner": [], "edge": [], "nib_angle": [], "nib_ar": [],
                 },
             )
             w = n / total
@@ -152,13 +170,22 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                 ("exit_width_ratio", "xwr"),
                 ("dryness_mean", "dry"),
                 ("flying_silk_strength", "silk"),
+                ("nib_angle_deg", "nib_angle"),
+                ("nib_ar", "nib_ar"),
             ):
-                val = _median(tok.get(field))
+                raw_field = tok.get(field)
+                if field in ("nib_angle_deg", "nib_ar") and isinstance(raw_field, dict):
+                    if float(raw_field.get("identified_rate", 0.0) or 0.0) <= 0.0:
+                        continue
+                val = _median(raw_field)
                 if val is not None:
+                    if field == "nib_ar" and not (0.25 <= val <= 1.0):
+                        continue
                     acc[key].append((val, w))
-            fs = tok.get("face_state")
-            if isinstance(fs, dict) and fs:
-                acc["face"].append((fs, w))
+            for field, key in (("face_state", "face"), ("corner_style", "corner"), ("edge_mode", "edge")):
+                dist = tok.get(field)
+                if isinstance(dist, dict) and dist:
+                    acc[key].append((dist, w))
     for kind, acc in kind_acc.items():
         tok_out: dict[str, Any] = {"n": next((int(d.get("sample_size") or 0) for d, _ in packs), 0)}
         for field, key in (("entry_style", "w_entry"), ("exit_style", "w_exit")):
@@ -181,38 +208,67 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
             ("exit_width_ratio", "xwr"),
             ("dryness_mean", "dry"),
             ("flying_silk_strength", "silk"),
+            ("nib_angle_deg", "nib_angle"),
+            ("nib_ar", "nib_ar"),
         ):
             vals = acc[key]
             if vals:
                 sw = sum(w for _, w in vals)
                 med = sum(v * w for v, w in vals) / max(1e-9, sw)
                 tok_out[field] = {"median": round(med, 4), "n": len(vals), "n_eff": round(sw * len(vals), 2)}
-        face_vals = acc["face"]
-        if face_vals:
-            merged_face: dict[str, float] = {}
-            for dist, w in face_vals:
-                for lbl, prob in dist.items():
-                    lbl_s = str(lbl).strip().lower()
-                    if lbl_s not in ("zhongfeng", "cefeng"):
-                        continue
-                    try:
-                        fp = float(prob)
-                    except (TypeError, ValueError):
-                        continue
-                    if math.isfinite(fp):
-                        merged_face[lbl_s] = merged_face.get(lbl_s, 0.0) + max(0.0, fp) * w
-            fs_sum = sum(merged_face.values())
-            if fs_sum > 0:
-                tok_out["face_state"] = {
-                    k: round(v / fs_sum, 4) for k, v in sorted(merged_face.items())
-                }
+                if field in ("nib_angle_deg", "nib_ar"):
+                    tok_out[field]["identified_rate"] = round(min(1.0, sw), 4)
+        for field, key, valid in (
+            ("face_state", "face", {"zhongfeng", "cefeng"}),
+            ("corner_style", "corner", None),
+            ("edge_mode", "edge", None),
+        ):
+            vals_dist = acc[key]
+            if vals_dist:
+                merged_face: dict[str, float] = {}
+                for dist, w in vals_dist:
+                    for lbl, prob in dist.items():
+                        lbl_s = str(lbl).strip().lower()
+                        if not lbl_s or (valid is not None and lbl_s not in valid):
+                            continue
+                        try:
+                            fp = float(prob)
+                        except (TypeError, ValueError):
+                            continue
+                        if math.isfinite(fp):
+                            merged_face[lbl_s] = merged_face.get(lbl_s, 0.0) + max(0.0, fp) * w
+                fs_sum = sum(merged_face.values())
+                if fs_sum > 0:
+                    tok_out[field] = {
+                        k: round(v / fs_sum, 4) for k, v in sorted(merged_face.items())
+                    }
         by_kind_out[kind] = tok_out
+    global_out: dict[str, Any] = {}
+    for gk, vals in global_acc.items():
+        sw = sum(w for _, w in vals)
+        if sw > 0:
+            global_out[gk] = {
+                "median": round(sum(v * w for v, w in vals) / sw, 4),
+                "n": len(vals),
+                "n_eff": round(sw * len(vals), 2),
+            }
+    if centroid_acc:
+        sw = sum(w for _, w in centroid_acc)
+        if sw > 0:
+            global_out["optical_centroid"] = {
+                "median": [
+                    round(sum(v[0] * w for v, w in centroid_acc) / sw, 4),
+                    round(sum(v[1] * w for v, w in centroid_acc) / sw, 4),
+                ],
+                "n": len(centroid_acc),
+                "n_eff": round(sw * len(centroid_acc), 2),
+            }
     out_pack: dict[str, Any] = {
         "schema_version": "aggregate-style-pack-for-font/1.0",
         "master_id": str(master_id),
         "scripts": [sc],
         "aggregated_master_count": len(packs),
-        "style_tokens": {"by_stroke_kind": by_kind_out},
+        "style_tokens": {"global": global_out, "by_stroke_kind": by_kind_out},
     }
     if partial_acc:
         out_pack["partial_evidence"] = {
@@ -288,6 +344,27 @@ def _kind_prior(
         "face_state": (
             ("cefeng" if float(tok["face_state"].get("cefeng", 0.0) or 0.0) > 0.5 else "zhongfeng")
             if isinstance(tok.get("face_state"), dict) and tok.get("face_state")
+            else None
+        ),
+        "corner_style": _dirichlet_choice(
+            tok.get("corner_style") if isinstance(tok.get("corner_style"), dict) else None,
+            {"round", "square_chisel", "auto", "zhuan_uniform"}, None,
+        ),
+        "edge_mode": _dirichlet_choice(
+            tok.get("edge_mode") if isinstance(tok.get("edge_mode"), dict) else None,
+            {"smooth", "rough", "crisp", "dry", "feathered"}, None,
+        ),
+        "nib_angle_deg": (
+            _median(tok.get("nib_angle_deg"))
+            if isinstance(tok.get("nib_angle_deg"), dict)
+            and float(tok["nib_angle_deg"].get("identified_rate", 0.0) or 0.0) > 0.0
+            else None
+        ),
+        "nib_ar": (
+            _median(tok.get("nib_ar"))
+            if isinstance(tok.get("nib_ar"), dict)
+            and float(tok["nib_ar"].get("identified_rate", 0.0) or 0.0) > 0.0
+            and 0.25 <= (_median(tok.get("nib_ar")) or 0.0) <= 1.0
             else None
         ),
         "logw": logw if len(logw) == 5 else [],
@@ -387,7 +464,11 @@ def _legendre_basis(t: np.ndarray, degree: int = 4) -> list[np.ndarray]:
 
 def _reconstruct_profile(coeffs: list[float], n: int, *, exp: bool) -> np.ndarray:
     if len(coeffs) < 5 or n < 2:
-        return np.ones(n, dtype=np.float64)
+        # exp=True is a multiplicative width envelope (1.0 = neutral);
+        # exp=False is a signed asymmetry profile (0.0 = centered).  Returning
+        # ones for a missing asymmetry profile shifted every synthetic stroke
+        # completely to the left edge.
+        return np.ones(n, dtype=np.float64) if exp else np.zeros(n, dtype=np.float64)
     t = np.linspace(0.0, 1.0, n, dtype=np.float64)
     basis = _legendre_basis(t, 4)
     c = np.asarray(coeffs[:5], dtype=np.float64) * np.asarray(_LEGENDRE_DAMP, dtype=np.float64)
@@ -458,15 +539,19 @@ def apply_brush_prior_to_glyph_irs(
         # deterministic fraction of strokes that carry dry bristle ribbons; the rest
         # stay clean so a page does not look uniformly hatched while the mean holds.
         dry_m_ir = prior.get("dryness_mean")
+        silk_m_ir = prior.get("flying_silk_mean")
         try:
             dry_m_f = float(dry_m_ir) if dry_m_ir is not None else 0.0
-            silk_m_ir = float(prior.get("flying_silk_mean"))
         except (TypeError, ValueError):
-            dry_m_f, silk_m_ir = 0.0, 0.0
+            dry_m_f = 0.0
+        try:
+            silk_m_f = float(silk_m_ir) if silk_m_ir is not None else None
+        except (TypeError, ValueError):
+            silk_m_f = None
         if not math.isfinite(dry_m_f):
             dry_m_f = 0.0
-        silk_valid = math.isfinite(silk_m_ir)
-        silk_v = max(0.0, min(1.0, silk_m_ir)) if silk_valid else 0.0
+        silk_valid = silk_m_f is not None and math.isfinite(silk_m_f)
+        silk_v = max(0.0, min(1.0, silk_m_f)) if silk_valid else 0.0
         new_strokes: list[dict[str, Any]] = []
         for stroke_idx, st in enumerate(strokes):
             if not isinstance(st, dict) or not _is_synthetic_unstyled_stroke(st):
@@ -520,21 +605,49 @@ def apply_brush_prior_to_glyph_irs(
             # Keep schema-valid [0, 1] pressure envelope (bridge/outlines interpret
             # relative width strength; >1 previously caused GlyphIR schema failures).
             new_st["pressure_profile"] = [round(float(v), 3) for v in np.clip(0.5 * press, 0.15, 1.0)]
-            new_st.setdefault("entry_style", kp.get("entry_style") or "cangfeng")
-            new_st.setdefault("exit_style", kp.get("exit_style") or "huifeng")
-            if kp.get("entry_width_ratio") is not None:
-                new_st.setdefault("entry_width_ratio", round(float(kp["entry_width_ratio"]), 3))
-            if kp.get("exit_width_ratio") is not None:
-                new_st.setdefault("exit_width_ratio", round(float(kp["exit_width_ratio"]), 3))
+            if not new_st.get("entry_style"):
+                new_st["entry_style"] = kp.get("entry_style") or "cangfeng"
+            if not new_st.get("exit_style"):
+                new_st["exit_style"] = kp.get("exit_style") or "huifeng"
+            if kp.get("entry_width_ratio") is not None and new_st.get("entry_width_ratio") is None:
+                new_st["entry_width_ratio"] = round(float(kp["entry_width_ratio"]), 3)
+            if kp.get("exit_width_ratio") is not None and new_st.get("exit_width_ratio") is None:
+                new_st["exit_width_ratio"] = round(float(kp["exit_width_ratio"]), 3)
             face_state = kp.get("face_state") or ("cefeng" if float(np.mean(np.abs(asym))) > 0.10 else "zhongfeng")
             new_st["face_state"] = face_state
             new_st["face_asymmetry"] = round(float(np.mean(asym)), 4)
             new_st["face_abs_asymmetry"] = round(float(np.mean(np.abs(asym))), 4)
+            if kp.get("corner_style") and not new_st.get("corner_style"):
+                new_st["corner_style"] = str(kp["corner_style"])
+            if kp.get("edge_mode") and not new_st.get("edge_mode"):
+                new_st["edge_mode"] = str(kp["edge_mode"])
+            if kp.get("nib_angle_deg") is not None and new_st.get("nib_angle_deg") is None:
+                try:
+                    na = float(kp["nib_angle_deg"])
+                    if math.isfinite(na):
+                        new_st["nib_angle_deg"] = round(na, 2)
+                except (TypeError, ValueError):
+                    pass
+            if kp.get("nib_ar") is not None and new_st.get("nib_ar") is None:
+                try:
+                    nar = float(kp["nib_ar"])
+                    if math.isfinite(nar) and 0.25 <= nar <= 1.0:
+                        new_st["nib_ar"] = round(nar, 4)
+                except (TypeError, ValueError):
+                    pass
             # Outline-level profiles consumed by font/outlines.py (dry-brush bristle
             # ribbons & side-brush flattening). Previously only scalar face_asymmetry
             # was injected, leaving these profile channels at defaults on fallback IRs.
             new_st["brush_face_profile"] = [round(float(max(-1.0, min(1.0, v))), 4) for v in asym]
-            new_st["nib_flatness_profile"] = [round(float(max(0.0, min(1.0, abs(v) * 1.5))), 4) for v in asym]
+            _nib_ar_v = new_st.get("nib_ar")
+            _nib_flat_base = (
+                max(0.0, min(1.0, 1.0 - float(_nib_ar_v)))
+                if isinstance(_nib_ar_v, (int, float)) and not isinstance(_nib_ar_v, bool)
+                else 0.0
+            )
+            new_st["nib_flatness_profile"] = [
+                round(float(max(0.0, min(1.0, max(abs(v) * 1.5, _nib_flat_base)))), 4) for v in asym
+            ]
             kp_dry_raw = kp.get("dryness_mean")
             try:
                 dry_m_s = float(kp_dry_raw) if kp_dry_raw is not None else dry_m_f

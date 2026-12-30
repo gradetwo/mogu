@@ -198,6 +198,8 @@ def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
         out["centerline_fine"] = [list(p) for p in reversed(out["centerline_fine"])]
     if isinstance(out.get("width_samples_em"), list):
         out["width_samples_em"] = list(reversed(out["width_samples_em"]))
+    if isinstance(out.get("widths_em"), list):
+        out["widths_em"] = list(reversed(out["widths_em"]))
     # Reversing travel direction flips the local normal by 180 degrees, so the ink
     # previously measured on the left is now on the right: swap left/right widths.
     wl = out.get("width_left_samples_em")

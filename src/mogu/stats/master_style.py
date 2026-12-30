@@ -483,6 +483,8 @@ def build_master_style_pack(
         n_eff_k = effective_sample_size(wts)
         entry_counts: dict[str, float] = defaultdict(float)
         exit_counts: dict[str, float] = defaultdict(float)
+        corner_counts: dict[str, float] = defaultdict(float)
+        edge_counts: dict[str, float] = defaultdict(float)
         entry_sources: set[str] = set()
         exit_sources: set[str] = set()
         nib_angles: list[float] = []
@@ -508,6 +510,12 @@ def build_master_style_pack(
             if ex_lbl:
                 exit_counts[ex_lbl] += w
                 exit_sources.add("inferred" if ex_inf else "explicit")
+            corner_lbl = str(st.get("corner_style") or "").strip().lower()
+            if corner_lbl:
+                corner_counts[corner_lbl] += w
+            edge_lbl = str(st.get("edge_mode") or "").strip().lower()
+            if edge_lbl:
+                edge_counts[edge_lbl] += w
             # Per-kind ink dryness / flying-silk / side-brush priors measured from
             # real bridged GlyphIR strokes (profiles or scalar aggregates).
             dprof = st.get("dryness_profile")
@@ -575,6 +583,8 @@ def build_master_style_pack(
 
         tot_en = sum(entry_counts.values()) or 1.0
         tot_ex = sum(exit_counts.values()) or 1.0
+        tot_corner = sum(corner_counts.values()) or 1.0
+        tot_edge = sum(edge_counts.values()) or 1.0
         chord_sum = robust_summary([t["chord_angle_deg"] for _, t, _ in items], wts)
         arc_sum = robust_summary([t["arc_chord_ratio"] for _, t, _ in items], wts)
         tt_sum = robust_summary([t["thick_thin_ratio"] for _, t, _ in items], wts)
@@ -626,6 +636,8 @@ def build_master_style_pack(
             "entry_style_source": ("mixed" if len(entry_sources) > 1 else (next(iter(entry_sources)) if entry_sources else "none")),
             "exit_style": {k: round(v / tot_ex, 4) for k, v in sorted(exit_counts.items())},
             "exit_style_source": ("mixed" if len(exit_sources) > 1 else (next(iter(exit_sources)) if exit_sources else "none")),
+            "corner_style": {k: round(v / tot_corner, 4) for k, v in sorted(corner_counts.items())},
+            "edge_mode": {k: round(v / tot_edge, 4) for k, v in sorted(edge_counts.items())},
             "chord_angle_deg": chord_sum,
             "arc_chord_ratio": arc_sum,
             "thick_thin_ratio": tt_sum,
