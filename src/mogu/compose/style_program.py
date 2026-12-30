@@ -13,7 +13,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-_CORE_STROKE_KINDS = ("dian", "heng", "na", "pie", "shu", "ti")
+_CORE_STROKE_KINDS = ("dian", "heng", "na", "pie", "shu", "ti", "zhe")
+_KIND_ALIASES = {
+    "wan": "zhe", "gou": "zhe", "heng_zhe": "zhe", "zhe_gou": "zhe",
+    "heng_zhe_gou": "zhe", "shu_wan_gou": "zhe", "shu_gou": "zhe",
+    "heng_gou": "zhe", "lian": "heng",
+}
 
 
 def _round_val(v: Any, ndigits: int = 4) -> float:
@@ -23,6 +28,34 @@ def _round_val(v: Any, ndigits: int = 4) -> float:
         return 0.0
 
 
+def _median(v: Any) -> float | None:
+    if isinstance(v, dict):
+        v = v.get("median")
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None
+
+
+def _glyph_count(style_pack: dict[str, Any]) -> int:
+    cf = style_pack.get("created_from") or {}
+    candidates = [cf.get("glyph_count"), style_pack.get("effective_sample_size")]
+    ss = style_pack.get("sample_size")
+    if isinstance(ss, dict):
+        candidates.extend([ss.get("glyph_count"), ss.get("effective_sample_size")])
+    else:
+        candidates.append(ss)
+    for v in candidates:
+        try:
+            iv = int(float(v))
+            if iv > 0:
+                return iv
+        except (TypeError, ValueError):
+            continue
+    return 0
+
+
 def compile_style_program(
     style_pack: dict[str, Any],
     *,
@@ -30,31 +63,53 @@ def compile_style_program(
     script: str,
 ) -> dict[str, Any]:
     """Compile a full style_pack dict into a compact ~1.5 KB style_program."""
-    cf = style_pack.get("created_from") or {}
     cage = style_pack.get("posture_cage") or {}
     bow = style_pack.get("arch_bowing_coeff") or {}
     bsk = (style_pack.get("style_tokens") or {}).get("by_stroke_kind") or {}
 
+    # Merge alias stroke tokens (e.g. shoujin ``zhe_gou``) into the canonical
+    # token vocabulary so primitives are not silently dropped or split.
+    merged_kinds: dict[str, list[tuple[dict[str, Any], float]]] = {}
+    for raw_kind, tok in bsk.items():
+        if not isinstance(tok, dict):
+            continue
+        kind = _KIND_ALIASES.get(str(raw_kind).strip().lower(), str(raw_kind).strip().lower())
+        if kind not in _CORE_STROKE_KINDS:
+            continue
+        try:
+            n_tok = max(0.0, float(tok.get("n", 0) or 0))
+        except (TypeError, ValueError):
+            n_tok = 0.0
+        merged_kinds.setdefault(kind, []).append((tok, n_tok))
+
+    def _weighted(field: str, key: str | None = None) -> float:
+        vals: list[tuple[float, float]] = []
+        for tok, n_tok in merged_kinds.get(field, []):
+            raw = tok.get(key or field)
+            if raw is None and key == "chord_angle_deg":
+                raw = tok.get("angle_deg")
+            if isinstance(raw, dict):
+                raw = raw.get("median", raw.get("angle_deg"))
+            val = _median(raw)
+            if val is not None:
+                vals.append((val, max(1.0, n_tok)))
+        if not vals:
+            return 0.0
+        sw = sum(w for _, w in vals)
+        return _round_val(sum(v * w for v, w in vals) / sw)
+
     stroke_primitives: dict[str, dict[str, float]] = {}
     for k in _CORE_STROKE_KINDS:
-        tok = bsk.get(k) or {}
-        if not tok:
+        entries = merged_kinds.get(k) or []
+        if not entries:
             continue
+        n_sum = int(sum(n for _, n in entries))
         stroke_primitives[k] = {
-            "thick_thin": _round_val(
-                (tok.get("thick_thin_ratio") or {}).get("median", tok.get("thick_thin", 0.0))
-            ),
-            "entry_w": _round_val(
-                (tok.get("entry_width_ratio") or {}).get("median", tok.get("entry_w", 0.0))
-            ),
-            "exit_w": _round_val(
-                (tok.get("exit_width_ratio") or {}).get("median", tok.get("exit_w", 0.0))
-            ),
-            "angle": _round_val(
-                (tok.get("angle_deg") or {}).get("median", tok.get("angle", 0.0)),
-                3,
-            ),
-            "n": int(tok.get("n", 0) or 0),
+            "thick_thin": _weighted(k, "thick_thin_ratio"),
+            "entry_w": _weighted(k, "entry_width_ratio"),
+            "exit_w": _weighted(k, "exit_width_ratio"),
+            "angle": _weighted(k, "chord_angle_deg"),
+            "n": n_sum,
         }
 
     return {
@@ -62,7 +117,7 @@ def compile_style_program(
         "master_id": master_id,
         "display_name": str(style_pack.get("display_name") or style_pack.get("style_id") or master_id),
         "script": script,
-        "glyph_count": int(cf.get("glyph_count", 0) or 0),
+        "glyph_count": _glyph_count(style_pack),
         "posture": {
             "top_bottom_ratio": _round_val(cage.get("top_bottom_ratio", 1.0)),
             "left_right_taper": _round_val(cage.get("left_right_taper", 1.0)),
@@ -104,15 +159,44 @@ def adapt_style_program_residual(
         posture_delta[k] = round(d, 4)
         adapted_posture[k] = round(float(base_v) + d, 4)
 
+    bow_delta: dict[str, float] = {}
+    adapted_bow: dict[str, float] = {}
+    for k in ("median", "mad"):
+        rv = (raw_target.get("bowing") or {}).get(k)
+        bv = (base_program.get("bowing") or {}).get(k, 0.0)
+        try:
+            target_v, base_v = float(rv), float(bv)
+        except (TypeError, ValueError):
+            target_v, base_v = float(bv), float(bv)
+        d = alpha * (target_v - base_v)
+        bow_delta[k] = round(d, 4)
+        adapted_bow[k] = round(base_v + d, 4)
+
+    base_strokes = base_program.get("stroke_primitives") or {}
+    target_strokes = raw_target.get("stroke_primitives") or {}
     stroke_deltas: dict[str, dict[str, float]] = {}
     adapted_strokes: dict[str, dict[str, float]] = {}
-    for kind, base_p in (base_program.get("stroke_primitives") or {}).items():
-        tgt_p = (raw_target.get("stroke_primitives") or {}).get(kind) or base_p
+    fields = ("thick_thin", "entry_w", "exit_w", "angle")
+    for kind in sorted({*base_strokes.keys(), *target_strokes.keys()}):
+        base_p = base_strokes.get(kind)
+        tgt_p = target_strokes.get(kind)
+        if base_p is None:
+            # No base family prior for this kind (e.g. shoujin-only zhe_gou):
+            # copy target primitives unchanged instead of dropping the kind.
+            src = dict(tgt_p or {})
+            stroke_deltas[kind] = {f: 0.0 for f in fields}
+            adapted_strokes[kind] = {
+                **{f: round(float(src.get(f, 0.0)), 4) for f in fields},
+                "n": int(src.get("n", 0) or 0),
+            }
+            continue
+        if tgt_p is None:
+            tgt_p = base_p
         n_k = max(0, int(tgt_p.get("n", 0) or 0))
         a_k = (n_k / (n_k + 40.0)) if n_k > 0 else alpha
         d_map: dict[str, float] = {}
         new_map: dict[str, float] = {"n": n_k}
-        for f in ("thick_thin", "entry_w", "exit_w", "angle"):
+        for f in fields:
             bv = float(base_p.get(f, 0.0))
             tv = float(tgt_p.get(f, bv))
             dv = a_k * (tv - bv)
@@ -129,10 +213,10 @@ def adapt_style_program_residual(
         "target_glyph_count": n_target,
         "shrinkage_alpha": round(alpha, 4),
         "posture": adapted_posture,
-        "bowing": raw_target.get("bowing"),
+        "bowing": adapted_bow,
         "stroke_primitives": adapted_strokes,
     }
-    deltas = {"posture": posture_delta, "stroke_primitives": stroke_deltas}
+    deltas = {"posture": posture_delta, "bowing": bow_delta, "stroke_primitives": stroke_deltas}
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return adapted, deltas, round(elapsed_ms, 3)
 

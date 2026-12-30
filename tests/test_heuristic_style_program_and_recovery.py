@@ -164,3 +164,61 @@ def test_apply_tiered_style_transfer_falls_through_to_t4_topo_recovery(tmp_path:
     assert stats["heuristic_t4_recovered"] == 1
     assert glyph_irs[0]["provenance"]["generation_tier"] == "tier4_canonical_stylefit"
     assert glyph_irs[0]["provenance"]["heuristic_recovery"] == "t4_topo:0.80"
+
+
+def test_style_program_reads_chord_angle_and_merges_zhe_aliases() -> None:
+    sp = {
+        "created_from": {"glyph_count": 12},
+        "posture_cage": {"top_bottom_ratio": 0.95},
+        "arch_bowing_coeff": {"median": 0.01, "mad": 0.02},
+        "style_tokens": {"by_stroke_kind": {
+            "heng": {"n": 5, "thick_thin_ratio": {"median": 0.4},
+                     "chord_angle_deg": {"median": -5.5}},
+            "zhe_gou": {"n": 7, "thick_thin_ratio": {"median": 0.6},
+                        "entry_width_ratio": {"median": 0.8},
+                        "exit_width_ratio": {"median": 0.3},
+                        "chord_angle_deg": {"median": 42.0}},
+        }},
+    }
+    prog = compile_style_program(sp, master_id="m_shoujin", script="shoujin")
+    assert prog["stroke_primitives"]["heng"]["angle"] == -5.5
+    assert "zhe" in prog["stroke_primitives"] and "zhe_gou" not in prog["stroke_primitives"]
+    assert prog["stroke_primitives"]["zhe"]["n"] == 7
+    assert prog["stroke_primitives"]["zhe"]["angle"] == 42.0
+
+
+def test_adapt_style_program_keeps_target_only_kind_and_shrinks_bowing() -> None:
+    base = {
+        "master_id": "base", "script": "running", "posture": {},
+        "bowing": {"median": 0.0, "mad": 0.0},
+        "stroke_primitives": {"heng": {"thick_thin": 0.4, "entry_w": 0.8, "exit_w": 0.8, "angle": -5.0, "n": 100}},
+    }
+    target = {
+        "created_from": {"glyph_count": 50},
+        "posture": {},
+        "arch_bowing_coeff": {"median": 0.02, "mad": 0.05},
+        "style_tokens": {"by_stroke_kind": {
+            "zhe_gou": {"n": 8, "thick_thin_ratio": {"median": 0.3},
+                        "chord_angle_deg": {"median": 40.0}},
+        }},
+    }
+    adapted, deltas, _ = adapt_style_program_residual(base, target, target_master_id="t", shrinkage_k=50.0)
+    assert adapted["bowing"]["median"] == 0.01
+    assert deltas["bowing"]["median"] == 0.01
+    assert "zhe" in adapted["stroke_primitives"]
+    assert adapted["stroke_primitives"]["zhe"]["angle"] == 40.0
+    assert deltas["stroke_primitives"]["zhe"]["angle"] == 0.0
+
+
+def test_build_canonical_topology_ir_applies_script_topology() -> None:
+    from mogu.orchestrator.pipelines import _build_canonical_topology_ir
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+
+    ir = _build_canonical_topology_ir("永", "running")
+    assert ir is not None
+    raw_n = len(canonical_skeleton_strokes("永"))
+    assert len(ir["strokes"]) > raw_n
+    prov = ir["provenance"]
+    assert prov["generated_from"] == "mogu_canonical_medians_fallback"
+    assert prov["script_topology_grammar"]["applied"] is True
+    assert prov["script_topology_grammar"]["script"] == "running"

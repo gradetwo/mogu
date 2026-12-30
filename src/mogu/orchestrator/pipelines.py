@@ -1723,19 +1723,25 @@ def _build_canonical_topology_ir(ch: str, script: str) -> dict[str, Any] | None:
         raw = canonical_skeleton_strokes(ch)
         if not raw:
             return None
-        try:
-            topo_res = apply_script_topology_grammar(raw, script=script)
-            topo_strokes = topo_res.get("strokes") if isinstance(topo_res, dict) else topo_res
-            if not topo_strokes:
-                topo_strokes = raw
-        except Exception:  # noqa: BLE001
-            topo_strokes = raw
+        # apply_script_topology_grammar expects a skeleton row dict (with script and
+        # canonical_medians evidence), not a bare stroke list.  Passing the list and
+        # ``script=`` raised TypeError silently caught below, so Tier-4 recovery
+        # always emitted raw Kai topology for every non-Kai script.
         row = {
             "char": ch,
-            "source": "canonical_scaffold",
-            "strokes": topo_strokes,
+            "script": script,
+            "source": "canonical_medians",
+            "strokes": json.loads(json.dumps(raw)),
+            "evidence": {"canonical_medians": {"source": "heuristic_t4"}},
             "builder_version": "heuristic-t4",
         }
+        try:
+            topo_res = apply_script_topology_grammar(row, force=True, reapply=True)
+            topo_strokes = topo_res.get("strokes") if isinstance(topo_res, dict) else row.get("strokes")
+            if isinstance(topo_strokes, list) and topo_strokes:
+                row["strokes"] = topo_strokes
+        except Exception:  # noqa: BLE001
+            pass
         ir, reason = skeleton_row_to_glyph_ir(row, script=script)
         if reason is not None or ir is None:
             row["strokes"] = raw
@@ -1745,7 +1751,10 @@ def _build_canonical_topology_ir(ch: str, script: str) -> dict[str, Any] | None:
         ir["glyph_id"] = f"canonical_topo/{script}/{ch}"
         prov = ir.setdefault("provenance", {})
         prov["generation_tier"] = "tier4_canonical_stylefit"
-        prov["generated_from"] = "canonical_medians_topology"
+        # Keep the provenance recognizable to brush_prior's synthetic-glyph gate so
+        # recovered Tier-4 glyphs still receive measured brush priors.
+        prov["generated_from"] = "mogu_canonical_medians_fallback"
+        prov["synthetic_topology"] = True
         return ir
     except Exception:  # noqa: BLE001
         return None
