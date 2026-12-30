@@ -1871,6 +1871,12 @@ def _apply_tiered_style_transfer_fill(
                 json.dumps(prog, ensure_ascii=False, separators=(",", ":")),
                 encoding="utf-8",
             )
+            # Consume the freshly compiled program immediately: fill only missing
+            # style-pack tokens / canonical aliases so downstream style-fit
+            # requests and builder brush priors use the compact representation.
+            from mogu.compose.style_program import merge_style_program_into_style_pack
+
+            style_pack = merge_style_program_into_style_pack(style_pack, prog)
         except Exception as exc:  # noqa: BLE001 - cache artifact must not block pipeline
             logger.debug("style_program compile skipped for %s: %s", master_id, exc)
     for idx_ir, g_ir in enumerate(glyph_irs):
@@ -2149,6 +2155,22 @@ def run_font_pipeline(
             fit_bin=yanshi_qa_fit_bin,
             style_transfer_enabled=enable_style_transfer_fill,
         )
+        try:
+            from mogu.font.builder import make_font_guard_probe
+
+            _raw_guard_probe = make_font_guard_probe(cfg, resolved_style)
+        except Exception as exc:  # noqa: BLE001 - guard probe is best-effort optional
+            logger.debug("font guard probe unavailable for %s: %s", master_id, exc)
+            _raw_guard_probe = None
+
+        def _guard_probe(ir_doc: dict[str, Any], ch: str | None = None) -> bool:
+            if _raw_guard_probe is None:
+                return True
+            try:
+                return bool(_raw_guard_probe(ir_doc, ch or (str(ir_doc.get("char") or "") or None)))
+            except Exception:  # noqa: BLE001
+                return True
+
         tier_stats = _apply_tiered_style_transfer_fill(
             cfg,
             master_id=master_id,
@@ -2158,8 +2180,21 @@ def run_font_pipeline(
             fit_bin=yanshi_qa_fit_bin,
             style_transfer_enabled=enable_style_transfer_fill,
             runner_ctx=runner_ctx,
+            guard_probe=_guard_probe,
         )
         _tf_runner, _tf_cache_root, _tf_can_transfer = runner_ctx
+        style_program = None
+        try:
+            from mogu.compose.style_program import (
+                load_style_program,
+                merge_style_program_into_style_pack,
+            )
+
+            style_program = load_style_program(_tf_cache_root, master_id)
+            if isinstance(style_program, dict) and isinstance(style_pack, dict):
+                style_pack = merge_style_program_into_style_pack(style_pack, style_program)
+        except Exception as exc:  # noqa: BLE001 - compact program is optional enhancement
+            logger.debug("style_program consumer skipped for %s: %s", master_id, exc)
 
         def _builder_style_transfer(ir_doc: dict[str, Any], ch: str, tier: str) -> dict[str, Any] | None:
             if not _tf_can_transfer or _tf_runner is None:
@@ -2174,6 +2209,20 @@ def run_font_pipeline(
                 ir_doc=ir_doc,
                 tier=tier,
             )
+            if styled is not None and not _guard_probe(styled, ch):
+                rec_ir, rec_stage, _ = _heuristic_recover_style_fit_ir(
+                    cfg,
+                    runner=_tf_runner,
+                    cache_root=_tf_cache_root,
+                    master_id=master_id,
+                    script=resolved_style,
+                    style_pack=style_pack if isinstance(style_pack, dict) else None,
+                    base_ir=ir_doc,
+                    tier=tier,
+                    guard_probe=lambda _ir: _guard_probe(_ir, ch),
+                )
+                if rec_ir is not None and rec_stage is not None:
+                    styled = rec_ir
             return styled
         sm.transition(
             "outline_building",
@@ -2190,6 +2239,7 @@ def run_font_pipeline(
             glyph_irs=glyph_irs,
             physics_prior=physics_prior,
             style_pack=style_pack if isinstance(style_pack, dict) else None,
+            style_program=style_program,
             weight=weight,
             charset=charset,
             script=resolved_style,

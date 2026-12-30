@@ -283,3 +283,40 @@ def test_full_force_ingest_prunes_stale_glyph_rows(tmp_cfg, tmp_repo) -> None:
     assert res2["pruned_stale"] == 1
     assert res2["glyphs_table_total"] == 2
     assert repo_iface.conn.execute("SELECT COUNT(*) FROM glyphs WHERE glyph_id='stale/row/火/kai'").fetchone()[0] == 0
+
+
+def test_font_pipeline_wires_production_guard_probe(tmp_cfg, tmp_repo, monkeypatch) -> None:
+    """r17: run_font_pipeline must pass the shared guard probe into tiered transfer."""
+    callig = "护栏家"
+    _seed_stage2(
+        tmp_repo, record_id="guard00000001", char="永", script="kai",
+        callig=callig, source_id="src_guard",
+    )
+    repo_iface = Repository(tmp_cfg.paths.db_path, tmp_cfg.paths.os_v2)
+    try:
+        ingest_stage2_glyphs(tmp_cfg, repo_iface, scripts=["kai"], progress=False)
+        mid = master_key_for(callig, "kai")
+        from mogu.orchestrator import pipelines as _pl
+
+        captured: dict = {}
+        orig = _pl._apply_tiered_style_transfer_fill
+
+        def _wrap(*args, **kwargs):
+            captured["guard_probe"] = kwargs.get("guard_probe")
+            return orig(*args, **kwargs)
+
+        monkeypatch.setattr(_pl, "_apply_tiered_style_transfer_fill", _wrap)
+        out = run_font_pipeline(
+            tmp_cfg, repo_iface, master_id=mid, style="kai", charset="永",
+            render_only=True, max_overview_pages=1,
+        )
+        probe = captured.get("guard_probe")
+        assert callable(probe)
+        broken = {
+            "char": "风", "script": "kai", "provenance": {},
+            "strokes": [{"kind": "heng", "centerline_em": [[100, 500], [900, 500]], "widths_em": [20, 20]}],
+        }
+        assert probe(broken) is False
+        assert out["compiled_count"] == 1
+    finally:
+        repo_iface.close()

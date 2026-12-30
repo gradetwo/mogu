@@ -222,3 +222,81 @@ def test_build_canonical_topology_ir_applies_script_topology() -> None:
     assert prov["generated_from"] == "mogu_canonical_medians_fallback"
     assert prov["script_topology_grammar"]["applied"] is True
     assert prov["script_topology_grammar"]["script"] == "running"
+
+
+def test_merge_style_program_fills_missing_fields_and_alias_kinds() -> None:
+    from mogu.compose.style_program import merge_style_program_into_style_pack
+
+    sp = {
+        "style_tokens": {"by_stroke_kind": {
+            "heng": {"n": 5, "thick_thin_ratio": {"median": 0.5}, "entry_width_ratio": {"median": 0.9}},
+            "zhe_gou": {"n": 7, "thick_thin_ratio": {"median": 0.6}, "exit_width_ratio": {"median": 0.3}},
+        }}
+    }
+    prog = compile_style_program(sp, master_id="m_shoujin", script="shoujin")
+    merged = merge_style_program_into_style_pack(sp, prog)
+    bsk = merged["style_tokens"]["by_stroke_kind"]
+    # Existing measured fields win; missing fields are filled from the compact program.
+    assert bsk["heng"]["thick_thin_ratio"]["median"] == 0.5
+    assert bsk["heng"]["entry_width_ratio"]["median"] == 0.9
+    assert "exit_width_ratio" not in bsk["heng"]  # absent source stayed absent
+    assert "zhe" in bsk and "zhe_gou" in bsk
+    assert bsk["zhe"]["exit_width_ratio"]["median"] == 0.3
+    # When no full pack exists, the program alone still yields a usable token pack.
+    synth = merge_style_program_into_style_pack(None, prog)
+    assert synth["style_tokens"]["by_stroke_kind"]["heng"]["n"] == 5
+
+
+def test_font_guard_probe_rejects_incomplete_glyph() -> None:
+    from mogu.font.builder import evaluate_font_candidate_guard, make_font_guard_probe
+
+    broken = {
+        "char": "风",
+        "script": "kai",
+        "strokes": [{"kind": "heng", "centerline_em": [[100, 500], [900, 500]], "widths_em": [20, 20]}],
+        "provenance": {},
+    }
+    probe = make_font_guard_probe(None, "kai")
+    assert probe(broken) is False
+    assert evaluate_font_candidate_guard(broken, script="kai") == "canonical_structural_downgraded"
+    # Explicit canonical fallbacks are trusted and must pass both probe and guard.
+    cf = {"char": "风", "strokes": [], "provenance": {"canonical_fallback": True}}
+    assert probe(cf) is True
+
+
+def test_builder_compiles_and_consumes_style_program_manifest(tmp_path: Path) -> None:
+    from mogu.font.builder import build_ttf_font
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+
+    cfg = _tmp_cfg(tmp_path)
+    ir = {
+        "char": "永",
+        "script": "kai",
+        "glyph_id": "r17-test/永",
+        "strokes": canonical_skeleton_strokes("永"),
+        "provenance": {"generated_from": "mogu_canonical_medians_fallback", "canonical_fallback": True},
+    }
+    sp = _sample_style_pack("shoujin_like", 20, tilt=-1.0, tt=0.35)
+    sp["style_tokens"]["by_stroke_kind"]["zhe_gou"] = {
+        "n": 11,
+        "thick_thin_ratio": {"median": 0.66},
+        "entry_width_ratio": {"median": 0.77},
+        "exit_width_ratio": {"median": 0.24},
+        "chord_angle_deg": {"median": 41.0},
+    }
+    res = build_ttf_font(
+        cfg,
+        master_id="m_shoujin_style_program",
+        glyph_irs=[ir],
+        style_pack=sp,
+        charset="永",
+        script="kai",
+        build_id="b_style_program_consumer",
+        fallback_glyph_irs={},
+    )
+    manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+    sp_m = manifest["style_program"]
+    assert sp_m["compiled"] is True
+    assert sp_m["merged_for_prior"] is True
+    assert "zhe" in sp_m["stroke_kinds"]
+    assert manifest["style_program"]["merged_for_prior"] is True

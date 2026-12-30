@@ -82,7 +82,7 @@ def compile_style_program(
             n_tok = 0.0
         merged_kinds.setdefault(kind, []).append((tok, n_tok))
 
-    def _weighted(field: str, key: str | None = None) -> float:
+    def _weighted(field: str, key: str | None = None) -> float | None:
         vals: list[tuple[float, float]] = []
         for tok, n_tok in merged_kinds.get(field, []):
             raw = tok.get(key or field)
@@ -94,23 +94,28 @@ def compile_style_program(
             if val is not None:
                 vals.append((val, max(1.0, n_tok)))
         if not vals:
-            return 0.0
+            return None
         sw = sum(w for _, w in vals)
         return _round_val(sum(v * w for v, w in vals) / sw)
 
-    stroke_primitives: dict[str, dict[str, float]] = {}
+    stroke_primitives: dict[str, dict[str, Any]] = {}
     for k in _CORE_STROKE_KINDS:
         entries = merged_kinds.get(k) or []
         if not entries:
             continue
         n_sum = int(sum(n for _, n in entries))
-        stroke_primitives[k] = {
-            "thick_thin": _weighted(k, "thick_thin_ratio"),
-            "entry_w": _weighted(k, "entry_width_ratio"),
-            "exit_w": _weighted(k, "exit_width_ratio"),
-            "angle": _weighted(k, "chord_angle_deg"),
-            "n": n_sum,
-        }
+        prim: dict[str, Any] = {}
+        for out_key, src_key in (
+            ("thick_thin", "thick_thin_ratio"),
+            ("entry_w", "entry_width_ratio"),
+            ("exit_w", "exit_width_ratio"),
+            ("angle", "chord_angle_deg"),
+        ):
+            val = _weighted(k, src_key)
+            if val is not None:
+                prim[out_key] = val
+        prim["n"] = n_sum
+        stroke_primitives[k] = prim
 
     return {
         "schema_version": "style-program/1.0",
@@ -129,6 +134,84 @@ def compile_style_program(
         },
         "stroke_primitives": stroke_primitives,
     }
+
+
+def load_style_program(cache_root: Path, master_id: str) -> dict[str, Any] | None:
+    """Read a cached ``<master>_style_program.json``; return None when unavailable."""
+    path = Path(cache_root) / f"{master_id}_style_program.json"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("stroke_primitives"), dict):
+        return None
+    return doc
+
+
+def merge_style_program_into_style_pack(
+    style_pack: dict[str, Any] | None,
+    program: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Merge compact style-program primitives into a full style pack (copy).
+
+    Existing measured tokens always win; the program fills only absent per-kind
+    tokens/fields and supplies canonical alias kinds such as ``zhe``.  When no
+    style pack exists at all, a minimal token-only pack is synthesized so brush
+    priors can still consume the compiled program instead of falling back to
+    flat script defaults.
+    """
+    if not isinstance(program, dict) or not isinstance(program.get("stroke_primitives"), dict):
+        return style_pack if isinstance(style_pack, dict) else {}
+    base: dict[str, Any] = {}
+    if isinstance(style_pack, dict):
+        base = dict(style_pack)
+        tokens_in = base.get("style_tokens")
+        tokens = dict(tokens_in) if isinstance(tokens_in, dict) else {}
+    else:
+        tokens = {}
+    bsk_in = tokens.get("by_stroke_kind")
+    bsk = {
+        str(k): (dict(v) if isinstance(v, dict) else v)
+        for k, v in (bsk_in.items() if isinstance(bsk_in, dict) else [])
+    }
+    program_prims = program.get("stroke_primitives") or {}
+    field_map = (
+        ("thick_thin", "thick_thin_ratio"),
+        ("entry_w", "entry_width_ratio"),
+        ("exit_w", "exit_width_ratio"),
+        ("angle", "chord_angle_deg"),
+    )
+    for raw_kind, prim in program_prims.items():
+        if not isinstance(prim, dict):
+            continue
+        kind = _KIND_ALIASES.get(str(raw_kind).strip().lower(), str(raw_kind).strip().lower())
+        target = bsk.get(kind) if isinstance(bsk.get(kind), dict) else None
+        if target is None:
+            for existing_kind, tok in bsk.items():
+                alias = _KIND_ALIASES.get(existing_kind.strip().lower(), existing_kind.strip().lower())
+                if alias == kind and isinstance(tok, dict):
+                    target = tok
+                    break
+        if target is None:
+            target = {}
+        for prog_key, token_key in field_map:
+            if target.get(token_key) is None:
+                try:
+                    val = float(prim.get(prog_key))
+                except (TypeError, ValueError):
+                    continue
+                if val == val:
+                    target[token_key] = {"median": round(val, 4), "source": "style_program"}
+        if not target.get("n"):
+            try:
+                target["n"] = int(prim.get("n", 0) or 0)
+            except (TypeError, ValueError):
+                target["n"] = 0
+        bsk[kind] = target
+    tokens["by_stroke_kind"] = bsk
+    base["style_tokens"] = tokens
+    base.setdefault("style_program_master_id", program.get("master_id"))
+    return base
 
 
 def adapt_style_program_residual(
