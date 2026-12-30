@@ -1550,6 +1550,37 @@ def _stage3_worker_init(chassis_map: dict[str, dict[str, Any]]) -> None:
     _STAGE3_WORKER_CHASSIS = chassis_map
 
 
+def _row_quality_weight(structural: dict[str, Any] | None) -> float:
+    """Per-glyph reliability multiplier for Stage 3 statistical aggregation.
+
+    Page-balanced weights prevent prolific works from dominating, but they ignore
+    crop resolution and geometry-confidence differences inside a page.  Down-weight
+    low-resolution or weakly-fit glyphs conservatively (never below 0.40) so L1/L2
+    medians and style tokens favour the cleanest real observations while retaining
+    every eligible sample.
+    """
+    if not isinstance(structural, dict):
+        return 1.0
+    gc = structural.get("geometry_confidence")
+    gc_score = 0.75
+    if isinstance(gc, dict):
+        try:
+            gc_score = float(gc.get("score"))
+        except (TypeError, ValueError):
+            gc_score = 0.75
+    res = structural.get("resolution")
+    res_w = 1.0
+    if isinstance(res, dict):
+        try:
+            res_w = float(res.get("resolution_weight"))
+        except (TypeError, ValueError):
+            res_w = 1.0
+    gc_score = max(0.0, min(1.0, gc_score if math.isfinite(gc_score) else 0.75))
+    res_w = max(0.0, min(1.0, res_w if math.isfinite(res_w) else 1.0))
+    q = (0.45 + 0.55 * math.sqrt(gc_score)) * (0.55 + 0.45 * res_w)
+    return round(max(0.40, min(1.0, q)), 4)
+
+
 def _stage3_decode_row_tuple(
     row_t: tuple[Any, ...],
     chassis_map: dict[str, dict[str, Any]],
@@ -1632,9 +1663,11 @@ def _stage3_decode_row_tuple(
     else:
         all_geom = _stage3_radical_geometry(strokes, structural)
     exemplar_strokes = list((all_geom or {}).get("strokes") or [])
+    quality_weight = _row_quality_weight(structural)
     return (
         record_id, cat, src, callig, ch, int(sc or 0),
         mvals, vals, score, comps_row, slots_row, comp_geoms, exemplar_strokes, stroke_atoms_rows,
+        quality_weight,
     )
 
 
@@ -1720,12 +1753,13 @@ def run_stage3(
             low_geom_skipped = 0 if include_low_geometry else _count_low_geometry_skipped(conn, include_reference=include_reference)
         cat_aggs: dict[str, dict[str, Any]] = {cat: _blank_cat_agg() for cat in CANONICAL_SCRIPT_5}
         master_aggs: dict[tuple[str, str], dict[str, Any]] = {}
-        input_counts = {"rows": 0, "by_script": Counter(), "unlabeled_skipped": unlabeled_skipped, "low_geometry_skipped": low_geom_skipped, "low_geometry_gate_enabled": not include_low_geometry, "non_canonical_skipped": 0, "rows_with_morphology": 0}
+        input_counts = {"rows": 0, "by_script": Counter(), "unlabeled_skipped": unlabeled_skipped, "low_geometry_skipped": low_geom_skipped, "low_geometry_gate_enabled": not include_low_geometry, "non_canonical_skipped": 0, "rows_with_morphology": 0, "quality_downweighted_rows": 0}
 
         def _merge_decoded_row(decoded: tuple[Any, ...]) -> None:
             (
                 record_id, cat, src, callig, ch, sc_int,
                 mvals, vals, score, comps_row, slots_row, comp_geoms, exemplar_strokes, stroke_atoms_rows,
+                quality_weight,
             ) = decoded
             input_counts["by_script"][cat] += 1
             agg = cat_aggs[cat]
@@ -1733,7 +1767,10 @@ def run_stage3(
             agg["works"].add(src)
             if callig:
                 agg["masters"].add(callig)
-            w = float(weights.get(src, 1.0))
+            qw = float(quality_weight or 1.0)
+            w = float(weights.get(src, 1.0)) * qw
+            if qw < 0.999:
+                input_counts["quality_downweighted_rows"] = int(input_counts.get("quality_downweighted_rows", 0)) + 1
             if mvals:
                 input_counts["rows_with_morphology"] += 1
                 _update_metrics(agg["morphology"], mvals, w)

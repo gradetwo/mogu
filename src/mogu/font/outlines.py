@@ -584,7 +584,13 @@ def _dry_brush_band_strokes(
     # 侧锋铺毫 (flattened nib) spreads bristles wider and dries faster; consume the
     # measured nib-flatness profile when the IR carries it.
     flat = _interp_profile(stroke.get("nib_flatness_profile"), n, 0.3)
-    env *= np.clip(0.85 + 0.35 * (flat - 0.3), 0.70, 1.25)
+    # Side-brush (侧锋) contact patch spreads ink unevenly across the nib; use the
+    # measured left/right asymmetry profile as an additional flat-nib proxy when the
+    # per-sample nib flatness is absent or mild.
+    face = _interp_profile(stroke.get("brush_face_profile"), n, 0.0)
+    side = np.abs(face)
+    flat_eff = np.clip(flat + 0.30 * side, 0.0, 1.0)
+    env *= np.clip(0.85 + 0.35 * (flat_eff - 0.3), 0.70, 1.25)
     # Faster travel carries less ink (飞白 stronger); heavy pressure presses more ink
     # out of the nib and closes the dry channels slightly.
     speed = _interp_profile(stroke.get("speed_profile"), n, 0.5)

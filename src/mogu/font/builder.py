@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import multiprocessing
 import os
@@ -33,6 +34,8 @@ from mogu.font.outlines import fit_quadratic_bezier_contours, glyph_ir_to_stroke
 from mogu.font.homogenize import clamp_contours_to_safe_box, homogenize_glyph_contours
 from mogu.font.union import OutlineValidationError, union_and_validate_polygons
 from mogu.ir.canonical import canonical_sha256
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -1317,14 +1320,22 @@ def _fit_canonical_strokes_to_em(
     return out
 
 
-def _load_script_style_pack(cfg: MoguConfig, master_id: str) -> dict[str, Any] | None:
+def _load_script_style_pack(cfg: MoguConfig, master_id: str, script: str | None = None) -> dict[str, Any] | None:
     try:
         p = cfg.paths.layer2_dir / str(master_id) / "style_pack.json"
         if p.exists():
             data = json.loads(p.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else None
+            if isinstance(data, dict):
+                return data
     except (OSError, json.JSONDecodeError, TypeError, ValueError):
         pass
+    if script:
+        try:
+            from mogu.font.brush_prior import load_style_pack_for_font
+
+            return load_style_pack_for_font(cfg, master_id, script)
+        except Exception:  # noqa: BLE001 - optional aggregate style pack
+            pass
     return None
 
 
@@ -1436,6 +1447,7 @@ def build_ttf_font(
     master_id: str,
     glyph_irs: list[dict[str, Any]],
     physics_prior: dict[str, Any] | None = None,
+    style_pack: dict[str, Any] | None = None,
     build_id: str | None = None,
     weight: str = "Regular",
     charset: str | None = "all",
@@ -1482,6 +1494,72 @@ def build_ttf_font(
             for ch_k, ir in fallback_glyph_irs.items()
             if isinstance(ir, dict) and len(str(ch_k)) == 1
         }
+    # L1 skeleton / canonical fallback IRs only carry uniform widths and no terminal
+    # styles.  Inject measured per-kind width/asymmetry profiles and entry/exit styles
+    # from the real L1 stats + (master or aggregated same-script) L2 style pack so
+    # unseen characters ship with real corpus brush dynamics instead of flat lines.
+    allowed_chars = _resolve_charset_filter(charset)
+    brush_prior: dict[str, Any] | None = None
+    brush_prior_manifest: dict[str, Any] = {"applied": False}
+    try:
+        from mogu.font.brush_prior import (
+            apply_brush_prior_to_glyph_irs,
+            derive_brush_prior,
+            load_style_pack_for_font,
+        )
+
+        _sc_for_prior = script
+        if not _sc_for_prior:
+            _sc_for_prior = next(
+                (str(g.get("script") or g.get("script_category") or "") for g in glyph_irs if g.get("script") or g.get("script_category")),
+                "kai",
+            )
+        _sc_for_prior = str(_sc_for_prior or "kai").strip().lower()
+        _sp_for_prior = style_pack if isinstance(style_pack, dict) and style_pack else load_style_pack_for_font(cfg, master_id, _sc_for_prior)
+        brush_prior = derive_brush_prior(_sp_for_prior, cfg.paths.layer1_dir, _sc_for_prior)
+        glyph_irs = apply_brush_prior_to_glyph_irs(glyph_irs, brush_prior, allowed_chars)
+        if alt_glyph_irs:
+            alt_glyph_irs = {
+                ch_k: apply_brush_prior_to_glyph_irs([ir], brush_prior, allowed_chars)[0]
+                for ch_k, ir in alt_glyph_irs.items()
+                if allowed_chars is None or str(ch_k) in allowed_chars
+            }
+        if fallback_glyph_irs:
+            fallback_glyph_irs = {
+                ch_k: apply_brush_prior_to_glyph_irs([ir], brush_prior, allowed_chars)[0]
+                for ch_k, ir in fallback_glyph_irs.items()
+                if allowed_chars is None or str(ch_k) in allowed_chars
+            }
+
+        def _bp_stats(irs: list[dict[str, Any]]) -> tuple[int, int]:
+            g_n = 0
+            s_n = 0
+            for _ir in irs:
+                if not isinstance(_ir, dict):
+                    continue
+                hit = bool((_ir.get("provenance") or {}).get("brush_prior_injected"))
+                if hit:
+                    g_n += 1
+                for _st in _ir.get("strokes") or []:
+                    if isinstance(_st, dict) and _st.get("brush_prior_applied") is True:
+                        s_n += 1
+            return g_n, s_n
+
+        _g_main, _s_main = _bp_stats(glyph_irs)
+        _g_alt, _s_alt = _bp_stats(list((alt_glyph_irs or {}).values()))
+        _g_fb, _s_fb = _bp_stats(list((fallback_glyph_irs or {}).values()))
+        brush_prior_manifest = {
+            "applied": bool((_g_main + _g_alt + _g_fb) > 0),
+            "schema_version": str((brush_prior or {}).get("schema_version") or ""),
+            "source": (brush_prior or {}).get("source") or {},
+            "glyphs_injected": _g_main + _g_alt + _g_fb,
+            "strokes_injected": _s_main + _s_alt + _s_fb,
+            "primary": {"glyphs": _g_main, "strokes": _s_main},
+            "alternate": {"glyphs": _g_alt, "strokes": _s_alt},
+            "fallback": {"glyphs": _g_fb, "strokes": _s_fb},
+        }
+    except Exception:  # noqa: BLE001 - additive prior must never break font compilation
+        logger.debug("brush prior injection skipped for %s", master_id, exc_info=True)
     _style_descs = [d for d in (glyph_style_descriptor(g) for g in glyph_irs) if d is not None]
     style_centroid = _style_centroid(_style_descs)
     upm = cfg.fonts.units_per_em
@@ -1496,7 +1574,6 @@ def build_ttf_font(
 
     cache_dir = outline_cache_dir or (cfg.vision.cache_dir.parent / "outline_cache")
     cache_dir.mkdir(parents=True, exist_ok=True)
-    allowed_chars = _resolve_charset_filter(charset)
 
     glyph_order = [".notdef", "space"]
     cmap: dict[int, str] = {0x20: "space"}
@@ -2061,7 +2138,7 @@ def build_ttf_font(
             skeleton_row_to_glyph_ir = None  # type: ignore[assignment]
             profile_from_style_pack = None  # type: ignore[assignment]
         if skeleton_row_to_glyph_ir is not None:
-            _script_pack = _load_script_style_pack(cfg, master_id)
+            _script_pack = _load_script_style_pack(cfg, master_id, script)
             _script_stroke_stats = _load_script_stroke_stats(cfg, script)
             _script_profile = (
                 profile_from_style_pack(_script_pack, script)
@@ -3085,6 +3162,7 @@ def build_ttf_font(
         "failed_glyphs": failed_glyphs,
         "fallback_glyphs": fallback_glyphs,
         "fallback_style_transfer_stats": fallback_style_transfer_stats,
+        "brush_prior_injection": brush_prior_manifest,
         "duplicate_glyphs": duplicate_glyphs,
         "warnings": build_warnings,
         "candidate_guard_stats": candidate_guard_stats,

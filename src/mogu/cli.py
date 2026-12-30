@@ -734,14 +734,26 @@ def _cmd_font(args: argparse.Namespace) -> int:
                 _print_json({"status": "no_accepted_glyphs", "master": args.master})
                 return 2
             physics_prior = None
+            style_pack_payload = None
             style_pack_path = cfg.paths.layer2_dir / args.master / "style_pack.json"
             if style_pack_path.exists():
                 try:
                     sp_payload = json.loads(style_pack_path.read_text(encoding="utf-8"))
-                    if isinstance(sp_payload, dict) and isinstance(sp_payload.get("physics_prior"), dict):
-                        physics_prior = sp_payload["physics_prior"]
+                    if isinstance(sp_payload, dict):
+                        style_pack_payload = sp_payload
+                        if isinstance(sp_payload.get("physics_prior"), dict):
+                            physics_prior = sp_payload["physics_prior"]
                 except (OSError, json.JSONDecodeError, TypeError, ValueError):
                     physics_prior = None
+            if not isinstance(style_pack_payload, dict):
+                try:
+                    from mogu.font.brush_prior import load_style_pack_for_font
+
+                    style_pack_payload = load_style_pack_for_font(cfg, args.master, style)
+                    if isinstance(style_pack_payload, dict) and isinstance(style_pack_payload.get("physics_prior"), dict):
+                        physics_prior = style_pack_payload["physics_prior"]
+                except Exception:  # noqa: BLE001 - optional aggregated style pack
+                    style_pack_payload = None
             res = build_ttf_font(
                 cfg,
                 master_id=args.master,
@@ -750,6 +762,7 @@ def _cmd_font(args: argparse.Namespace) -> int:
                 charset=args.charset,
                 script=style,
                 physics_prior=physics_prior,
+                style_pack=style_pack_payload,
                 fallback_glyph_irs=skeleton_fallback,
             )
             repo.create_font_build(

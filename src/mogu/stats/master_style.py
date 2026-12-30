@@ -225,6 +225,16 @@ def build_master_style_pack(
         w = provenance_weight(grade, cfg.provenance_weights)
         if w <= 0.0:
             continue
+        # Down-weight lower-confidence / lower-resolution glyphs even when accepted:
+        # effective_confidence already combines curvature fit, stroke fit and
+        # resolution detail, so style tokens and organ templates should trust the
+        # cleanest observations more than borderline ones.
+        try:
+            conf = float(r.get("confidence"))
+        except (TypeError, ValueError):
+            conf = 0.75
+        conf = max(0.0, min(1.0, conf if conf == conf else 0.75))
+        w *= 0.50 + 0.50 * conf
         filtered_rows.append((r, w))
     lake_dir_cand = cfg.paths.db_path.parent / "lake"
 

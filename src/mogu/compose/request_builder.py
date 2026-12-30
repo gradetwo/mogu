@@ -259,6 +259,47 @@ def _map_style_label(raw: Any, mapping: dict[str, str], default: str) -> str:
     return mapping.get(label.lower(), label if label else default)
 
 
+_ENTRY_STYLE_VALID = {"balanced", "heavy_press", "tapered_light", "cangfeng", "lufeng", "qiefeng", "cantou", "zhufeng"}
+_EXIT_STYLE_VALID = {
+    "balanced", "heavy_press", "sharp_taper", "huifeng", "chufeng",
+    "xuanzhen", "chuilu", "yanwei", "zhuan_round", "dunbi",
+}
+
+
+def _domain_dominant_style(
+    raw: Any,
+    mapping: dict[str, str],
+    valid: set[str],
+    default: str,
+    *,
+    fallback: Any = None,
+) -> str:
+    """Pick the dominant style only from labels valid for that endpoint domain.
+
+    Reversed Stage 2 strokes used to leak exit labels (e.g. huifeng) into entry
+    distributions; without filtering, the argmax could be a cross-domain label
+    that yanshi silently maps to Default.  Filter both the primary and partial
+    fallback distributions to valid endpoint labels before mapping.
+    """
+    for cand in (raw, fallback):
+        if not isinstance(cand, (dict, str)):
+            continue
+        if isinstance(cand, dict):
+            filtered = {
+                str(k).lower(): float(v)
+                for k, v in cand.items()
+                if str(k).lower() in valid and isinstance(v, (int, float)) and float(v) > 0
+            }
+            if filtered:
+                label = max(filtered.items(), key=lambda kv: kv[1])[0]
+                return mapping.get(label, label)
+        else:
+            label = str(cand).strip().lower()
+            if label in valid:
+                return mapping.get(label, label)
+    return default
+
+
 def _physics_style_dominant(raw: Any, *, min_ratio: float = 0.55, min_count: int = 3) -> str | None:
     """Return a physics-prior style label when its dominant share is trustworthy."""
     if not isinstance(raw, dict) or not raw:
@@ -521,8 +562,14 @@ def convert_mogu_style_pack_to_yanshi_ir(
             "length_em": _robust_stat(raw.get("length_em")),
             "nib_angle_deg": nib_angle,
             "nib_ar": nib_ar,
-            "dominant_entry_style": phys_entry or _map_style_label(raw.get("entry_style"), _ENTRY_STYLE_MAP, "default"),
-            "dominant_exit_style": phys_exit or _map_style_label(raw.get("exit_style"), _EXIT_STYLE_MAP, "default"),
+            "dominant_entry_style": phys_entry or _domain_dominant_style(
+                raw.get("entry_style"), _ENTRY_STYLE_MAP, _ENTRY_STYLE_VALID, "default",
+                fallback=partial_ev.get("entry_style_counts") if isinstance(partial_ev, dict) else None,
+            ),
+            "dominant_exit_style": phys_exit or _domain_dominant_style(
+                raw.get("exit_style"), _EXIT_STYLE_MAP, _EXIT_STYLE_VALID, "default",
+                fallback=partial_ev.get("exit_style_counts") if isinstance(partial_ev, dict) else None,
+            ),
             "dominant_corner_style": phys_corner or _map_style_label(raw.get("corner_style"), _CORNER_STYLE_MAP, "round"),
             "dominant_edge_mode": _dominant_label(raw.get("edge_mode"), "smooth"),
             "chord_angle_deg": _robust_stat(raw.get("chord_angle_deg")),

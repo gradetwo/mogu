@@ -109,6 +109,48 @@ def _chord_and_angle(pts: list[list[float]]) -> tuple[float, float, float, float
     return dx, dy, chord, ang
 
 
+_EXIT_TO_ENTRY_STYLE = {
+    "chufeng": "lufeng",
+    "chuilu": "lufeng",
+    "xuanzhen": "lufeng",
+    "huifeng": "cangfeng",
+    "yanwei": "lufeng",
+    "zhuan_round": "cangfeng",
+}
+_ENTRY_TO_EXIT_STYLE = {
+    "lufeng": "chufeng",
+    "cangfeng": "huifeng",
+    "cantou": "huifeng",
+    "zhufeng": "huifeng",
+    "xuanzhen": "xuanzhen",
+    "chuilu": "chufeng",
+}
+
+
+def _map_reversed_style(label: Any, *, to_entry: bool) -> Any:
+    """Translate a terminal style label into the opposite endpoint's vocabulary.
+
+    Entry and exit labels were previously swapped verbatim (e.g. an old exit
+    ``huifeng`` became ``entry_style='huifeng'``), polluting Stage 2/3 style-token
+    distributions with cross-domain labels and masking the dominant real entry
+    style.  Keep valid labels in the destination domain and map the rest to the
+    closest physical equivalent so downstream font/style-fit consumers receive a
+    clean, well-defined terminal vocabulary.
+    """
+    raw = str(label or "").strip().lower()
+    if not raw:
+        return label
+    entry_valid = {"lufeng", "cangfeng", "cantou", "zhufeng", "xuanzhen", "chuilu"}
+    exit_valid = {"chufeng", "huifeng", "chuilu", "xuanzhen", "yanwei", "zhuan_round", "dunbi"}
+    if to_entry:
+        if raw in entry_valid:
+            return raw
+        return _EXIT_TO_ENTRY_STYLE.get(raw, raw)
+    if raw in exit_valid:
+        return raw
+    return _ENTRY_TO_EXIT_STYLE.get(raw, raw)
+
+
 def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
     out = dict(stroke)
     entry = stroke.get("entry_pt")
@@ -174,12 +216,17 @@ def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
         out["centerline_bezier"] = rev_bez
     # 2.1 micro-contour fields are direction-dependent too: swap entry/exit styles and
     # tips, and mirror corner_pivots' arc-length positions (s_norm -> 1 - s_norm).
-    if "entry_style" in out and "exit_style" in out:
-        out["entry_style"], out["exit_style"] = out.get("exit_style"), out.get("entry_style")
-    elif "entry_style" in out:
-        out["exit_style"] = out.pop("entry_style")
-    elif "exit_style" in out:
-        out["entry_style"] = out.pop("exit_style")
+    old_entry_style = out.get("entry_style")
+    old_exit_style = out.get("exit_style")
+    if old_entry_style is not None or old_exit_style is not None:
+        if old_exit_style is not None:
+            out["entry_style"] = _map_reversed_style(old_exit_style, to_entry=True)
+        else:
+            out.pop("entry_style", None)
+        if old_entry_style is not None:
+            out["exit_style"] = _map_reversed_style(old_entry_style, to_entry=False)
+        else:
+            out.pop("exit_style", None)
     tips = out.get("tips")
     if isinstance(tips, dict):
         rev_tips = dict(tips)
@@ -190,6 +237,12 @@ def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
                 rev_tips[b] = rev_tips.pop(a)
             elif b in tips:
                 rev_tips[a] = rev_tips.pop(b)
+        for key, to_entry in (("entry", True), ("exit", False)):
+            sub = rev_tips.get(key)
+            if isinstance(sub, dict) and sub.get("style") is not None:
+                sub2 = dict(sub)
+                sub2["style"] = _map_reversed_style(sub.get("style"), to_entry=to_entry)
+                rev_tips[key] = sub2
         out["tips"] = rev_tips
     pivots = out.get("corner_pivots")
     if isinstance(pivots, list) and pivots:

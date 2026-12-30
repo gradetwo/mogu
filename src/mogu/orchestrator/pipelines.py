@@ -2033,6 +2033,7 @@ def run_font_pipeline(
             master_id=master_id,
             glyph_irs=glyph_irs,
             physics_prior=physics_prior,
+            style_pack=style_pack if isinstance(style_pack, dict) else None,
             weight=weight,
             charset=charset,
             script=resolved_style,
@@ -2166,6 +2167,7 @@ def run_font_pipeline(
                     chisel=chisel,
                     decarve=decarve,
                     physics_prior=physics_prior,
+                    style_pack=style_pack if isinstance(style_pack, dict) else None,
                 )
                 glyph_irs = kept_irs
                 res = rebuilt
@@ -2299,6 +2301,7 @@ def run_font_pipeline(
                                 master_id=master_id,
                                 glyph_irs=_kept_irs,
                                 physics_prior=physics_prior,
+                                style_pack=style_pack if isinstance(style_pack, dict) else None,
                                 build_id=res.build_id,
                                 weight=weight,
                                 charset=charset,
