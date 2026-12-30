@@ -549,3 +549,41 @@ def test_l1_style_distribution_drops_cross_domain_legacy_labels_and_master_repai
     assert _infer_entry_exit_styles({"entry_style": "huifeng", "exit_style": "lufeng"}, {})[:2] == ("cangfeng", "chufeng")
     # Custom labels outside the known vocab are still preserved verbatim.
     assert _infer_entry_exit_styles({"entry_style": "pressed_hook", "exit_style": "needle"}, {})[:2] == ("pressed_hook", "needle")
+
+
+def test_l2_advanced_per_kind_legendre_preferred_and_aggregated(tmp_path):
+    from mogu.font.brush_prior import derive_brush_prior, load_style_pack_for_font
+
+    pack = {
+        "master_id": "m1_running",
+        "scripts": ["running"],
+        "sample_size": {"glyph_count": 6, "effective_sample_size": 6.0, "tier": "small"},
+        "style_tokens": {
+            "by_stroke_kind": {"heng": {"n": 6, "entry_style": {"cangfeng": 1.0}, "exit_style": {"huifeng": 1.0}}},
+            "advanced": {"by_stroke_kind": {"heng": {
+                "log_width_legendre": [{"median": 0.12}, {"median": 0.05}, {"median": 0.0}, {"median": 0.0}, {"median": 0.0}],
+                "asymmetry_legendre": [{"median": 0.18}, {"median": 0.0}, {"median": 0.0}, {"median": 0.0}, {"median": 0.0}],
+                "curvature_legendre": [{"median": 0.03} for _ in range(5)],
+            }}},
+        },
+    }
+    # L1 differs; L2 master profile must take precedence.
+    (tmp_path / "running").mkdir()
+    (tmp_path / "running" / "advanced_stats.json").write_text(json.dumps({
+        "by_stroke_kind": {"heng": {
+            "log_width_legendre": [{"median": -0.2}, {"median": 0}, {"median": 0}, {"median": 0}, {"median": 0}],
+            "asymmetry_legendre": [{"median": 0.0}, {"median": 0}, {"median": 0}, {"median": 0}, {"median": 0}],
+        }}
+    }), encoding="utf-8")
+    kp = derive_brush_prior(pack, tmp_path, "running")["by_kind"]["heng"]
+    assert kp["logw"][0] == 0.12
+    assert kp["asym"][0] == 0.18
+
+    layer2 = tmp_path / "layer2" / "m1_running"
+    layer2.mkdir(parents=True)
+    (layer2 / "style_pack.json").write_text(json.dumps(pack), encoding="utf-8")
+    cfg = SimpleNamespace(paths=SimpleNamespace(layer2_dir=str(tmp_path / "layer2")))
+    agg = load_style_pack_for_font(cfg, "unattributed_running", "running")
+    adv = agg["style_tokens"]["advanced"]["by_stroke_kind"]["heng"]
+    assert adv["log_width_legendre"][0]["median"] == 0.12
+    assert adv["asymmetry_legendre"][0]["median"] == 0.18

@@ -173,6 +173,7 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                     "w_entry": [], "w_exit": [], "width": [], "thick": [],
                     "ewr": [], "xwr": [], "dry": [], "silk": [], "face": [],
                     "face_abs": [], "corner": [], "edge": [], "nib_angle": [], "nib_ar": [],
+                    "adv_logw": [], "adv_asym": [], "adv_curv": [],
                 },
             )
             try:
@@ -210,6 +211,16 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                 dist = tok.get(field)
                 if isinstance(dist, dict) and dist:
                     acc[key].append((dist, w))
+            adv_tok = (tokens.get("advanced") or {}).get("by_stroke_kind", {}).get(str(kind)) if isinstance(tokens.get("advanced"), dict) else None
+            if isinstance(adv_tok, dict):
+                for adv_key, acc_key in (
+                    ("log_width_legendre", "adv_logw"),
+                    ("asymmetry_legendre", "adv_asym"),
+                    ("curvature_legendre", "adv_curv"),
+                ):
+                    coeffs = _legendre_medians(adv_tok, adv_key)
+                    if coeffs:
+                        acc[acc_key].append((coeffs, w))
     for kind, acc in kind_acc.items():
         tok_out: dict[str, Any] = {"n": int(acc.get("n_total", 0) or 0)}
         for field, key in (("entry_style", "w_entry"), ("exit_style", "w_exit")):
@@ -267,6 +278,24 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                     tok_out[field] = {
                         k: round(v / fs_sum, 4) for k, v in sorted(merged_face.items())
                     }
+        adv_out: dict[str, Any] = {}
+        for src_key, out_key in (
+            ("adv_logw", "log_width_legendre"),
+            ("adv_asym", "asymmetry_legendre"),
+            ("adv_curv", "curvature_legendre"),
+        ):
+            vals = acc[src_key]
+            if vals:
+                sw = sum(w for _, w in vals) or 1.0
+                coef = [
+                    round(sum(c[i] * w for c, w in vals) / sw, 5) for i in range(5)
+                ]
+                adv_out[out_key] = [
+                    {"median": v, "n": len(vals), "n_eff": round(sw * len(vals), 2)}
+                    for v in coef
+                ]
+        if adv_out:
+            tok_out["_advanced"] = adv_out
         by_kind_out[kind] = tok_out
     global_out: dict[str, Any] = {}
     for gk, vals in global_acc.items():
@@ -288,12 +317,20 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                 "n": len(centroid_acc),
                 "n_eff": round(sw * len(centroid_acc), 2),
             }
+    adv_by_kind_out: dict[str, Any] = {}
+    for kind, tok_out in list(by_kind_out.items()):
+        adv_k = tok_out.pop("_advanced", None) if isinstance(tok_out, dict) else None
+        if adv_k:
+            adv_by_kind_out[kind] = adv_k
+    style_tokens_out: dict[str, Any] = {"global": global_out, "by_stroke_kind": by_kind_out}
+    if adv_by_kind_out:
+        style_tokens_out["advanced"] = {"by_stroke_kind": adv_by_kind_out}
     out_pack: dict[str, Any] = {
         "schema_version": "aggregate-style-pack-for-font/1.0",
         "master_id": str(master_id),
         "scripts": [sc],
         "aggregated_master_count": len(packs),
-        "style_tokens": {"global": global_out, "by_stroke_kind": by_kind_out},
+        "style_tokens": style_tokens_out,
     }
     if partial_acc:
         out_pack["partial_evidence"] = {
@@ -304,6 +341,22 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
             },
         }
     return out_pack
+
+
+def _legendre_medians(entry: dict[str, Any] | None, key: str) -> list[float]:
+    """Extract 5 robust median Legendre coefficients from an L1/L2 advanced token."""
+    if not isinstance(entry, dict):
+        return []
+    raw = entry.get(key)
+    if not isinstance(raw, list) or len(raw) < 5:
+        return []
+    out: list[float] = []
+    for item in raw[:5]:
+        m = _median(item)
+        if m is None:
+            return []
+        out.append(float(m))
+    return out
 
 
 def _canonicalize_style_dist(dist: dict[str, Any] | None, aliases: dict[str, str]) -> dict[str, Any]:
@@ -369,14 +422,21 @@ def _kind_prior(
         exit_dist = _canonicalize_style_dist(st["exit_style"], _EXIT_STYLE_ALIASES)
     entry_style = _dirichlet_choice(entry_dist, _ENTRY_DOMAIN, _SCRIPT_DEFAULT_ENTRY.get(script, "cangfeng"))
     exit_style = _dirichlet_choice(exit_dist, _EXIT_DOMAIN, _SCRIPT_DEFAULT_EXIT.get(script, "huifeng"))
+    # Prefer the master-specific L2 advanced per-kind profiles; fall back to L1.
+    adv_tokens = tokens.get("advanced") if isinstance(tokens, dict) else None
+    l2_adv_kinds = adv_tokens.get("by_stroke_kind") if isinstance(adv_tokens, dict) else None
+    l2_adv = l2_adv_kinds.get(token_kind) if isinstance(l2_adv_kinds, dict) else None
     logw: list[float] = []
     asym: list[float] = []
     for key, dest in (("log_width_legendre", logw), ("asymmetry_legendre", asym)):
-        raw = adv.get(key)
-        if isinstance(raw, list):
-            for item in raw[:5]:
-                m = _median(item)
-                dest.append(float(m) if m is not None else 0.0)
+        coeffs = _legendre_medians(l2_adv if isinstance(l2_adv, dict) else None, key)
+        if not coeffs:
+            raw = adv.get(key)
+            if isinstance(raw, list):
+                for item in raw[:5]:
+                    m = _median(item)
+                    coeffs.append(float(m) if m is not None else 0.0)
+        dest.extend(coeffs)
     width_med = _median(tok.get("width_mean_em"))
     if width_med is None:
         width_med = _median(st.get("width_mean_em"))
