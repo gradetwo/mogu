@@ -1788,6 +1788,7 @@ def run_font_pipeline(
     yanshi_qa_fit_bin: str | None = None,
     yanshi_qa_workers: int | None = None,
     yanshi_qa_apply: bool = True,
+    yanshi_qa_auto_repair: bool = True,
     include_skeletons: bool = True,
     borrow_cross_master: bool = True,
     corner_dwell_gain: float = 0.2,
@@ -2253,6 +2254,122 @@ def run_font_pipeline(
                     yanshi_qa_status = str(yanshi_qa_report.get("status") or "error")
                     yanshi_qa_report_path = str(yanshi_qa_report.get("report_path") or "")
                     attach_yanshi_qa_to_manifest(build_dir, yanshi_qa_report, repo=repo)
+                    if yanshi_qa_apply and yanshi_qa_auto_repair and yanshi_qa_status == "flagged":
+                        # Bounded auto-repair loop: replace flagged compiled glyphs with
+                        # their script-aware L1 skeleton fallback and recompile the same
+                        # build_id, then rerun yanshi_qa.  Only unrepaired flags reach the
+                        # human queue below; every auto-repair is recorded in the manifest.
+                        from mogu.ir.canonical import atomic_write_json as _atomic_json
+                        auto_repaired: list[dict[str, Any]] = []
+                        repaired_chars: set[str] = set()
+                        for _ar_pass in range(3):
+                            _flagged = [it for it in (yanshi_qa_report.get("results") or []) if it.get("flagged")]
+                            _repairable = [
+                                it for it in _flagged
+                                if str(it.get("char") or "") in skeleton_fallback_irs and str(it.get("char") or "") not in repaired_chars
+                            ]
+                            if not _repairable or not glyph_irs:
+                                break
+                            _cap = max(1, min(64, int(yanshi_qa_limit)))
+                            _batch = _repairable[:_cap]
+                            _batch_chars = {str(it.get("char")) for it in _batch}
+                            _kept_irs: list[dict[str, Any]] = []
+                            _replaced = 0
+                            for _gir in glyph_irs:
+                                _gch = str(_gir.get("char") or "")
+                                if _gch in _batch_chars and _gch in skeleton_fallback_irs:
+                                    _kept_irs.append(json.loads(json.dumps(skeleton_fallback_irs[_gch])))
+                                    _replaced += 1
+                                else:
+                                    _kept_irs.append(_gir)
+                            if _replaced == 0:
+                                break
+                            _kept_by_char: dict[str, list[dict[str, Any]]] = {}
+                            for _gir in _kept_irs:
+                                _ch = str(_gir.get("char") or "")
+                                if len(_ch) == 1:
+                                    _kept_by_char.setdefault(_ch, []).append(_gir)
+                            _kept_alts: dict[str, dict[str, Any]] = {}
+                            for _ch, _vs in _kept_by_char.items():
+                                _picked = _pick_alt_ir(_vs)
+                                if _picked is not None:
+                                    _kept_alts[_ch] = _picked
+                            _rebuilt = build_ttf_font(
+                                cfg,
+                                master_id=master_id,
+                                glyph_irs=_kept_irs,
+                                physics_prior=physics_prior,
+                                build_id=res.build_id,
+                                weight=weight,
+                                charset=charset,
+                                script=resolved_style,
+                                homogenize=homogenize,
+                                alt_glyph_irs=_kept_alts or None,
+                                fallback_glyph_irs=skeleton_fallback_irs,
+                                style_transfer_fn=_builder_style_transfer if _tf_can_transfer else None,
+                                corner_dwell_gain=float(corner_dwell_gain or 0.0),
+                                chisel=chisel,
+                                decarve=decarve,
+                            )
+                            glyph_irs = _kept_irs
+                            res = _rebuilt
+                            repo.create_font_build(
+                                build_id=res.build_id, master_id=master_id, style=resolved_style,
+                                weight=weight, ttf_path=res.ttf_path, glyph_count=res.compiled_count,
+                                gb2312_coverage=int(res.coverage["gb2312_covered"]), qa_status="pending_qa",
+                                manifest_path=res.manifest_path,
+                            )
+                            sheets = render_font_qa_sheets(
+                                res.ttf_path, build_dir / "qa_sheets",
+                                max_overview_pages=max_overview_pages, glyph_irs=glyph_irs, script=resolved_style,
+                            )
+                            coverage = analyze_ttf_coverage(res.ttf_path)
+                            near_dup_report = detect_near_duplicate_glyphs(res.ttf_path)
+                            coverage["near_duplicate_pairs"] = near_dup_report["near_duplicate_pairs"]
+                            coverage["normalized_raster_exact_groups"] = near_dup_report["exact_groups"]
+                            raster_check = sheets.get("raster_check") or {}
+                            blank_count = int(raster_check.get("blank_count", 0))
+                            structural_count = int(raster_check.get("structural_failed_count", 0))
+                            structural_issues = raster_check.get("structural_issues") or {}
+                            for it in _batch:
+                                _ch = str(it.get("char"))
+                                repaired_chars.add(_ch)
+                                _rec = {
+                                    "char": _ch,
+                                    "action": "l1_skeleton_fallback_rebuild",
+                                    "flags_before": list(it.get("flags") or []),
+                                    "repair_hints": list(it.get("repair_hints") or []),
+                                    "pass": _ar_pass + 1,
+                                }
+                                auto_repaired.append(_rec)
+                            yanshi_qa_report = run_yanshi_font_qa(
+                                res.ttf_path,
+                                out_dir=build_dir / "yanshi_qa",
+                                script=resolved_style,
+                                limit=int(yanshi_qa_limit),
+                                fit_bin=fit_bin,
+                                progress=False,
+                                workers=qa_workers,
+                            )
+                            yanshi_qa_status = str(yanshi_qa_report.get("status") or "error")
+                            yanshi_qa_report_path = str(yanshi_qa_report.get("report_path") or "")
+                            attach_yanshi_qa_to_manifest(build_dir, yanshi_qa_report, repo=repo)
+                            for _rec in auto_repaired:
+                                if _rec.get("pass") == _ar_pass + 1:
+                                    _rec["flags_after"] = next(
+                                        (list(new_it.get("flags") or []) for new_it in (yanshi_qa_report.get("results") or []) if str(new_it.get("char")) == _rec["char"]),
+                                        [],
+                                    )
+                                    _rec["resolved"] = len(_rec["flags_after"]) == 0
+                        if auto_repaired:
+                            try:
+                                _m_ar = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+                                _m_ar["yanshi_qa_auto_repaired"] = auto_repaired
+                                _m_ar["yanshi_qa_auto_repaired_count"] = len(auto_repaired)
+                                _m_ar["yanshi_qa_status"] = yanshi_qa_status
+                                _atomic_json(res.manifest_path, _m_ar)
+                            except Exception:
+                                pass
                     if yanshi_qa_apply:
                         for item in yanshi_qa_report.get("results") or []:
                             if not item.get("flagged"):

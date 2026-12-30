@@ -18,6 +18,8 @@ import os
 import sqlite3
 import sys
 import time
+import tempfile
+import re
 import zlib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -39,6 +41,13 @@ from mogu.corpus.stage0_repair import (
     repair_mask_close_fragments,
     repair_mask_specks,
     upscale_small_crop,
+)
+from mogu.corpus.repair_agent import (
+    agent_verdict_accepted,
+    review_stage0_candidate,
+    run_stage0_noise_curator,
+    should_run_stage0_repair_agent,
+    stage0_defects,
 )
 from mogu.corpus.char_prior import (
     apply_char_prior_cleanup,
@@ -856,12 +865,22 @@ def _stage0_run_pass(
     *,
     mask_repair: dict[str, Any] | None = None,
     resolved_source_quality: bool = False,
+    mask_override: np.ndarray | None = None,
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
     metrics_gray, mask_sel, blur, contrast, polarity, mask_meta = _select_ink_mask_details(crop)
-    mask, total_comps, sig_comps, largest_ratio = _cleanup_mask(mask_sel)
     mask_repair_info: dict[str, Any] | None = None
     changed = False
-    if mask_repair:
+    if mask_override is not None:
+        ov = np.asarray(mask_override, dtype=bool)
+        if ov.shape != mask_sel.shape:
+            ov = cv2.resize(ov.astype(np.uint8), (mask_sel.shape[1], mask_sel.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+        mask = ov
+        total_comps, sig_comps, largest_ratio, ink_px = _mask_component_stats(mask)
+        changed = True
+        mask_repair_info = {"external_mask": True}
+    else:
+        mask, total_comps, sig_comps, largest_ratio = _cleanup_mask(mask_sel)
+    if mask_override is None and mask_repair:
         mask_repair_info = {}
         if mask_repair.get("specks"):
             mask, sp_info = repair_mask_specks(mask)
@@ -939,6 +958,12 @@ def compute_stage0_from_crop(
     *,
     allow_repair: bool = True,
     repair_context: dict[str, Any] | None = None,
+    repair_agent_provider: Any | None = None,
+    repair_agent_out_dir: str | Path | None = None,
+    repair_agent_glyph_id: str = "",
+    repair_agent_char: str = "",
+    repair_agent_script: str | None = None,
+    repair_agent_prior_decision: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
     """Compute Stage 0 metrics on a crop.
 
@@ -1087,7 +1112,8 @@ def compute_stage0_from_crop(
                 "restored_defects": per_defects,
                 "params": params,
             }
-    if best_fields is None or best_key >= base_key:
+    repair_changed = best_fields is not None and best_key < base_key
+    if not repair_changed:
         # Nothing strictly better: keep baseline but note attempted repairs for audit.
         try:
             mj = json.loads(base_fields.get("metrics_json") or "{}")
@@ -1095,17 +1121,180 @@ def compute_stage0_from_crop(
             mj = {}
         mj["repair_attempted"] = {"tried": [a[0] for a in attempts], "outcome": "no_improvement"}
         base_fields["metrics_json"] = _json_compact(mj)
-        return base_fields, base_gray, base_mask
+        chosen_fields, chosen_gray, chosen_mask = base_fields, base_gray, base_mask
+        chosen_meta = None
+    else:
+        try:
+            mj = json.loads(best_fields.get("metrics_json") or "{}")
+        except Exception:
+            mj = {}
+        repair_info = dict(best_meta or {})
+        if repair_context:
+            repair_info.update(repair_context)
+        mj["repair"] = repair_info
+        best_fields["metrics_json"] = _json_compact(mj)
+        chosen_fields, chosen_gray, chosen_mask = best_fields, best_gray, best_mask
+        chosen_meta = best_meta
+
+    if repair_agent_provider is None:
+        return chosen_fields, chosen_gray, chosen_mask
+
+    if repair_agent_prior_decision is None:
+        try:
+            _bm = json.loads(base_fields.get("metrics_json") or "{}")
+        except Exception:
+            _bm = {}
+        _pd = {k: v for k, v in _bm.items() if k.startswith("prior_") or k == "char_prior_applied"}
+        if _pd:
+            repair_agent_prior_decision = _pd
+    agent_reasons: list[str] = []
+    agent_needed, agent_reasons = should_run_stage0_repair_agent(
+        base_fields=base_fields,
+        repair_changed=repair_changed,
+        prior_decision=repair_agent_prior_decision,
+        repair_action=(chosen_meta or {}).get("action"),
+    )
+    if not agent_needed:
+        return chosen_fields, chosen_gray, chosen_mask
+
+    out_root = Path(repair_agent_out_dir) if repair_agent_out_dir else Path(tempfile.gettempdir()) / "mogu_repair_agent"
+    out_root.mkdir(parents=True, exist_ok=True)
+    safe_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(repair_agent_glyph_id or repair_agent_char or "glyph"))[:64] or "glyph"
+    crop_path = out_root / f"{safe_tag}_crop.png"
     try:
-        mj = json.loads(best_fields.get("metrics_json") or "{}")
+        cv2.imwrite(str(crop_path), crop)
     except Exception:
-        mj = {}
-    repair_info = dict(best_meta or {})
-    if repair_context:
-        repair_info.update(repair_context)
-    mj["repair"] = repair_info
-    best_fields["metrics_json"] = _json_compact(mj)
-    return best_fields, best_gray, best_mask
+        crop_path = out_root / "crop.png"
+        cv2.imwrite(str(crop_path), crop)
+    agent_audit: dict[str, Any] = {
+        "enabled": True,
+        "triage_reasons": agent_reasons,
+        "status": "no_change",
+        "critic": None,
+        "noise_curator": None,
+    }
+    prior_conflict = bool(
+        repair_agent_prior_decision
+        and repair_agent_prior_decision.get("prior_decision") == "protected_over_budget_conflict"
+    ) or ("prior_protected_over_budget_conflict" in set(stage0_defects(base_fields)))
+    reviewed_current = False
+    try:
+        # 1) Optional noise curator nomination on the baseline mask.  This is the
+        # only path that can adjudicate a prior-protected-dot budget conflict, and
+        # still enforces main-component / 8% erasure hard limits.
+        nc_res = run_stage0_noise_curator(
+            repair_agent_provider,
+            image_path=crop_path,
+            mask=base_mask,
+            char=repair_agent_char,
+            script=repair_agent_script,
+            out_dir=out_root,
+            glyph_id=repair_agent_glyph_id or safe_tag,
+            char_prior=char_prior,
+            prior_decision=repair_agent_prior_decision,
+            binarization=(json.loads(base_fields.get("metrics_json") or "{}") or {}).get("binarization"),
+            allow_protected_override=prior_conflict,
+        )
+        agent_audit["noise_curator"] = (nc_res or {}).get("audit") if isinstance(nc_res, dict) else None
+        nc_mask = None
+        if isinstance(nc_res, dict) and not nc_res.get("error") and nc_res.get("mask") is not None:
+            cand_mask = np.asarray(nc_res["mask"], dtype=bool)
+            if cand_mask.shape == base_mask.shape and not np.array_equal(cand_mask, base_mask):
+                nc_verdict = (nc_res.get("verdict") or {})
+                if str(nc_verdict.get("verdict") or "").lower() == "erase" or nc_verdict.get("protected_overrides"):
+                    nc_fields, nc_gray, nc_mask = _stage0_run_pass(
+                        crop,
+                        bbox_clip_ratio,
+                        source_meta,
+                        dataset_id,
+                        image_w,
+                        image_h,
+                        char_prior,
+                        mask_repair={"noise_curator": nc_verdict.get("verdict_id") or "agent"},
+                        mask_override=cand_mask,
+                    )
+                    nc_key = (grade_rank.get(nc_fields.get("quality_grade"), 3), len(stage0_defects(nc_fields)))
+                    current_key = (grade_rank.get(chosen_fields.get("quality_grade"), 3), len(stage0_defects(chosen_fields)))
+                    if nc_key < current_key:
+                        crit = review_stage0_candidate(
+                            repair_agent_provider,
+                            image_path=crop_path,
+                            baseline_mask=base_mask,
+                            candidate_mask=cand_mask,
+                            char=repair_agent_char,
+                            script=repair_agent_script,
+                            action="noise_curator",
+                            out_dir=out_root,
+                            glyph_id=repair_agent_glyph_id or safe_tag,
+                            before_metrics={"quality_grade": base_fields.get("quality_grade"), "defects": stage0_defects(base_fields)},
+                            after_metrics={"quality_grade": nc_fields.get("quality_grade"), "defects": stage0_defects(nc_fields)},
+                        )
+                        agent_audit["critic"] = (crit or {}).get("audit")
+                        if agent_verdict_accepted(crit):
+                            try:
+                                nmj = json.loads(nc_fields.get("metrics_json") or "{}")
+                            except Exception:
+                                nmj = {}
+                            nmj["repair"] = {
+                                "action": "agent_noise_curator",
+                                "original_grade": base_fields.get("quality_grade"),
+                                "original_defects": stage0_defects(base_fields),
+                                "restored_grade": nc_fields.get("quality_grade"),
+                                "restored_defects": stage0_defects(nc_fields),
+                                "params": {"noise_curator": nc_verdict.get("verdict_id"), "protected_overrides": nc_verdict.get("protected_overrides") or []},
+                            }
+                            if repair_context:
+                                nmj["repair"].update(repair_context)
+                            nc_fields["metrics_json"] = _json_compact(nmj)
+                            chosen_fields, chosen_gray, chosen_mask = nc_fields, nc_gray, nc_mask
+                            chosen_meta = nmj["repair"]
+                            reviewed_current = True
+                            agent_audit["status"] = "accepted_noise_curator"
+                        else:
+                            agent_audit["status"] = "rejected_noise_curator"
+        # 2) Visual verification of the currently selected deterministic repair.
+        if not reviewed_current and repair_changed and chosen_mask is not None and not np.array_equal(chosen_mask, base_mask):
+            crit = review_stage0_candidate(
+                repair_agent_provider,
+                image_path=crop_path,
+                baseline_mask=base_mask,
+                candidate_mask=chosen_mask,
+                char=repair_agent_char,
+                script=repair_agent_script,
+                action=str((chosen_meta or {}).get("action") or "deterministic_repair"),
+                out_dir=out_root,
+                glyph_id=repair_agent_glyph_id or safe_tag,
+                before_metrics={"quality_grade": base_fields.get("quality_grade"), "defects": stage0_defects(base_fields)},
+                after_metrics={"quality_grade": chosen_fields.get("quality_grade"), "defects": stage0_defects(chosen_fields)},
+            )
+            agent_audit["critic"] = (crit or {}).get("audit")
+            if agent_verdict_accepted(crit):
+                agent_audit["status"] = "accepted_deterministic_repair"
+            else:
+                # Agent rejects/reviews the repair: keep the untouched baseline and
+                # record the rejected candidate for audit.
+                try:
+                    bmj = json.loads(base_fields.get("metrics_json") or "{}")
+                except Exception:
+                    bmj = {}
+                bmj["repair_candidate_rejected"] = dict(chosen_meta or {})
+                bmj["repair_attempted"] = {"tried": [a[0] for a in attempts], "outcome": "rejected_by_agent"}
+                base_fields["metrics_json"] = _json_compact(bmj)
+                chosen_fields, chosen_gray, chosen_mask = base_fields, base_gray, base_mask
+                agent_audit["status"] = "reverted_after_agent_reject"
+        elif not reviewed_current and agent_audit.get("status") == "no_change":
+            agent_audit["status"] = "reviewed_keep_baseline"
+    except Exception as exc:  # noqa: BLE001 - agent path must never break Stage0 scan
+        agent_audit["status"] = "agent_error"
+        agent_audit["error"] = f"{type(exc).__name__}: {exc}"[:300]
+
+    try:
+        cmj = json.loads(chosen_fields.get("metrics_json") or "{}")
+    except Exception:
+        cmj = {}
+    cmj["repair_agent"] = agent_audit
+    chosen_fields["metrics_json"] = _json_compact(cmj)
+    return chosen_fields, chosen_gray, chosen_mask
 
 
 # ---------------------------------------------------------------------------
@@ -1923,6 +2112,22 @@ def _load_chassis(path: str | None) -> dict[str, dict[str, Any]]:
     return out
 
 
+def _create_repair_agent_provider(vision_config: Any | None) -> Any | None:
+    if vision_config is None:
+        return None
+    try:
+        from dataclasses import replace as _dc_replace
+        from mogu.vision.provider import create_vlm_provider
+        model = str(getattr(vision_config, "model_repair_critic", "") or getattr(vision_config, "model_noise_curator", "") or "").strip()
+        if not model:
+            return None
+        patched = _dc_replace(vision_config, model_repair_critic=model)
+        cache = str(getattr(vision_config, "cache_dir", "") or "")
+        return create_vlm_provider(patched, role="repair_critic", cache_dir=Path(cache) if cache else None)
+    except Exception:
+        return None
+
+
 def _worker_init(
     db_path: str,
     cache_dir: str,
@@ -1931,6 +2136,9 @@ def _worker_init(
     skip_existing: bool,
     lake_mode: bool = False,
     char_prior_snapshot_path: str | None = None,
+    repair_agent: bool = False,
+    vision_config: Any | None = None,
+    repair_agent_out_dir: str | None = None,
 ) -> None:
     cv2.setNumThreads(1)
     dbp = Path(db_path).resolve()
@@ -1938,6 +2146,7 @@ def _worker_init(
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=30000")
     _WORKER.clear()
+    agent_provider = _create_repair_agent_provider(vision_config) if repair_agent else None
     _WORKER.update(
         {
             "conn": conn,
@@ -1947,6 +2156,8 @@ def _worker_init(
             "lake_mode": bool(lake_mode),
             "chassis": _load_chassis(chassis_path),
             "char_prior_snapshot": load_char_prior_snapshot(char_prior_snapshot_path),
+            "repair_agent_provider": agent_provider,
+            "repair_agent_out_dir": Path(repair_agent_out_dir) if repair_agent_out_dir else (dbp.parent / "repair_agent_evidence"),
         }
     )
 
@@ -2121,10 +2332,97 @@ def _process_source(
         snap_map = st.get("char_prior_snapshot") or {}
         snap_entry = snap_map.get(f"{c['char']}|{str(c['script'] or '').strip().lower()}") or snap_map.get(c["char"])
         char_prior = build_char_prior(c["char"], c["script"], chassis_entry, snap_entry)
+        _agent_kwargs = {
+            "repair_agent_provider": st.get("repair_agent_provider"),
+            "repair_agent_out_dir": st.get("repair_agent_out_dir"),
+            "repair_agent_glyph_id": c["record_id"],
+            "repair_agent_char": c["char"],
+            "repair_agent_script": c["script"],
+        }
         fields0, _mgray, mask_raw = compute_stage0_from_crop(
-            crop, clip_ratio, source_meta, c["dataset_id"], image_w, image_h, char_prior=char_prior
+            crop, clip_ratio, source_meta, c["dataset_id"], image_w, image_h, char_prior=char_prior, **_agent_kwargs
         )
         grade0 = fields0["quality_grade"]
+        # Edge-clipping repair: recrop directly from the original page with padding
+        # around the clipped boundary so genuine strokes outside the tight bbox are
+        # not permanently cut off.  Only accepted if the expanded crop strictly
+        # improves the deterministic gate key.
+        _def0: list[str] = []
+        try:
+            _def0 = list(json.loads(fields0.get("defect_tags_json") or "[]"))
+        except Exception:
+            pass
+        if (
+            bbox is not None
+            and grade0 != "A"
+            and bool(set(_def0) & {"edge_clipping", "bbox_partial_clip"})
+        ):
+            x0, y0, x1, y1 = [float(v) for v in bbox[:4]]
+            bw, bh = max(1e-4, x1 - x0), max(1e-4, y1 - y0)
+            pad = 0.08
+            # edge_clipping means ink touches the crop boundary. Expand only the
+            # boundaries that actually carry ink so tight neighbor glyphs are not
+            # pulled into the crop; clamped to page bounds.
+            _mk = mask_raw > 0
+            touch_l = bool(_mk.size and _mk[:, :2].any())
+            touch_r = bool(_mk.size and _mk[:, -2:].any())
+            touch_t = bool(_mk.size and _mk[:2, :].any())
+            touch_b = bool(_mk.size and _mk[-2:, :].any())
+            if not (touch_l or touch_r or touch_t or touch_b):
+                touch_l = touch_r = touch_t = touch_b = True
+            ex0 = max(0.0, x0 - bw * pad) if touch_l else x0
+            ey0 = max(0.0, y0 - bh * pad) if touch_t else y0
+            ex1 = min(1.0, x1 + bw * pad) if touch_r else x1
+            ey1 = min(1.0, y1 + bh * pad) if touch_b else y1
+            if (ex1 - ex0) > bw * 1.01 or (ey1 - ey0) > bh * 1.01:
+                exp_bbox = [ex0, ey0, ex1, ey1]
+                exp_crop, exp_clip, _ = crop_with_bbox(gray, exp_bbox)
+                if exp_crop.ndim == 2 and exp_crop.size > 0:
+                    exp_fields, _exp_gray, exp_mask = compute_stage0_from_crop(
+                        exp_crop,
+                        exp_clip,
+                        source_meta,
+                        c["dataset_id"],
+                        image_w,
+                        image_h,
+                        char_prior=char_prior,
+                        repair_context={
+                            "source_recrop": {
+                                "original_bbox_norm": [round(float(v), 6) for v in bbox[:4]],
+                                "expanded_bbox_norm": [round(float(v), 6) for v in exp_bbox],
+                                "pad_frac": pad,
+                            }
+                        },
+                        **_agent_kwargs,
+                    )
+                    _rank = {"A": 0, "B": 1, "C": 2}
+                    def _k0(f: dict[str, Any]) -> tuple[int, int]:
+                        try:
+                            dd = len(json.loads(f.get("defect_tags_json") or "[]"))
+                        except Exception:
+                            dd = 0
+                        return (_rank.get(str(f.get("quality_grade") or "C"), 2), dd)
+                    try:
+                        _bm0 = json.loads(fields0.get("metrics_json") or "{}")
+                        _em0 = json.loads(exp_fields.get("metrics_json") or "{}")
+                    except Exception:
+                        _bm0, _em0 = {}, {}
+                    _largest_base = float(_bm0.get("largest_component_ratio") or 0.0)
+                    _largest_exp = float(_em0.get("largest_component_ratio") or 0.0)
+                    _sig_base = int(_bm0.get("ink_components_significant") or 0)
+                    _sig_exp = int(_em0.get("ink_components_significant") or 0)
+                    _edge_base = float(_bm0.get("edge_ink_ratio") or 0.0)
+                    _edge_exp = float(_em0.get("edge_ink_ratio") or 0.0)
+                    _neighbor_safe = (
+                        _largest_exp >= _largest_base * 0.98
+                        and _sig_exp <= _sig_base
+                        and _edge_exp <= max(0.02, _edge_base * 0.5)
+                        and _edge_exp <= 0.15
+                    )
+                    if _neighbor_safe and _k0(exp_fields) < _k0(fields0):
+                        crop, clip_ratio, bbox = exp_crop, exp_clip, exp_bbox
+                        fields0, mask_raw = exp_fields, exp_mask
+                        grade0 = fields0["quality_grade"]
         if mode in ("stage0", "stage01"):
             row0 = dict(fields0)
             row0.update(
@@ -2433,6 +2731,9 @@ def run_stage01(
     lake_dir: str | Path | None = None,
     stage_store: str = "auto",
     char_prior_snapshot_path: str | Path | None = None,
+    repair_agent: bool = False,
+    vision_config: Any | None = None,
+    repair_agent_out_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run Stage 0 / Stage 1 processing over all harvested characters.
 
@@ -2554,6 +2855,9 @@ def run_stage01(
                 str(db), str(cache), mode, str(chassis_path) if chassis_path else None,
                 skip_existing, lake_mode=lake_mode,
                 char_prior_snapshot_path=str(char_prior_snapshot_path) if char_prior_snapshot_path else None,
+                repair_agent=bool(repair_agent),
+                vision_config=vision_config,
+                repair_agent_out_dir=str(repair_agent_out_dir) if repair_agent_out_dir else None,
             )
             iterator = map(_process_source_task, tasks)
             pool = None
@@ -2565,6 +2869,9 @@ def run_stage01(
                     str(db), str(cache), mode, str(chassis_path) if chassis_path else None,
                     skip_existing, lake_mode,
                     str(char_prior_snapshot_path) if char_prior_snapshot_path else None,
+                    bool(repair_agent),
+                    vision_config,
+                    str(repair_agent_out_dir) if repair_agent_out_dir else None,
                 ),
             )
             map_chunksize = int(chunksize) if chunksize and int(chunksize) > 0 else max(
@@ -2641,6 +2948,11 @@ def run_stage01(
             summary = {}
         finally:
             writer.close()
+    if isinstance(summary, dict):
+        summary["repair_agent"] = {
+            "enabled": bool(repair_agent),
+            "out_dir": str(repair_agent_out_dir) if repair_agent_out_dir else str(db.parent / "repair_agent_evidence"),
+        }
     return summary
 
 

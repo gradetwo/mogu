@@ -400,12 +400,35 @@ def _blank_master_agg() -> dict[str, Any]:
     }
 
 
-def _select_stage3_rows(conn: sqlite3.Connection, *, include_reference: bool = False) -> list[sqlite3.Row]:
+def _geometry_gate_sql(dialect: str, include_low_geometry: bool) -> str:
+    if include_low_geometry:
+        return "1=1"
+    expr = (
+        "COALESCE(json_extract_string(s2.structural_json, '$.geometry_confidence.level'), '')"
+        if dialect == "duckdb"
+        else "COALESCE(json_extract(s2.structural_json, '$.geometry_confidence.level'), '')"
+    )
+    return f"{expr} != 'low'"
+
+
+def _count_low_geometry_skipped(conn: sqlite3.Connection, *, include_reference: bool = False) -> int:
+    base = "s2.status='ok'"
+    base += " AND s0.provenance_class IN ('authentic','copy_A')" if include_reference else " AND s0.production_eligible=1"
+    row = conn.execute(
+        f"""SELECT COUNT(*) FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id
+            WHERE {base} AND s2.effective_script IN ('kai','running','cursive','clerical','seal')
+              AND COALESCE(json_extract(s2.structural_json, '$.geometry_confidence.level'), '') = 'low'"""
+    ).fetchone()
+    return int(row[0] or 0)
+
+
+def _select_stage3_rows(conn: sqlite3.Connection, *, include_reference: bool = False, include_low_geometry: bool = False) -> list[sqlite3.Row]:
     script_filter = "s2.effective_script IN ('kai','running','cursive','clerical','seal')"
     if include_reference:
         where = f"s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A') AND {script_filter}"
     else:
         where = f"s2.status='ok' AND s0.production_eligible=1 AND {script_filter}"
+    where += f" AND {_geometry_gate_sql('sqlite', include_low_geometry)}"
     return conn.execute(
         f"""SELECT s2.record_id, s2.source_id, s2.dataset_id, s2.char, s2.effective_script,
                    s2.calligrapher, s2.quality_grade, s2.stroke_count, s2.structural_json,
@@ -418,12 +441,13 @@ def _select_stage3_rows(conn: sqlite3.Connection, *, include_reference: bool = F
     ).fetchall()
 
 
-def _build_input_weights(conn: sqlite3.Connection, include_reference: bool = False) -> dict[str, float]:
+def _build_input_weights(conn: sqlite3.Connection, include_reference: bool = False, include_low_geometry: bool = False) -> dict[str, float]:
     where = (
         "s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A')"
         if include_reference else
         "s2.status='ok' AND s0.production_eligible=1"
     )
+    where += f" AND {_geometry_gate_sql('sqlite', include_low_geometry)}"
     rows = conn.execute(
         f"""SELECT s2.source_id, COUNT(*) FROM corpus_stage2 s2
             JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id
@@ -469,12 +493,13 @@ def _duckdb_rows_iter(lake_dir: Path, sql: str, *, batch_size: int = 2000, deter
         con.close()
 
 
-def _stage3_rows_sql(*, include_reference: bool, typed_morphology: bool = False, native_stream: bool = False) -> str:
+def _stage3_rows_sql(*, include_reference: bool, typed_morphology: bool = False, native_stream: bool = False, include_low_geometry: bool = False) -> str:
     script_filter = "s2.effective_script IN ('kai','running','cursive','clerical','seal')"
     if include_reference:
         where = f"s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A') AND {script_filter}"
     else:
         where = f"s2.status='ok' AND s0.production_eligible=1 AND {script_filter}"
+    where += f" AND {_geometry_gate_sql('duckdb', include_low_geometry)}"
     if typed_morphology:
         # Typed numeric projection: serialize the already-extracted float columns
         # instead of parsing the large morphology_json per row.
@@ -496,10 +521,10 @@ def _stage3_rows_sql(*, include_reference: bool, typed_morphology: bool = False,
             WHERE {where}{order}"""
 
 
-def _select_stage3_rows_lake(lake_dir: Path, *, include_reference: bool = False, typed_morphology: bool = False) -> list[dict[str, Any]]:
+def _select_stage3_rows_lake(lake_dir: Path, *, include_reference: bool = False, typed_morphology: bool = False, include_low_geometry: bool = False) -> list[dict[str, Any]]:
     return _duckdb_rows_dicts(
         lake_dir,
-        _stage3_rows_sql(include_reference=include_reference, typed_morphology=typed_morphology),
+        _stage3_rows_sql(include_reference=include_reference, typed_morphology=typed_morphology, include_low_geometry=include_low_geometry),
     )
 
 
@@ -509,27 +534,43 @@ def _iter_stage3_rows_lake(
     include_reference: bool = False,
     batch_size: int = 2000,
     typed_morphology: bool = False,
+    include_low_geometry: bool = False,
 ):
     return _duckdb_rows_iter(
         lake_dir,
-        _stage3_rows_sql(include_reference=include_reference, typed_morphology=typed_morphology, native_stream=True),
+        _stage3_rows_sql(include_reference=include_reference, typed_morphology=typed_morphology, native_stream=True, include_low_geometry=include_low_geometry),
         batch_size=batch_size,
         deterministic_stream=True,
     )
 
 
-def _build_input_weights_lake(lake_dir: Path, *, include_reference: bool = False) -> dict[str, float]:
+def _build_input_weights_lake(lake_dir: Path, *, include_reference: bool = False, include_low_geometry: bool = False) -> dict[str, float]:
     where = (
         "s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A')"
         if include_reference else
         "s2.status='ok' AND s0.production_eligible=1"
     )
+    where += f" AND {_geometry_gate_sql('duckdb', include_low_geometry)}"
     sql = f"""SELECT s2.source_id, COUNT(*) AS n FROM corpus_stage2 s2
               JOIN corpus_stage0 s0 ON s0.record_id = s2.record_id
               WHERE {where} AND s2.effective_script IN ('kai','running','cursive','clerical','seal')
               GROUP BY s2.source_id"""
     rows = _duckdb_rows_dicts(lake_dir, sql)
     return {str(r["source_id"]): 1.0 / max(1, int(r["n"])) for r in rows}
+
+
+def _count_low_geometry_skipped_lake(lake_dir: Path, *, include_reference: bool = False) -> int:
+    eligible_pred = (
+        "s2.status='ok' AND s0.provenance_class IN ('authentic','copy_A')"
+        if include_reference else "s2.status='ok' AND s0.production_eligible=1"
+    )
+    rows = _duckdb_rows_dicts(
+        lake_dir,
+        f"""SELECT COUNT(*) AS n FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id=s2.record_id
+            WHERE {eligible_pred} AND s2.effective_script IN ('kai','running','cursive','clerical','seal')
+              AND COALESCE(json_extract_string(s2.structural_json, '$.geometry_confidence.level'), '') = 'low'""",
+    )
+    return int(rows[0]["n"] or 0) if rows else 0
 
 
 def _count_unlabeled_skipped_lake(lake_dir: Path, *, include_reference: bool = False) -> int:
@@ -1379,6 +1420,7 @@ def run_stage3(
     lake_dir: str | Path | None = None,
     workers: int | None = None,
     stage_store: str = "auto",
+    include_low_geometry: bool = False,
 ) -> dict[str, Any]:
     t0 = time.time()
     db_path = Path(db_path)
@@ -1426,23 +1468,26 @@ def run_stage3(
 
         native_mode = bool(lake_used and lake_used.get("reader") == "duckdb_parquet_native")
         if lake_path is not None:
-            weights = _build_input_weights_lake(lake_path, include_reference=include_reference)
+            weights = _build_input_weights_lake(lake_path, include_reference=include_reference, include_low_geometry=include_low_geometry)
             typed_morph = native_mode and _lh.table_exists_native(lake_path, "corpus_morphology_metrics")
             rows_iter = _iter_stage3_rows_lake(
                 lake_path, include_reference=include_reference, typed_morphology=typed_morph,
+                include_low_geometry=include_low_geometry,
             )
             unlabeled_skipped = _count_unlabeled_skipped_lake(lake_path, include_reference=include_reference)
+            low_geom_skipped = 0 if include_low_geometry else _count_low_geometry_skipped_lake(lake_path, include_reference=include_reference)
         else:
-            weights = _build_input_weights(conn, include_reference=include_reference)
-            rows_list = _select_stage3_rows(conn, include_reference=include_reference)
+            weights = _build_input_weights(conn, include_reference=include_reference, include_low_geometry=include_low_geometry)
+            rows_list = _select_stage3_rows(conn, include_reference=include_reference, include_low_geometry=include_low_geometry)
             rows_iter = iter(rows_list)
             unlabeled_skipped = int(conn.execute(
                 f"""SELECT COUNT(*) FROM corpus_stage2 s2 JOIN corpus_stage0 s0 ON s0.record_id=s2.record_id
                     WHERE {eligible_pred} AND (s2.effective_script IS NULL OR s2.effective_script NOT IN ('kai','running','cursive','clerical','seal'))"""
             ).fetchone()[0] or 0)
+            low_geom_skipped = 0 if include_low_geometry else _count_low_geometry_skipped(conn, include_reference=include_reference)
         cat_aggs: dict[str, dict[str, Any]] = {cat: _blank_cat_agg() for cat in CANONICAL_SCRIPT_5}
         master_aggs: dict[tuple[str, str], dict[str, Any]] = {}
-        input_counts = {"rows": 0, "by_script": Counter(), "unlabeled_skipped": unlabeled_skipped, "non_canonical_skipped": 0, "rows_with_morphology": 0}
+        input_counts = {"rows": 0, "by_script": Counter(), "unlabeled_skipped": unlabeled_skipped, "low_geometry_skipped": low_geom_skipped, "low_geometry_gate_enabled": not include_low_geometry, "non_canonical_skipped": 0, "rows_with_morphology": 0}
 
         def _merge_decoded_row(decoded: tuple[Any, ...]) -> None:
             (

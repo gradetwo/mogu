@@ -66,6 +66,31 @@ def normalize_visual_grade(record: dict[str, Any]) -> dict[str, Any]:
     if not any(str(rec.get(k) or "").strip() for k in ("glyph_id", "record_id", "source_id")):
         raise ValueError("visual grade record requires glyph_id, record_id or source_id")
     rec["visual_grade"] = grade
+    if rec.get("usable_stroke_ids") is not None:
+        ids = rec.get("usable_stroke_ids")
+        clean_ids: list[int] = []
+        if isinstance(ids, list):
+            for v in ids:
+                if isinstance(v, bool):
+                    continue
+                try:
+                    iv = int(v)
+                except (TypeError, ValueError):
+                    continue
+                if iv >= 0 and iv not in clean_ids:
+                    clean_ids.append(iv)
+        rec["usable_stroke_ids"] = clean_ids
+    if rec.get("usable_bboxes_em") is not None:
+        bxs = rec.get("usable_bboxes_em")
+        clean_b: list[list[float]] = []
+        if isinstance(bxs, list):
+            for b in bxs:
+                if isinstance(b, (list, tuple)) and len(b) == 4:
+                    try:
+                        clean_b.append([float(x) for x in b])
+                    except (TypeError, ValueError):
+                        pass
+        rec["usable_bboxes_em"] = clean_b
     if grade in FULL_GRADES:
         rec.setdefault("usable_scope", "full")
         rec.setdefault("usable_parts", [])
@@ -190,6 +215,8 @@ def apply_visual_grade_to_stage0_row(row: dict[str, Any], grade_record: dict[str
         "usable_scope": rec.get("usable_scope", "none"),
         "usable_parts": rec.get("usable_parts", []),
         "usable_features": rec.get("usable_features", []),
+        "usable_stroke_ids": rec.get("usable_stroke_ids"),
+        "usable_bboxes_em": rec.get("usable_bboxes_em"),
         "discard_reasons": rec.get("discard_reasons", []),
         "reviewed_by": rec.get("reviewed_by"),
         "reviewed_at": rec.get("reviewed_at"),

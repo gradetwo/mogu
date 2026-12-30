@@ -127,8 +127,15 @@ def run_fit_single(
     passes: int | None = None,
     timeout_sec: int = 180,
     evidence_level: str = "none",
+    constraints_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run ``yanshi-fit fit-single`` and return the parsed IR document."""
+    extra_args: list[str] | None = None
+    if constraints_path is not None:
+        cpath = Path(constraints_path)
+        if not cpath.exists():
+            raise YanshiFitError(f"constraints file not found: {cpath}")
+        extra_args = ["--constraints", str(cpath)]
     _, doc = _run_fit_command(
         fit_bin,
         "fit-single",
@@ -140,6 +147,7 @@ def run_fit_single(
         passes=passes,
         timeout_sec=timeout_sec,
         evidence_level=evidence_level,
+        extra_args=extra_args,
     )
     return doc
 

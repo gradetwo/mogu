@@ -214,6 +214,8 @@ def run_noise_curator(
     geometry_confidence: dict[str, Any] | None = None,
     binarization: str | None = None,
     prior_protected_component_ids: list[int] | None = None,
+    allow_protected_override: bool = False,
+    max_protected_overrides: int = 2,
 ) -> dict[str, Any]:
     """Run the vision noise curator and deterministically enforce mask hard constraints.
 
@@ -273,13 +275,18 @@ def run_noise_curator(
     rejected: list[dict[str, Any]] = []
     conflict_reasons: list[str] = []
     allowed: list[int] = []
+    protected_overrides: list[int] = []
     for cid in requested:
         if cid == main_idx or cid not in table:
             rejected.append({"component": cid, "reason": "main_or_unknown_component"})
             conflict_reasons.append("requested_main_or_unknown_component")
         elif cid in protected_ids:
-            rejected.append({"component": cid, "reason": "prior_protected_dot"})
-            conflict_reasons.append("requested_prior_protected_dot")
+            if allow_protected_override and len(protected_overrides) < max(1, int(max_protected_overrides)):
+                allowed.append(cid)
+                protected_overrides.append(cid)
+            else:
+                rejected.append({"component": cid, "reason": "prior_protected_dot"})
+                conflict_reasons.append("requested_prior_protected_dot")
         else:
             allowed.append(cid)
     erase_px = int(sum(int(stats[cid, cv2.CC_STAT_AREA]) for cid in allowed))
@@ -349,6 +356,7 @@ def run_noise_curator(
             "panel_sha256": panel["panel_sha256"],
             "erase_source": erase_source,
             "erase_ink_ratio_delta": round(erase_delta, 6),
+            "protected_overrides": protected_overrides,
             "rejected_components": rejected,
             "conflicts": sorted(set(conflict_reasons)),
             "inputs": {
@@ -380,6 +388,8 @@ def run_noise_curator(
         "provider": resp.provider,
         "cache_hit": bool(resp.cache_hit),
         "prior_protected_dots": len([i for i in protected_ids if i != main_idx]),
+        "protected_overrides": protected_overrides,
+        "allow_protected_override": bool(allow_protected_override),
         "rejected_components": rejected,
     }
     return {"verdict": verdict, "mask": cleaned_mask, "audit": audit, "erase_mask": erase_mask.astype(bool)}

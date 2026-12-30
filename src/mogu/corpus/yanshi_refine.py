@@ -26,6 +26,8 @@ from mogu.corpus.geometry_confidence import score_stage1_geometry
 from mogu.corpus.stage01 import crop_with_bbox, load_gray_image
 from mogu.corpus.stroke_geometry import simplify_and_fit_em
 from mogu.orchestrator.yanshi_cli import YanshiFitError, run_fit_single
+from mogu.compose.constraints import build_agent_constraints, translate_constraints_for_yanshi
+from mogu.vision.roles.stroke_repair_critic import run_stroke_repair_critic
 
 _SCRIPT_CURVE_PARAMS = {
     "kai": (10.0, 16.0),
@@ -179,6 +181,7 @@ def refine_stage1_with_yanshi(
     work_size: int = 128,
     passes: int | None = 4,
     timeout_sec: int = 180,
+    constraints_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run fit-single and return converted Stage 1 strokes + quality metadata."""
     ir_doc = run_fit_single(
@@ -190,6 +193,7 @@ def refine_stage1_with_yanshi(
         work_size=work_size,
         passes=passes,
         timeout_sec=timeout_sec,
+        constraints_path=constraints_path,
     )
     new_strokes = yanshi_ir_to_stage1_strokes(ir_doc, script=script)
     glyphs = ir_doc.get("glyphs") if isinstance(ir_doc, dict) else None
@@ -389,6 +393,8 @@ def run_refine_low_confidence(
     progress: bool = True,
     lake_dir: str | Path | None = None,
     stage_store: str = "auto",
+    agent_provider: Any | None = None,
+    agent_rounds: int = 2,
 ) -> dict[str, Any]:
     """Run yanshi-fit on low-confidence Stage 1 rows; optionally update ``corpus_stage1``.
 
@@ -471,77 +477,181 @@ def run_refine_low_confidence(
             crop_path = out_root / f"{safe_filename(str(rec))}_crop.png"
             Image.fromarray(crop).convert("RGB").save(crop_path)
             rdir = out_root / safe_filename(str(rec))
-            try:
-                refined = refine_stage1_with_yanshi(
-                    row["strokes"],
-                    crop_image=crop_path,
-                    char=row["char"],
-                    script=row["script"],
-                    out_dir=rdir,
-                    fit_bin=fit_bin,
-                    work_size=work_size,
-                    passes=passes,
+            agent_meta: dict[str, Any] = {"enabled": bool(agent_provider is not None), "rounds": []}
+            cur_strokes = list(row["strokes"])
+            cur_conf = row["confidence"]
+            cur_struct = dict(row["structural"] or {})
+            refined: dict[str, Any] | None = None
+            new_strokes: list[dict[str, Any]] = []
+            conf_new: dict[str, Any] | None = None
+            structural_new: dict[str, Any] = {}
+            accept = False
+            rejected_reason: str | None = None
+            max_rounds = max(1, int(agent_rounds)) if agent_provider is not None else 1
+            for _round in range(1, max_rounds + 1):
+                constraints_path: Path | None = None
+                propose_verdict: dict[str, Any] | None = None
+                try:
+                    if agent_provider is not None:
+                        propose_verdict = run_stroke_repair_critic(
+                            agent_provider,
+                            crop_path=crop_path,
+                            strokes=cur_strokes,
+                            char=row["char"],
+                            script=row["script"],
+                            mode="propose",
+                            out_dir=rdir / "agent",
+                            glyph_id=str(rec),
+                            metrics_before=cur_conf,
+                            round_num=_round,
+                        )
+                        ir_min = {
+                            "char": row["char"], "script": row["script"],
+                            "strokes": [{"stroke_index": i} for i in range(len(cur_strokes))],
+                        }
+                        wm_path = rdir / f"agent_weight_map_r{_round}.png"
+                        c_doc, _needs_review = build_agent_constraints(
+                            propose_verdict, ir_min, wm_path, global_hints={}
+                        )
+                        y_doc, dropped_c = translate_constraints_for_yanshi(c_doc, ir_doc=ir_min)
+                        has_action = bool(c_doc.get("stroke_constraints") or c_doc.get("topology_actions"))
+                        agent_meta["rounds"].append({
+                            "round": _round,
+                            "propose_verdict_id": propose_verdict.get("verdict_id"),
+                            "propose_verdict": propose_verdict.get("verdict"),
+                            "n_defects": len(propose_verdict.get("defects") or []),
+                            "n_stroke_constraints": len(c_doc.get("stroke_constraints") or []),
+                            "n_topology_actions": len(c_doc.get("topology_actions") or []),
+                            "dropped_constraints": dropped_c,
+                        })
+                        if not has_action:
+                            rejected_reason = "agent_no_valid_constraint"
+                            break
+                        constraints_path = rdir / f"agent_constraints_r{_round}.json"
+                        constraints_path.write_text(
+                            json.dumps(y_doc, ensure_ascii=False, indent=2), encoding="utf-8"
+                        )
+                    refined = refine_stage1_with_yanshi(
+                        cur_strokes,
+                        crop_image=crop_path,
+                        char=row["char"],
+                        script=row["script"],
+                        out_dir=rdir if agent_provider is None else (rdir / f"round_{_round}"),
+                        fit_bin=fit_bin,
+                        work_size=work_size,
+                        passes=passes,
+                        constraints_path=constraints_path,
+                    )
+                except (YanshiFitError, Exception) as exc:
+                    entry["error"] = f"{type(exc).__name__}: {exc}"[:300]
+                    results.append(entry)
+                    break
+                new_strokes = [dict(st, yanshi_refined=True) for st in (refined.get("strokes") or [])]
+                structural_new = dict(cur_struct or {})
+                conf_new = score_stage1_geometry(
+                    new_strokes,
+                    structural_new,
+                    skeleton_stats={"stroke_geometry": {
+                        "expected_stroke_count": cur_conf.get("expected_strokes"),
+                        "chains_before_normalize": len(new_strokes),
+                        "merges": 0,
+                        "drops": 0,
+                        "spurs_pruned": 0,
+                    }},
                 )
-            except (YanshiFitError, Exception) as exc:
-                entry["error"] = f"{type(exc).__name__}: {exc}"[:300]
+                structural_new["geometry_confidence"] = conf_new
+                structural_new["yanshi_refine"] = {
+                    "source": "yanshi-fit fit-single",
+                    "refined_at": datetime.now(timezone.utc).isoformat(),
+                    "ir_path": refined["ir_path"],
+                    "confidence_before": cur_conf.get("score"),
+                    "confidence_after": conf_new.get("score"),
+                    "quality": (refined.get("quality") or {}).get("metrics") or {},
+                    "agent": {
+                        "propose_verdict_id": (propose_verdict or {}).get("verdict_id"),
+                        "rounds": agent_meta["rounds"],
+                    },
+                }
+                if "benchmark_stroke_count" in structural_new and structural_new.get("benchmark_stroke_count") is not None:
+                    structural_new["stroke_count_delta"] = len(new_strokes) - int(structural_new["benchmark_stroke_count"])
+                exp_n = conf_new.get("expected_strokes") or cur_conf.get("expected_strokes")
+                old_err = abs(len(cur_strokes) - int(exp_n)) if exp_n else 0
+                new_err = abs(len(new_strokes) - int(exp_n)) if exp_n else 0
+                count_not_worse = new_err <= old_err
+                conf_before_neutral = score_stage1_geometry(
+                    cur_strokes,
+                    cur_struct,
+                    skeleton_stats={"stroke_geometry": {
+                        "expected_stroke_count": cur_conf.get("expected_strokes"),
+                        "chains_before_normalize": len(cur_strokes),
+                        "merges": 0,
+                        "drops": 0,
+                        "spurs_pruned": 0,
+                    }},
+                )
+                score_improved = float(conf_new.get("score", 0.0)) > float(conf_before_neutral.get("score", 0.0)) + 1e-4
+                accept = bool(new_strokes) and score_improved and count_not_worse
+                rejected_reason = None
+                if not accept:
+                    rejected_reason = (
+                        f"stroke_count_worse:{len(cur_strokes)}->{len(new_strokes)} vs expected {exp_n}"
+                        if not count_not_worse else "no_confidence_gain"
+                    )
+                if agent_provider is not None and accept:
+                    review = run_stroke_repair_critic(
+                        agent_provider,
+                        crop_path=crop_path,
+                        strokes=cur_strokes,
+                        char=row["char"],
+                        script=row["script"],
+                        mode="review",
+                        out_dir=rdir / "agent",
+                        glyph_id=str(rec),
+                        candidate_strokes=new_strokes,
+                        metrics_before=cur_conf,
+                        metrics_after=conf_new,
+                        round_num=_round,
+                    )
+                    structural_new.setdefault("yanshi_refine", {})["agent"]["review_verdict_id"] = review.get("verdict_id")
+                    structural_new["yanshi_refine"]["agent"]["review_verdict"] = review.get("verdict")
+                    agent_meta["rounds"][-1]["review_verdict_id"] = review.get("verdict_id")
+                    agent_meta["rounds"][-1]["review_verdict"] = review.get("verdict")
+                    agent_meta["rounds"][-1]["review_reason"] = review.get("reason")
+                    if str(review.get("verdict") or "").lower() != "accept":
+                        accept = False
+                        rejected_reason = f"agent_review_{review.get('verdict')}"
+                if accept:
+                    break
+                if _round < max_rounds and agent_provider is not None and rejected_reason != "agent_no_valid_constraint":
+                    # Carry the improved-but-not-yet-accepted skeleton into the next
+                    # bounded round so the agent can repair remaining defects.
+                    if new_strokes and conf_new and float(conf_new.get("score", 0.0)) >= float(cur_conf.get("score", 0.0)):
+                        cur_strokes = new_strokes
+                        cur_conf = conf_new
+                        cur_struct = structural_new
+                    continue
+                if structural_new.get("yanshi_refine") is not None:
+                    structural_new["yanshi_refine"]["rejected_reason"] = rejected_reason
+                break
+            else:
+                pass
+            if entry.get("error"):
+                continue
+            if refined is None or conf_new is None:
+                if rejected_reason:
+                    entry["status"] = "rejected_no_gain"
+                    entry["rejected_reason"] = rejected_reason
+                else:
+                    entry["error"] = "agent_no_candidate"
                 results.append(entry)
                 continue
-            new_strokes = [dict(st, yanshi_refined=True) for st in (refined.get("strokes") or [])]
-            structural_new = dict(row["structural"] or {})
-            conf_new = score_stage1_geometry(
-                new_strokes,
-                structural_new,
-                skeleton_stats={"stroke_geometry": {
-                    "expected_stroke_count": row["confidence"].get("expected_strokes"),
-                    "chains_before_normalize": len(new_strokes),
-                    "merges": 0,
-                    "drops": 0,
-                    "spurs_pruned": 0,
-                }},
-            )
-            structural_new["geometry_confidence"] = conf_new
-            structural_new["yanshi_refine"] = {
-                "source": "yanshi-fit fit-single",
-                "refined_at": datetime.now(timezone.utc).isoformat(),
-                "ir_path": refined["ir_path"],
-                "confidence_before": row["confidence"].get("score"),
-                "confidence_after": conf_new.get("score"),
-                "quality": (refined.get("quality") or {}).get("metrics") or {},
-            }
-            if "benchmark_stroke_count" in structural_new and structural_new.get("benchmark_stroke_count") is not None:
-                structural_new["stroke_count_delta"] = len(new_strokes) - int(structural_new["benchmark_stroke_count"])
-            exp_n = conf_new.get("expected_strokes") or row["confidence"].get("expected_strokes")
-            old_err = abs(len(row["strokes"]) - int(exp_n)) if exp_n else 0
-            new_err = abs(len(new_strokes) - int(exp_n)) if exp_n else 0
-            count_not_worse = new_err <= old_err
-            # Compare apples-to-apples using neutral merge/drop baseline on both before and after
-            # so yanshi-fit does not get an artificial +0.30 bonus from zeroed merge/drop counters.
-            conf_before_neutral = score_stage1_geometry(
-                row["strokes"],
-                row["structural"],
-                skeleton_stats={"stroke_geometry": {
-                    "expected_stroke_count": row["confidence"].get("expected_strokes"),
-                    "chains_before_normalize": len(row["strokes"]),
-                    "merges": 0,
-                    "drops": 0,
-                    "spurs_pruned": 0,
-                }},
-            )
-            score_improved = float(conf_new.get("score", 0.0)) > float(conf_before_neutral.get("score", 0.0)) + 1e-4
-            accept = bool(new_strokes) and score_improved and count_not_worse
-            rejected_reason = None
-            if not accept:
-                rejected_reason = (
-                    f"stroke_count_worse:{len(row['strokes'])}->{len(new_strokes)} vs expected {exp_n}"
-                    if not count_not_worse else "no_confidence_gain"
-                )
-                structural_new.setdefault("yanshi_refine", {})["rejected_reason"] = rejected_reason
             entry.update({
                 "status": "refined" if accept else "rejected_no_gain",
                 "confidence_after": conf_new,
                 "stroke_count_after": len(new_strokes),
-                "ir_path": refined["ir_path"],
-                "quality": (refined.get("quality") or {}).get("metrics") or {},
+                "ir_path": (refined or {}).get("ir_path"),
+                "quality": ((refined or {}).get("quality") or {}).get("metrics") or {},
+                "agent": agent_meta if agent_provider is not None else None,
             })
             if rejected_reason:
                 entry["rejected_reason"] = rejected_reason

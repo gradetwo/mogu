@@ -1513,10 +1513,30 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                 char_prior_snapshot_path=(
                     Path(args.char_prior_snapshot) if getattr(args, "char_prior_snapshot", None) else None
                 ),
+                repair_agent=bool(getattr(args, "repair_agent", False)),
+                vision_config=getattr(cfg, "vision", None),
+                repair_agent_out_dir=(
+                    Path(args.repair_agent_out_dir) if getattr(args, "repair_agent_out_dir", None) else None
+                ),
             )
         if out_path is not None:
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        _print_json(summary)
+        return 0
+
+    if args.corpus_cmd == "partial-stats":
+        from mogu.corpus.partial_usage import build_partial_scopes
+        db_path = Path(args.db) if args.db else cfg.paths.db_path
+        lake_arg = getattr(args, "lake_dir", None)
+        stage_store = str(getattr(args, "stage_store", "auto") or "auto")
+        summary = build_partial_scopes(
+            db_path,
+            lake_dir=Path(lake_arg) if lake_arg else None,
+            stage_store=stage_store,
+            out_scopes=getattr(args, "scopes_out", None),
+            out_json=getattr(args, "out", None),
+        )
         _print_json(summary)
         return 0
 
@@ -1585,6 +1605,7 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                     progress=not bool(args.quiet),
                     lake_dir=lake_dir,
                     stage_store=stage_store,
+                    include_low_geometry=bool(getattr(args, "include_low_geometry", False)),
                 )
                 # Legacy lake mode rewrites three small tables through SQLite and
                 # needs an incremental re-export.  Native Parquet stages already
@@ -1686,6 +1707,18 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
         cache_dir = Path(args.cache_dir) if args.cache_dir else (Path.home() / ".cache" / "mogu_corpus_images")
         chars = [c for c in (args.chars or "") if c and not c.isspace()] or None
         datasets = [x.strip() for x in (args.datasets or "").split(",") if x.strip()] or None
+        _stroke_repair_provider = None
+        if bool(getattr(args, "repair_agent", False)):
+            from dataclasses import replace as _dc_replace
+            from mogu.vision.provider import create_vlm_provider
+            _model = str(getattr(cfg.vision, "model_stroke_repair", "") or getattr(cfg.vision, "model_repair_critic", "") or getattr(cfg.vision, "model_fit_critic", "") or "").strip()
+            if not _model:
+                raise ValueError("--repair-agent requires vision.model_stroke_repair (or model_repair_critic / model_fit_critic) in mogu.toml")
+            _vcfg = _dc_replace(cfg.vision, model_stroke_repair=_model)
+            _stroke_repair_provider = create_vlm_provider(
+                _vcfg, role="stroke_repair_critic",
+                cache_dir=Path(cfg.vision.cache_dir) if getattr(cfg.vision, "cache_dir", "") else None,
+            )
         summary = run_refine_low_confidence(
             cfg,
             db_path=db_path,
@@ -1704,6 +1737,8 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             progress=not bool(args.quiet),
             lake_dir=getattr(args, "lake_dir", None),
             stage_store=str(getattr(args, "stage_store", "auto") or "auto"),
+            agent_provider=_stroke_repair_provider,
+            agent_rounds=int(getattr(args, "agent_rounds", 2) or 2),
         )
         if args.out:
             out_path = Path(args.out)
@@ -2135,6 +2170,12 @@ def build_parser() -> argparse.ArgumentParser:
         p_st.add_argument("--db", default=None)
         p_st.add_argument("--lake-dir", default=None, help="Parquet-native lake dir (default: <db_dir>/lake)")
         p_st.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
+        p_st.add_argument(
+            "--repair-agent",
+            action="store_true",
+            help="Enable Vision repair agent visual review and agent-participatory Stage0 repair (noise curator + repair critic)",
+        )
+        p_st.add_argument("--repair-agent-out-dir", default=None)
         p_st.set_defaults(func=_cmd_corpus)
 
     p_snap = corpus_sub.add_parser(
@@ -2166,6 +2207,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_cig.add_argument("--out", default=None)
     p_cig.set_defaults(func=_cmd_corpus)
 
+    p_ps = corpus_sub.add_parser("partial-stats", help="Derive auditable partial-source consumption scopes (partial_stroke stroke ids/bboxes, partial_detail width/ink samples) and summarize")
+    p_ps.add_argument("--db", default=None)
+    p_ps.add_argument("--lake-dir", default=None)
+    p_ps.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
+    p_ps.add_argument("--scopes-out", default=None, help="Write per-record partial scope JSONL")
+    p_ps.add_argument("--out", default=None, help="Write summary JSON")
+    p_ps.set_defaults(func=_cmd_corpus)
+
     p_s2 = corpus_sub.add_parser("stage2", help="Run Stage 2 script-specific prior optimisation over Stage 1 feature points")
     p_s2.add_argument("--datasets", default=None, help="Comma-separated dataset_id filter")
     p_s2.add_argument("--workers", type=int, default=None)
@@ -2185,6 +2234,11 @@ def build_parser() -> argparse.ArgumentParser:
         p_s3 = corpus_sub.add_parser(stage_name, help=stage_help)
         p_s3.add_argument("--chassis", default=None, help="Path to layer0 chassis_10k.jsonl (auto-detected next to DB by default)")
         p_s3.add_argument("--export-dir", default=None, help="Optional export root (default: gitignored layer1/layer2 dirs next to DB)")
+        p_s3.add_argument(
+            "--include-low-geometry",
+            action="store_true",
+            help="Opt-in legacy behavior: include Stage1 geometry_confidence.level='low' rows (excluded by default)",
+        )
         p_s3.add_argument("--include-reference", action="store_true", help="Include Stage 0 B/reference rows (default: production-eligible A only)")
         p_s3.add_argument("--cache-dir", default=None, help="External original-image cache dir (stage23 morphology pass)")
         p_s3.add_argument("--datasets", default=None, help="Comma-separated dataset_id filter (stage23 only)")
@@ -2232,6 +2286,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_yr.add_argument("--run-dir", default=None)
     p_yr.add_argument("--lake-dir", default=None, help="Parquet-native lake dir (default: <db_dir>/lake)")
     p_yr.add_argument("--stage-store", choices=["auto", "sqlite", "parquet"], default="auto")
+    p_yr.add_argument("--repair-agent", action="store_true", help="Use Stage 1 Stroke Repair Critic to propose constrained yanshi actions and review candidates")
+    p_yr.add_argument("--agent-rounds", type=int, default=2, help="Bounded agent refine rounds per glyph")
     p_yr.add_argument("--quiet", action="store_true")
     p_yr.add_argument("--out", default=None)
     p_yr.set_defaults(func=_cmd_corpus)
