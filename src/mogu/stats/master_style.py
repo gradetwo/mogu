@@ -218,11 +218,95 @@ def _load_category_advanced_prior(path: Path) -> dict[str, Any] | None:
         C = np.asarray(cov, dtype=np.float64)
         if C.shape != (len(keys), len(keys)) or not np.all(np.isfinite(C)):
             return None
-        return {"mean": mu, "cov": C, "keys": keys, "n": mv.get("n", 0), "source": "L1_category"}
+        return {
+            "mean": mu, "cov": C, "keys": keys, "n": mv.get("n", 0),
+            "source": "L1_category",
+            "by_stroke_kind": doc.get("by_stroke_kind") if isinstance(doc.get("by_stroke_kind"), dict) else {},
+        }
     except Exception:
         return None
 
 
+
+
+def _shrink_advanced_by_kind(
+    advanced_tokens: dict[str, Any],
+    cat_by_kind: dict[str, Any] | None,
+    *,
+    prior_strength: float = 12.0,
+) -> list[str]:
+    """Empirical-Bayes shrink per-kind L2 Legendre medians toward the L1 category prior.
+
+    Small masters (a few glyphs) otherwise replaced rich L1 category profiles with
+    noisy per-kind medians (e.g. ``ti`` with n_eff=2).  Uses the per-coefficient
+    ``n_eff`` recorded by ``aggregate_advanced_features``.
+    """
+    if not isinstance(cat_by_kind, dict) or not cat_by_kind:
+        return []
+    by_kind = advanced_tokens.get("by_stroke_kind") if isinstance(advanced_tokens, dict) else None
+    if not isinstance(by_kind, dict):
+        return []
+    shrunk: list[str] = []
+    for kind, kdoc in by_kind.items():
+        if not isinstance(kdoc, dict):
+            continue
+        prior_k = cat_by_kind.get(kind) if isinstance(cat_by_kind.get(kind), dict) else None
+        if prior_k is None:
+            # tolerate alias spelling differences between L2 and L1 category tokens
+            for alias, target in (("zhe_gou", "zhe"), ("heng_zhe_gou", "zhe"), ("shu_wan_gou", "zhe")):
+                if kind == alias and isinstance(cat_by_kind.get(target), dict):
+                    prior_k = cat_by_kind[target]
+                    break
+                if kind == target and isinstance(cat_by_kind.get(alias), dict):
+                    prior_k = cat_by_kind[alias]
+                    break
+        if prior_k is None:
+            continue
+        for entry_key, coeffs in list(kdoc.items()):
+            if not entry_key.endswith("_legendre") or not isinstance(coeffs, list):
+                continue
+            prior_coeffs = prior_k.get(entry_key)
+            if not isinstance(prior_coeffs, list):
+                continue
+            for i in range(min(5, len(coeffs), len(prior_coeffs))):
+                cur = coeffs[i] if isinstance(coeffs[i], dict) else None
+                prior = prior_coeffs[i] if isinstance(prior_coeffs[i], dict) else None
+                if not isinstance(cur, dict) or not isinstance(prior, dict):
+                    continue
+                obs = cur.get("median")
+                pv = prior.get("median")
+                if obs is None or pv is None:
+                    continue
+                try:
+                    obs_f, pv_f = float(obs), float(pv)
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(obs_f) and math.isfinite(pv_f)):
+                    continue
+                # Guard tiny masters with an extreme raw median (n=2 curvature can be
+                # -50 vs prior 0): clamp the observation deviation using the L1 MAD
+                # with a physical floor before shrinking, so 14% weight cannot leak
+                # an impossible profile into the style pack.
+                floor = 3.0 if entry_key.startswith("curvature") else 0.40
+                mad = prior.get("mad")
+                if isinstance(mad, (int, float)) and math.isfinite(float(mad)):
+                    cap = max(floor, min(2.0 * floor, 3.0 * 1.4826 * float(mad)))
+                else:
+                    cap = floor
+                obs_f = max(pv_f - cap, min(pv_f + cap, obs_f))
+                cur["raw_median"] = float(obs)
+                neff_raw = cur.get("n_eff", cur.get("n", 0.0))
+                try:
+                    neff = max(0.0, float(neff_raw or 0.0))
+                except (TypeError, ValueError):
+                    neff = 0.0
+                val, w = empirical_bayes_shrink(obs_f, pv_f, neff, prior_strength)
+                cur["median"] = val
+                cur["eb_weight"] = w
+                cur["eb_prior_strength"] = prior_strength
+                if kind not in shrunk:
+                    shrunk.append(kind)
+    return shrunk
 
 
 def _master_adv_chunk(
@@ -819,6 +903,14 @@ def build_master_style_pack(
     advanced_tokens = aggregate_advanced_features(
         kept_adv_docs, kept_adv_weights, observation_scales=kept_adv_scales
     )
+    if cat_advanced_prior is not None:
+        shrunk_kinds = _shrink_advanced_by_kind(
+            advanced_tokens,
+            cat_advanced_prior.get("by_stroke_kind"),
+            prior_strength=12.0,
+        )
+        if shrunk_kinds:
+            advanced_tokens["by_stroke_kind_shrunk"] = shrunk_kinds
     if kept_adv_docs:
         feature_mat = np.stack([flatten_advanced_features(d) for d in kept_adv_docs], axis=0)
         empirical_cov = shrink_covariance(feature_mat, kept_adv_weights)

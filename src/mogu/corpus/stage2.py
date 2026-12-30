@@ -151,6 +151,36 @@ def _map_reversed_style(label: Any, *, to_entry: bool) -> Any:
     return _ENTRY_TO_EXIT_STYLE.get(raw, raw)
 
 
+def _mirror_reversed_micro(micro: Any) -> Any:
+    """Mirror left/right geometry of a TipMicroContourIr when travel direction flips.
+
+    Reversing a stroke negates the local left normal, so an apex offset or chisel
+    cut angle on the old left side must move to the new right side (sign flip) and
+    the asymmetric shoulder bulges swap.  Swapping the entry/exit dicts alone left
+    these scalar fields attached to the wrong side of every reversed Stage 2 stroke.
+    """
+    if not isinstance(micro, dict):
+        return micro
+    out = dict(micro)
+    for key in ("apex_lateral_offset", "cut_angle_deg"):
+        val = out.get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+            out[key] = -float(val)
+    for lk, rk in (("shoulder_bulge_left", "shoulder_bulge_right"),
+                   ("left_shoulder_bulge", "right_shoulder_bulge")):
+        if lk in out or rk in out:
+            lv, rv = out.get(lk), out.get(rk)
+            if lv is not None:
+                out[rk] = lv
+            else:
+                out.pop(rk, None)
+            if rv is not None:
+                out[lk] = rv
+            else:
+                out.pop(lk, None)
+    return out
+
+
 def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
     out = dict(stroke)
     entry = stroke.get("entry_pt")
@@ -247,13 +277,26 @@ def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
                 rev_tips[b] = rev_tips.pop(a)
             elif b in tips:
                 rev_tips[a] = rev_tips.pop(b)
+        for key in ("entry_micro", "exit_micro"):
+            if key in rev_tips:
+                rev_tips[key] = _mirror_reversed_micro(rev_tips.get(key))
         for key, to_entry in (("entry", True), ("exit", False)):
             sub = rev_tips.get(key)
-            if isinstance(sub, dict) and sub.get("style") is not None:
-                sub2 = dict(sub)
-                sub2["style"] = _map_reversed_style(sub.get("style"), to_entry=to_entry)
+            if isinstance(sub, dict):
+                sub2 = _mirror_reversed_micro(sub) if key in ("entry", "exit") and (
+                    "entry_micro" in sub or "exit_micro" in sub
+                ) else dict(sub)
+                if sub.get("style") is not None:
+                    sub2["style"] = _map_reversed_style(sub.get("style"), to_entry=to_entry)
+                # Nested micro contours attached to a tip entry/exit must mirror too.
+                for mk in ("entry_micro", "exit_micro"):
+                    if mk in sub2 and mk not in rev_tips:
+                        sub2[mk] = _mirror_reversed_micro(sub2.get(mk))
                 rev_tips[key] = sub2
         out["tips"] = rev_tips
+    for top_key in ("entry_micro", "exit_micro"):
+        if top_key in out:
+            out[top_key] = _mirror_reversed_micro(out.get(top_key))
     pivots = out.get("corner_pivots")
     if isinstance(pivots, list) and pivots:
         rev_pivots = []

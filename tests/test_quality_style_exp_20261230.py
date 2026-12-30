@@ -649,3 +649,98 @@ def test_brush_prior_applies_thick_thin_contrast_to_synthetic_stroke(tmp_path):
     # Flat 60 -> contrast-matched profile around the same mean width.
     assert max(ws) - min(ws) > 8.0
     assert abs(sum(ws) / len(ws) - 60.0) < 1.0
+
+
+def test_brush_prior_consumes_zhe_gou_when_only_alias_token_exists(tmp_path):
+    from mogu.font.brush_prior import derive_brush_prior
+
+    pack = {"scripts": ["shoujin"], "style_tokens": {
+        "by_stroke_kind": {"zhe_gou": {
+            "n": 12,
+            "entry_style": {"lufeng": 1.0},
+            "exit_style": {"xuanzhen": 1.0},
+            "thick_thin_ratio": {"median": 0.42},
+            "entry_width_ratio": {"median": 1.25},
+            "exit_width_ratio": {"median": 0.45},
+        }},
+        "advanced": {"by_stroke_kind": {"zhe_gou": {
+            "log_width_legendre": [{"median": 0.0}, {"median": 0.2}, {"median": 0.0}, {"median": 0.0}, {"median": 0.0}],
+            "asymmetry_legendre": [{"median": 0.0}, {"median": 0.0}, {"median": 0.0}, {"median": 0.0}, {"median": 0.0}],
+        }}},
+    }}
+    prior = derive_brush_prior(pack, tmp_path, "shoujin")
+    kp = prior["by_kind"]["zhe_gou"]
+    assert kp["entry_style"] == "lufeng"
+    assert kp["exit_style"] == "xuanzhen"
+    assert kp["thick_thin_ratio"] == 0.42
+    assert abs(kp["logw"][1] - 0.2) < 1e-9
+
+
+def test_load_style_pack_canonicalizes_alias_stroke_kinds(tmp_path):
+    from mogu.font.brush_prior import load_style_pack_for_font
+
+    pack = {"master_id": "m1_shoujin", "scripts": ["shoujin"], "effective_sample_size": 9,
+            "style_tokens": {"by_stroke_kind": {"zhe_gou": {"n": 9, "entry_style": {"lufeng": 1.0}}},
+                             "advanced": {"by_stroke_kind": {"zhe_gou": {
+                                 "log_width_legendre": [{"median": 0.1}] * 5}}}}}
+    layer2 = tmp_path / "layer2" / "m1_shoujin"
+    layer2.mkdir(parents=True)
+    (layer2 / "style_pack.json").write_text(json.dumps(pack), encoding="utf-8")
+    cfg = SimpleNamespace(paths=SimpleNamespace(layer2_dir=str(tmp_path / "layer2")))
+    agg = load_style_pack_for_font(cfg, "unattributed_shoujin", "shoujin")
+    assert "zhe" in agg["style_tokens"]["by_stroke_kind"]
+    assert "zhe_gou" not in agg["style_tokens"]["by_stroke_kind"]
+    assert agg["style_tokens"]["advanced"]["by_stroke_kind"]["zhe"]["log_width_legendre"][0]["median"] == 0.1
+
+
+def test_master_style_shrinks_small_per_kind_advanced_toward_l1():
+    from mogu.stats.master_style import _shrink_advanced_by_kind
+
+    adv = {"by_stroke_kind": {"ti": {
+        "log_width_legendre": [{"median": 0.3, "n": 2, "n_eff": 2.0}] + [{"median": 0.0, "n": 2, "n_eff": 2.0}] * 4,
+        "asymmetry_legendre": [{"median": -0.3, "n": 2, "n_eff": 2.0}] + [{"median": 0.0, "n": 2, "n_eff": 2.0}] * 4,
+        "curvature_legendre": [{"median": 0.0}, {"median": 0.0}, {"median": 0.0},
+                               {"median": -52.0, "n": 2, "n_eff": 2.0}, {"median": 0.0}],
+    }, "heng": {
+        "log_width_legendre": [{"median": 0.3, "n": 100, "n_eff": 100.0}] + [{"median": 0.0, "n": 100, "n_eff": 100.0}] * 4,
+    }}}
+    prior = {"ti": {
+        "log_width_legendre": [{"median": 0.0}] * 5,
+        "asymmetry_legendre": [{"median": 0.0}] * 5,
+        "curvature_legendre": [{"median": 0.0, "mad": 2.0}] * 5,
+    }, "heng": {"log_width_legendre": [{"median": 0.0}] * 5}}
+    shrunk = _shrink_advanced_by_kind(adv, prior, prior_strength=12.0)
+    assert set(shrunk) == {"ti", "heng"}
+    ti_c0 = adv["by_stroke_kind"]["ti"]["log_width_legendre"][0]
+    assert abs(ti_c0["eb_weight"] - 2.0 / 14.0) < 1e-4
+    assert abs(ti_c0["median"] - 0.3 * 2.0 / 14.0) < 1e-3
+    assert adv["by_stroke_kind"]["ti"]["asymmetry_legendre"][0]["median"] < 0.0
+    # Extreme n=2 curvature (-52) is robust-clamped (floor 3.0 -> cap 6.0) before shrinking.
+    ti_curv = adv["by_stroke_kind"]["ti"]["curvature_legendre"][3]
+    assert ti_curv["raw_median"] == -52.0
+    assert -1.0 < ti_curv["median"] < 0.0
+    assert abs(adv["by_stroke_kind"]["heng"]["log_width_legendre"][0]["median"] - 0.3 * 100.0 / 112.0) < 1e-3
+    assert adv["by_stroke_kind"]["heng"]["log_width_legendre"][0]["median"] > ti_c0["median"]
+
+
+def test_reverse_stroke_mirrors_micro_tip_lateral_geometry():
+    st = {
+        "entry_style": "lufeng", "exit_style": "chufeng",
+        "tips": {
+            "entry_micro": {
+                "protrusion_em": 0.04, "apex_lateral_offset": 0.4, "cut_angle_deg": 20.0,
+                "shoulder_bulge_left": 0.3, "shoulder_bulge_right": -0.1,
+            },
+            "exit_micro": {
+                "protrusion_em": 0.02, "apex_lateral_offset": -0.2, "cut_angle_deg": -10.0,
+                "shoulder_bulge_left": 0.05, "shoulder_bulge_right": 0.25,
+            },
+        },
+    }
+    rev = _reverse_stroke(st)
+    em = rev["tips"]["exit_micro"]
+    xm = rev["tips"]["entry_micro"]
+    assert em["apex_lateral_offset"] == -0.4 and em["cut_angle_deg"] == -20.0
+    assert em["shoulder_bulge_left"] == -0.1 and em["shoulder_bulge_right"] == 0.3
+    assert xm["apex_lateral_offset"] == 0.2 and xm["cut_angle_deg"] == 10.0
+    assert xm["shoulder_bulge_left"] == 0.25 and xm["shoulder_bulge_right"] == 0.05

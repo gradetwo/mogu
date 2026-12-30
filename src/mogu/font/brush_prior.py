@@ -95,6 +95,24 @@ def _load_json(path: Path) -> dict[str, Any] | None:
     return data if isinstance(data, dict) else None
 
 
+def _lookup_kind(mapping: Any, kind: str) -> Any:
+    """Lookup a stroke-kind token across raw/canonical spellings (e.g. zhe_gou -> zhe)."""
+    if not isinstance(mapping, dict):
+        return None
+    raw = str(kind or "").strip().lower()
+    if raw in mapping and isinstance(mapping.get(raw), dict):
+        return mapping.get(raw)
+    canon = _KIND_ALIASES.get(raw, raw)
+    if canon in mapping and isinstance(mapping.get(canon), dict):
+        return mapping.get(canon)
+    # Direct packs may only carry a non-canonical alias (e.g. ``zhe_gou``) when the
+    # stroke kind itself is canonical ``zhe``; fall back to the first populated alias.
+    for alias, target in _KIND_ALIASES.items():
+        if target == canon and alias in mapping and isinstance(mapping.get(alias), dict):
+            return mapping.get(alias)
+    return None
+
+
 def _style_dist(tok: dict[str, Any], field: str) -> dict[str, Any]:
     """Prefer the hierarchical Dirichlet posterior mean when available."""
     post = tok.get(f"{field}_posterior")
@@ -186,8 +204,9 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
         for kind, tok in by_kind.items():
             if not isinstance(tok, dict):
                 continue
+            kind_key = _KIND_ALIASES.get(str(kind).strip().lower(), str(kind).strip().lower())
             acc = kind_acc.setdefault(
-                str(kind),
+                kind_key,
                 {
                     "w_entry": [], "w_exit": [], "width": [], "thick": [],
                     "ewr": [], "xwr": [], "dry": [], "silk": [], "face": [],
@@ -230,7 +249,8 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                 dist = tok.get(field)
                 if isinstance(dist, dict) and dist:
                     acc[key].append((dist, w))
-            adv_tok = (tokens.get("advanced") or {}).get("by_stroke_kind", {}).get(str(kind)) if isinstance(tokens.get("advanced"), dict) else None
+            adv_map = (tokens.get("advanced") or {}).get("by_stroke_kind", {}) if isinstance(tokens.get("advanced"), dict) else {}
+            adv_tok = _lookup_kind(adv_map, str(kind))
             if isinstance(adv_tok, dict):
                 for adv_key, acc_key in (
                     ("log_width_legendre", "adv_logw"),
@@ -427,11 +447,17 @@ def _kind_prior(
     token_kind = _KIND_ALIASES.get(kind, kind)
     tokens = (style_pack or {}).get("style_tokens") if isinstance(style_pack, dict) else {}
     by_kind = tokens.get("by_stroke_kind") if isinstance(tokens, dict) else {}
-    tok = by_kind.get(token_kind) if isinstance(by_kind, dict) else None
+    tok = _lookup_kind(by_kind, kind)
+    if tok is None:
+        tok = _lookup_kind(by_kind, token_kind)
     tok = tok if isinstance(tok, dict) else {}
-    adv = advanced_by_kind.get(token_kind) if isinstance(advanced_by_kind, dict) else None
+    adv = _lookup_kind(advanced_by_kind, token_kind)
+    if adv is None:
+        adv = _lookup_kind(advanced_by_kind, kind)
     adv = adv if isinstance(adv, dict) else {}
-    st = stroke_stats.get(token_kind) if isinstance(stroke_stats, dict) else None
+    st = _lookup_kind(stroke_stats, token_kind)
+    if st is None:
+        st = _lookup_kind(stroke_stats, kind)
     st = st if isinstance(st, dict) else {}
     entry_dist = _canonicalize_style_dist(_style_dist(tok, "entry_style"), _ENTRY_STYLE_ALIASES)
     if not entry_dist and isinstance(st.get("entry_style"), dict):
@@ -444,7 +470,9 @@ def _kind_prior(
     # Prefer the master-specific L2 advanced per-kind profiles; fall back to L1.
     adv_tokens = tokens.get("advanced") if isinstance(tokens, dict) else None
     l2_adv_kinds = adv_tokens.get("by_stroke_kind") if isinstance(adv_tokens, dict) else None
-    l2_adv = l2_adv_kinds.get(token_kind) if isinstance(l2_adv_kinds, dict) else None
+    l2_adv = _lookup_kind(l2_adv_kinds, token_kind)
+    if l2_adv is None:
+        l2_adv = _lookup_kind(l2_adv_kinds, kind)
     logw: list[float] = []
     asym: list[float] = []
     for key, dest in (("log_width_legendre", logw), ("asymmetry_legendre", asym)):
@@ -583,7 +611,13 @@ def derive_brush_prior(
     adv = _load_json(l1 / "advanced_stats.json") or {}
     sstats = _load_json(l1 / "stroke_stats.json") or {}
     adv_kinds = adv.get("by_stroke_kind") if isinstance(adv.get("by_stroke_kind"), dict) else {}
-    kinds = sorted({*adv_kinds.keys(), *sstats.keys(), "dian", "heng", "pie", "na", "shu", "ti", "zhe"})
+    sp_tokens = (style_pack or {}).get("style_tokens") if isinstance(style_pack, dict) else {}
+    sp_kinds_raw = sp_tokens.get("by_stroke_kind") if isinstance(sp_tokens, dict) and isinstance(sp_tokens.get("by_stroke_kind"), dict) else {}
+    sp_adv_raw = ((sp_tokens.get("advanced") or {}).get("by_stroke_kind")
+                  if isinstance(sp_tokens, dict) and isinstance(sp_tokens.get("advanced"), dict) else {})
+    sp_kinds = {_KIND_ALIASES.get(str(k).strip().lower(), str(k).strip().lower())
+                for k in (*sp_kinds_raw.keys(), *(sp_adv_raw.keys() if isinstance(sp_adv_raw, dict) else ()))}
+    kinds = sorted({*adv_kinds.keys(), *sstats.keys(), *sp_kinds, "dian", "heng", "pie", "na", "shu", "ti", "zhe"})
     by_kind: dict[str, Any] = {}
     for kind in kinds:
         by_kind[str(kind)] = _kind_prior(str(kind), style_pack, adv_kinds, sstats, sc)
@@ -761,7 +795,7 @@ def apply_brush_prior_to_glyph_irs(
                 new_strokes.append(st)
                 continue
             kind = str(st.get("kind") or "unknown").strip().lower()
-            kp = by_kind.get(kind) or by_kind.get(_KIND_ALIASES.get(kind, "")) or by_kind.get("shu")
+            kp = _lookup_kind(by_kind, kind) or by_kind.get("shu")
             if not isinstance(kp, dict):
                 new_strokes.append(st)
                 continue
