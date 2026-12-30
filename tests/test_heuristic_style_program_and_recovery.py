@@ -253,6 +253,68 @@ def test_merge_style_program_fills_missing_fields_and_alias_kinds() -> None:
     assert synth["style_tokens"]["by_stroke_kind"]["heng"]["n"] == 5
 
 
+def test_merge_style_program_fills_bowing_and_posture_when_missing() -> None:
+    from mogu.compose.style_program import merge_style_program_into_style_pack
+
+    sp = {
+        "created_from": {"glyph_count": 20},
+        "posture_cage": {
+            "tl": [0.01, 0.0], "tr": [-0.02, 0.0], "br": [0.0, 0.0], "bl": [0.0, 0.0],
+            "top_bottom_ratio": 0.93, "left_right_taper": 1.02, "global_tilt_deg": -1.5,
+            "sample_count": 20,
+        },
+        "arch_bowing_coeff": {"median": 0.02, "mad": 0.05},
+        "style_tokens": {"by_stroke_kind": {
+            "heng": {"n": 5, "thick_thin_ratio": {"median": 0.4}},
+        }},
+    }
+    prog = compile_style_program(sp, master_id="m_t", script="kai")
+    # Existing posture/bowing are preserved.
+    merged_existing = merge_style_program_into_style_pack(sp, prog)
+    assert merged_existing["posture_cage"]["tl"] == [0.01, 0.0]
+    assert merged_existing["arch_bowing_coeff"]["median"] == 0.02
+    # Sparse pack without global geometry receives program posture/bowing priors.
+    sparse = {"style_tokens": {"by_stroke_kind": {"heng": {"n": 5}}}}
+    merged_sparse = merge_style_program_into_style_pack(sparse, prog)
+    assert merged_sparse["arch_bowing_coeff"]["median"] == 0.02
+    assert merged_sparse["arch_bowing_coeff"]["mad"] == 0.05
+    cage = merged_sparse["posture_cage"]
+    assert cage["top_bottom_ratio"] == 0.93
+    assert cage["global_tilt_deg"] == -1.5
+    assert all(k in cage for k in ("tl", "tr", "br", "bl"))
+    assert cage["sample_count"] == 20
+
+
+def test_tiered_transfer_adapts_small_master_against_larger_same_script_program(tmp_path: Path) -> None:
+    from mogu.compose.style_program import load_style_program
+    from mogu.orchestrator.pipelines import _apply_tiered_style_transfer_fill
+
+    cfg = _tmp_cfg(tmp_path)
+    cache_root = tmp_path / "cache"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    base = compile_style_program(
+        _sample_style_pack("base_kai", 9000, tilt=-0.5, tt=0.45),
+        master_id="m_base_kai", script="kai",
+    )
+    (cache_root / "m_base_kai_style_program.json").write_text(json.dumps(base), encoding="utf-8")
+    target_sp = _sample_style_pack("small_kai", 120, tilt=-1.7, tt=0.33)
+    stats = _apply_tiered_style_transfer_fill(
+        cfg,
+        master_id="m_small_kai",
+        script="kai",
+        glyph_irs=[],
+        style_pack=target_sp,
+        runner_ctx=(None, cache_root, False),
+    )
+    assert stats["style_program_bytes"] > 0
+    adapted = load_style_program(cache_root, "m_small_kai")
+    assert adapted is not None
+    assert adapted["base_master_id"] == "m_base_kai"
+    assert adapted["glyph_count"] == 120
+    assert 0.0 < adapted["shrinkage_alpha"] < 1.0
+    assert adapted["posture"]["global_tilt_deg"] == -1.1
+
+
 def test_script_profile_dedupes_alias_and_canonical_stroke_kinds() -> None:
     from mogu.stats.script_grammar import profile_from_style_pack
 

@@ -220,6 +220,48 @@ def merge_style_program_into_style_pack(
                 bsk[existing_kind] = target
     tokens["by_stroke_kind"] = bsk
     base["style_tokens"] = tokens
+    # Fill global posture/bowing priors when the full style pack lacks them so
+    # request_builder/yanshi can consume the compact program's global geometry.
+    bow_prog = program.get("bowing") if isinstance(program.get("bowing"), dict) else {}
+    bow_raw = base.get("arch_bowing_coeff")
+    if not isinstance(bow_raw, dict):
+        bow_raw = {}
+    else:
+        bow_raw = dict(bow_raw)
+    for bk in ("median", "mad"):
+        if bow_raw.get(bk) is None and bow_prog.get(bk) is not None:
+            try:
+                bow_raw[bk] = round(float(bow_prog[bk]), 4)
+                bow_raw.setdefault("source", "style_program")
+            except (TypeError, ValueError):
+                pass
+    if bow_raw:
+        base["arch_bowing_coeff"] = bow_raw
+    posture_prog = program.get("posture") if isinstance(program.get("posture"), dict) else {}
+    cage_in = base.get("posture_cage")
+    cage = dict(cage_in) if isinstance(cage_in, dict) else {}
+    cage_changed = False
+    for ck in ("tl", "tr", "br", "bl"):
+        if not isinstance(cage.get(ck), (list, tuple)) or len(cage.get(ck)) < 2:
+            cage[ck] = [0.0, 0.0]
+            cage_changed = True
+    for pk in ("top_bottom_ratio", "left_right_taper", "global_tilt_deg"):
+        if cage.get(pk) is None and posture_prog.get(pk) is not None:
+            try:
+                cage[pk] = round(float(posture_prog[pk]), 3 if pk == "global_tilt_deg" else 4)
+                cage_changed = True
+            except (TypeError, ValueError):
+                pass
+    if cage.get("sample_count") is None:
+        try:
+            cage["sample_count"] = int(program.get("glyph_count") or 0)
+            cage_changed = True
+        except (TypeError, ValueError):
+            pass
+    if cage_changed:
+        if "source" not in cage and not isinstance(cage_in, dict):
+            cage["source"] = "style_program"
+        base["posture_cage"] = cage
     base["style_program_master_id"] = program.get("master_id")
     try:
         payload = json.dumps(program, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
@@ -309,6 +351,7 @@ def adapt_style_program_residual(
         "master_id": target_master_id,
         "base_master_id": base_program.get("master_id"),
         "script": base_program.get("script"),
+        "glyph_count": n_target,
         "target_glyph_count": n_target,
         "shrinkage_alpha": round(alpha, 4),
         "posture": adapted_posture,
