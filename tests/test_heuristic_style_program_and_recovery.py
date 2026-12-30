@@ -720,3 +720,34 @@ def test_style_program_carries_partial_evidence_priors() -> None:
     assert adapted["partial"]["metrics"]["partial_dryness_mean"]["mean"] == 0.30
     merged_adapted = merge_style_program_into_style_pack(target, adapted)
     assert merged_adapted["partial_evidence"]["metrics"]["partial_dryness_mean"]["mean"] == 0.30
+
+
+def test_canonical_fallback_glyphs_receive_brush_prior_and_are_counted(tmp_path: Path) -> None:
+    from mogu.font.builder import build_ttf_font
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+
+    cfg = _tmp_cfg(tmp_path)
+    ir = {
+        "char": "永",
+        "script": "kai",
+        "glyph_id": "r22-test/永",
+        "strokes": canonical_skeleton_strokes("永"),
+        "provenance": {"generated_from": "mogu_canonical_medians_fallback", "canonical_fallback": True},
+    }
+    sp = _sample_style_pack("kai_style", 20, tilt=-1.0, tt=0.38)
+    res = build_ttf_font(
+        cfg,
+        master_id="m_kai_style",
+        glyph_irs=[ir],
+        style_pack=sp,
+        charset="永",
+        script="kai",
+        build_id="b_canonical_brush_prior",
+        fallback_glyph_irs={},
+    )
+    manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+    bp = manifest["brush_prior_injection"]
+    assert bp["canonical_fallback"]["glyphs"] == 1
+    assert bp["canonical_fallback"]["strokes"] >= 3
+    assert bp["glyphs_injected"] >= bp["canonical_fallback"]["glyphs"]
+    assert bp["strokes_injected"] >= bp["canonical_fallback"]["strokes"]

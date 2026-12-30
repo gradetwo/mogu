@@ -2360,6 +2360,8 @@ def build_ttf_font(
     # (Traditional forms under Simplified codepoints, wrong-char plates, collapsed
     # radicals, sparse dots, ink blobs, or missing major bbox axes).
     need_canonical: set[int] = set(primary_index) if (_canon_counts and fallback_glyph_irs is not None) else set()
+    _canon_bp_glyphs = 0
+    _canon_bp_strokes = 0
     if need_canonical:
         try:
             from mogu.corpus.bridge import skeleton_row_to_glyph_ir
@@ -2461,6 +2463,24 @@ def build_ttf_font(
                     prov["fallback_script_topology"] = dict(_script_topo_ev)
                 fb_ir, _gram = _apply_script_geometry_to_ir(fb_ir, _script_profile)
                 fb_ir = _script_flavor_canonical_ir(fb_ir, script, profile=_script_profile)
+                # Canonical-median fallbacks are synthetic skeletons too: inject the
+                # same measured per-kind width/taper/asymmetry/terminal/dryness priors
+                # before physics tip micro-contours, otherwise full-charset fallback
+                # glyphs ship as flat script-flavored monoline strokes.
+                if brush_prior:
+                    try:
+                        fb_ir = apply_brush_prior_to_glyph_irs(
+                            [fb_ir], brush_prior, allowed_chars
+                        )[0]
+                        if (fb_ir.get("provenance") or {}).get("brush_prior_injected"):
+                            _canon_bp_glyphs += 1
+                            _canon_bp_strokes += sum(
+                                1
+                                for _st in (fb_ir.get("strokes") or [])
+                                if isinstance(_st, dict) and _st.get("brush_prior_applied") is True
+                            )
+                    except Exception as exc:  # noqa: BLE001 - additive prior
+                        logger.debug("canonical fallback brush prior injection skipped for %s: %s", ch_k, exc)
                 prov = fb_ir.setdefault("provenance", {})
                 prov["fallback_script_profile"] = {
                     "script": str(script or "kai").strip().lower(),
@@ -2486,6 +2506,17 @@ def build_ttf_font(
                 candidate_guard_stats["canonical_fallbacks_added"] += 1
             for cp, lst in fallback_by_cp.items():
                 lst.sort(key=lambda e: e["selection_key"], reverse=True)
+
+    if _canon_bp_glyphs or _canon_bp_strokes:
+        _base_g = int(brush_prior_manifest.get("glyphs_injected", 0) or 0)
+        _base_s = int(brush_prior_manifest.get("strokes_injected", 0) or 0)
+        brush_prior_manifest["applied"] = True
+        brush_prior_manifest["glyphs_injected"] = _base_g + _canon_bp_glyphs
+        brush_prior_manifest["strokes_injected"] = _base_s + _canon_bp_strokes
+        brush_prior_manifest["canonical_fallback"] = {
+            "glyphs": _canon_bp_glyphs,
+            "strokes": _canon_bp_strokes,
+        }
 
     # Near-duplicate repair: rare characters sometimes share a mislabelled plate or
     # collapsed L1 median (v18 seal 锎/锏, 荃/莶, 伦/伧 ...; clerical 伙/夥).
