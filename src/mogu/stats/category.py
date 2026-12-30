@@ -350,6 +350,31 @@ OP_SLOT_LAYOUTS: dict[str, list[list[float]]] = {
     "⿻": [[120.0, 120.0, 880.0, 880.0], [180.0, 180.0, 820.0, 820.0]],
 }
 
+_STYLE_FIELD_DOMAINS = {
+    "entry_style": {"lufeng", "cangfeng", "cantou", "zhufeng", "qiefeng", "xuanzhen", "chuilu"},
+    "exit_style": {"chufeng", "huifeng", "chuilu", "xuanzhen", "yanwei", "zhuan_round", "dunbi"},
+    "corner_style": {"round", "square_chisel", "auto", "zhuan_uniform"},
+    "edge_mode": {"smooth", "rough", "crisp", "dry", "feathered"},
+}
+
+
+def _filter_style_dist(field: str, dist: dict[str, Any]) -> dict[str, float]:
+    """Drop cross-domain legacy labels (e.g. old Stage2 reversed 'huifeng' on entry)."""
+    dom = _STYLE_FIELD_DOMAINS.get(field)
+    out: dict[str, float] = {}
+    for k, v in dist.items():
+        lbl = str(k).strip().lower()
+        if dom is not None and lbl not in dom:
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv) and fv > 0:
+            out[lbl] = out.get(lbl, 0.0) + fv
+    return out
+
+
 _STROKE_FIELDS = (
     "chord_angle_deg", "arc_chord_ratio", "thick_thin_ratio", "width_mean_em",
     "entry_width_ratio", "exit_width_ratio",
@@ -486,7 +511,7 @@ def _category_extract_one(
     adv_doc = extract_glyph_advanced_features(ir)
 
     # Compact per-stroke geometry tokens + component bboxes
-    stroke_tok_rows: list[tuple[str, tuple[float | None, ...]]] = []
+    stroke_tok_rows: list[tuple[str, tuple[float | None, ...], dict[str, str]]] = []
     comp_pts: dict[tuple[str, str], list[list[float]]] = defaultdict(list)
     for st in ir["strokes"]:
         kind = st["kind"]
@@ -495,7 +520,12 @@ def _category_extract_one(
             float(tok[fn]) if (fn in tok and tok[fn] is not None) else None
             for fn in _STROKE_FIELDS
         )
-        stroke_tok_rows.append((kind, vals_t))
+        style_lbls: dict[str, str] = {}
+        for _fld in ("entry_style", "exit_style", "corner_style", "edge_mode"):
+            _lbl = str(st.get(_fld) or "").strip().lower()
+            if _lbl:
+                style_lbls[_fld] = _lbl
+        stroke_tok_rows.append((kind, vals_t, style_lbls))
         cid = st.get("component_radical") or st.get("component_id")
         cslot = str(st.get("component_slot_name") or st.get("component_slot", "single"))
         if cid:
@@ -529,6 +559,7 @@ def _new_pass1_state(n_rows: int) -> dict[str, Any]:
         "stroke_vals": {},
         "stroke_wts": {},
         "stroke_groups": {},
+        "stroke_styles": {},
         "adv_scalar_vals": {k: array("d") for k in ADVANCED_FEATURE_KEYS},
         "adv_scalar_wts": {k: array("d") for k in ADVANCED_FEATURE_KEYS},
         "adv_kind_vals": {},
@@ -592,7 +623,12 @@ def _accumulate_pass1_item(state: dict[str, Any], row_idx: int, item: tuple[Any,
     state["adv_wts"].append(w)
 
     stroke_vals = state["stroke_vals"]
-    for kind, vals_t in stroke_tok_rows:
+    for row in stroke_tok_rows:
+        if len(row) == 3:
+            kind, vals_t, style_lbls = row
+        else:  # backward compatibility with old worker payloads
+            kind, vals_t = row
+            style_lbls = {}
         s_vals = stroke_vals.get(kind)
         if s_vals is None:
             s_vals = {f: array("d") for f in _STROKE_FIELDS}
@@ -610,6 +646,11 @@ def _accumulate_pass1_item(state: dict[str, Any], row_idx: int, item: tuple[Any,
                 grp = array("d")
                 s_grps[field_name][group_key] = grp
             grp.append(fv)
+        if style_lbls:
+            ks = state["stroke_styles"].setdefault(kind, {})
+            for fld, lbl in style_lbls.items():
+                dist = ks.setdefault(fld, {})
+                dist[lbl] = float(dist.get(lbl, 0.0) or 0.0) + float(w)
 
     comp_flat = state["comp_flat"]
     comp_any_flat = state["comp_any_flat"]
@@ -675,6 +716,12 @@ def _merge_pass1_state(dst: dict[str, Any], src: dict[str, Any], row_offset: int
                     da = array("d")
                     df[g] = da
                 da.extend(arr)
+    for kind, fmap in (src.get("stroke_styles") or {}).items():
+        dk = dst.setdefault("stroke_styles", {}).setdefault(kind, {})
+        for fld, dist in fmap.items():
+            dd = dk.setdefault(fld, {})
+            for lbl, val in dist.items():
+                dd[lbl] = float(dd.get(lbl, 0.0) or 0.0) + float(val)
     for key in ADVANCED_FEATURE_KEYS:
         dst["adv_scalar_vals"][key].extend(src["adv_scalar_vals"][key])
         dst["adv_scalar_wts"][key].extend(src["adv_scalar_wts"][key])
@@ -1940,7 +1987,8 @@ def _pass1_cache_fingerprint(
         json.dumps(
             {
                 "schema": _PASS1_CACHE_SCHEMA,
-                "pass1_logic_rev": 1,
+                "pass1_logic_rev": 2,
+                "stroke_fields": list(_STROKE_FIELDS),
                 "script": cat,
                 "min_confidence": float(cfg.gates.skeleton_min_confidence),
                 "provenance_weights": {
@@ -2444,6 +2492,7 @@ def build_category_skeleton(
     stroke_vals = state["stroke_vals"]
     stroke_wts = state["stroke_wts"]
     stroke_groups = state["stroke_groups"]
+    stroke_styles = state.get("stroke_styles") or {}
     adv_scalar_vals = state["adv_scalar_vals"]
     adv_scalar_wts = state["adv_scalar_wts"]
     adv_kind_vals = state["adv_kind_vals"]
@@ -2471,9 +2520,17 @@ def build_category_skeleton(
         wts = stroke_wts.get(kind, array("d"))
         entry: dict[str, Any] = {"n": len(wts)}
         for field_name in _STROKE_FIELDS:
-            entry[field_name] = robust_summary(vals_map[field_name], wts)
+            arr = vals_map.get(field_name)
+            if arr is None or len(arr) == 0:
+                continue
+            # Clip weights to the number of observed values for this field: a stroke
+            # with a missing token still contributes to wts but not to vals_map[field].
+            w_field = wts[: len(arr)] if len(arr) < len(wts) else wts
+            entry[field_name] = robust_summary(arr, w_field)
         # One-way random-effects variance decomposition grouped by master:work -> ICC & adaptive tau.
         for field_name in _STROKE_FIELDS:
+            if field_name not in entry:
+                continue
             grouped = list(stroke_groups.get(kind, {}).get(field_name, {}).values())
             vc = estimate_variance_components(grouped)
             entry[field_name]["icc"] = vc["icc"]
@@ -2483,6 +2540,12 @@ def build_category_skeleton(
                 "sigma2_between": vc["sigma2_between"],
                 "sigma2_within": vc["sigma2_within"],
             }
+        style_map = stroke_styles.get(kind, {})
+        for fld, dist in style_map.items():
+            clean = _filter_style_dist(fld, dist)
+            tot = sum(clean.values())
+            if tot > 0:
+                entry[fld] = {str(k): round(float(v) / tot, 4) for k, v in sorted(clean.items())}
         stroke_stats[kind] = entry
 
     target_width_medians, _ = _kind_width_medians(stroke_stats)

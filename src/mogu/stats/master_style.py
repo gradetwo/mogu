@@ -45,6 +45,31 @@ from mogu.stats.hierarchical import (
 from mogu.store.repository import Repository
 
 
+_ENTRY_VOCAB = {"lufeng", "cangfeng", "cantou", "zhufeng", "qiefeng", "xuanzhen", "chuilu"}
+_EXIT_VOCAB = {"chufeng", "huifeng", "chuilu", "xuanzhen", "yanwei", "zhuan_round", "dunbi"}
+_LEGACY_EXIT_ON_ENTRY = {"chufeng": "lufeng", "huifeng": "cangfeng", "yanwei": "lufeng", "zhuan_round": "cangfeng", "dunbi": "cangfeng"}
+_LEGACY_ENTRY_ON_EXIT = {
+    "lufeng": "chufeng", "cangfeng": "huifeng", "cantou": "huifeng", "zhufeng": "huifeng",
+    "qiefeng": "chufeng", "tapered_light": "chufeng", "sharp_taper": "chufeng",
+}
+_SHARED_TERMINAL = {"chuilu", "xuanzhen"}
+
+
+def _normalize_terminal_labels(entry: Any, exit_s: Any) -> tuple[str | None, str | None]:
+    """Repair legacy cross-domain labels from old reversed strokes without touching custom labels."""
+    en = str(entry).strip() if isinstance(entry, str) and entry.strip() else None
+    ex = str(exit_s).strip() if isinstance(exit_s, str) and exit_s.strip() else None
+    if en is not None and en.lower() not in _ENTRY_VOCAB and en.lower() not in _SHARED_TERMINAL:
+        mapped = _LEGACY_EXIT_ON_ENTRY.get(en.lower())
+        if mapped:
+            en = mapped
+    if ex is not None and ex.lower() not in _EXIT_VOCAB and ex.lower() not in _SHARED_TERMINAL:
+        mapped = _LEGACY_ENTRY_ON_EXIT.get(ex.lower())
+        if mapped:
+            ex = mapped
+    return en, ex
+
+
 def _infer_entry_exit_styles(st: dict[str, Any], tok: dict[str, Any]) -> tuple[str | None, str | None, bool, bool]:
     """Return (entry_style, exit_style, entry_inferred, exit_inferred).
 
@@ -54,8 +79,19 @@ def _infer_entry_exit_styles(st: dict[str, Any], tok: dict[str, Any]) -> tuple[s
     tokens are never silently empty.
     """
     tips = st.get("tips") if isinstance(st.get("tips"), dict) else {}
-    entry = st.get("entry_style") or (tips.get("entry_style") if tips else None)
-    exit_s = st.get("exit_style") or (tips.get("exit_style") if tips else None)
+    def _tip_style(key: str) -> str | None:
+        sub = tips.get(key)
+        if isinstance(sub, dict):
+            val = sub.get("style")
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        val = tips.get(f"{key}_style")
+        return val.strip() if isinstance(val, str) and val.strip() else None
+    # Stage 1 emits tips={"entry": {"style": ...}, "exit": {"style": ...}};
+    # reading only flat tips["entry_style"] silently dropped those labels.
+    entry = st.get("entry_style") or _tip_style("entry")
+    exit_s = st.get("exit_style") or _tip_style("exit")
+    entry, exit_s = _normalize_terminal_labels(entry, exit_s)
     en_inf = False
     ex_inf = False
     widths = st.get("widths_em") or []

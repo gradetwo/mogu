@@ -45,8 +45,10 @@ _KIND_ALIASES: dict[str, str] = {
     "unknown": "shu",
 }
 
-_ENTRY_DOMAIN = {"lufeng", "cangfeng", "cantou", "zhufeng", "xuanzhen", "chuilu"}
+_ENTRY_DOMAIN = {"lufeng", "cangfeng", "cantou", "zhufeng", "qiefeng", "xuanzhen", "chuilu"}
 _EXIT_DOMAIN = {"chufeng", "huifeng", "chuilu", "xuanzhen", "yanwei", "zhuan_round", "dunbi"}
+_ENTRY_STYLE_ALIASES = {"heavy_press": "cangfeng", "tapered_light": "lufeng", "balanced": "cangfeng"}
+_EXIT_STYLE_ALIASES = {"heavy_press": "huifeng", "sharp_taper": "chufeng", "balanced": "huifeng"}
 
 _SCRIPT_DEFAULT_ENTRY = {"kai": "cangfeng", "running": "lufeng", "cursive": "lufeng", "clerical": "cangfeng", "seal": "cangfeng"}
 _SCRIPT_DEFAULT_EXIT = {"kai": "huifeng", "running": "chufeng", "cursive": "chufeng", "clerical": "huifeng", "seal": "huifeng"}
@@ -170,7 +172,7 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                 {
                     "w_entry": [], "w_exit": [], "width": [], "thick": [],
                     "ewr": [], "xwr": [], "dry": [], "silk": [], "face": [],
-                    "corner": [], "edge": [], "nib_angle": [], "nib_ar": [],
+                    "face_abs": [], "corner": [], "edge": [], "nib_angle": [], "nib_ar": [],
                 },
             )
             try:
@@ -191,6 +193,7 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                 ("exit_width_ratio", "xwr"),
                 ("dryness_mean", "dry"),
                 ("flying_silk_strength", "silk"),
+                ("face_asymmetry_abs", "face_abs"),
                 ("nib_angle_deg", "nib_angle"),
                 ("nib_ar", "nib_ar"),
             ):
@@ -229,6 +232,7 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
             ("exit_width_ratio", "xwr"),
             ("dryness_mean", "dry"),
             ("flying_silk_strength", "silk"),
+            ("face_asymmetry_abs", "face_abs"),
             ("nib_angle_deg", "nib_angle"),
             ("nib_ar", "nib_ar"),
         ):
@@ -302,6 +306,25 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
     return out_pack
 
 
+def _canonicalize_style_dist(dist: dict[str, Any] | None, aliases: dict[str, str]) -> dict[str, Any]:
+    """Fold L2 geometry-inferred labels into the canonical Stage1/outlines vocabulary."""
+    if not isinstance(dist, dict):
+        return {}
+    out: dict[str, float] = {}
+    for k, v in dist.items():
+        lbl = str(k).strip().lower()
+        if not lbl:
+            continue
+        lbl = aliases.get(lbl, lbl)
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv) and fv > 0:
+            out[lbl] = out.get(lbl, 0.0) + fv
+    return out
+
+
 def _dirichlet_choice(dist: dict[str, Any] | None, valid: set[str], default: str) -> str:
     if not isinstance(dist, dict):
         return default
@@ -338,8 +361,12 @@ def _kind_prior(
     adv = adv if isinstance(adv, dict) else {}
     st = stroke_stats.get(token_kind) if isinstance(stroke_stats, dict) else None
     st = st if isinstance(st, dict) else {}
-    entry_dist = _style_dist(tok, "entry_style")
-    exit_dist = _style_dist(tok, "exit_style")
+    entry_dist = _canonicalize_style_dist(_style_dist(tok, "entry_style"), _ENTRY_STYLE_ALIASES)
+    if not entry_dist and isinstance(st.get("entry_style"), dict):
+        entry_dist = _canonicalize_style_dist(st["entry_style"], _ENTRY_STYLE_ALIASES)
+    exit_dist = _canonicalize_style_dist(_style_dist(tok, "exit_style"), _EXIT_STYLE_ALIASES)
+    if not exit_dist and isinstance(st.get("exit_style"), dict):
+        exit_dist = _canonicalize_style_dist(st["exit_style"], _EXIT_STYLE_ALIASES)
     entry_style = _dirichlet_choice(entry_dist, _ENTRY_DOMAIN, _SCRIPT_DEFAULT_ENTRY.get(script, "cangfeng"))
     exit_style = _dirichlet_choice(exit_dist, _EXIT_DOMAIN, _SCRIPT_DEFAULT_EXIT.get(script, "huifeng"))
     logw: list[float] = []
@@ -372,17 +399,20 @@ def _kind_prior(
         "width_mean_em": width_med,
         "dryness_mean": _median(tok.get("dryness_mean")),
         "flying_silk_strength": _median(tok.get("flying_silk_strength")),
+        "face_abs_asymmetry": _median(tok.get("face_asymmetry_abs")),
         "face_state": (
             ("cefeng" if float(tok["face_state"].get("cefeng", 0.0) or 0.0) > 0.5 else "zhongfeng")
             if isinstance(tok.get("face_state"), dict) and tok.get("face_state")
             else None
         ),
         "corner_style": _dirichlet_choice(
-            tok.get("corner_style") if isinstance(tok.get("corner_style"), dict) else None,
+            (tok.get("corner_style") if isinstance(tok.get("corner_style"), dict) and tok.get("corner_style") else None)
+            or (st.get("corner_style") if isinstance(st.get("corner_style"), dict) else None),
             {"round", "square_chisel", "auto", "zhuan_uniform"}, None,
         ),
         "edge_mode": _dirichlet_choice(
-            tok.get("edge_mode") if isinstance(tok.get("edge_mode"), dict) else None,
+            (tok.get("edge_mode") if isinstance(tok.get("edge_mode"), dict) and tok.get("edge_mode") else None)
+            or (st.get("edge_mode") if isinstance(st.get("edge_mode"), dict) else None),
             {"smooth", "rough", "crisp", "dry", "feathered"}, None,
         ),
         "nib_angle_deg": (
@@ -401,6 +431,26 @@ def _kind_prior(
         "logw": logw if len(logw) == 5 else [],
         "asym": asym if len(asym) == 5 else [],
     }
+
+
+def _match_face_asymmetry(asym: np.ndarray, target: float | None) -> np.ndarray:
+    """Rescale a reconstructed side-brush profile so its mean |asym| matches L2 ink stats."""
+    if target is None:
+        return asym
+    try:
+        t = float(target)
+    except (TypeError, ValueError):
+        return asym
+    if not math.isfinite(t) or t <= 0.005:
+        return asym
+    t = max(0.0, min(0.85, t))
+    cur = float(np.mean(np.abs(asym))) if asym.size else 0.0
+    if cur <= 0.015:
+        return asym
+    factor = max(0.25, min(2.5, t / cur))
+    if abs(factor - 1.0) <= 0.03:
+        return asym
+    return np.clip(asym * factor, -0.95, 0.95)
 
 
 def derive_brush_prior(
@@ -585,7 +635,10 @@ def apply_brush_prior_to_glyph_irs(
         silk_v = max(0.0, min(1.0, silk_m_f)) if silk_valid else 0.0
         new_strokes: list[dict[str, Any]] = []
         for stroke_idx, st in enumerate(strokes):
-            if not isinstance(st, dict) or not _is_synthetic_unstyled_stroke(st):
+            # Gate by provenance as well as stroke shape: a real observed stroke that
+            # happens to lack style tags or has a flat width profile must never be
+            # overwritten by synthetic L2 priors.
+            if not synthetic_ir or not isinstance(st, dict) or not _is_synthetic_unstyled_stroke(st):
                 new_strokes.append(st)
                 continue
             kind = str(st.get("kind") or "unknown").strip().lower()
@@ -652,6 +705,7 @@ def apply_brush_prior_to_glyph_irs(
                 total *= mean_base / max(1e-9, float(np.mean(total)))
             total = np.maximum(1.5, total)
             asym = _reconstruct_profile(kp.get("asym") or [], n, exp=False)
+            asym = _match_face_asymmetry(asym, kp.get("face_abs_asymmetry"))
             wl = total * (1.0 + asym) * 0.5
             wr = total * (1.0 - asym) * 0.5
             wl = np.maximum(1.0, wl)

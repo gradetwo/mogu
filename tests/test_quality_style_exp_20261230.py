@@ -446,3 +446,106 @@ def test_posterior_entry_exit_style_consumed_by_brush_prior_and_request_builder(
     assert _preferred_style_dist(pack["style_tokens"]["by_stroke_kind"]["heng"], "entry_style") == {
         "cangfeng": 0.8, "lufeng": 0.2,
     }
+
+
+def test_l1_category_style_distributions_fallback_for_brush_prior(tmp_path):
+    from mogu.stats.category import _new_pass1_state, _accumulate_pass1_item
+    from mogu.font.brush_prior import derive_brush_prior
+
+    state = _new_pass1_state(1)
+    item = (
+        "g1", "/tmp/ir.json", "永", 0.9, "m:w", 1.0, 1.0, {"scalars": {}},
+        [("heng", (0.0, 1.0, 0.8, 50.0, 0.8, 0.6),
+          {"entry_style": "lufeng", "exit_style": "huifeng", "corner_style": "round", "edge_mode": "crisp"})],
+        [], [],
+    )
+    _accumulate_pass1_item(state, 0, item)
+    styles = state["stroke_styles"]["heng"]
+    assert styles["entry_style"] == {"lufeng": 0.9}
+    assert styles["exit_style"] == {"huifeng": 0.9}
+    assert styles["corner_style"] == {"round": 0.9}
+    assert styles["edge_mode"] == {"crisp": 0.9}
+
+    (tmp_path / "running").mkdir()
+    (tmp_path / "running" / "stroke_stats.json").write_text(
+        '{"heng": {"entry_width_ratio": {"median": 0.8}, "exit_width_ratio": {"median": 0.6},'
+        ' "entry_style": {"lufeng": 0.85, "cangfeng": 0.15},'
+        ' "exit_style": {"huifeng": 0.8, "lufeng": 0.2},'
+        ' "corner_style": {"round": 0.9}, "edge_mode": {"crisp": 0.7}}}',
+        encoding="utf-8",
+    )
+    prior = derive_brush_prior(None, tmp_path, "running")
+    kp = prior["by_kind"]["heng"]
+    assert kp["entry_style"] == "lufeng"
+    assert kp["exit_style"] == "huifeng"
+    assert kp["corner_style"] == "round"
+    assert kp["edge_mode"] == "crisp"
+
+
+def test_master_style_reads_nested_tips_and_brush_prior_maps_inferred_labels(tmp_path):
+    from mogu.stats.master_style import _infer_entry_exit_styles
+    from mogu.font.brush_prior import derive_brush_prior
+
+    en, ex, en_inf, ex_inf = _infer_entry_exit_styles(
+        {"tips": {"entry": {"style": "lufeng"}, "exit": {"style": "chuilu"}}}, {}
+    )
+    assert (en, ex, en_inf, ex_inf) == ("lufeng", "chuilu", False, False)
+
+    (tmp_path / "running").mkdir()
+    (tmp_path / "running" / "stroke_stats.json").write_text(
+        '{"heng": {"entry_style": {"heavy_press": 0.6, "tapered_light": 0.4},'
+        ' "exit_style": {"sharp_taper": 0.7, "balanced": 0.3}, "entry_width_ratio": {"median": 1.0},'
+        ' "exit_width_ratio": {"median": 1.0}}}',
+        encoding="utf-8",
+    )
+    kp = derive_brush_prior(None, tmp_path, "running")["by_kind"]["heng"]
+    assert kp["entry_style"] == "cangfeng"
+    assert kp["exit_style"] == "chufeng"
+
+
+def test_l2_face_asymmetry_abs_scales_reconstructed_side_brush():
+    import numpy as np
+    from mogu.font.brush_prior import _match_face_asymmetry
+
+    prof = np.asarray([0.12, 0.12, 0.12, 0.12], dtype=np.float64)
+    scaled = _match_face_asymmetry(prof, 0.3)
+    assert abs(float(np.mean(np.abs(scaled))) - 0.3) < 1e-6
+    # factor is bounded so noisy outliers cannot dominate
+    huge = _match_face_asymmetry(prof, 0.9)
+    assert float(np.max(np.abs(huge))) <= 0.95
+    assert _match_face_asymmetry(prof, None) is prof
+
+
+def test_brush_prior_never_overwrites_real_glyph_without_style_tags(tmp_path):
+    from mogu.font.brush_prior import apply_brush_prior_to_glyph_irs, derive_brush_prior
+    pack = {"style_tokens": {"by_stroke_kind": {"heng": {
+        "entry_style": {"cangfeng": 1.0}, "exit_style": {"huifeng": 1.0},
+        "entry_width_ratio": {"median": 0.7}, "exit_width_ratio": {"median": 0.7},
+        "face_state": {"cefeng": 1.0},
+    }}}}
+    prior = derive_brush_prior(pack, tmp_path, "running")
+    # Real Stage2 glyph whose stroke lacks style tags and has uniform width profile.
+    ir = {
+        "char": "永",
+        "provenance": {"generated_from": "mogu_corpus_stage2"},
+        "strokes": [{
+            "kind": "heng",
+            "centerline_em": [[100, 100], [500, 100], [900, 100]],
+            "widths_em": [40.0, 40.0, 40.0],
+        }],
+    }
+    out = apply_brush_prior_to_glyph_irs([ir], prior, frozenset({"永"}))
+    assert out[0] == ir
+    assert "brush_prior_applied" not in out[0]["strokes"][0]
+
+
+def test_l1_style_distribution_drops_cross_domain_legacy_labels_and_master_repairs_them():
+    from mogu.stats.category import _filter_style_dist
+    from mogu.stats.master_style import _infer_entry_exit_styles
+
+    clean = _filter_style_dist("entry_style", {"huifeng": 0.4, "lufeng": 0.35, "chufeng": 0.25})
+    assert clean == {"lufeng": 0.35}
+    # Legacy reversed stroke labels are mapped to the destination vocabulary.
+    assert _infer_entry_exit_styles({"entry_style": "huifeng", "exit_style": "lufeng"}, {})[:2] == ("cangfeng", "chufeng")
+    # Custom labels outside the known vocab are still preserved verbatim.
+    assert _infer_entry_exit_styles({"entry_style": "pressed_hook", "exit_style": "needle"}, {})[:2] == ("pressed_hook", "needle")
