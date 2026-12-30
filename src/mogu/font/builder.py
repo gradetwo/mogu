@@ -1837,6 +1837,9 @@ def build_ttf_font(
         "compiled": False,
         "merged_for_prior": False,
     }
+    _prog_for_prior: dict[str, Any] | None = (
+        style_program if isinstance(style_program, dict) and style_program else None
+    )
     try:
         from mogu.font.brush_prior import (
             apply_brush_prior_to_glyph_irs,
@@ -1852,7 +1855,6 @@ def build_ttf_font(
             )
         _sc_for_prior = str(_sc_for_prior or "kai").strip().lower()
         _sp_for_prior = style_pack if isinstance(style_pack, dict) and style_pack else load_style_pack_for_font(cfg, master_id, _sc_for_prior)
-        _prog_for_prior = style_program if isinstance(style_program, dict) and style_program else None
         if _prog_for_prior is None and isinstance(_sp_for_prior, dict) and _sp_for_prior:
             try:
                 from mogu.compose.style_program import compile_style_program
@@ -1873,6 +1875,7 @@ def build_ttf_font(
                     isinstance(_sp_for_prior, dict) and _sp_for_prior.get("style_tokens")
                 )
                 style_program_manifest["master_id"] = _prog_for_prior.get("master_id")
+                style_program_manifest["fingerprint"] = _sp_for_prior.get("style_program_fingerprint")
                 style_program_manifest["stroke_kinds"] = sorted(
                     (_prog_for_prior.get("stroke_primitives") or {}).keys()
                 )
@@ -2312,6 +2315,13 @@ def build_ttf_font(
             profile_from_style_pack = None  # type: ignore[assignment]
         if skeleton_row_to_glyph_ir is not None:
             _script_pack = _load_script_style_pack(cfg, master_id, script)
+            if isinstance(_prog_for_prior, dict) and _prog_for_prior.get("stroke_primitives"):
+                try:
+                    from mogu.compose.style_program import merge_style_program_into_style_pack
+
+                    _script_pack = merge_style_program_into_style_pack(_script_pack, _prog_for_prior)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("style_program merge skipped for script profile: %s", exc)
             _script_stroke_stats = _load_script_stroke_stats(cfg, script)
             _script_profile = (
                 profile_from_style_pack(_script_pack, script)

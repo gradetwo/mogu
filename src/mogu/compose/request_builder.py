@@ -529,9 +529,19 @@ def convert_mogu_style_pack_to_yanshi_ir(
     if isinstance(_l2_by_kind, dict):
         _l2_side_num = 0.0
         _l2_side_den = 0.0
-        for _raw_k in _l2_by_kind.values():
+        _l2_kind_aliases = {
+            "wan": "zhe", "gou": "zhe", "heng_zhe": "zhe", "zhe_gou": "zhe",
+            "heng_zhe_gou": "zhe", "shu_wan_gou": "zhe", "shu_gou": "zhe",
+            "heng_gou": "zhe", "lian": "heng",
+        }
+        _seen_l2_kinds: set[str] = set()
+        for _raw_key, _raw_k in _l2_by_kind.items():
             if not isinstance(_raw_k, dict):
                 continue
+            _canon_k = _l2_kind_aliases.get(str(_raw_key).strip().lower(), str(_raw_key).strip().lower())
+            if _canon_k in _seen_l2_kinds:
+                continue
+            _seen_l2_kinds.add(_canon_k)
             _fs = _raw_k.get("face_state")
             try:
                 _wk = float(_raw_k.get("n_eff") or _raw_k.get("n") or 0.0)

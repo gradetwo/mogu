@@ -240,11 +240,30 @@ def test_merge_style_program_fills_missing_fields_and_alias_kinds() -> None:
     assert bsk["heng"]["thick_thin_ratio"]["median"] == 0.5
     assert bsk["heng"]["entry_width_ratio"]["median"] == 0.9
     assert "exit_width_ratio" not in bsk["heng"]  # absent source stayed absent
-    assert "zhe" in bsk and "zhe_gou" in bsk
+    assert "zhe" in bsk and "zhe_gou" in bsk  # preserve raw alias; canonical added
     assert bsk["zhe"]["exit_width_ratio"]["median"] == 0.3
+    assert merged["style_program_fingerprint"]
+    assert merge_style_program_into_style_pack(sp, prog)["style_program_fingerprint"] == merged["style_program_fingerprint"]
+    # Changing the program must refresh the fingerprint used in style-fit cache keys.
+    other_prog = json.loads(json.dumps(prog))
+    other_prog["stroke_primitives"]["heng"]["thick_thin"] = 0.77
+    assert merge_style_program_into_style_pack(merged, other_prog)["style_program_fingerprint"] != merged["style_program_fingerprint"]
     # When no full pack exists, the program alone still yields a usable token pack.
     synth = merge_style_program_into_style_pack(None, prog)
     assert synth["style_tokens"]["by_stroke_kind"]["heng"]["n"] == 5
+
+
+def test_script_profile_dedupes_alias_and_canonical_stroke_kinds() -> None:
+    from mogu.stats.script_grammar import profile_from_style_pack
+
+    sp = {"style_tokens": {"by_stroke_kind": {
+        "heng": {"thick_thin_ratio": {"median": 0.4}},
+        "zhe_gou": {"thick_thin_ratio": {"median": 0.6}},
+        "zhe": {"thick_thin_ratio": {"median": 0.6}},
+    }}}
+    prof = profile_from_style_pack(sp, "kai")
+    # Deduped mean over heng(0.4) + zhe(0.6); duplicated alias would yield 0.5333.
+    assert abs(prof["thick_thin_ratio"] - 0.5) < 1e-4
 
 
 def test_font_guard_probe_rejects_incomplete_glyph() -> None:
@@ -300,3 +319,32 @@ def test_builder_compiles_and_consumes_style_program_manifest(tmp_path: Path) ->
     assert sp_m["merged_for_prior"] is True
     assert "zhe" in sp_m["stroke_kinds"]
     assert manifest["style_program"]["merged_for_prior"] is True
+
+
+def test_style_fit_cache_key_includes_program_fingerprint(tmp_path: Path) -> None:
+    from mogu.orchestrator.pipelines import _style_fit_ir_cached
+
+    cfg = _tmp_cfg(tmp_path)
+    sp = _sample_style_pack("kai_master", 500, tilt=-1.0, tt=0.38)
+    sp["input_fingerprint"] = "same-base"
+    sp1 = dict(sp)
+    sp1["style_program_fingerprint"] = "0000000000000000"
+    sp2 = dict(sp)
+    sp2["style_program_fingerprint"] = "1111111111111111"
+    runner = _FakeStyleFitRunner(succeed_from_strength=0.80)
+    ir = {
+        "char": "风", "script": "kai",
+        "strokes": [{"kind": "heng", "centerline_em": [[150, 500], [850, 500]], "widths_em": [30, 34]}],
+        "provenance": {"generated_from": "mogu_l1_category_skeleton"},
+    }
+    out1, st1 = _style_fit_ir_cached(
+        cfg, runner=runner, cache_root=tmp_path / "cache", master_id="m_kai_master",
+        script="kai", style_pack=sp1, ir_doc=ir, tier="tier3_l1_stylefit",
+    )
+    out2, st2 = _style_fit_ir_cached(
+        cfg, runner=runner, cache_root=tmp_path / "cache", master_id="m_kai_master",
+        script="kai", style_pack=sp2, ir_doc=ir, tier="tier3_l1_stylefit",
+    )
+    assert out1 is not None and out2 is not None
+    assert (st1, st2) == ("applied", "applied")
+    assert len(runner.calls) == 2

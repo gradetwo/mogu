@@ -8,6 +8,7 @@ by computing residual deltas against a large same-script base program.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from pathlib import Path
@@ -186,11 +187,13 @@ def merge_style_program_into_style_pack(
             continue
         kind = _KIND_ALIASES.get(str(raw_kind).strip().lower(), str(raw_kind).strip().lower())
         target = bsk.get(kind) if isinstance(bsk.get(kind), dict) else None
+        matched_alias_key: str | None = None
         if target is None:
             for existing_kind, tok in bsk.items():
                 alias = _KIND_ALIASES.get(existing_kind.strip().lower(), existing_kind.strip().lower())
                 if alias == kind and isinstance(tok, dict):
                     target = tok
+                    matched_alias_key = existing_kind
                     break
         if target is None:
             target = {}
@@ -208,9 +211,22 @@ def merge_style_program_into_style_pack(
             except (TypeError, ValueError):
                 target["n"] = 0
         bsk[kind] = target
+        # Keep alias keys pointing at the same enriched token so repeated merges
+        # never leave a stale alias copy behind.
+        for existing_kind in list(bsk.keys()):
+            if existing_kind == kind:
+                continue
+            if _KIND_ALIASES.get(existing_kind.strip().lower(), existing_kind.strip().lower()) == kind:
+                bsk[existing_kind] = target
     tokens["by_stroke_kind"] = bsk
     base["style_tokens"] = tokens
-    base.setdefault("style_program_master_id", program.get("master_id"))
+    base["style_program_master_id"] = program.get("master_id")
+    try:
+        payload = json.dumps(program, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        # Always overwrite: a previously merged pack may carry an older program's fp.
+        base["style_program_fingerprint"] = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    except (TypeError, ValueError):
+        pass
     return base
 
 

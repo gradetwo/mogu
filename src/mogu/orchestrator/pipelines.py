@@ -1649,8 +1649,12 @@ def _style_fit_ir_cached(
     from mogu.ir.canonical import canonical_sha256 as _csha
 
     sp_fp = str((style_pack or {}).get("input_fingerprint") or "none")
+    prog_fp = str((style_pack or {}).get("style_program_fingerprint") or "none")
     src_hash = _csha(ir_doc)
-    ckey = f"{master_id}_{ord(ch):04X}_{tier}_{src_hash[:12]}_{sp_fp[:12]}_{int(strength * 100)}"
+    ckey = (
+        f"{master_id}_{ord(ch):04X}_{tier}_{src_hash[:12]}_"
+        f"{sp_fp[:12]}_{prog_fp[:12]}_{int(strength * 100)}"
+    )
     cfile = cache_root / f"{ckey}.json"
     if cfile.exists():
         try:

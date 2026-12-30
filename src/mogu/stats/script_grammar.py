@@ -93,11 +93,21 @@ def profile_from_style_pack(style_pack: dict[str, Any] | None, script: str | Non
     # Use the measured thick/thin contrast to decide how strongly the fallback
     # narrows stroke tips (running/cursive are more tapered than Kai/Seal).
     kinds = tokens.get("by_stroke_kind") if isinstance(tokens.get("by_stroke_kind"), dict) else {}
+    kind_aliases = {
+        "wan": "zhe", "gou": "zhe", "heng_zhe": "zhe", "zhe_gou": "zhe",
+        "heng_zhe_gou": "zhe", "shu_wan_gou": "zhe", "shu_gou": "zhe",
+        "heng_gou": "zhe", "lian": "heng",
+    }
     ratios = []
     widths = []
-    for kind_tok in kinds.values():
+    seen_kinds: set[str] = set()
+    for raw_kind, kind_tok in kinds.items():
         if not isinstance(kind_tok, dict):
             continue
+        canonical_kind = kind_aliases.get(str(raw_kind).strip().lower(), str(raw_kind).strip().lower())
+        if canonical_kind in seen_kinds:
+            continue
+        seen_kinds.add(canonical_kind)
         r = _median(kind_tok.get("thick_thin_ratio"))
         if r and 0.05 <= r <= 1.2:
             ratios.append(r)
