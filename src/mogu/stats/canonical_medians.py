@@ -376,6 +376,77 @@ def canonical_chamfer_distance(
     return float(0.5 * (da[b].mean() + db[a].mean()))
 
 
+def _stroke_polylines(strokes: list[dict[str, Any]]) -> list[list[list[float]]]:
+    out: list[list[list[float]]] = []
+    for st in strokes or []:
+        if not isinstance(st, dict):
+            continue
+        pts = (
+            st.get("centerline_mean_em")
+            or st.get("centerline_em")
+            or st.get("centerline")
+            or []
+        )
+        clean: list[list[float]] = []
+        for p in pts:
+            try:
+                x, y = float(p[0]), float(p[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if np.isfinite(x) and np.isfinite(y):
+                clean.append([x, y])
+        if len(clean) >= 2:
+            out.append(clean)
+    return out
+
+
+def chamfer_distance_to_strokes(
+    reference_strokes: list[dict[str, Any]],
+    strokes: list[dict[str, Any]],
+    size: int = 64,
+    width: float = 3.0,
+    *,
+    normalize: bool = True,
+    preserve_aspect: bool = True,
+) -> float | None:
+    """Symmetric Chamfer distance between two stroke lists.
+
+    Mirrors :func:`canonical_chamfer_distance` so script-specific topology
+    references (e.g. seal-rounded or cursive-linked canonical skeletons) can be
+    used as drop-in structural references without touching the Kai DB.
+    """
+    from scipy.ndimage import distance_transform_edt
+
+    ref = _stroke_polylines(reference_strokes)
+    cand = _stroke_polylines(strokes)
+    if not ref or not cand:
+        return None
+    if normalize:
+        margin = float(max(2.0, size * 0.065))
+        norm_ref = _normalize_polylines_to_grid(
+            ref, size=size, margin=margin, preserve_aspect=preserve_aspect
+        )
+        norm_cand = _normalize_polylines_to_grid(
+            cand, size=size, margin=margin, preserve_aspect=preserve_aspect
+        )
+        if not norm_ref or not norm_cand:
+            return None
+        a = _rasterize_grid_strokes(norm_ref, size=size, width=width)
+        b = _rasterize_grid_strokes(norm_cand, size=size, width=width)
+        if a is None or b is None:
+            return None
+        da = distance_transform_edt(~a)
+        db = distance_transform_edt(~b)
+        return float(0.5 * (da[b].mean() + db[a].mean()))
+    a = _rasterize_strokes(ref, size=size, width=width)
+    b = _rasterize_strokes(cand, size=size, width=width)
+    if not a.any() or not b.any():
+        return None
+    da = distance_transform_edt(~a)
+    db = distance_transform_edt(~b)
+    return float(0.5 * (da[b].mean() + db[a].mean()))
+
+
 def canonical_records() -> dict[str, dict[str, Any]]:
     """Decode all canonical records into a char-keyed map (cached)."""
     return _all_records()

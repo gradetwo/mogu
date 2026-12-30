@@ -16,6 +16,7 @@ strokes or style values are invented.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -592,6 +593,39 @@ def skeleton_row_to_glyph_ir(
     raw_strokes = row.get("strokes")
     if not isinstance(raw_strokes, list) or not raw_strokes:
         return None, "empty_strokes"
+    _ev = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
+    _cm_ev = _ev.get("canonical_medians") if isinstance(_ev.get("canonical_medians"), dict) else {}
+    _canonical_row = isinstance(_ev.get("canonical_medians"), dict)
+    # L1 build stores the topology record inside canonical_medians.script_topology;
+    # builder canonical fallbacks pass it at evidence.script_topology.  Honour both,
+    # otherwise L1 rows get the script topology pass applied a second time in bridge
+    # (double rounding/merging thins seal/cursive fallback glyphs).
+    _topo_ev = _ev.get("script_topology")
+    if not isinstance(_topo_ev, dict):
+        _topo_ev = _cm_ev.get("script_topology")
+    _topo_ev = _topo_ev if isinstance(_topo_ev, dict) else None
+    _topo_applied = bool(_topo_ev and _topo_ev.get("applied"))
+    _bridge_topo_ev: dict[str, Any] | None = None
+    if _canonical_row and sc != "kai" and not _topo_applied:
+        # The row still carries MakeMeAHanzi Kai topology.  Synthesize this
+        # script's topology on the L1-style stroke dicts *before* converting to
+        # GlyphIR strokes, so new ligature/merged strokes receive proper widths.
+        try:
+            from mogu.stats.script_topology import apply_script_topology_grammar
+
+            _topo_row = {
+                "char": ch,
+                "script": sc,
+                "source": source,
+                "strokes": copy.deepcopy(raw_strokes),
+                "layout": copy.deepcopy(row.get("layout") or {}),
+                "evidence": {},
+            }
+            apply_script_topology_grammar(_topo_row, force=True)
+            raw_strokes = _topo_row.get("strokes") or raw_strokes
+            _bridge_topo_ev = (_topo_row.get("evidence") or {}).get("script_topology")
+        except Exception:  # noqa: BLE001 - additive prior only
+            _bridge_topo_ev = None
     parsed: list[tuple[list[list[float]], float, str, int]] = []
     for st in raw_strokes:
         if not isinstance(st, dict):
@@ -672,10 +706,12 @@ def skeleton_row_to_glyph_ir(
     }
     # Canonical-median rows skipping the L1 grammar pass (source=observed replaced
     # by canonical scaffold, or scripts without legacy aspect bounds) still carry
-    # Kai proportions.  Apply the script-specific geometry prior once here so the
-    # bridged L1 fallback never looks like a Kai glyph in Running/Cursive/Clerical/Seal.
+    # Kai proportions.  The script topology transform was applied above to the L1
+    # stroke dicts; apply the script-specific geometry prior once here so the
+    # bridged L1 fallback never looks like a Kai glyph in non-Kai scripts.
     _ev = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
-    if isinstance(_ev.get("canonical_medians"), dict) and not isinstance(_ev.get("script_grammar"), dict):
+    _is_canonical_row = isinstance(_ev.get("canonical_medians"), dict)
+    if _is_canonical_row and not isinstance(_ev.get("script_grammar"), dict):
         try:
             from mogu.stats.script_grammar import apply_script_geometry_grammar
 
@@ -683,8 +719,8 @@ def skeleton_row_to_glyph_ir(
                 "char": ch,
                 "script": sc,
                 "source": source,
-                "strokes": ir["strokes"],
-                "layout": ir.get("metrics", {}).get("layout") or {},
+                "strokes": copy.deepcopy(ir["strokes"]),
+                "layout": copy.deepcopy(ir.get("metrics", {}).get("layout") or {}),
                 "evidence": {},
             }
             apply_script_geometry_grammar(_tmp, force=True)
@@ -696,6 +732,10 @@ def skeleton_row_to_glyph_ir(
                 ir["provenance"]["script_geometry_grammar"] = _gram
         except Exception:  # noqa: BLE001 - grammar is an additive geometry prior
             pass
+    if _bridge_topo_ev:
+        ir["provenance"]["script_topology_grammar"] = _bridge_topo_ev
+    elif _topo_applied and _topo_ev:
+        ir["provenance"]["script_topology_grammar"] = _topo_ev
     if validate:
         try:
             validate_ir(ir)

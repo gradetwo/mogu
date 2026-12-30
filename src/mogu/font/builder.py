@@ -1709,6 +1709,10 @@ def build_ttf_font(
             canonical_traditional_variants,
             simplified_traditional_stroke_deltas,
         )
+        from mogu.stats.script_topology import (
+            script_topology_reference_count,
+            topology_reference_chamfer,
+        )
         _canon_counts = canonical_stroke_counts()
         _canon_ink_proxy = canonical_ink_proxy
         _simp_trad_deltas = simplified_traditional_stroke_deltas()
@@ -1731,6 +1735,12 @@ def build_ttf_font(
 
         def canonical_traditional_variants(_ch: str):  # type: ignore[misc]
             return ()
+
+        def script_topology_reference_count(_ch: str, _script: str):  # type: ignore[misc]
+            return 0
+
+        def topology_reference_chamfer(_ch: str, _script: str, _strokes: Any, **_k: Any):  # type: ignore[misc]
+            return None
 
     def _is_canonical_fallback(ir_doc: dict[str, Any]) -> bool:
         prov = ir_doc.get("provenance") or {}
@@ -1865,25 +1875,53 @@ def build_ttf_font(
         canon_n = _canon_counts.get(ch) if (_check_structure and not _exempt_modern_simp) else None
         if canon_n:
             obs_n = len(strokes)
+            # Non-Kai scripts are compared against their own topology-stylized
+            # canonical reference.  Comparing them to raw Kai medians was the
+            # second half of the topology collapse: genuine Running/Cursive/Seal
+            # L1 skeletons (e.g. 国 in Running) were demoted by the guard and
+            # replaced with the Kai canonical fallback even when L1 preserved them.
+            _guard_script = _resolved_script
+            if _guard_script == "kai":
+                _ref_n = canon_n
+            else:
+                try:
+                    _ref_n = int(script_topology_reference_count(ch, _guard_script) or canon_n)
+                except Exception:  # noqa: BLE001
+                    _ref_n = canon_n
             try:
                 # Uniform, scale/translation-invariant shape distance: healthy observed
                 # glyphs normalized to the em box no longer get rejected against the
                 # smaller MakeMeAHanzi medians (root cause of v18 bbox shrink + bad
                 # L1 skeleton fallback).  Aspect-normalized topology catches broken
                 # strokes/radicals even in narrow seal/cursive proportions.
-                d64 = canonical_chamfer_distance(
-                    ch, strokes, normalize=True, preserve_aspect=False
-                )
+                if _guard_script == "kai":
+                    d64 = canonical_chamfer_distance(
+                        ch, strokes, normalize=True, preserve_aspect=False
+                    )
+                else:
+                    d64 = topology_reference_chamfer(
+                        ch,
+                        _guard_script,
+                        strokes,
+                        normalize=True,
+                        preserve_aspect=False,
+                    )
             except Exception:  # noqa: BLE001
                 d64 = None
             if d64 is not None:
-                diff = abs(obs_n - canon_n)
-                if _resolved_script == "running":
-                    _l1_d, _l1_d2 = 4.4, 3.6
-                    _obs_d2, _obs_d1, _obs_d0 = 5.0, 5.4, 6.2
-                elif _resolved_script == "clerical":
-                    _l1_d, _l1_d2 = 3.6, 2.8
-                    _obs_d2, _obs_d1, _obs_d0 = 4.4, 4.8, 5.6
+                diff = abs(obs_n - _ref_n)
+                if _guard_script == "running":
+                    _l1_d, _l1_d2 = 3.2, 2.6
+                    _obs_d2, _obs_d1, _obs_d0 = 4.6, 5.0, 5.8
+                elif _guard_script == "clerical":
+                    _l1_d, _l1_d2 = 3.0, 2.4
+                    _obs_d2, _obs_d1, _obs_d0 = 4.2, 4.6, 5.4
+                elif _guard_script == "cursive":
+                    _l1_d, _l1_d2 = 3.0, 2.4
+                    _obs_d2, _obs_d1, _obs_d0 = 4.0, 4.4, 5.2
+                elif _guard_script == "seal":
+                    _l1_d, _l1_d2 = 2.8, 2.2
+                    _obs_d2, _obs_d1, _obs_d0 = 3.8, 4.2, 5.0
                 else:
                     _l1_d, _l1_d2 = 1.5, 1.2
                     _obs_d2, _obs_d1, _obs_d0 = 2.6, 3.0, 3.6
@@ -2044,6 +2082,47 @@ def build_ttf_font(
                     if not canon_strokes:
                         continue
                     canon_strokes = _fit_canonical_strokes_to_em(canon_strokes)
+                    _script_topo_ev = None
+                    _fallback_script = str(script or "kai").strip().lower()
+                    if _fallback_script != "kai":
+                        # Replace the MakeMeAHanzi Kai topology with this script's
+                        # topology before bridging: Running ligatures, Cursive
+                        # merges, Clerical wave tails, Seal rounded symmetry.
+                        try:
+                            from mogu.stats.script_topology import (
+                                apply_script_topology_grammar,
+                                load_topology_profile,
+                            )
+
+                            _topo_prof = load_topology_profile(
+                                cfg.paths.layer1_dir / _fallback_script,
+                                _fallback_script,
+                            )
+                            _topo_rec = {
+                                "char": ch_k,
+                                "script": _fallback_script,
+                                "source": "assembled",
+                                "strokes": canon_strokes,
+                                "layout": {},
+                                "evidence": {},
+                            }
+                            apply_script_topology_grammar(
+                                _topo_rec, profile=_topo_prof, force=True
+                            )
+                            canon_strokes = _topo_rec.get("strokes") or canon_strokes
+                            _script_topo_ev = (
+                                (_topo_rec.get("evidence") or {}).get("script_topology")
+                            )
+                        except Exception:  # noqa: BLE001 - additive prior
+                            _script_topo_ev = None
+                    _bridge_ev = {
+                        "canonical_medians": {"reason": "canonical_medians_builder_fallback"},
+                        # The topology pass already ran on L1-style strokes above;
+                        # geometry is applied once with the live style-pack profile
+                        # below, so tell bridge not to repeat either transform.
+                        "script_topology": _script_topo_ev or {"applied": True, "mode": "none"},
+                        "script_grammar": {"applied": True},
+                    }
                     fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
                         {
                             "char": ch_k,
@@ -2051,17 +2130,21 @@ def build_ttf_font(
                             "strokes": canon_strokes,
                             "builder_version": "canonical_medians_builder_fallback",
                             "n_observed_glyphs": 0,
+                            "evidence": _bridge_ev,
                         },
                         script=script or "kai",
                     )
                 except Exception:  # noqa: BLE001
                     fb_ir = None
+                    _script_topo_ev = None
                 if not fb_ir:
                     continue
                 prov = fb_ir.setdefault("provenance", {})
                 prov["generated_from"] = "mogu_canonical_medians_fallback"
                 prov["skeleton_source"] = "canonical_medians"
                 prov["canonical_fallback"] = True
+                if _script_topo_ev:
+                    prov["fallback_script_topology"] = dict(_script_topo_ev)
                 fb_ir, _gram = _apply_script_geometry_to_ir(fb_ir, _script_profile)
                 fb_ir = _script_flavor_canonical_ir(fb_ir, script, profile=_script_profile)
                 prov = fb_ir.setdefault("provenance", {})
@@ -2403,6 +2486,13 @@ def build_ttf_font(
                     _raster_reason: str | None = None
                     _ir_strokes_n = len((cand.get("ir") or {}).get("strokes") or [])
                     _r_min_area = 0.05 if _relaxed_axes else 0.06
+                    # Genuinely sparse 1-2 stroke glyphs (八/人/入/十/二) sit around
+                    # 3-5% ink area, especially after script topology thinning/rounding.
+                    # Keeping the dense-glyph floor here made canonical 人 fall into
+                    # deferred_area for running/cursive/seal and let a rejected primary
+                    # candidate win the deferred distance tie-break.
+                    if _ir_strokes_n <= 2:
+                        _r_min_area = min(_r_min_area, 0.02)
                     _r_max_area = 0.50 if _relaxed_axes else 0.48
                     if _is_cjk_ideograph(ch_val) and _ir_strokes_n >= 2 and (area_ratio < _r_min_area or area_ratio > _r_max_area):
                         _raster_reason = f"raster_ink_area_out_of_range:{area_ratio:.4f}"

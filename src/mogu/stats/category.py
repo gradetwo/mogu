@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import copy
 import json
 import math
 import os
@@ -1584,6 +1585,11 @@ def _category_build_char_record(
             canonical_skeleton_strokes,
             decode_canonical,
         )
+        from mogu.stats.script_topology import (
+            apply_script_topology_grammar,
+            script_topology_reference_strokes,
+            topology_reference_chamfer,
+        )
 
         _canon = decode_canonical(ch)
         if _canon is not None:
@@ -1591,14 +1597,14 @@ def _category_build_char_record(
             _explicit_ok = bool(_explicit_skeleton_strokes(ch, stroke_stats))
             _replace = False
             _d64: float | None = None
-            if source in ("observed", "mixed"):
-                _d64 = canonical_chamfer_distance(
-                    ch, out_strokes, normalize=True, preserve_aspect=False
-                )
             _agg_cov = 0.0
             _mcov = aggregation_info.get("matched_counts") if isinstance(aggregation_info, dict) else None
             _nin = aggregation_info.get("n_inputs") if isinstance(aggregation_info, dict) else None
-            if isinstance(aggregation_info, dict) and aggregation_info.get("method") == "single_obs_width_robust_clamp":
+            _single_obs = bool(
+                isinstance(aggregation_info, dict)
+                and aggregation_info.get("method") == "single_obs_width_robust_clamp"
+            )
+            if _single_obs:
                 # Single-observation L1 records have no cross-observation stroke
                 # alignment step, so there is no coverage risk to gate here.
                 _agg_cov = 1.0
@@ -1607,15 +1613,88 @@ def _category_build_char_record(
                     _agg_cov = float(sum(_mcov)) / float(int(_nin) * len(out_strokes))
                 except (TypeError, ValueError, ZeroDivisionError):
                     _agg_cov = 0.0
-            _replace = should_replace_with_canonical(
-                source,
-                explicit_ok=_explicit_ok,
-                count_diff=abs(len(out_strokes) - _canon_n),
-                d64=_d64,
-                aggregation_coverage=_agg_cov,
-            )
+
+            _script_ref_strokes: list[dict[str, Any]] | None = None
+            _script_ref_topo: dict[str, Any] | None = None
+            _script_ref_n = _canon_n
+            if cat != "kai":
+                # Non-Kai scripts must be validated against a script-topology
+                # reference (canonical + script topology transform), never against
+                # raw Kai straight-stroke medians.  This is the root fix for
+                # legitimate Running/Cursive/Seal observed shapes being wiped to
+                # MakeMeAHanzi Kai topology during L1 construction.
+                _script_ref_strokes = script_topology_reference_strokes(
+                    ch, cat, stroke_stats=stroke_stats
+                )
+                _script_ref_n = len(_script_ref_strokes) if _script_ref_strokes else _canon_n
+                if source in ("observed", "mixed"):
+                    _d64 = topology_reference_chamfer(
+                        ch,
+                        cat,
+                        out_strokes,
+                        stroke_stats=stroke_stats,
+                        normalize=True,
+                        preserve_aspect=False,
+                    )
+                elif source == "assembled":
+                    _d64 = topology_reference_chamfer(
+                        ch,
+                        cat,
+                        out_strokes,
+                        stroke_stats=stroke_stats,
+                        normalize=True,
+                        preserve_aspect=False,
+                    )
+                _fallback_comps = bool(fallback_components) if source == "assembled" else False
+                _tpl_cov = (
+                    float(covered_components) / max(1, len(comps))
+                    if source == "assembled"
+                    else 1.0
+                )
+                _replace = should_replace_with_canonical_script(
+                    cat,
+                    source,
+                    explicit_ok=_explicit_ok,
+                    count_diff=abs(len(out_strokes) - _script_ref_n),
+                    d64=_d64,
+                    aggregation_coverage=_agg_cov,
+                    single_obs=_single_obs,
+                    template_coverage=_tpl_cov,
+                    has_fallback_components=_fallback_comps,
+                )
+            else:
+                if source in ("observed", "mixed"):
+                    _d64 = canonical_chamfer_distance(
+                        ch, out_strokes, normalize=True, preserve_aspect=False
+                    )
+                _replace = should_replace_with_canonical(
+                    source,
+                    explicit_ok=_explicit_ok,
+                    count_diff=abs(len(out_strokes) - _canon_n),
+                    d64=_d64,
+                    aggregation_coverage=_agg_cov,
+                )
             if _replace:
-                _canon_st = canonical_skeleton_strokes(ch, stroke_stats, width_scale=0.9)
+                if cat != "kai":
+                    # Build the script-topology stylized canonical scaffold (not
+                    # raw Kai).  Widths remain from this script's stroke_stats;
+                    # the synthetic strokes carry provenance in canonical_note.
+                    _base_canon = canonical_skeleton_strokes(
+                        ch, stroke_stats, width_scale=0.9
+                    )
+                    _ref_rec: dict[str, Any] = {
+                        "char": ch,
+                        "script": cat,
+                        "source": "assembled",
+                        "strokes": copy.deepcopy(_base_canon),
+                        "layout": {},
+                        "evidence": {},
+                    }
+                    apply_script_topology_grammar(_ref_rec, force=True)
+                    _canon_st = _ref_rec.get("strokes") or _base_canon
+                    _script_ref_topo = dict((_ref_rec.get("evidence") or {}).get("script_topology") or {})
+                else:
+                    _canon_st = canonical_skeleton_strokes(ch, stroke_stats, width_scale=0.9)
                 if _canon_st:
                     out_strokes = _canon_st
                     _canon_boxes = canonical_component_bboxes(ch)
@@ -1628,11 +1707,25 @@ def _category_build_char_record(
                         confidence = max(confidence, 0.72)
                     else:
                         confidence = min(confidence, 0.58)
-                    canonical_note = {
-                        "reason": "assembled_canonical" if source == "assembled" else "observed_structural_divergence",
-                        "d64": round(_d64, 3) if _d64 is not None else None,
-                        "canonical_stroke_count": _canon_n,
-                    }
+                    if cat != "kai":
+                        canonical_note = {
+                            "reason": (
+                                "assembled_script_topology_fallback"
+                                if source == "assembled"
+                                else "observed_script_structural_divergence"
+                            ),
+                            "d64": round(_d64, 3) if _d64 is not None else None,
+                            "canonical_stroke_count": len(_canon_st),
+                            "reference_stroke_count": _script_ref_n,
+                            "topology_source": "script_topology_synthesis",
+                            "script_topology": _script_ref_topo,
+                        }
+                    else:
+                        canonical_note = {
+                            "reason": "assembled_canonical" if source == "assembled" else "observed_structural_divergence",
+                            "d64": round(_d64, 3) if _d64 is not None else None,
+                            "canonical_stroke_count": _canon_n,
+                        }
     except Exception:  # noqa: BLE001 - prior is additive, never break L1 build
         canonical_note = None
     for si_out, st_out in enumerate(out_strokes):
@@ -1954,6 +2047,21 @@ def _merge_partial_l1_outputs(
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write("\n".join(merged) + ("\n" if merged else ""))
     os.replace(tmp_name, skel_jsonl)
+    try:
+        from mogu.stats.script_topology import compute_topology_stats
+
+        def _merged_iter():
+            for _ln in merged:
+                if not _ln.strip():
+                    continue
+                try:
+                    yield json.loads(_ln)
+                except Exception:  # noqa: BLE001
+                    continue
+
+        atomic_write_json(out_dir / "topology_stats.json", compute_topology_stats(_merged_iter()))
+    except Exception:  # noqa: BLE001 - additive stats only
+        pass
 
     # Merge compact observed-centerline npz archives by char id.
     try:
@@ -2097,6 +2205,67 @@ def should_replace_with_canonical(
         if d64 is None:
             return False
         return d64 > 2.0 or (count_diff >= 2 and d64 > 1.5)
+    return False
+
+
+def should_replace_with_canonical_script(
+    script: str,
+    source: str,
+    *,
+    explicit_ok: bool,
+    count_diff: int,
+    d64: float | None,
+    aggregation_coverage: float = 0.0,
+    single_obs: bool = False,
+    template_coverage: float = 1.0,
+    has_fallback_components: bool = False,
+) -> bool:
+    """Script-aware replacement gate for non-Kai L1 skeletons.
+
+    The Kai gate above is kept unchanged because it protects the Kai pipeline's
+    historical wrong-character fixes.  Non-Kai scripts have genuinely different
+    topology (Running/Cursive ligatures, Seal round turns/symmetry, Clerical
+    wave tails), so the distance ``d64`` is measured against a script-topology
+    stylized canonical reference rather than raw Kai medians.  Coverage is only
+    combined with shape divergence: a legitimate shape with a low alignment
+    coverage is still kept when it matches the script reference, while a
+    garbled median that is both low-coverage and divergent falls back to the
+    script-topology canonical scaffold (never raw Kai).
+    """
+    sc = str(script or "kai").strip().lower()
+    if sc == "kai":
+        return should_replace_with_canonical(
+            source,
+            explicit_ok=explicit_ok,
+            count_diff=count_diff,
+            d64=d64,
+            aggregation_coverage=aggregation_coverage,
+        )
+    if source == "assembled":
+        if explicit_ok:
+            return False
+        if has_fallback_components or template_coverage < 1.0:
+            return True
+        if d64 is None:
+            return True
+        return d64 > 2.8 or (count_diff >= 2 and d64 > 2.2)
+    if source in ("observed", "mixed"):
+        if explicit_ok:
+            return False
+        if d64 is None:
+            return aggregation_coverage < MIN_OBSERVED_AGGREGATION_COVERAGE
+        if single_obs:
+            # Single-observation aggregates have no cross-sample consensus; keep
+            # only shapes that fit the script reference tightly (v18 clerical 丽
+            # was a single wrong-form observation at d64=1.62).
+            return d64 > 1.55 or (count_diff >= 1 and d64 > 1.35)
+        if aggregation_coverage < 0.25 and d64 > 1.6:
+            return True
+        if d64 > 2.6:
+            return True
+        if count_diff >= 2 and d64 > 1.9:
+            return True
+        return False
     return False
 
 
@@ -2579,6 +2748,25 @@ def build_category_skeleton(
         }
     del adv_mat
     atomic_write_json(out_dir / "advanced_stats.json", advanced_stats)
+    # Measure the topology priors actually present in this script's preserved real
+    # skeletons so runtime fallback calibration follows the corpus (not constants).
+    try:
+        from mogu.stats.script_topology import compute_topology_stats
+
+        def _skel_iter():
+            with skel_jsonl.open("r", encoding="utf-8") as _fh:
+                for _ln in _fh:
+                    if not _ln.strip():
+                        continue
+                    try:
+                        yield json.loads(_ln)
+                    except Exception:  # noqa: BLE001
+                        continue
+
+        _topo_stats = compute_topology_stats(_skel_iter())
+        atomic_write_json(out_dir / "topology_stats.json", _topo_stats)
+    except Exception:  # noqa: BLE001 - additive stats only
+        pass
     atomic_write_json(out_dir / "observation_policy.json", {
         "version": "1.0",
         "policy": {
