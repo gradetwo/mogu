@@ -36,6 +36,9 @@ SCRIPT_TOPOLOGY_PROFILES: dict[str, dict[str, Any]] = {
     "kai": {
         "mode": "none",
     },
+    "shoujin": {
+        "mode": "none",
+    },
     "running": {
         "mode": "link",
         "link_gap_min": 0.012,
@@ -640,7 +643,7 @@ def script_topology_reference_strokes(
     """Return the canonical skeleton passed through this script's topology transform."""
     from mogu.stats.canonical_medians import canonical_skeleton_strokes
 
-    base = canonical_skeleton_strokes(ch, stroke_stats, width_scale=0.9)
+    base = canonical_skeleton_strokes(ch, stroke_stats, width_scale=0.46 if script == "shoujin" else 0.9)
     if not base:
         return []
     rec: dict[str, Any] = {

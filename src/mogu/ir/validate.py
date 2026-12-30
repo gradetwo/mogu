@@ -37,7 +37,7 @@ def _check_schema(obj: dict[str, Any], schema_filename: str) -> None:
 
 
 _VALID_SCRIPTS = frozenset({
-    "kai", "kaishu", "running", "xingshu", "clerical",
+    "kai", "kaishu", "shoujin", "running", "xingshu", "clerical",
     "lishu", "seal", "zhuanshu", "cursive", "caoshu",
 })
 _VALID_PROVENANCE_GRADES = frozenset({
@@ -150,6 +150,25 @@ def _fast_check_callig_ir_v2(ir: Any) -> bool:
         if "nib_ar" in st:
             v = st["nib_ar"]
             if type(v) not in _NUM_TYPES or not (0.25 <= v <= 1.0):
+                return False
+        for prof_k, lo, hi in (
+            ("dryness_profile", 0.0, 1.0),
+            ("speed_profile", 0.0, 1.0),
+            ("pressure_profile", 0.0, 1.0),
+            ("brush_face_profile", -1.0, 1.0),
+            ("nib_flatness_profile", 0.0, 1.0),
+            ("nib_angle_profile", 0.0, 360.0),
+        ):
+            if prof_k in st:
+                arr = st[prof_k]
+                if type(arr) is not list:
+                    return False
+                for v in arr:
+                    if type(v) not in _NUM_TYPES or not (lo <= v <= hi):
+                        return False
+        if "flying_silk_strength" in st:
+            v = st["flying_silk_strength"]
+            if type(v) not in _NUM_TYPES or not (0.0 <= v <= 1.0):
                 return False
         if "identified" in st:
             ident = st["identified"]

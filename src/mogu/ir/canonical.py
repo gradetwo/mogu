@@ -10,13 +10,14 @@ import math
 from pathlib import Path
 from typing import Any
 
-CANONICAL_SCRIPTS = ("kai", "running", "clerical", "seal", "cursive")
+CANONICAL_SCRIPTS = ("kai", "running", "clerical", "seal", "cursive", "shoujin")
 
 _SCRIPT_ALIASES = {
     "kai": "kai",
     "kaishu": "kai",
     "tang_kai": "kai",
-    "shoujin": "kai",
+    "shoujin": "shoujin",
+    "shoujinti": "shoujin",
     "running": "running",
     "xingshu": "running",
     "song_xing": "running",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import zlib
 from typing import Any
 
 import numpy as np
@@ -498,6 +499,162 @@ def effective_corner_dwell_gain(ir_doc: dict[str, Any], corner_dwell_gain: float
     return gain * guard
 
 
+def _smoothstep01(x: np.ndarray) -> np.ndarray:
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3.0 - 2.0 * x)
+
+
+def _interp_profile(values: Any, n_pts: int, default: float = 0.0) -> np.ndarray:
+    if values is None:
+        return np.full(n_pts, default, dtype=np.float64)
+    try:
+        arr = np.asarray(values, dtype=np.float64)
+    except (TypeError, ValueError):
+        return np.full(n_pts, default, dtype=np.float64)
+    if arr.ndim != 1 or arr.size == 0:
+        return np.full(n_pts, default, dtype=np.float64)
+    finite = np.isfinite(arr)
+    if not np.all(finite):
+        arr = arr[finite]
+    if arr.size == 0:
+        return np.full(n_pts, default, dtype=np.float64)
+    if arr.size == n_pts:
+        return arr
+    if arr.size == 1:
+        return np.full(n_pts, float(arr[0]), dtype=np.float64)
+    return np.interp(np.linspace(0.0, 1.0, n_pts), np.linspace(0.0, 1.0, arr.size), arr)
+
+
+def _dry_brush_band_strokes(
+    stroke: dict[str, Any],
+    *,
+    seed: int = 0,
+    dry_threshold: float = 0.18,
+    min_total_width_em: float = 26.0,
+    min_length_em: float = 80.0,
+) -> list[dict[str, Any]] | None:
+    """Split a dry high-speed stroke into parallel bristle ribbons (飞白/枯笔).
+
+    The source profile carries per-sample ink ``dryness`` (0..1). High-dryness interior
+    samples are rendered as 2-3 longitudinal ribbons separated by narrow white channels
+    that follow the stroke normal, while the entry/exit envelope closes the gaps so the
+    recorded terminal cap and brush-tip shape remain intact. The returned band strokes
+    reuse the regular ribbon sweep / tip micro-contour path unchanged.
+    """
+    dry_src = stroke.get("dryness_profile")
+    if not isinstance(dry_src, list) or len(dry_src) < 3:
+        return None
+    pts = np.asarray(stroke.get("centerline_em") or stroke.get("centerline") or [], dtype=np.float64)
+    if pts.ndim != 2 or pts.shape[0] < 4 or pts.shape[1] < 2:
+        return None
+    pts = pts[:, :2]
+    n = pts.shape[0]
+    dry = _interp_profile(dry_src, n, 0.0)
+    if float(np.max(dry)) <= dry_threshold + 0.03:
+        return None
+
+    half = None
+    raw_w = stroke.get("widths_em")
+    if raw_w is not None and len(raw_w) > 0:
+        half = np.asarray(raw_w, dtype=np.float64) * 0.5
+    wl = _interpolate_widths(stroke.get("width_left_em", stroke.get("width_left", half)), n)
+    wr = _interpolate_widths(stroke.get("width_right_em", stroke.get("width_right", half)), n)
+    total = wl + wr
+    mean_w = float(np.mean(total))
+    if mean_w < float(min_total_width_em):
+        return None
+
+    seg = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    length = float(cum[-1])
+    if length < float(min_length_em):
+        return None
+    s = cum / length
+
+    env = np.clip(
+        (dry - dry_threshold) / max(0.08, max(0.46, float(np.max(dry))) - dry_threshold),
+        0.0,
+        1.0,
+    )
+    # Only true wide brush sweeps separate into bristle ribbons; hairline thread bodies
+    # (e.g. Shoujin heng/shu <~24 UPM) remain clean and connected.
+    env *= _smoothstep01((total - 24.0) / 12.0)
+    # Keep the recorded entry/exit terminal shape coherent: close the slits at both ends.
+    env *= _smoothstep01(s / 0.12) * _smoothstep01((1.0 - s) / 0.12)
+    # 侧锋铺毫 (flattened nib) spreads bristles wider and dries faster; consume the
+    # measured nib-flatness profile when the IR carries it.
+    flat = _interp_profile(stroke.get("nib_flatness_profile"), n, 0.3)
+    env *= np.clip(0.85 + 0.35 * (flat - 0.3), 0.70, 1.25)
+    # Faster travel carries less ink (飞白 stronger); heavy pressure presses more ink
+    # out of the nib and closes the dry channels slightly.
+    speed = _interp_profile(stroke.get("speed_profile"), n, 0.5)
+    press = _interp_profile(stroke.get("pressure_profile"), n, 0.7)
+    env *= np.clip(0.84 + 0.30 * speed, 0.80, 1.16)
+    env *= np.clip(1.08 - 0.30 * (press - 0.5), 0.80, 1.15)
+    env = np.clip(env, 0.0, 1.0)
+    env = np.convolve(np.pad(env, (1, 1), mode="edge"), np.array([0.20, 0.60, 0.20]), mode="valid")
+    if float(np.max(env)) < 0.18:
+        return None
+
+    n_bands = 3 if (mean_w >= 38.0 and float(np.max(dry)) >= 0.26) else 2
+    # Deterministic multi-frequency bristle noise: real 飞白 breaks into irregular
+    # dry streaks (not a regular sinusoid), but font builds must stay reproducible.
+    rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+    ph = rng.uniform(0.0, 2.0 * math.pi, 3)
+    fine_noise = (
+        0.50 * np.sin(s * length * 0.055 + ph[0])
+        + 0.30 * np.sin(s * length * 0.117 + ph[1])
+        + 0.20 * np.sin(s * length * 0.023 + ph[2])
+    )
+    fine_noise = 0.5 + 0.5 * np.clip(fine_noise / 0.85, -1.0, 1.0)
+    phase = (float(len(pts)) * 0.61 + mean_w * 0.13)
+    pulse = 0.35 + 0.65 * (0.5 + 0.5 * np.sin(s * length * 0.16 + phase))
+    env *= pulse * (0.86 + 0.28 * fine_noise)
+    env = np.clip(env, 0.0, 1.0)
+    gap = env * (0.045 if n_bands == 3 else 0.065) * (0.86 + 0.28 * fine_noise)
+    gap = np.maximum(gap, env * 0.014)
+    band_u = (2.0 - float(n_bands - 1) * 2.0 * gap) / float(n_bands)
+
+    v = np.empty_like(pts)
+    v[0] = pts[1] - pts[0]
+    v[-1] = pts[-1] - pts[-2]
+    if n > 2:
+        v[1:-1] = pts[2:] - pts[:-2]
+    norms = np.hypot(v[:, 0], v[:, 1])
+    norms[norms < 1e-6] = 1.0
+    tangents = v / norms[:, None]
+    normals = np.stack([-tangents[:, 1], tangents[:, 0]], axis=1)
+
+    def _signed_radius(u: np.ndarray) -> np.ndarray:
+        return np.where(u >= 0.0, u * wl, u * wr)
+
+    out: list[dict[str, Any]] = []
+    for k in range(n_bands):
+        u0 = -1.0 + float(k) * (band_u + 2.0 * gap)
+        u1 = u0 + band_u
+        lo = _signed_radius(u0)
+        hi = _signed_radius(u1)
+        wob = (
+            0.018 * np.sin(s * length * 0.085 + float(k) * 1.9 + 0.7)
+            + 0.010 * np.sin(s * length * 0.173 + float(k) * 1.3 + ph[1])
+        ) * env * total
+        if k > 0:
+            lo = lo + wob
+        if k < n_bands - 1:
+            hi = hi - wob
+        center_off = 0.5 * (lo + hi)
+        band_wl = np.maximum(1.2, hi - center_off)
+        band_wr = np.maximum(1.2, center_off - lo)
+        band_pts = pts + normals * center_off[:, None]
+        bstroke = {key: val for key, val in stroke.items() if key not in ("centerline_bezier", "centerline_mean_em")}
+        bstroke["centerline_em"] = [[round(float(x), 2), round(float(y), 2)] for x, y in band_pts]
+        bstroke["width_left_em"] = [round(float(x), 2) for x in band_wl]
+        bstroke["width_right_em"] = [round(float(x), 2) for x in band_wr]
+        bstroke["widths_em"] = [round(float(x + y), 2) for x, y in zip(band_wl, band_wr)]
+        out.append(bstroke)
+    return out
+
+
 def glyph_ir_to_stroke_polygons(
     ir_doc: dict[str, Any],
     *,
@@ -523,8 +680,26 @@ def glyph_ir_to_stroke_polygons(
         work_doc = decarve_glyph_ir(work_doc, decarve)
 
     gain = effective_corner_dwell_gain(work_doc, corner_dwell_gain)
+    glyph_seed = zlib.crc32(
+        str(work_doc.get("glyph_id") or work_doc.get("char") or "").encode("utf-8")
+    ) & 0xFFFFFFFF
     polys: list[list[tuple[float, float]]] = []
     for idx, stroke in enumerate(work_doc.get("strokes", [])):
+        dry_bands = _dry_brush_band_strokes(
+            stroke, seed=(glyph_seed ^ (idx * 0x9E3779B1)) & 0xFFFFFFFF
+        )
+        if dry_bands:
+            for band in dry_bands:
+                poly = stroke_ir_to_polygon(
+                    band,
+                    max_chord_em=max_chord_em,
+                    corner_dwell_gain=gain,
+                    upem=upem,
+                    stroke_index=idx,
+                )
+                if len(poly) >= 3:
+                    polys.append(poly)
+            continue
         poly = stroke_ir_to_polygon(
             stroke,
             max_chord_em=max_chord_em,

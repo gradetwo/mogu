@@ -21,6 +21,7 @@ SCRIPT_ASPECT_BOUNDS: dict[str, tuple[float, float]] = {
     "cursive": (0.58, 1.04),
     "clerical": (1.10, 1.55),
     "seal": (0.62, 0.88),
+    "shoujin": (0.74, 1.16),
 }
 
 # Median aspect ratios observed in os_v2/layer2_masters/*/style_pack.json.
@@ -45,6 +46,13 @@ SCRIPT_FALLBACK_PROFILES: dict[str, dict[str, Any]] = {
     "seal": {
         "script": "seal", "aspect_target": 0.687, "zhonggong": 0.513,
         "center_pull": 0.35, "width_scale": 0.86, "tip_floor": 0.88,
+    },
+    # Shoujin: measured from 1040 authentic Huizong records (qianziwen+nongfang):
+    # ink bbox aspect median 0.943 (q10=0.774, q90=1.135); very thin thread body
+    # (~26-31 UPM total) and sharp exposed/hidden terminals.
+    "shoujin": {
+        "script": "shoujin", "aspect_target": 0.943, "zhonggong": 0.42,
+        "center_pull": 0.0, "width_scale": 0.46, "tip_floor": 0.42,
     },
 }
 SCRIPT_CENTER_WEIGHT: dict[str, float] = {
@@ -223,6 +231,12 @@ def apply_script_geometry_grammar(
                 nbx1 = nbx1 + (500.0 - nbx1) * cw
             new_boxes.append([round(nbx0, 2), round(by0, 2), round(nbx1, 2), round(by1, 2)])
         layout["component_boxes_em"] = new_boxes
+    if script == "shoujin" and force:
+        # canonical MakeMeAHanzi skeletons carry ~70 UPM Kai weights; Shoujin's
+        # measured thread body is ~26-31 UPM.  Scale widths only for the final
+        # forced fallback (and never touch observed/mixed glyphs).
+        for st in strokes:
+            _scale_width_fields(st, float(prof.get("width_scale", 0.46)))
     if not isinstance(rec.get("evidence"), dict):
         rec["evidence"] = {}
     rec["evidence"]["script_grammar"] = {

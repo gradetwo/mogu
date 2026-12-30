@@ -86,7 +86,7 @@ from mogu.store.repository import Repository
 
 SCHEMA_VERSION = "mogu-corpus-glyph-bridge/1.0"
 BRIDGE_RUN_ID = "corpus_bridge_v1"
-CANONICAL_SCRIPTS = ("kai", "running", "cursive", "clerical", "seal")
+CANONICAL_SCRIPTS = ("kai", "running", "cursive", "clerical", "seal", "shoujin")
 _INNER_CANVAS = 108.0  # Stage 1 normalizes its 128px canvas's 108px inner box to 0..1000.
 _CONF_BY_GRADE = {"A": 0.92, "B": 0.84, "C": 0.72}
 _PROV_GRADE_MAP = {
@@ -138,6 +138,26 @@ def _finite_xy(p: Any) -> tuple[float, float] | None:
     if not (math.isfinite(x) and math.isfinite(y)):
         return None
     return x, y
+
+
+def _clip_profile(raw: Any, n: int, low: float, high: float) -> list[float] | None:
+    """Clean/resample an optional per-sample profile to length ``n`` within [low, high]."""
+    vals: list[float] = []
+    if isinstance(raw, list):
+        for v in raw:
+            try:
+                f = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(f):
+                vals.append(max(low, min(high, f)))
+    if len(vals) < 2:
+        return None
+    if len(vals) == n:
+        return [round(v, 4) for v in vals]
+    src = np.linspace(0.0, 1.0, len(vals))
+    dst = np.linspace(0.0, 1.0, n)
+    return [round(float(max(low, min(high, v))), 4) for v in np.interp(dst, src, vals)]
 
 
 def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
@@ -241,6 +261,8 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
     pts: list[list[float]] = []
     widths_l: list[float] = []
     widths_r: list[float] = []
+    kept_idx: list[int] = []
+    kept_press: list[float] = []
     for idx, ((x, y), pressure) in enumerate(zip(raw_pts, presses)):
         if pts and math.hypot(x - pts[-1][0], y - pts[-1][1]) < 0.25:
             continue
@@ -268,6 +290,8 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
         pts.append([round(x, 1), round(y, 1)])
         widths_l.append(round(wl, 2))
         widths_r.append(round(wr, 2))
+        kept_idx.append(idx)
+        kept_press.append(p)
     if len(pts) < 2:
         return None
 
@@ -335,6 +359,50 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
         clean_pivots = [dict(pv) for pv in pivots if isinstance(pv, dict)]
         if clean_pivots:
             out["corner_pivots"] = clean_pivots
+
+    # --- per-sample brush-texture priors for outline-level style transfer ---
+    n_raw = len(raw_pts)
+    profile_specs = (
+        ("dryness_profile", ("dryness_profile", "dryness_envelope"), 0.0, 1.0),
+        ("speed_profile", ("speed_profile", "speed_envelope"), 0.0, 1.0),
+        ("pressure_profile", ("pressure_profile", "pressure_envelope"), 0.0, 2.5),
+        ("nib_flatness_profile", ("nib_flatness_profile", "flatness_profile"), 0.0, 1.0),
+        ("nib_angle_profile", ("nib_angle_profile", "angle_profile"), 0.0, 360.0),
+    )
+    for out_key, src_keys, lo, hi in profile_specs:
+        found = None
+        for key in src_keys:
+            if key in stroke:
+                vals = _clip_profile(stroke.get(key), n_raw, lo, hi)
+                if vals is not None:
+                    found = vals
+                    break
+        if found is not None:
+            # pressure_envelope is typically 0.25..2.5; normalise if it is the source.
+            if out_key == "pressure_profile" and not isinstance(stroke.get("pressure_profile"), list):
+                mx = max(found) or 1.0
+                if mx > 1.05:
+                    found = [round(max(0.0, min(1.0, v / mx)), 4) for v in found]
+            sampled = [found[idx] for idx in kept_idx]
+            if len(sampled) == len(pts):
+                out[out_key] = sampled
+    # If no explicit pressure_profile but pressure_envelope existed, keep normalized envelope.
+    if "pressure_profile" not in out and kept_press:
+        out["pressure_profile"] = [round(max(0.0, min(1.0, v / 2.5)), 4) for v in kept_press]
+    # Side-brush (侧锋) prior is directly measurable from the real left/right widths.
+    out["brush_face_profile"] = [
+        round((wl - wr) / max(1e-6, wl + wr), 4)
+        for wl, wr in zip(widths_l, widths_r)
+    ]
+    # A flattened nib (nib_ar < 1) implies a flatter contact patch when no explicit
+    # per-sample flatness profile exists; keep this conservative and optional.
+    if "nib_flatness_profile" not in out and isinstance(out.get("nib_ar"), (int, float)):
+        flat = max(0.0, min(1.0, 1.0 - float(out["nib_ar"])))
+        out["nib_flatness_profile"] = [round(flat, 4)] * len(pts)
+    # Copy explicit flying-silk strength when upstream measured it.
+    fs = stroke.get("flying_silk_strength")
+    if isinstance(fs, (int, float)) and not isinstance(fs, bool) and math.isfinite(float(fs)):
+        out["flying_silk_strength"] = round(max(0.0, min(1.0, float(fs))), 4)
     return out
 
 

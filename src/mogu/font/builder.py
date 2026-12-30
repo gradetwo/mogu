@@ -1386,8 +1386,8 @@ def _script_flavor_canonical_ir(
             profile = dict(SCRIPT_FALLBACK_PROFILES.get(sc, SCRIPT_FALLBACK_PROFILES["kai"]))
         except Exception:  # noqa: BLE001
             profile = {}
-    base_scale = float(profile.get("width_scale", {"kai": 0.92, "running": 0.88, "cursive": 0.84, "clerical": 0.96, "seal": 0.86}.get(sc, 0.92)))
-    tip_floor = float(profile.get("tip_floor", {"kai": 0.72, "running": 0.66, "cursive": 0.60, "clerical": 0.78, "seal": 0.88}.get(sc, 0.72)))
+    base_scale = float(profile.get("width_scale", {"kai": 0.92, "running": 0.88, "cursive": 0.84, "clerical": 0.96, "seal": 0.86, "shoujin": 0.46}.get(sc, 0.92)))
+    tip_floor = float(profile.get("tip_floor", {"kai": 0.72, "running": 0.66, "cursive": 0.60, "clerical": 0.78, "seal": 0.88, "shoujin": 0.42}.get(sc, 0.72)))
     out = dict(ir_doc)
     new_strokes: list[dict[str, Any]] = []
     for st in ir_doc.get("strokes") or []:

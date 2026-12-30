@@ -19,7 +19,7 @@
     "char": { "type": "string", "minLength": 1, "maxLength": 4 },
     "script": {
       "type": "string",
-      "enum": ["kai", "kaishu", "running", "xingshu", "clerical", "lishu", "seal", "zhuanshu", "cursive", "caoshu"]
+      "enum": ["kai", "kaishu", "shoujin", "running", "xingshu", "clerical", "lishu", "seal", "zhuanshu", "cursive", "caoshu"]
     },
     "variant": { "type": "string" },
     "em_size": { "const": 1000 },
@@ -85,6 +85,33 @@
           "nib_angle_deg": { "type": "number" },
           "nib_ar": { "type": "number", "minimum": 0.25, "maximum": 1.0 },
           "tilt_roll": { "type": "number" },
+          "dryness_profile": {
+            "type": "array",
+            "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+          },
+          "speed_profile": {
+            "type": "array",
+            "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+          },
+          "pressure_profile": {
+            "type": "array",
+            "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+          },
+          "brush_face_profile": {
+            "description": "Signed per-sample left/right brush-face bias (+ = left/侧锋偏左, 0 = 中锋).",
+            "type": "array",
+            "items": { "type": "number", "minimum": -1.0, "maximum": 1.0 }
+          },
+          "nib_flatness_profile": {
+            "type": "array",
+            "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+          },
+          "nib_angle_profile": {
+            "description": "Optional per-sample stroke/nib travel angle in degrees (0..360).",
+            "type": "array",
+            "items": { "type": "number", "minimum": 0.0, "maximum": 360.0 }
+          },
+          "flying_silk_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
           "identified": {
             "type": "object",
             "additionalProperties": { "type": "boolean" }
