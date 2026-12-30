@@ -597,6 +597,12 @@ def _dry_brush_band_strokes(
     press = _interp_profile(stroke.get("pressure_profile"), n, 0.7)
     env *= np.clip(0.84 + 0.30 * speed, 0.80, 1.16)
     env *= np.clip(1.08 - 0.30 * (press - 0.5), 0.80, 1.15)
+    # Consume measured edge_mode: dry/rough/feathered edges open the bristle
+    # channels further, crisp/smooth edges keep the ribbon tighter.
+    edge_mode = str(stroke.get("edge_mode") or "").strip().lower()
+    edge_gain = {"dry": 1.18, "rough": 1.12, "feathered": 1.06, "crisp": 0.94, "smooth": 0.88}
+    if edge_mode in edge_gain:
+        env *= edge_gain[edge_mode]
     env = np.clip(env, 0.0, 1.0)
     env = np.convolve(np.pad(env, (1, 1), mode="edge"), np.array([0.20, 0.60, 0.20]), mode="valid")
     if float(np.max(env)) < 0.18:

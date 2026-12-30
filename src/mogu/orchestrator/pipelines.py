@@ -2274,6 +2274,25 @@ def run_font_pipeline(
                 if rec_ir is not None and rec_stage is not None:
                     styled = rec_ir
             return styled
+
+        def _styled_l1_replacement(fb_doc: dict[str, Any], ch: str) -> tuple[dict[str, Any], bool]:
+            """Prepare a raw L1 fallback inserted as a PRIMARY glyph after QA/quarantine.
+
+            Builder's lazy fallback style transfer only covers glyphs selected through
+            ``fallback_glyphs``; a replacement placed directly into ``glyph_irs`` is a
+            primary candidate and would otherwise ship without style-fit.  Run the
+            same cached tier-3 style transfer + guard now so swapped-in glyphs keep
+            master style (and fall back to the raw L1 skeleton when transfer fails).
+            """
+            fb = json.loads(json.dumps(fb_doc))
+            if _tf_can_transfer:
+                try:
+                    styled = _builder_style_transfer(fb, ch, "tier3_l1_stylefit")
+                except Exception:  # noqa: BLE001 - additive; raw fallback still valid
+                    styled = None
+                if isinstance(styled, dict) and (styled.get("strokes") or []):
+                    return styled, True
+            return fb, False
         sm.transition(
             "outline_building",
             payload={
@@ -2397,7 +2416,8 @@ def run_font_pipeline(
                 for _qch in q_chars:
                     _fb = skeleton_fallback_irs.get(_qch)
                     if isinstance(_fb, dict):
-                        kept_irs.append(json.loads(json.dumps(_fb)))
+                        _fb_prepared, _ = _styled_l1_replacement(_fb, _qch)
+                        kept_irs.append(_fb_prepared)
                 kept_by_char: dict[str, list[dict[str, Any]]] = {}
                 for g_ir in kept_irs:
                     ch_k = str(g_ir.get("char") or "")
@@ -2424,6 +2444,8 @@ def run_font_pipeline(
                     decarve=decarve,
                     physics_prior=physics_prior,
                     style_pack=style_pack if isinstance(style_pack, dict) else None,
+                    style_program=style_program,
+                    style_transfer_fn=_builder_style_transfer if _tf_can_transfer else None,
                 )
                 glyph_irs = kept_irs
                 res = rebuilt
@@ -2532,11 +2554,17 @@ def run_font_pipeline(
                             _batch = _repairable[:_cap]
                             _batch_chars = {str(it.get("char")) for it in _batch}
                             _kept_irs: list[dict[str, Any]] = []
+                            _review_repair_styled: dict[str, bool] = {}
                             _replaced = 0
                             for _gir in glyph_irs:
                                 _gch = str(_gir.get("char") or "")
                                 if _gch in _batch_chars and _gch in skeleton_fallback_irs:
-                                    _kept_irs.append(json.loads(json.dumps(skeleton_fallback_irs[_gch])))
+                                    _fb_prepared, _fb_styled = _styled_l1_replacement(
+                                        skeleton_fallback_irs[_gch], _gch
+                                    )
+                                    _kept_irs.append(_fb_prepared)
+                                    if _fb_styled:
+                                        _review_repair_styled[_gch] = True
                                     _replaced += 1
                                 else:
                                     _kept_irs.append(_gir)
@@ -2558,6 +2586,7 @@ def run_font_pipeline(
                                 glyph_irs=_kept_irs,
                                 physics_prior=physics_prior,
                                 style_pack=style_pack if isinstance(style_pack, dict) else None,
+                                style_program=style_program,
                                 build_id=res.build_id,
                                 weight=weight,
                                 charset=charset,
@@ -2598,6 +2627,7 @@ def run_font_pipeline(
                                     "action": "l1_skeleton_fallback_rebuild",
                                     "flags_before": list(it.get("flags") or []),
                                     "repair_hints": list(it.get("repair_hints") or []),
+                                    "l1_style_transfer_applied": bool(_review_repair_styled.get(_ch, False)),
                                     "pass": _ar_pass + 1,
                                 }
                                 auto_repaired.append(_rec)

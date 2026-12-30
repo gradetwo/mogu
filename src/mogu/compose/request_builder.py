@@ -494,15 +494,78 @@ def convert_mogu_style_pack_to_yanshi_ir(
     mat_med = mat_section.get("median") if isinstance(mat_section.get("median"), dict) else {}
     mat_dist = mat_section.get("distribution") if isinstance(mat_section.get("distribution"), dict) else {}
     mat_n_eff = float(mat_section.get("n_eff", 0.0) or 0.0)
+    phys_mat = physics_prior.get("material") if isinstance(physics_prior, dict) and isinstance(physics_prior.get("material"), dict) else {}
+
+    def _stat_value(raw: Any) -> tuple[float | None, float]:
+        """Return (median, n_eff) from a robust summary dict or scalar."""
+        if isinstance(raw, dict):
+            val = raw.get("median")
+            try:
+                n_val = float(raw.get("n_eff", raw.get("n", 0.0)) or 0.0)
+            except (TypeError, ValueError):
+                n_val = 0.0
+            try:
+                fval = float(val) if val is not None else None
+            except (TypeError, ValueError):
+                fval = None
+            return (fval if fval is not None and math.isfinite(fval) else None), n_val
+        try:
+            fval = float(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            fval = None
+        return (fval if fval is not None and math.isfinite(fval) else None), 0.0
+
+    # Style-pack material.median is frequently empty (0/33 real L2 packs in our
+    # corpus) even when the physics prior measured real material constants on the
+    # same master's strokes.  Use the measured physics material as fallback rather
+    # than silently shipping hardcoded defaults to yanshi.
+    phys_material_n = 0.0
+    for _pm_val in phys_mat.values():
+        _pm_m, _pm_n = _stat_value(_pm_val)
+        if _pm_m is not None:
+            phys_material_n = max(phys_material_n, _pm_n)
+    if mat_n_eff <= 0.0 and phys_material_n > 0.0:
+        mat_n_eff = phys_material_n
 
     def _mf(key: str, default: float) -> float:
-        v = mat_med.get(key, default)
+        for _src in (mat_med, phys_mat):
+            if not isinstance(_src, dict) or key not in _src:
+                continue
+            fval, _n = _stat_value(_src.get(key))
+            if fval is not None:
+                return fval
         try:
-            return float(v)
+            return float(default)
         except (TypeError, ValueError):
             return float(default)
 
-    phys_mat = physics_prior.get("material") if isinstance(physics_prior, dict) and isinstance(physics_prior.get("material"), dict) else {}
+    _kind_tokens_for_nib = (sp.get("style_tokens") or {}).get("by_stroke_kind") if isinstance(sp.get("style_tokens"), dict) else None
+
+    def _weighted_kind_nib(src_key: str, valid_range: tuple[float, float]) -> float | None:
+        num = den = 0.0
+        if not isinstance(_kind_tokens_for_nib, dict):
+            return None
+        for _raw_k in _kind_tokens_for_nib.values():
+            if not isinstance(_raw_k, dict):
+                continue
+            raw_stat = _raw_k.get(src_key)
+            if isinstance(raw_stat, dict):
+                try:
+                    if float(raw_stat.get("identified_rate", 1.0) or 0.0) <= 0.0:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            fval, _n = _stat_value(raw_stat)
+            if fval is None or not (valid_range[0] <= fval <= valid_range[1]):
+                continue
+            try:
+                wk = float(_raw_k.get("n_eff") or _raw_k.get("n") or 1.0)
+            except (TypeError, ValueError):
+                wk = 1.0
+            wk = max(1.0, wk)
+            num += fval * wk
+            den += wk
+        return (num / den) if den > 0.0 else None
     phys_brush_dist = phys_mat.get("brush_names") if isinstance(phys_mat.get("brush_names"), dict) else {}
     brush_src = mat_dist.get("brush_name") or phys_brush_dist
     if isinstance(brush_src, dict) and brush_src and any(isinstance(v, dict) for v in brush_src.values()):
@@ -573,6 +636,18 @@ def convert_mogu_style_pack_to_yanshi_ir(
     dry_pe = _pe_mean("partial_dryness_mean")
     if dry_pe is not None:
         dry_crisp_prior = max(dry_crisp_prior, min(1.0, max(0.0, dry_pe)))
+    _fitted_nib_angle = _mf("fitted_nib_angle_deg", float("nan"))
+    if not math.isfinite(_fitted_nib_angle):
+        _fitted_nib_angle = _mf("nib_angle_deg", float("nan"))
+    if not math.isfinite(_fitted_nib_angle):
+        _fallback_nib_angle = _weighted_kind_nib("nib_angle_deg", (0.0, 180.0))
+        _fitted_nib_angle = _fallback_nib_angle if _fallback_nib_angle is not None else float("nan")
+    _fitted_nib_ar = _mf("fitted_nib_ar", float("nan"))
+    if not math.isfinite(_fitted_nib_ar):
+        _fitted_nib_ar = _mf("nib_ar", float("nan"))
+    if not math.isfinite(_fitted_nib_ar) or not (0.25 <= _fitted_nib_ar <= 1.0):
+        _fallback_nib_ar = _weighted_kind_nib("nib_ar", (0.25, 1.0))
+        _fitted_nib_ar = _fallback_nib_ar if _fallback_nib_ar is not None else float("nan")
     material: dict[str, Any] = {
         "fitted_material": {
             "brush_name": brush_name,
@@ -584,11 +659,9 @@ def convert_mogu_style_pack_to_yanshi_ir(
             "belly_ink": min(0.95, max(0.20, _mf("belly_ink", 0.72))),
             "size_scale": min(2.2, max(0.5, _mf("size_scale", 1.0))),
         },
-        "fitted_nib_angle_deg": float(mat_med["fitted_nib_angle_deg"])
-        if mat_med.get("fitted_nib_angle_deg") is not None
-        else None,
-        "fitted_nib_ar": normalize_nib_ar(float(mat_med["fitted_nib_ar"]))[0]
-        if mat_med.get("fitted_nib_ar") is not None
+        "fitted_nib_angle_deg": round(float(_fitted_nib_angle), 4) if math.isfinite(_fitted_nib_angle) else None,
+        "fitted_nib_ar": normalize_nib_ar(float(_fitted_nib_ar))[0]
+        if math.isfinite(_fitted_nib_ar) and 0.25 <= _fitted_nib_ar <= 1.0
         else None,
         "side_brush_ratio": side_brush_prior,
         "confidence": min(1.0, max(0.0, mat_n_eff / (mat_n_eff + 3.0))) if mat_n_eff > 0 else 0.0,
@@ -615,15 +688,34 @@ def convert_mogu_style_pack_to_yanshi_ir(
             "length_em": _robust_stat(raw.get("length_em")),
             "nib_angle_deg": nib_angle,
             "nib_ar": nib_ar,
-            "dominant_entry_style": phys_entry or _domain_dominant_style(
-                _preferred_style_dist(raw, "entry_style"), _ENTRY_STYLE_MAP, _ENTRY_STYLE_VALID, "default",
-                fallback=partial_ev.get("entry_style_counts") if isinstance(partial_ev, dict) else None,
+            # Per-kind measured L2 style wins; physics/partial/global priors only
+            # fill gaps.  Previously a trustworthy global physics style overwrote
+            # every kind's own entry/exit/corner distribution.
+            "dominant_entry_style": (
+                _domain_dominant_style(
+                    _preferred_style_dist(raw, "entry_style"), _ENTRY_STYLE_MAP, _ENTRY_STYLE_VALID, "",
+                )
+                or (_ENTRY_STYLE_MAP.get(str(phys_entry), str(phys_entry)) if phys_entry else None)
+                or _domain_dominant_style(
+                    None, _ENTRY_STYLE_MAP, _ENTRY_STYLE_VALID, "default",
+                    fallback=partial_ev.get("entry_style_counts") if isinstance(partial_ev, dict) else None,
+                )
             ),
-            "dominant_exit_style": phys_exit or _domain_dominant_style(
-                _preferred_style_dist(raw, "exit_style"), _EXIT_STYLE_MAP, _EXIT_STYLE_VALID, "default",
-                fallback=partial_ev.get("exit_style_counts") if isinstance(partial_ev, dict) else None,
+            "dominant_exit_style": (
+                _domain_dominant_style(
+                    _preferred_style_dist(raw, "exit_style"), _EXIT_STYLE_MAP, _EXIT_STYLE_VALID, "",
+                )
+                or (_EXIT_STYLE_MAP.get(str(phys_exit), str(phys_exit)) if phys_exit else None)
+                or _domain_dominant_style(
+                    None, _EXIT_STYLE_MAP, _EXIT_STYLE_VALID, "default",
+                    fallback=partial_ev.get("exit_style_counts") if isinstance(partial_ev, dict) else None,
+                )
             ),
-            "dominant_corner_style": phys_corner or _map_style_label(raw.get("corner_style"), _CORNER_STYLE_MAP, "round"),
+            "dominant_corner_style": (
+                _map_style_label(raw.get("corner_style"), _CORNER_STYLE_MAP, "")
+                or phys_corner
+                or "round"
+            ),
             "dominant_edge_mode": _dominant_label(raw.get("edge_mode"), "smooth"),
             "chord_angle_deg": _robust_stat(raw.get("chord_angle_deg")),
             "arc_chord_ratio": _robust_stat(raw.get("arc_chord_ratio")),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -1354,7 +1355,13 @@ def _load_script_stroke_stats(cfg: MoguConfig, script: str | None) -> dict[str, 
     return None
 
 
-def _apply_script_geometry_to_ir(ir_doc: dict[str, Any], profile: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+def _apply_script_geometry_to_ir(
+    ir_doc: dict[str, Any],
+    profile: dict[str, Any],
+    *,
+    apply_script_width_scale: bool = True,
+    apply_aspect_force: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Apply script geometry grammar to a GlyphIR without adding non-schema keys."""
     try:
         from mogu.stats.script_grammar import apply_script_geometry_grammar
@@ -1363,11 +1370,17 @@ def _apply_script_geometry_to_ir(ir_doc: dict[str, Any], profile: dict[str, Any]
             "char": str(ir_doc.get("char") or ""),
             "script": str(ir_doc.get("script") or profile.get("script") or "kai"),
             "source": "assembled",
-            "strokes": ir_doc.get("strokes") or [],
-            "layout": (ir_doc.get("metrics") or {}).get("layout") or {},
+            "strokes": copy.deepcopy(ir_doc.get("strokes") or []),
+            "layout": copy.deepcopy((ir_doc.get("metrics") or {}).get("layout") or {}),
             "evidence": {},
         }
-        apply_script_geometry_grammar(tmp, profile=profile, force=True)
+        apply_script_geometry_grammar(
+            tmp,
+            profile=profile,
+            force=True,
+            apply_script_width_scale=apply_script_width_scale,
+            apply_aspect_force=apply_aspect_force,
+        )
         ir_doc = dict(ir_doc)
         ir_doc["strokes"] = tmp["strokes"]
         if tmp.get("layout"):
@@ -1883,6 +1896,7 @@ def build_ttf_font(
     allowed_chars = _resolve_charset_filter(charset)
     brush_prior: dict[str, Any] | None = None
     brush_prior_manifest: dict[str, Any] = {"applied": False}
+    synthetic_geometry_manifest: dict[str, Any] = {"applied": False}
     style_program_manifest: dict[str, Any] = {
         "available": bool(isinstance(style_program, dict) and style_program),
         "compiled": False,
@@ -1980,6 +1994,87 @@ def build_ttf_font(
                     style_program_manifest["shrinkage_alpha"] = _prog_for_prior.get("shrinkage_alpha")
             except Exception as exc:  # noqa: BLE001
                 logger.debug("style_program merge skipped: %s", exc)
+        # Raw synthetic L1-category primary glyphs (and the fallback copies passed
+        # to the builder) previously skipped the live master style-pack geometry
+        # profile: only canonical fallbacks received aspect/zhonggong/tilt from
+        # the master pack, so full-charset L1 fill used category-wide proportions.
+        # Apply the measured profile once to still-unstyled synthetic L1 IRs;
+        # style-fit-transferred glyphs already target the master and are untouched.
+        if isinstance(_sp_for_prior, dict) and _sp_for_prior and isinstance(_sp_for_prior.get("style_tokens"), dict):
+            try:
+                from mogu.stats.script_grammar import profile_from_style_pack
+
+                _syn_profile = profile_from_style_pack(_sp_for_prior, _sc_for_prior)
+
+                def _is_raw_synthetic_l1(_ir: Any) -> bool:
+                    if not isinstance(_ir, dict):
+                        return False
+                    _prov = _ir.get("provenance") if isinstance(_ir.get("provenance"), dict) else {}
+                    if str(_prov.get("generated_from") or "") != "mogu_l1_category_skeleton":
+                        return False
+                    if _prov.get("borrowed_from_master"):
+                        return False
+                    if _prov.get("style_transfer_strength") is not None:
+                        return False
+                    if str(_prov.get("provenance_grade") or "synthetic") not in ("synthetic", "generated", ""):
+                        return False
+                    return True
+
+                def _apply_raw_l1_geometry(_irs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+                    _out: list[dict[str, Any]] = []
+                    _n = 0
+                    for _ir in _irs:
+                        if not _is_raw_synthetic_l1(_ir):
+                            _out.append(_ir)
+                            continue
+                        _ch = str(_ir.get("char") or "")
+                        if allowed_chars is not None and _ch not in allowed_chars:
+                            _out.append(_ir)
+                            continue
+                        _new_ir, _gram = _apply_script_geometry_to_ir(
+                            _ir,
+                            _syn_profile,
+                            apply_script_width_scale=False,
+                            apply_aspect_force=False,
+                        )
+                        if _gram:
+                            _prov = dict(_new_ir.get("provenance") or {})
+                            _prov["raw_synthetic_geometry_grammar"] = _gram
+                            _new_ir["provenance"] = _prov
+                            _n += 1
+                        _out.append(_new_ir)
+                    return _out, _n
+
+                glyph_irs, _syn_geom_n_primary = _apply_raw_l1_geometry(glyph_irs)
+                _syn_geom_n_alt = 0
+                if alt_glyph_irs:
+                    _alt_items = list(alt_glyph_irs.items())
+                    _alt_irs2, _syn_geom_n_alt = _apply_raw_l1_geometry([v for _, v in _alt_items])
+                    alt_glyph_irs = {k: v for (k, _), v in zip(_alt_items, _alt_irs2)}
+                _syn_geom_n_fb = 0
+                if fallback_glyph_irs:
+                    _fb_keys = list(fallback_glyph_irs.keys())
+                    _fb_irs2, _syn_geom_n_fb = _apply_raw_l1_geometry([fallback_glyph_irs[k] for k in _fb_keys])
+                    fallback_glyph_irs = {k: v for k, v in zip(_fb_keys, _fb_irs2)}
+                _syn_total = _syn_geom_n_primary + _syn_geom_n_alt + _syn_geom_n_fb
+                synthetic_geometry_manifest = {
+                    "applied": bool(_syn_total > 0),
+                    "script": _sc_for_prior,
+                    "glyphs": _syn_total,
+                    "primary_glyphs": _syn_geom_n_primary,
+                    "alternate_glyphs": _syn_geom_n_alt,
+                    "fallback_glyphs": _syn_geom_n_fb,
+                    "profile": {
+                        "source": "style_pack",
+                        "aspect_target": _syn_profile.get("aspect_target"),
+                        "zhonggong": _syn_profile.get("zhonggong"),
+                        "tilt_deg": _syn_profile.get("tilt_deg"),
+                        "mean_width_em": _syn_profile.get("mean_width_em"),
+                        "thick_thin_ratio": _syn_profile.get("thick_thin_ratio"),
+                    },
+                }
+            except Exception as exc:  # noqa: BLE001 - geometry prior is additive
+                logger.debug("raw synthetic L1 geometry prior skipped: %s", exc)
         brush_prior = derive_brush_prior(_sp_for_prior, cfg.paths.layer1_dir, _sc_for_prior)
         glyph_irs = apply_brush_prior_to_glyph_irs(glyph_irs, brush_prior, allowed_chars)
         if alt_glyph_irs:
@@ -3511,6 +3606,7 @@ def build_ttf_font(
         "fallback_glyphs": fallback_glyphs,
         "fallback_style_transfer_stats": fallback_style_transfer_stats,
         "brush_prior_injection": brush_prior_manifest,
+        "synthetic_geometry_prior": synthetic_geometry_manifest,
         "style_program": style_program_manifest,
         "duplicate_glyphs": duplicate_glyphs,
         "warnings": build_warnings,

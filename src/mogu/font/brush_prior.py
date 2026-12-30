@@ -475,7 +475,12 @@ def _kind_prior(
         l2_adv = _lookup_kind(l2_adv_kinds, kind)
     logw: list[float] = []
     asym: list[float] = []
-    for key, dest in (("log_width_legendre", logw), ("asymmetry_legendre", asym)):
+    curv: list[float] = []
+    for key, dest in (
+        ("log_width_legendre", logw),
+        ("asymmetry_legendre", asym),
+        ("curvature_legendre", curv),
+    ):
         coeffs = _legendre_medians(l2_adv if isinstance(l2_adv, dict) else None, key)
         if not coeffs:
             raw = adv.get(key)
@@ -484,6 +489,11 @@ def _kind_prior(
                     m = _median(item)
                     coeffs.append(float(m) if m is not None else 0.0)
         dest.extend(coeffs)
+    arc_val = _median(tok.get("arc_chord_ratio"))
+    if arc_val is None:
+        arc_val = _median(st.get("arc_chord_ratio"))
+    if arc_val is not None and not (1.0 <= arc_val <= 1.8):
+        arc_val = None
     width_med = _median(tok.get("width_mean_em"))
     if width_med is None:
         width_med = _median(st.get("width_mean_em"))
@@ -543,6 +553,8 @@ def _kind_prior(
         ),
         "logw": logw if len(logw) == 5 else [],
         "asym": asym if len(asym) == 5 else [],
+        "curv": curv if len(curv) == 5 else [],
+        "arc_chord_ratio": round(float(arc_val), 4) if arc_val is not None else None,
     }
 
 
@@ -738,6 +750,105 @@ def _is_synthetic_unstyled_stroke(st: dict[str, Any]) -> bool:
     return isinstance(ws, list) and len(ws) >= 2
 
 
+def _arc_chord_ratio_of(pts: np.ndarray) -> float:
+    if pts.ndim != 2 or pts.shape[0] < 2:
+        return 1.0
+    seg = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
+    length = float(np.sum(seg))
+    chord = float(np.hypot(pts[-1, 0] - pts[0, 0], pts[-1, 1] - pts[0, 1]))
+    if chord <= 1e-6:
+        return 1.0
+    return max(1.0, length / chord)
+
+
+def _curvature_prior_sign(coeffs: list[float]) -> float:
+    """Sign of the measured mid-stroke curvature Legendre prior (-1/0/+1)."""
+    if len(coeffs) < 5:
+        return 0.0
+    # Evaluate at the early-stroke quarter point (t=0.25 -> x=-0.5); at the exact
+    # midpoint all odd Legendre terms vanish, so a tilted-curvature prior would be
+    # misread as zero.  Basis values P_k(-0.5) for k=0..4:
+    basis = (1.0, -0.5, -0.125, 0.4375, 0.2890625)
+    acc = 0.0
+    for k in range(5):
+        acc += float(coeffs[k]) * float(_LEGENDRE_DAMP[k]) / float(2 * k + 1) * basis[k]
+    if not math.isfinite(acc) or abs(acc) < 0.015:
+        return 0.0
+    return 1.0 if acc > 0.0 else -1.0
+
+
+def _bow_centerline_to_arc_ratio(
+    pts: np.ndarray,
+    target_ratio: float | None,
+    *,
+    curvature_sign: float = 0.0,
+    strength: float = 0.65,
+    max_ratio: float = 1.35,
+) -> tuple[np.ndarray, float | None]:
+    """Bow a synthetic centerline toward the master's measured arc/chord ratio.
+
+    Endpoints stay fixed and the bow direction follows the stroke's existing sag
+    (or, when the canonical stroke is perfectly straight, the sign of the measured
+    curvature Legendre prior).  Never straightens an already curvier stroke.
+    """
+    if pts.ndim != 2 or pts.shape[0] < 3 or target_ratio is None:
+        return pts, None
+    try:
+        target = float(target_ratio)
+    except (TypeError, ValueError):
+        return pts, None
+    if not math.isfinite(target) or target <= 1.0:
+        return pts, None
+    cur = _arc_chord_ratio_of(pts)
+    if target <= cur + 0.008:
+        return pts, None
+    chord_vec = pts[-1] - pts[0]
+    chord = float(np.hypot(chord_vec[0], chord_vec[1]))
+    if chord <= 1e-6:
+        return pts, None
+    rel = pts - pts[0]
+    cross = chord_vec[0] * rel[:, 1] - chord_vec[1] * rel[:, 0]
+    sag = float(np.mean(cross)) / (chord * chord)
+    if abs(sag) >= 0.008:
+        sign = 1.0 if sag > 0.0 else -1.0
+    elif abs(curvature_sign) > 0.0:
+        sign = 1.0 if curvature_sign > 0.0 else -1.0
+    else:
+        return pts, None
+    target_eff = cur + strength * (min(target, cur * (1.0 + 0.35 * (max_ratio - 1.0) / 0.35), max_ratio) - cur)
+    target_eff = min(float(target_eff), float(max_ratio))
+    if target_eff <= cur + 0.004:
+        return pts, None
+    seg = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
+    cum = np.concatenate([[0.0], np.cumsum(seg)])
+    total = float(cum[-1])
+    if total <= 1e-6:
+        return pts, None
+    t = cum / total
+    ux, uy = chord_vec[0] / chord, chord_vec[1] / chord
+    perp = np.array([-uy, ux], dtype=np.float64)
+    profile = 4.0 * t * (1.0 - t)
+
+    def _build(amp: float) -> np.ndarray:
+        return pts + (sign * amp * profile)[:, None] * perp[None, :]
+
+    lo_a, hi_a = 0.0, 0.18 * chord
+    if _arc_chord_ratio_of(_build(hi_a)) < target_eff:
+        amp = hi_a
+    else:
+        for _ in range(18):
+            mid = 0.5 * (lo_a + hi_a)
+            if _arc_chord_ratio_of(_build(mid)) < target_eff:
+                lo_a = mid
+            else:
+                hi_a = mid
+        amp = 0.5 * (lo_a + hi_a)
+    new_pts = _build(amp)
+    new_pts[:, 0] = np.clip(new_pts[:, 0], 20.0, 980.0)
+    new_pts[:, 1] = np.clip(new_pts[:, 1], 20.0, 980.0)
+    return new_pts, _arc_chord_ratio_of(new_pts)
+
+
 def apply_brush_prior_to_glyph_irs(
     glyph_irs: list[dict[str, Any]],
     prior: dict[str, Any] | None,
@@ -872,7 +983,7 @@ def apply_brush_prior_to_glyph_irs(
             if base.size < 2 or not np.all(np.isfinite(base)):
                 new_strokes.append(st)
                 continue
-            pts = st.get("centerline_em") or st.get("centerline") or []
+            pts = st.get("centerline_em") or st.get("centerline_mean_em") or st.get("centerline") or []
             n = len(pts) if isinstance(pts, list) and len(pts) >= 2 else int(base.size)
             n = max(2, min(n, 64))
             if base.size != n:
@@ -928,6 +1039,36 @@ def apply_brush_prior_to_glyph_irs(
             wl = np.maximum(1.0, wl)
             wr = np.maximum(1.0, wr)
             new_st = dict(st)
+            # Centerline curvature / arc-chord prior: L1/canonical skeletons are
+            # nearly straight or bear another script's bow.  Consume the master's
+            # measured arc_chord_ratio (bounded, endpoint-preserving) and use the
+            # curvature Legendre prior as the orientation prior for straight strokes.
+            _curv_sign = _curvature_prior_sign(kp.get("curv") or [])
+            _arc_tgt = kp.get("arc_chord_ratio")
+            if _arc_tgt is not None and isinstance(pts, list) and len(pts) >= 3:
+                _cl_key = (
+                    "centerline_em"
+                    if "centerline_em" in st
+                    else ("centerline_mean_em" if "centerline_mean_em" in st else "centerline")
+                )
+                try:
+                    _cl_arr = np.asarray(pts, dtype=np.float64)
+                    if _cl_arr.ndim == 2 and _cl_arr.shape[0] >= 3 and _cl_arr.shape[1] >= 2:
+                        _arc_before = _arc_chord_ratio_of(_cl_arr[:, :2])
+                        _cl_bowed, _arc_after = _bow_centerline_to_arc_ratio(
+                            _cl_arr[:, :2], _arc_tgt, curvature_sign=_curv_sign,
+                        )
+                        if _arc_after is not None:
+                            new_st[_cl_key] = [
+                                [round(float(x), 2), round(float(y), 2)] for x, y in _cl_bowed
+                            ]
+                            new_st["arc_chord_ratio_before"] = round(float(_arc_before), 4)
+                            new_st["arc_chord_ratio_after"] = round(float(_arc_after), 4)
+                            new_st["arc_chord_prior"] = round(float(_arc_tgt), 4)
+                            if _curv_sign != 0.0:
+                                new_st["curvature_prior_sign"] = int(_curv_sign)
+                except (TypeError, ValueError):
+                    pass
             new_st["widths_em"] = [round(float(v), 2) for v in total]
             new_st["width_left_em"] = [round(float(v), 2) for v in wl]
             new_st["width_right_em"] = [round(float(v), 2) for v in wr]
