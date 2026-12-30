@@ -1813,18 +1813,10 @@ def build_ttf_font(
     _chisel_tag = f":ch{canonical_sha256(chisel_cfg)[:8]}" if chisel_cfg is not None else ""
     _decarve_tag = f":dc{canonical_sha256(decarve_cfg)[:8]}" if decarve_cfg is not None else ""
 
-    glyph_irs = inject_physics_prior_tips(glyph_irs, physics_prior)
-    if alt_glyph_irs:
-        alt_glyph_irs = {
-            ch_k: inject_physics_prior_tips([ir], physics_prior)[0]
-            for ch_k, ir in alt_glyph_irs.items()
-        }
-    if fallback_glyph_irs:
-        fallback_glyph_irs = {
-            str(ch_k): inject_physics_prior_tips([ir], physics_prior)[0]
-            for ch_k, ir in fallback_glyph_irs.items()
-            if isinstance(ir, dict) and len(str(ch_k)) == 1
-        }
+    # Inject measured brush priors BEFORE physics-prior tip micro-contours:
+    # inject_physics_prior_tips() sets entry_style/exit_style on every stroke, and
+    # apply_brush_prior_to_glyph_irs() intentionally skips styled strokes.  Running
+    # tips first silently disabled brush-prior injection (0 glyphs injected).
     # L1 skeleton / canonical fallback IRs only carry uniform widths and no terminal
     # styles.  Inject measured per-kind width/asymmetry profiles and entry/exit styles
     # from the real L1 stats + (master or aggregated same-script) L2 style pack so
@@ -1975,6 +1967,21 @@ def build_ttf_font(
         brush_prior_manifest = {
             "applied": False,
             "error": f"{type(exc).__name__}: {exc}",
+        }
+    # After brush priors have shaped synthetic strokes, fill 2.1 tip micro-contours.
+    # inject_physics_prior_tips uses setdefault for entry/exit styles, so measured
+    # brush-prior styles are preserved while missing tip micro-contours are filled.
+    glyph_irs = inject_physics_prior_tips(glyph_irs, physics_prior)
+    if alt_glyph_irs:
+        alt_glyph_irs = {
+            ch_k: inject_physics_prior_tips([ir], physics_prior)[0]
+            for ch_k, ir in alt_glyph_irs.items()
+        }
+    if fallback_glyph_irs:
+        fallback_glyph_irs = {
+            str(ch_k): inject_physics_prior_tips([ir], physics_prior)[0]
+            for ch_k, ir in fallback_glyph_irs.items()
+            if isinstance(ir, dict) and len(str(ch_k)) == 1
         }
     _style_descs = [d for d in (glyph_style_descriptor(g) for g in glyph_irs) if d is not None]
     style_centroid = _style_centroid(_style_descs)
