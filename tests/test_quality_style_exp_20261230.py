@@ -220,3 +220,106 @@ def test_bridge_preserves_ink_face_state_and_calibrates_profile():
     assert all(-1.0 <= float(v) <= 1.0 for v in prof)
     # Widths are symmetric, but the measured ink side-brush offset must reach the profile.
     assert sum(prof) / len(prof) < -0.01
+
+
+def test_category_font_style_pack_aggregates_per_kind_brush_stats(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from mogu.font.brush_prior import load_style_pack_for_font
+
+    layer2 = tmp_path / "layer2"
+    for mid, n, dry, face in (
+        ("m_a_running", 3.0, 0.04, {"cefeng": 0.2, "zhongfeng": 0.8}),
+        ("m_b_running", 1.0, 0.12, {"cefeng": 0.6, "zhongfeng": 0.4}),
+    ):
+        d = layer2 / mid
+        d.mkdir(parents=True)
+        pack = {
+            "master_id": mid,
+            "scripts": ["running"],
+            "sample_size": n,
+            "effective_sample_size": n,
+            "style_tokens": {
+                "by_stroke_kind": {
+                    "heng": {
+                        "entry_style": {"lufeng": 1.0},
+                        "exit_style": {"chufeng": 1.0},
+                        "width_mean_em": {"median": 0.08},
+                        "entry_width_ratio": {"median": 0.5},
+                        "exit_width_ratio": {"median": 0.4},
+                        "dryness_mean": {"median": dry},
+                        "flying_silk_strength": {"median": dry / 2.0},
+                        "face_state": face,
+                    }
+                }
+            },
+        }
+        (d / "style_pack.json").write_text(json.dumps(pack), encoding="utf-8")
+    cfg = SimpleNamespace(paths=SimpleNamespace(layer2_dir=layer2))
+    agg = load_style_pack_for_font(cfg, "unattributed_running", "running")
+    heng = agg["style_tokens"]["by_stroke_kind"]["heng"]
+    assert abs(heng["dryness_mean"]["median"] - 0.06) < 1e-6  # 3:1 weighted
+    assert abs(heng["flying_silk_strength"]["median"] - 0.03) < 1e-6
+    assert heng["face_state"]["cefeng"] == 0.3
+    assert heng["face_state"]["zhongfeng"] == 0.7
+    assert abs(heng["entry_width_ratio"]["median"] - 0.5) < 1e-6
+
+
+def test_stage2_reverse_flips_all_face_asymmetry_fields_and_profile():
+    from mogu.corpus.stage2 import _reverse_stroke
+    st = {
+        "entry_pt": [0, 0], "exit_pt": [10, 0],
+        "face_asymmetry": 0.12, "face_ink_asymmetry": 0.12, "face_width_asymmetry": 0.04,
+        "brush_face_profile": [0.1, 0.2, 0.3],
+    }
+    rv = _reverse_stroke(st)
+    assert rv["face_asymmetry"] == -0.12
+    assert rv["face_ink_asymmetry"] == -0.12
+    assert rv["face_width_asymmetry"] == -0.04
+    assert rv["brush_face_profile"] == [-0.3, -0.2, -0.1]
+
+
+def test_brush_prior_global_dry_silk_falls_back_to_per_kind(tmp_path):
+    from mogu.font.brush_prior import derive_brush_prior
+    pack = {
+        "style_tokens": {
+            "by_stroke_kind": {
+                "heng": {"dryness_mean": {"median": 0.12}, "flying_silk_strength": {"median": 0.04}},
+                "shu": {"dryness_mean": {"median": 0.08}, "flying_silk_strength": {"median": 0.02}},
+            }
+        }
+    }
+    prior = derive_brush_prior(pack, tmp_path, "running")
+    assert abs(prior["dryness_mean"] - 0.10) < 1e-6
+    assert abs(prior["flying_silk_mean"] - 0.03) < 1e-6
+    assert prior["by_kind"]["heng"]["dryness_mean"] == 0.12
+
+
+def test_request_builder_consumes_l2_per_kind_face_and_dry():
+    from mogu.compose.request_builder import convert_mogu_style_pack_to_yanshi_ir
+    pack = {
+        "master_id": "m_test_running",
+        "scripts": ["running"],
+        "effective_sample_size": 10,
+        "sample_size": 10,
+        "style_tokens": {
+            "global": {},
+            "by_stroke_kind": {
+                "heng": {
+                    "n": 20,
+                    "n_eff": 8,
+                    "width_mean_em": {"median": 80},
+                    "dryness_mean": {"median": 0.4, "mad": 0, "q10": 0.2, "q90": 0.6, "sample_count": 20, "n_eff": 8},
+                    "face_state": {"zhongfeng": 0.75, "cefeng": 0.25},
+                }
+            },
+        },
+        "material": {"n_eff": 10, "median": {"dry_edge_crispness": 0.2}},
+    }
+    ir = convert_mogu_style_pack_to_yanshi_ir(pack, master_id="m_test_running", script="running")
+    assert ir is not None
+    assert abs(ir["material"]["side_brush_ratio"] - 0.25) < 1e-6
+    assert abs(ir["material"]["fitted_material"]["dry_edge_crispness"] - 0.4) < 1e-6
+    # Request must keep yanshi's strict per-kind schema (no unknown keys).
+    assert "face_state" not in ir["stroke_kind_distributions"]["heng"]
+    assert "dryness_mean" not in ir["stroke_kind_distributions"]["heng"]

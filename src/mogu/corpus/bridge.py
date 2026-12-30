@@ -425,10 +425,14 @@ def _stroke_ir(stroke: dict[str, Any], index: int) -> dict[str, Any] | None:
     if "nib_flatness_profile" not in out and isinstance(out.get("nib_ar"), (int, float)):
         flat = max(0.0, min(1.0, 1.0 - float(out["nib_ar"])))
         out["nib_flatness_profile"] = [round(flat, 4)] * len(pts)
-    # Copy explicit flying-silk strength when upstream measured it.
+    # Copy explicit flying-silk strength and scalar dryness when upstream measured
+    # them (even if the per-sample profile was unavailable on a short stroke).
     fs = stroke.get("flying_silk_strength")
     if isinstance(fs, (int, float)) and not isinstance(fs, bool) and math.isfinite(float(fs)):
         out["flying_silk_strength"] = round(max(0.0, min(1.0, float(fs))), 4)
+    dm = stroke.get("dryness_mean")
+    if isinstance(dm, (int, float)) and not isinstance(dm, bool) and math.isfinite(float(dm)):
+        out["dryness_mean"] = round(max(0.0, min(1.0, float(dm))), 4)
     return out
 
 

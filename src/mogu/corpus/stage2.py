@@ -173,8 +173,16 @@ def _reverse_stroke(stroke: dict[str, Any]) -> dict[str, Any]:
         out["entry_width_ratio"], out["exit_width_ratio"] = (
             out.get("exit_width_ratio"), out.get("entry_width_ratio")
         )
-    if isinstance(out.get("face_asymmetry"), (int, float)) and not isinstance(out.get("face_asymmetry"), bool):
-        out["face_asymmetry"] = -float(out["face_asymmetry"])
+    for face_key in ("face_asymmetry", "face_ink_asymmetry", "face_width_asymmetry"):
+        fv = out.get(face_key)
+        if isinstance(fv, (int, float)) and not isinstance(fv, bool):
+            out[face_key] = -float(fv)
+    bfp = out.get("brush_face_profile")
+    if isinstance(bfp, list):
+        out["brush_face_profile"] = [
+            -float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else v
+            for v in reversed(bfp)
+        ]
     rl = stroke.get("r_left_mean")
     rr = stroke.get("r_right_mean")
     if rl is not None or rr is not None:

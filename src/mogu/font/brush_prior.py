@@ -131,7 +131,13 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
         for kind, tok in by_kind.items():
             if not isinstance(tok, dict):
                 continue
-            acc = kind_acc.setdefault(str(kind), {"w_entry": [], "w_exit": [], "width": [], "thick": []})
+            acc = kind_acc.setdefault(
+                str(kind),
+                {
+                    "w_entry": [], "w_exit": [], "width": [], "thick": [],
+                    "ewr": [], "xwr": [], "dry": [], "silk": [], "face": [],
+                },
+            )
             w = n / total
             ent = tok.get("entry_style") if isinstance(tok.get("entry_style"), dict) else {}
             ext = tok.get("exit_style") if isinstance(tok.get("exit_style"), dict) else {}
@@ -139,12 +145,20 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                 acc["w_entry"].append((ent, w))
             if ext:
                 acc["w_exit"].append((ext, w))
-            wm = _median(tok.get("width_mean_em"))
-            if wm is not None:
-                acc["width"].append((wm, w))
-            tt = _median(tok.get("thick_thin_ratio"))
-            if tt is not None:
-                acc["thick"].append((tt, w))
+            for field, key in (
+                ("width_mean_em", "width"),
+                ("thick_thin_ratio", "thick"),
+                ("entry_width_ratio", "ewr"),
+                ("exit_width_ratio", "xwr"),
+                ("dryness_mean", "dry"),
+                ("flying_silk_strength", "silk"),
+            ):
+                val = _median(tok.get(field))
+                if val is not None:
+                    acc[key].append((val, w))
+            fs = tok.get("face_state")
+            if isinstance(fs, dict) and fs:
+                acc["face"].append((fs, w))
     for kind, acc in kind_acc.items():
         tok_out: dict[str, Any] = {"n": next((int(d.get("sample_size") or 0) for d, _ in packs), 0)}
         for field, key in (("entry_style", "w_entry"), ("exit_style", "w_exit")):
@@ -160,12 +174,38 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
             if merged:
                 s = sum(merged.values())
                 tok_out[field] = {k: round(v / s, 4) for k, v in sorted(merged.items())} if s > 0 else merged
-        for field, key in (("width_mean_em", "width"), ("thick_thin_ratio", "thick")):
+        for field, key in (
+            ("width_mean_em", "width"),
+            ("thick_thin_ratio", "thick"),
+            ("entry_width_ratio", "ewr"),
+            ("exit_width_ratio", "xwr"),
+            ("dryness_mean", "dry"),
+            ("flying_silk_strength", "silk"),
+        ):
             vals = acc[key]
             if vals:
                 sw = sum(w for _, w in vals)
                 med = sum(v * w for v, w in vals) / max(1e-9, sw)
                 tok_out[field] = {"median": round(med, 4), "n": len(vals), "n_eff": round(sw * len(vals), 2)}
+        face_vals = acc["face"]
+        if face_vals:
+            merged_face: dict[str, float] = {}
+            for dist, w in face_vals:
+                for lbl, prob in dist.items():
+                    lbl_s = str(lbl).strip().lower()
+                    if lbl_s not in ("zhongfeng", "cefeng"):
+                        continue
+                    try:
+                        fp = float(prob)
+                    except (TypeError, ValueError):
+                        continue
+                    if math.isfinite(fp):
+                        merged_face[lbl_s] = merged_face.get(lbl_s, 0.0) + max(0.0, fp) * w
+            fs_sum = sum(merged_face.values())
+            if fs_sum > 0:
+                tok_out["face_state"] = {
+                    k: round(v / fs_sum, 4) for k, v in sorted(merged_face.items())
+                }
         by_kind_out[kind] = tok_out
     out_pack: dict[str, Any] = {
         "schema_version": "aggregate-style-pack-for-font/1.0",
@@ -301,6 +341,25 @@ def derive_brush_prior(
                     break
             except (TypeError, ValueError):
                 pass
+    # Fallback global dry/silk from the resolved per-kind priors when partial-glyph
+    # evidence is absent (e.g. a master with only complete glyphs but measured
+    # dryness/flying-silk fields).
+    if dry_mean is None or silk_mean is None:
+        uniq: dict[str, dict[str, Any]] = {}
+        for kp in by_kind.values():
+            if isinstance(kp, dict):
+                uniq.setdefault(str(kp.get("token_kind") or "unknown"), kp)
+        if uniq:
+            dv = [float(kp["dryness_mean"]) for kp in uniq.values()
+                  if isinstance(kp.get("dryness_mean"), (int, float)) and not isinstance(kp.get("dryness_mean"), bool)
+                  and math.isfinite(float(kp["dryness_mean"]))]
+            sv = [float(kp["flying_silk_strength"]) for kp in uniq.values()
+                  if isinstance(kp.get("flying_silk_strength"), (int, float)) and not isinstance(kp.get("flying_silk_strength"), bool)
+                  and math.isfinite(float(kp["flying_silk_strength"]))]
+            if dry_mean is None and dv:
+                dry_mean = sum(dv) / len(dv)
+            if silk_mean is None and sv:
+                silk_mean = sum(sv) / len(sv)
     return {
         "schema_version": "mogu-brush-prior/1.0",
         "script": sc,

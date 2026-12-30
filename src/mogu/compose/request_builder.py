@@ -514,6 +514,8 @@ def convert_mogu_style_pack_to_yanshi_ir(
     # Complete-glyph per-kind face_state distribution (Stage 1 ink-based 侧锋 measure
     # preserved through Bridge -> L2). Weighted by n_eff across stroke kinds.
     _l2_by_kind = (sp.get("style_tokens") or {}).get("by_stroke_kind") if isinstance(sp.get("style_tokens"), dict) else None
+    _l2_dry_num = 0.0
+    _l2_dry_den = 0.0
     if isinstance(_l2_by_kind, dict):
         _l2_side_num = 0.0
         _l2_side_den = 0.0
@@ -529,6 +531,15 @@ def convert_mogu_style_pack_to_yanshi_ir(
                 _cs = float(_fs.get("cefeng", 0.0) or 0.0)
                 _l2_side_num += max(0.0, min(1.0, _cs)) * _wk
                 _l2_side_den += _wk
+            _dry_raw = _raw_k.get("dryness_mean")
+            _dry_val = _dry_raw.get("median") if isinstance(_dry_raw, dict) else _dry_raw
+            try:
+                _dry_f = float(_dry_val) if _dry_val is not None else None
+            except (TypeError, ValueError):
+                _dry_f = None
+            if _dry_f is not None and math.isfinite(_dry_f) and _wk > 0.0:
+                _l2_dry_num += max(0.0, min(1.0, _dry_f)) * _wk
+                _l2_dry_den += _wk
         if _l2_side_den > 0.0:
             side_brush_prior = max(side_brush_prior, min(1.0, _l2_side_num / _l2_side_den))
     side_ratio_pe = partial_ev.get("face_state_counts") if isinstance(partial_ev, dict) else None
@@ -537,6 +548,8 @@ def convert_mogu_style_pack_to_yanshi_ir(
         if _pe_tot > 0:
             side_brush_prior = max(side_brush_prior, min(1.0, float(side_ratio_pe.get("cefeng", 0) or 0) / _pe_tot))
     dry_crisp_prior = min(1.0, max(0.0, _mf("dry_edge_crispness", 0.35)))
+    if _l2_dry_den > 0.0:
+        dry_crisp_prior = max(dry_crisp_prior, min(1.0, _l2_dry_num / _l2_dry_den))
     dry_pe = _pe_mean("partial_dryness_mean")
     if dry_pe is not None:
         dry_crisp_prior = max(dry_crisp_prior, min(1.0, max(0.0, dry_pe)))
