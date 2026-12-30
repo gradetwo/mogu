@@ -599,7 +599,36 @@ def apply_brush_prior_to_glyph_irs(
             shape = shape / max(1e-9, float(np.mean(shape)))
             total = base * shape
             # Preserve stroke mean width so glyph ink weight stays within QA gates.
-            total *= float(np.mean(base)) / max(1e-9, float(np.mean(total)))
+            mean_base = float(np.mean(base))
+            total *= mean_base / max(1e-9, float(np.mean(total)))
+            # Apply measured L2 per-kind terminal width ratios (entry/exit relative
+            # to stroke mean width).  L1 category log-width shapes are often nearly
+            # flat (e.g. running heng ~0.97..1.03), while the master's real strokes
+            # have strong terminal taper (ti exit ~0.61, heng exit ~0.76).  This
+            # correction keeps the stroke mean width (and ink coverage) unchanged.
+            cur_mean = max(1e-9, float(np.mean(total)))
+            t_lin = np.linspace(0.0, 1.0, n)
+            env = np.ones(n, dtype=np.float64)
+            for _ratio_raw, _at_start in (
+                (kp.get("entry_width_ratio"), True),
+                (kp.get("exit_width_ratio"), False),
+            ):
+                try:
+                    _ratio = float(_ratio_raw) if _ratio_raw is not None else None
+                except (TypeError, ValueError):
+                    _ratio = None
+                if _ratio is None or not math.isfinite(_ratio) or not (0.15 <= _ratio <= 2.0):
+                    continue
+                idx = 0 if _at_start else n - 1
+                cur_ratio = float(total[idx]) / cur_mean
+                if cur_ratio <= 1e-3:
+                    continue
+                factor = max(0.65, min(1.5, _ratio / cur_ratio))
+                d = t_lin if _at_start else (1.0 - t_lin)
+                env *= 1.0 + (factor - 1.0) * np.exp(-np.square(d / 0.20))
+            if not np.allclose(env, 1.0):
+                total = total * env
+                total *= mean_base / max(1e-9, float(np.mean(total)))
             total = np.maximum(1.5, total)
             asym = _reconstruct_profile(kp.get("asym") or [], n, exp=False)
             wl = total * (1.0 + asym) * 0.5

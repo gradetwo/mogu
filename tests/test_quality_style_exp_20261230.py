@@ -345,6 +345,7 @@ def test_brush_prior_injects_corner_edge_nib_and_flatness(tmp_path):
     from mogu.font.brush_prior import apply_brush_prior_to_glyph_irs, derive_brush_prior
     pack = {"style_tokens": {"by_stroke_kind": {"heng": {
         "entry_style": {"cangfeng": 1.0}, "exit_style": {"huifeng": 1.0},
+        "entry_width_ratio": {"median": 0.7}, "exit_width_ratio": {"median": 0.7},
         "corner_style": {"square_chisel": 0.8, "round": 0.2},
         "edge_mode": {"crisp": 1.0},
         "nib_angle_deg": {"median": 42.0, "identified_rate": 0.8},
@@ -368,6 +369,9 @@ def test_brush_prior_injects_corner_edge_nib_and_flatness(tmp_path):
     assert st["face_state"] == "zhongfeng"
     assert st["face_asymmetry"] == 0.0
     assert all(v == 0.0 for v in st["brush_face_profile"])
+    ws = st["widths_em"]
+    assert ws[0] < ws[len(ws) // 2] and ws[-1] < ws[len(ws) // 2]
+    assert abs(sum(ws) / len(ws) - 40.0) < 0.05
 
 
 def test_brush_prior_missing_silk_does_not_disable_dry(tmp_path):

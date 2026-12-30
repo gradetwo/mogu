@@ -1334,8 +1334,11 @@ def _load_script_style_pack(cfg: MoguConfig, master_id: str, script: str | None 
             from mogu.font.brush_prior import load_style_pack_for_font
 
             return load_style_pack_for_font(cfg, master_id, script)
-        except Exception:  # noqa: BLE001 - optional aggregate style pack
-            pass
+        except Exception as exc:  # noqa: BLE001 - optional aggregate style pack
+            logger.warning(
+                "aggregate style pack load failed for %s/%s: %s",
+                master_id, script, exc,
+            )
     return None
 
 
@@ -1558,8 +1561,12 @@ def build_ttf_font(
             "alternate": {"glyphs": _g_alt, "strokes": _s_alt},
             "fallback": {"glyphs": _g_fb, "strokes": _s_fb},
         }
-    except Exception:  # noqa: BLE001 - additive prior must never break font compilation
-        logger.debug("brush prior injection skipped for %s", master_id, exc_info=True)
+    except Exception as exc:  # noqa: BLE001 - additive prior must never break font compilation
+        logger.warning("brush prior injection failed for %s: %s", master_id, exc, exc_info=True)
+        brush_prior_manifest = {
+            "applied": False,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
     _style_descs = [d for d in (glyph_style_descriptor(g) for g in glyph_irs) if d is not None]
     style_centroid = _style_centroid(_style_descs)
     upm = cfg.fonts.units_per_em
