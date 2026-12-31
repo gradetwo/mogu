@@ -103,6 +103,25 @@ def profile_from_style_pack(style_pack: dict[str, Any] | None, script: str | Non
             cage_n = 0
         if tilt is not None and math.isfinite(tilt) and abs(tilt) <= 12.0 and cage_n >= 3:
             base["tilt_deg"] = round(tilt, 3)
+    # Optical centroid measures where the ink mass sits inside the bounding box;
+    # consuming it lets synthesized glyphs match the master's centre of gravity
+    # (left/right and top/bottom internal balance) instead of a perfectly centred
+    # skeleton.  Accept both 0..1 normalized and 0..1000 em coordinates.
+    oc = glob.get("optical_centroid")
+    if isinstance(oc, dict):
+        oc = oc.get("median")
+    if isinstance(oc, (list, tuple)) and len(oc) >= 2:
+        try:
+            ocx, ocy = float(oc[0]), float(oc[1])
+        except (TypeError, ValueError):
+            ocx = ocy = float("nan")
+        if math.isfinite(ocx) and math.isfinite(ocy):
+            if 0.0 < ocx <= 1.5 and 0.0 < ocy <= 1.5:
+                ocx *= 1000.0
+                ocy *= 1000.0
+            if 200.0 <= ocx <= 800.0 and 200.0 <= ocy <= 800.0:
+                base["optical_centroid"] = [round(ocx, 2), round(ocy, 2)]
+                base["optical_centroid_measured"] = True
     # Use the measured thick/thin contrast to decide how strongly the fallback
     # narrows stroke tips (running/cursive are more tapered than Kai/Seal).
     kinds = tokens.get("by_stroke_kind") if isinstance(tokens.get("by_stroke_kind"), dict) else {}
@@ -212,6 +231,164 @@ def _center_compaction_gamma(
         else:
             hi = mid
     return 0.5 * (lo + hi)
+
+
+def _stroke_mass_weight(st: dict[str, Any]) -> float:
+    """Relative ink weight of a stroke for optical-centroid estimation."""
+    for key in ("widths_em", "width_left_em", "width_right_em"):
+        arr = st.get(key)
+        if isinstance(arr, list) and arr:
+            vals = [float(x) for x in arr if isinstance(x, (int, float)) and math.isfinite(float(x))]
+            if vals:
+                return max(0.25, sum(vals) / len(vals))
+    wm = st.get("width_mean_em")
+    if isinstance(wm, (int, float)) and not isinstance(wm, bool) and math.isfinite(float(wm)):
+        return max(0.25, float(wm))
+    return 1.0
+
+
+def _optical_centroid_stats(
+    strokes: list[dict[str, Any]],
+    bbox: tuple[float, float, float, float],
+) -> tuple[float, float, float, float] | None:
+    x0, y0, x1, y1 = bbox
+    bw, bh = max(1e-6, x1 - x0), max(1e-6, y1 - y0)
+    num_x = num_y = den = 0.0
+    for st in strokes:
+        pts = _stroke_points(st)
+        if not pts:
+            continue
+        w = _stroke_mass_weight(st)
+        for x, y in pts:
+            num_x += ((x - x0) / bw) * w
+            num_y += ((y - y0) / bh) * w
+            den += w
+    if den <= 1e-9:
+        return None
+    return num_x / den, num_y / den, bw, bh
+
+
+def _centroid_axis_gamma(
+    strokes: list[dict[str, Any]],
+    axis: int,
+    bbox: tuple[float, float, float, float],
+    target_frac: float,
+) -> tuple[float, float, float] | None:
+    """Solve one-axis bbox-preserving power warp so weighted centroid hits target."""
+    x0, y0, x1, y1 = bbox
+    lo_coord, hi_coord = (x0, x1) if axis == 0 else (y0, y1)
+    span = hi_coord - lo_coord
+    if span <= 1e-6:
+        return None
+    target = max(0.25, min(0.75, float(target_frac)))
+    samples: list[tuple[float, float]] = []
+    for st in strokes:
+        pts = _stroke_points(st)
+        if not pts:
+            continue
+        w = _stroke_mass_weight(st)
+        for p in pts:
+            u = max(0.0, min(1.0, (p[axis] - lo_coord) / span))
+            samples.append((u, w))
+    if not samples:
+        return None
+    den = sum(w for _, w in samples) or 1.0
+    cur = sum(u * w for u, w in samples) / den
+    if abs(target - cur) < 0.008:
+        return None
+
+    def _mean_at(gamma: float) -> float:
+        return sum((u ** gamma) * w for u, w in samples) / den
+
+    # mean(u**gamma) is monotonically decreasing in gamma (u in [0,1]).
+    g_lo, g_hi = 0.75, 1.35
+    if target >= _mean_at(g_lo):
+        gamma = g_lo
+    elif target <= _mean_at(g_hi):
+        gamma = g_hi
+    else:
+        for _ in range(18):
+            mid = 0.5 * (g_lo + g_hi)
+            if _mean_at(mid) > target:
+                g_lo = mid
+            else:
+                g_hi = mid
+        gamma = 0.5 * (g_lo + g_hi)
+    return gamma, cur, target
+
+
+def _apply_optical_centroid_warp(
+    strokes: list[dict[str, Any]],
+    target: list[float],
+    layout: dict[str, Any] | None = None,
+    strength: float = 0.7,
+) -> tuple[bool, dict[str, Any]]:
+    all_pts = [p for st in strokes for p in _stroke_points(st)]
+    if len(all_pts) < 4 or len(strokes) < 2:
+        return False, {}
+    xs = [p[0] for p in all_pts]
+    ys = [p[1] for p in all_pts]
+    bbox = (min(xs), min(ys), max(xs), max(ys))
+    stats0 = _optical_centroid_stats(strokes, bbox)
+    if stats0 is None:
+        return False, {}
+    cur_x, cur_y, bw, bh = stats0
+    tgt_x = max(0.25, min(0.75, (float(target[0]) - bbox[0]) / max(1e-6, bw)))
+    tgt_y = max(0.25, min(0.75, (float(target[1]) - bbox[1]) / max(1e-6, bh)))
+    sx = _centroid_axis_gamma(strokes, 0, bbox, tgt_x)
+    sy = _centroid_axis_gamma(strokes, 1, bbox, tgt_y)
+    if sx is None and sy is None:
+        return False, {}
+    gx = 1.0 if sx is None else 1.0 + strength * (sx[0] - 1.0)
+    gy = 1.0 if sy is None else 1.0 + strength * (sy[0] - 1.0)
+    x0, y0, x1, y1 = bbox
+
+    def _warp_pt(x: float, y: float) -> tuple[float, float]:
+        u = max(0.0, min(1.0, (x - x0) / bw))
+        v = max(0.0, min(1.0, (y - y0) / bh))
+        nx = x0 + (u ** gx) * bw
+        ny = y0 + (v ** gy) * bh
+        return max(MIN_POINT, min(MAX_POINT, nx)), max(MIN_POINT, min(MAX_POINT, ny))
+
+    for st in strokes:
+        pts = _stroke_points(st)
+        if not pts:
+            continue
+        key = (
+            "centerline_mean_em"
+            if "centerline_mean_em" in st
+            else ("centerline_em" if "centerline_em" in st else "centerline")
+        )
+        st[key] = [[round(a, 2), round(b, 2)] for a, b in (_warp_pt(x, y) for x, y in pts)]
+    if isinstance(layout, dict) and isinstance(layout.get("component_boxes_em"), list):
+        nbs = []
+        for b in layout["component_boxes_em"]:
+            if not isinstance(b, (list, tuple)) or len(b) < 4:
+                continue
+            try:
+                bx0, by0, bx1, by1 = map(float, b[:4])
+            except (TypeError, ValueError):
+                nbs.append(b)
+                continue
+            corners = [_warp_pt(bx0, by0), _warp_pt(bx1, by0), _warp_pt(bx0, by1), _warp_pt(bx1, by1)]
+            nbs.append([
+                round(min(c[0] for c in corners), 2), round(min(c[1] for c in corners), 2),
+                round(max(c[0] for c in corners), 2), round(max(c[1] for c in corners), 2),
+            ])
+        layout["component_boxes_em"] = nbs
+    stats1 = _optical_centroid_stats(strokes, bbox)
+    if stats1 is None:
+        stats1 = (cur_x, cur_y, bw, bh)
+    return True, {
+        "optical_centroid_target": [round(float(target[0]), 2), round(float(target[1]), 2)],
+        "optical_centroid_xy_before": [
+            round(x0 + cur_x * bw, 2), round(y0 + cur_y * bh, 2),
+        ],
+        "optical_centroid_xy_after": [
+            round(x0 + stats1[0] * bw, 2), round(y0 + stats1[1] * bh, 2),
+        ],
+        "optical_centroid_gamma": [round(gx, 4), round(gy, 4)],
+    }
 
 
 def apply_script_geometry_grammar(
@@ -430,6 +607,15 @@ def apply_script_geometry_grammar(
                 layout["component_boxes_em"] = nbs
             tilt_applied = round(tilt_deg, 3)
             extra_changed = True
+    oc_info: dict[str, Any] = {}
+    if force and prof.get("optical_centroid_measured") and isinstance(prof.get("optical_centroid"), (list, tuple)):
+        try:
+            _oc_t = [float(prof["optical_centroid"][0]), float(prof["optical_centroid"][1])]
+            _oc_ok, oc_info = _apply_optical_centroid_warp(strokes, _oc_t, layout)
+            if _oc_ok:
+                extra_changed = True
+        except (TypeError, ValueError, KeyError):
+            oc_info = {}
     if not (aspect_changed or extra_changed):
         return rec
     if script == "shoujin" and force and apply_script_width_scale:
@@ -448,6 +634,7 @@ def apply_script_geometry_grammar(
         "x_scale": round(factor, 4),
         "center_pull": cw,
         "forced": bool(force),
+        **oc_info,
         **({"zhonggong_target": round(zg_target, 4), "zhonggong_before": round(zg_before, 4),
             "zhonggong_after": round(zg_after if zg_after is not None else zg_before, 4),
             "zhonggong_gamma": zg_gamma} if zg_before is not None else {}),

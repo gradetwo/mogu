@@ -108,6 +108,53 @@ def test_shoujin_raw_l1_geometry_keeps_measured_body_weight() -> None:
     assert w_scale is not None and w_scale < 15.0
 
 
+def test_script_geometry_consumes_measured_optical_centroid() -> None:
+    strokes = canonical_skeleton_strokes("永", width_scale=0.9)
+    pts0 = [p for st in strokes for p in (st.get("centerline_mean_em") or st.get("centerline_em") or [])]
+    xs = [p[0] for p in pts0]
+    ys = [p[1] for p in pts0]
+    aspect0 = (max(xs) - min(xs)) / max(1.0, max(ys) - min(ys))
+
+    def _profile_with_centroid(oc):
+        pack = {
+            "style_tokens": {
+                "global": {
+                    "aspect_ratio": _mean_stat(aspect0),
+                    "zhonggong_ratio": _mean_stat(0.5),
+                    "optical_centroid": {"median": oc, "n": 8},
+                },
+                "by_stroke_kind": {},
+            },
+            "posture_cage": {"global_tilt_deg": 0.0, "sample_count": 1},
+        }
+        return profile_from_style_pack(pack, "kai")
+
+    prof = _profile_with_centroid([380.0, 440.0])
+    assert prof.get("optical_centroid_measured") is True
+    assert prof.get("optical_centroid") == [380.0, 440.0]
+    # normalized 0..1 coordinates are accepted and converted to em
+    prof_norm = _profile_with_centroid([0.38, 0.44])
+    assert prof_norm.get("optical_centroid") == [380.0, 440.0]
+
+    rec = {
+        "char": "永", "script": "kai", "source": "assembled",
+        "strokes": copy.deepcopy(strokes), "layout": {}, "evidence": {},
+    }
+    before = copy.deepcopy(rec["strokes"])
+    out = apply_script_geometry_grammar(rec, profile=prof, force=True, apply_aspect_force=False)
+    gram = out["evidence"]["script_grammar"]
+    assert gram.get("optical_centroid_gamma") is not None
+    assert gram["optical_centroid_xy_after"][0] < gram["optical_centroid_xy_before"][0]
+    assert gram["optical_centroid_xy_after"][1] < gram["optical_centroid_xy_before"][1]
+    p_before = [p for st in before for p in (st.get("centerline_mean_em") or st.get("centerline_em") or [])]
+    p_after = [p for st in out["strokes"] for p in (st.get("centerline_mean_em") or st.get("centerline_em") or [])]
+    # bbox extremes preserved by the bbox-anchored power warp
+    assert abs(min(p[0] for p in p_after) - min(p[0] for p in p_before)) < 0.05
+    assert abs(max(p[0] for p in p_after) - max(p[0] for p in p_before)) < 0.05
+    assert abs(min(p[1] for p in p_after) - min(p[1] for p in p_before)) < 0.05
+    assert abs(max(p[1] for p in p_after) - max(p[1] for p in p_before)) < 0.05
+
+
 def test_request_builder_prefers_per_kind_style_and_uses_physics_material() -> None:
     pack = {
         "created_from": {"glyph_count": 10},
@@ -168,6 +215,53 @@ def test_request_builder_prefers_per_kind_style_and_uses_physics_material() -> N
     assert mat["fitted_nib_angle_deg"] == 31.5
     assert mat["fitted_nib_ar"] == 0.62
     assert mat["confidence"] > 0.0
+
+
+def test_brush_prior_consumes_arch_bowing_outward_inward_direction() -> None:
+    def _prior(arch: float) -> dict:
+        return {
+            "schema_version": "mogu-brush-prior/test",
+            "script": "kai",
+            "arch_bowing": arch,
+            "dryness_mean": 0.0,
+            "by_kind": {
+                "shu": {
+                    "n": 10,
+                    "width_mean_em": 24.0,
+                    "entry_style": "cangfeng",
+                    "exit_style": "huifeng",
+                    "logw": [0.0] * 5,
+                    "asym": [0.0] * 5,
+                    "arc_chord_ratio": 1.10,
+                    "curv": [],
+                }
+            },
+        }
+
+    def _ir_pair() -> dict:
+        def _vertical(x: float) -> dict:
+            return {
+                "index": 0, "kind": "shu",
+                "centerline_em": [[x, 100.0], [x, 250.0], [x, 400.0], [x, 550.0], [x, 700.0]],
+                "widths_em": [24.0] * 5,
+            }
+        return {
+            "char": "川", "script": "kai",
+            "provenance": {"generated_from": "mogu_l1_category_skeleton"},
+            "strokes": [_vertical(300.0), _vertical(700.0)],
+        }
+
+    outward = apply_brush_prior_to_glyph_irs([_ir_pair()], _prior(0.05))[0]["strokes"]
+    # left pillar bows left (x decreases), right pillar bows right (x increases)
+    left_mid = sum(p[0] for p in outward[0]["centerline_em"][1:-1]) / 3.0
+    right_mid = sum(p[0] for p in outward[1]["centerline_em"][1:-1]) / 3.0
+    assert outward[0].get("arch_bowing_sign") == 1
+    assert outward[1].get("arch_bowing_sign") == -1
+    assert left_mid < 300.0 and right_mid > 700.0
+    inward = apply_brush_prior_to_glyph_irs([_ir_pair()], _prior(-0.05))[0]["strokes"]
+    left_mid_in = sum(p[0] for p in inward[0]["centerline_em"][1:-1]) / 3.0
+    right_mid_in = sum(p[0] for p in inward[1]["centerline_em"][1:-1]) / 3.0
+    assert left_mid_in > 300.0 and right_mid_in < 700.0
 
 
 def test_brush_prior_consumes_arc_chord_and_curvature_orientations() -> None:

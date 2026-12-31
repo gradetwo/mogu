@@ -166,6 +166,7 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
     partial_acc: dict[str, list[float]] = {}
     global_acc: dict[str, list[tuple[float, float]]] = {}
     centroid_acc: list[tuple[list[float], float]] = []
+    arch_acc: list[tuple[float, float]] = []
     for d, pack_w in packs:
         g = (d.get("style_tokens") or {}).get("global") if isinstance(d.get("style_tokens"), dict) else {}
         if isinstance(g, dict):
@@ -182,6 +183,9 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
                         centroid_acc.append(([cx, cy], pack_w))
                 except (TypeError, ValueError):
                     pass
+        _ab = _median(d.get("arch_bowing_coeff"))
+        if _ab is not None and abs(_ab) <= 0.25:
+            arch_acc.append((_ab, pack_w))
         pe = d.get("partial_evidence") if isinstance(d.get("partial_evidence"), dict) else {}
         mets = pe.get("metrics") if isinstance(pe.get("metrics"), dict) else {}
         for key in ("partial_dryness_mean", "partial_flying_silk_mean"):
@@ -371,6 +375,14 @@ def load_style_pack_for_font(cfg: Any, master_id: str, script: str) -> dict[str,
         "aggregated_master_count": len(packs),
         "style_tokens": style_tokens_out,
     }
+    if arch_acc:
+        _aw = sum(w for _, w in arch_acc) or 1.0
+        out_pack["arch_bowing_coeff"] = {
+            "median": round(sum(v * w for v, w in arch_acc) / _aw, 5),
+            "n": len(arch_acc),
+            "n_eff": round(_aw * len(arch_acc), 2),
+            "source": "aggregate_packs",
+        }
     if partial_acc:
         out_pack["partial_evidence"] = {
             "schema_version": "mogu-aggregate-partial/1.0",
@@ -683,9 +695,13 @@ def derive_brush_prior(
                 dry_mean = sum(dv) / len(dv)
             if silk_mean is None and sv:
                 silk_mean = sum(sv) / len(sv)
+    arch_bowing_v = _median(style_pack.get("arch_bowing_coeff")) if isinstance(style_pack, dict) else None
+    if arch_bowing_v is not None and abs(arch_bowing_v) > 0.25:
+        arch_bowing_v = None
     return {
         "schema_version": "mogu-brush-prior/1.0",
         "script": sc,
+        "arch_bowing": round(float(arch_bowing_v), 5) if arch_bowing_v is not None else None,
         "source": {
             "has_style_pack": bool(style_pack),
             "style_pack_master": (style_pack or {}).get("master_id") if isinstance(style_pack, dict) else None,
@@ -782,6 +798,7 @@ def _bow_centerline_to_arc_ratio(
     target_ratio: float | None,
     *,
     curvature_sign: float = 0.0,
+    prefer_sign: float = 0.0,
     strength: float = 0.65,
     max_ratio: float = 1.35,
 ) -> tuple[np.ndarray, float | None]:
@@ -811,6 +828,9 @@ def _bow_centerline_to_arc_ratio(
     sag = float(np.mean(cross)) / (chord * chord)
     if abs(sag) >= 0.008:
         sign = 1.0 if sag > 0.0 else -1.0
+    elif abs(prefer_sign) > 0.0:
+        # Master-level posture arch prior (内擫/外拓) directs vertical pillars.
+        sign = 1.0 if prefer_sign > 0.0 else -1.0
     elif abs(curvature_sign) > 0.0:
         sign = 1.0 if curvature_sign > 0.0 else -1.0
     else:
@@ -953,6 +973,20 @@ def apply_brush_prior_to_glyph_irs(
                 _target_weight += _tw * _length
             if _raw_weight > 1e-6 and _target_weight > 1e-6:
                 _ink_weight_scale = max(0.5, min(2.0, _raw_weight / _target_weight))
+        _glyph_xs = [
+            float(p[0])
+            for _st in strokes if isinstance(_st, dict)
+            for p in (_st.get("centerline_em") or _st.get("centerline_mean_em") or _st.get("centerline") or [])
+            if isinstance(p, (list, tuple)) and len(p) >= 2
+        ]
+        _glyph_cx = 0.5 * (min(_glyph_xs) + max(_glyph_xs)) if _glyph_xs else 500.0
+        _arch_bow_v = prior.get("arch_bowing")
+        try:
+            _arch_bow = float(_arch_bow_v) if _arch_bow_v is not None else 0.0
+        except (TypeError, ValueError):
+            _arch_bow = 0.0
+        if not math.isfinite(_arch_bow):
+            _arch_bow = 0.0
         new_strokes: list[dict[str, Any]] = []
         for stroke_idx, st in enumerate(strokes):
             # Gate by provenance as well as stroke shape: a real observed stroke that
@@ -1055,8 +1089,18 @@ def apply_brush_prior_to_glyph_irs(
                     _cl_arr = np.asarray(pts, dtype=np.float64)
                     if _cl_arr.ndim == 2 and _cl_arr.shape[0] >= 3 and _cl_arr.shape[1] >= 2:
                         _arc_before = _arc_chord_ratio_of(_cl_arr[:, :2])
+                        _prefer_sign = 0.0
+                        if abs(_arch_bow) >= 0.002 and _cl_arr.shape[0] >= 3:
+                            _dx_c = float(_cl_arr[-1, 0] - _cl_arr[0, 0])
+                            _dy_c = float(_cl_arr[-1, 1] - _cl_arr[0, 1])
+                            if abs(_dy_c) > abs(_dx_c) * 1.2 and abs(_dy_c) > 20.0:
+                                _stroke_cx = float(np.mean(_cl_arr[:, 0]))
+                                _side = 1.0 if _stroke_cx >= _glyph_cx else -1.0
+                                _want_x = _side * (1.0 if _arch_bow > 0.0 else -1.0)
+                                _uy = _dy_c / max(1e-9, math.hypot(_dx_c, _dy_c))
+                                _prefer_sign = 1.0 if (-_want_x * _uy) >= 0.0 else -1.0
                         _cl_bowed, _arc_after = _bow_centerline_to_arc_ratio(
-                            _cl_arr[:, :2], _arc_tgt, curvature_sign=_curv_sign,
+                            _cl_arr[:, :2], _arc_tgt, curvature_sign=_curv_sign, prefer_sign=_prefer_sign,
                         )
                         if _arc_after is not None:
                             new_st[_cl_key] = [
@@ -1067,6 +1111,9 @@ def apply_brush_prior_to_glyph_irs(
                             new_st["arc_chord_prior"] = round(float(_arc_tgt), 4)
                             if _curv_sign != 0.0:
                                 new_st["curvature_prior_sign"] = int(_curv_sign)
+                            if _prefer_sign != 0.0:
+                                new_st["arch_bowing_prior"] = round(float(_arch_bow), 5)
+                                new_st["arch_bowing_sign"] = int(_prefer_sign)
                 except (TypeError, ValueError):
                     pass
             new_st["widths_em"] = [round(float(v), 2) for v in total]
