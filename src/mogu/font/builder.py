@@ -696,7 +696,7 @@ _INK_NORM_FACTOR_MAX = 1.50
 _INK_NORM_MAX_RETRIES = 2
 
 # Final outline cache revision: bumped when post-compilation outline guards change.
-_FINAL_CACHE_REV = 8
+_FINAL_CACHE_REV = 4
 # Rubbing/Hough fence artifact guard.  A fence glyph emits many thin, tall contour
 # slivers (w<25 UPM, h>=30 UPM, h/w>3.4), which come from high-frequency zigzag
 # oscillation in Stage 1 Hough centreline tracking.  Detect and repair at compile
@@ -1454,34 +1454,6 @@ def _script_flavor_canonical_ir(
 
     raw_strokes = [st for st in (ir_doc.get("strokes") or []) if isinstance(st, dict)]
     width_correction = 1.0
-    if target_mean is not None and raw_strokes:
-        # Density cap: the master's mean_width_em is measured over all glyphs,
-        # including sparse ones.  Applying it verbatim to a dense canonical
-        # fallback (e.g. seal 書/飛 with 9-10 strokes, or 爱/诗) makes adjacent
-        # strokes fuse into a solid blob.  Bound the target stripe width by the
-        # canonical scaffold's own area/centerline-length ratio at ~26% fill.
-        _xs: list[float] = []
-        _ys: list[float] = []
-        _cl_len = 0.0
-        for _st in raw_strokes:
-            _pts = _st.get("centerline_em") or _st.get("centerline_mean_em") or _st.get("centerline") or []
-            _clean: list[tuple[float, float]] = []
-            try:
-                for _p in _pts:
-                    _clean.append((float(_p[0]), float(_p[1])))
-            except (TypeError, ValueError, IndexError):
-                _clean = []
-            if len(_clean) < 2:
-                continue
-            for _x, _y in _clean:
-                _xs.append(_x)
-                _ys.append(_y)
-            for (_ax, _ay), (_bx, _by) in zip(_clean, _clean[1:]):
-                _cl_len += math.hypot(_bx - _ax, _by - _ay)
-        if _xs and _ys and _cl_len > 1e-6:
-            _bbox_area = max(1.0, (max(_xs) - min(_xs)) * (max(_ys) - min(_ys)))
-            _density_cap = max(20.0, 0.20 * _bbox_area / _cl_len)
-            target_mean = min(float(target_mean), _density_cap)
     if target_mean is not None:
         # Static per-script width_scale under-weights canonical fallbacks relative
         # to the live master pack (measured mean_width_em).  Restore the measured
@@ -1678,11 +1650,6 @@ def _guard_traditional_like(
             detect_traditional_in_simplified(ch, obs_n) or obs_n > simp_n + 2
         ):
             return True
-        # Large simplifications (詩 13 vs 诗 8, 華 11 vs 华 6, 復 12+ vs 复 9):
-        # even 1-2 merged strokes above the Simplified baseline still indicate a
-        # Traditional radical structure.
-        if trad_n - simp_n >= 4 and obs_n >= simp_n + 1:
-            return True
     variants = canonical_traditional_variants(ch)
     if not variants:
         return False
@@ -1696,18 +1663,7 @@ def _guard_traditional_like(
     except Exception:  # noqa: BLE001
         d_simp, d_trad = None, None
     if d_simp is not None and d_trad is not None:
-        # Original strict rule only caught extreme Traditional forms.  Real
-        # calligraphy plates for Simplified codepoints often sit between the two
-        # canonical medians (shared outer boxes dilute global Chamfer distance),
-        # so use the relative distance plus a bounded absolute Traditional
-        # distance.  Complex Traditional forms (復/覆, 愛) can exceed 2.8 cells
-        # while still being clearly closer to the Traditional scaffold.
-        d_ratio = (d_trad / d_simp) if d_simp > 1e-6 else float("inf")
-        if d_trad <= 3.3 and (
-            (d_trad + 0.25 <= d_simp and d_trad <= 0.72 * d_simp)
-            or d_ratio <= 0.95
-            or (d_trad <= 1.25 * d_simp and d_trad <= 2.4)
-        ):
+        if d_trad <= 2.8 and d_trad + 0.25 <= d_simp and d_trad <= 0.72 * d_simp:
             return True
     elif variants:
         return False
@@ -2328,26 +2284,15 @@ def build_ttf_font(
         Works by rescaling ribbon widths in a copy of the source IR and recompiling;
         this preserves stroke topology (dots / counters) unlike outline erosion.
         """
-        # Dense glyphs (e.g. synthetic L1 瞰/蝻/酮/酾/黼 with 14-20 strokes) cannot
-        # carry the same per-stroke ink as 5-8 stroke glyphs without adjacent
-        # ribbons fusing into blobs.  Shrink the target ink with stroke count so
-        # complex glyphs stay legible; sparse glyphs keep the standard target.
-        try:
-            _n_strokes = len((cand.get("ir") or {}).get("strokes") or [])
-        except Exception:  # noqa: BLE001
-            _n_strokes = 0
-        target_ratio = _INK_NORM_TARGET
-        if _n_strokes >= 9:
-            target_ratio *= max(0.42, min(1.0, (8.0 / float(_n_strokes)) ** 0.65))
-        if not _is_cjk_ideograph(ch_val) or abs(ratio - target_ratio) <= min(_INK_NORM_TOLERANCE, 0.02):
+        if not _is_cjk_ideograph(ch_val) or abs(ratio - _INK_NORM_TARGET) <= _INK_NORM_TOLERANCE:
             return ctrs, ratio, None
         best_contours = ctrs
         best_ratio = ratio
-        best_dist = abs(ratio - target_ratio)
+        best_dist = abs(ratio - _INK_NORM_TARGET)
         cum_factor = 1.0
         used_factor = 1.0
         for _attempt in range(_INK_NORM_MAX_RETRIES):
-            step = target_ratio / max(1e-4, best_ratio)
+            step = _INK_NORM_TARGET / max(1e-4, best_ratio)
             cum_factor = max(
                 _INK_NORM_FACTOR_MIN,
                 min(_INK_NORM_FACTOR_MAX, cum_factor * step),
@@ -2360,13 +2305,13 @@ def build_ttf_font(
             except Exception:  # noqa: BLE001 - keep the best available outline
                 break
             used_factor = cum_factor
-            if abs(r2 - target_ratio) < best_dist:
+            if abs(r2 - _INK_NORM_TARGET) < best_dist:
                 best_contours, best_ratio = c2, r2
-                best_dist = abs(r2 - target_ratio)
-            if best_dist <= min(_INK_NORM_TOLERANCE, 0.02):
+                best_dist = abs(r2 - _INK_NORM_TARGET)
+            if best_dist <= _INK_NORM_TOLERANCE:
                 break
         warning = None
-        if best_dist > min(_INK_NORM_TOLERANCE, 0.02) * 2.0:
+        if best_dist > _INK_NORM_TOLERANCE * 2.0:
             warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
         return best_contours, best_ratio, warning
 
@@ -2384,7 +2329,7 @@ def build_ttf_font(
         cache_key_val = hashlib.sha256(_ck_prefix.encode("utf-8")).hexdigest()[:24]
         _final_tag = hashlib.sha256(
             (
-                f"final-v5:{cache_key_val}:hom{int(bool(homogenize))}"
+                f"final-v1:{cache_key_val}:hom{int(bool(homogenize))}"
                 f":ex{float(exemplar_taming):.4f}:sr{float(synth_rhythm):.4f}"
                 f":norm{_INK_NORM_TARGET:.4f}:{_INK_NORM_TOLERANCE:.4f}"
                 f":{_INK_NORM_FACTOR_MIN:.3f}:{_INK_NORM_FACTOR_MAX:.3f}:{_INK_NORM_MAX_RETRIES}"
