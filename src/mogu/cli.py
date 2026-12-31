@@ -1280,7 +1280,7 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                 force=bool(getattr(args, "force", False)),
                 progress=not bool(getattr(args, "quiet", False)),
                 batch_size=int(getattr(args, "batch_size", 1000) or 1000),
-                workers=int(getattr(args, "workers", 4) or 1),
+                workers=getattr(args, "workers", None),
             )
         finally:
             repo.close()
@@ -2277,7 +2277,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cig.add_argument("--limit", type=int, default=None, help="Debug limit on scanned eligible records")
     p_cig.add_argument("--force", action="store_true", help="Rewrite existing bridged glyphs instead of skipping")
     p_cig.add_argument("--batch-size", type=int, default=1000, help="Rows per fetch/DB transaction batch")
-    p_cig.add_argument("--workers", type=int, default=4, help="Threads for IR JSON serialize/write/sha256")
+    p_cig.add_argument("--workers", type=int, default=None, help="Worker processes for Stage2->GlyphIR conversion and IO threads (default: all CPUs, or $MOGU_WORKERS)")
     p_cig.add_argument("--lake-dir", default=None, help="Lake directory for auto glyphs export (default: <db_dir>/lake)")
     p_cig.add_argument("--no-lake-export", action="store_true", help="Skip auto-refreshing lake/tables/glyphs.parquet after ingest")
     p_cig.add_argument("--quiet", action="store_true")

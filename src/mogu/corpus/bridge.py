@@ -19,7 +19,9 @@ from __future__ import annotations
 import copy
 import hashlib
 import re
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import multiprocessing
+from mogu.parallel import resolve_workers
 
 
 def safe_filename(raw: str, max_len: int = 96) -> str:
@@ -39,6 +41,17 @@ def _write_ir_file(item: tuple[Any, ...]) -> tuple[dict[str, Any], Path, str]:
     data = json.dumps(ir, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     ir_path.write_bytes(data)
     return ir, ir_path, hashlib.sha256(data).hexdigest()
+
+
+def _convert_stage2_row_worker(payload: tuple[dict[str, Any], bool, float, float]) -> tuple[dict[str, Any] | None, str | None]:
+    """Top-level picklable worker for parallel Stage2 row -> GlyphIR conversion."""
+    row, validate, min_conf, min_geom = payload
+    return stage2_row_to_glyph_ir(
+        row,
+        validate=bool(validate),
+        min_confidence=float(min_conf),
+        min_geometry_score=float(min_geom),
+    )
 
 
 def _stage2_source_sha256(row: dict[str, Any]) -> str:
@@ -924,7 +937,7 @@ def ingest_stage2_glyphs(
     force: bool = False,
     progress: bool = True,
     batch_size: int = 1000,
-    workers: int = 1,
+    workers: int | None = None,
     visual_grades_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Convert production-eligible Stage 2 corpus rows into GlyphIR files + ``glyphs`` table rows.
@@ -1046,6 +1059,7 @@ def ingest_stage2_glyphs(
             if not raw_rows:
                 break
             pending: list[tuple[dict[str, Any], Path, str]] = []
+            convert_jobs: list[tuple[dict[str, Any], bool, float, float, str]] = []
             for raw in raw_rows:
                 if limit is not None and seen >= int(limit):
                     break
@@ -1082,21 +1096,44 @@ def ingest_stage2_glyphs(
                 # invariants (non-empty strokes, matching point/width lengths) are enforced
                 # for every row by the converter itself.
                 check_schema = seen <= 20 or seen % 500 == 0
-                ir, reason = stage2_row_to_glyph_ir(
-                    row,
-                    validate=check_schema,
-                    min_confidence=float(cfg.gates.skeleton_min_confidence),
-                    min_geometry_score=float(cfg.gates.font_min_geometry_score),
-                )
-                if ir is None:
-                    counts["failed"] += 1
-                    failed_reasons[str(reason or "unknown")] += 1
-                    continue
-                if full_refresh:
-                    candidate_gids.add(str(ir["glyph_id"]))
-                script = str(ir["script"])
-                ir_path = cfg.paths.glyphs_dir / "corpus" / script / f"{safe_filename(str(row['record_id']))}.json"
-                pending.append((ir, ir_path, source_sha))
+                convert_jobs.append((
+                    row, check_schema,
+                    float(cfg.gates.skeleton_min_confidence),
+                    float(cfg.gates.font_min_geometry_score),
+                    source_sha,
+                ))
+
+            n_workers = resolve_workers(workers)
+            if convert_jobs:
+                if n_workers > 1 and len(convert_jobs) >= 4:
+                    payloads = [job[:4] for job in convert_jobs]
+                    try:
+                        mp_ctx = multiprocessing.get_context("spawn")
+                        with ProcessPoolExecutor(
+                            max_workers=min(n_workers, len(payloads)),
+                            mp_context=mp_ctx,
+                        ) as pool:
+                            converted = list(pool.map(_convert_stage2_row_worker, payloads, chunksize=8))
+                    except Exception:
+                        converted = [_convert_stage2_row_worker(p) for p in payloads]
+                else:
+                    converted = [
+                        stage2_row_to_glyph_ir(
+                            job[0], validate=job[1], min_confidence=job[2], min_geometry_score=job[3]
+                        )
+                        for job in convert_jobs
+                    ]
+                for job, (ir, reason) in zip(convert_jobs, converted):
+                    row, source_sha = job[0], job[4]
+                    if ir is None:
+                        counts["failed"] += 1
+                        failed_reasons[str(reason or "unknown")] += 1
+                        continue
+                    if full_refresh:
+                        candidate_gids.add(str(ir["glyph_id"]))
+                    script = str(ir["script"])
+                    ir_path = cfg.paths.glyphs_dir / "corpus" / script / f"{safe_filename(str(row['record_id']))}.json"
+                    pending.append((ir, ir_path, source_sha))
 
             if pending:
                 # Bulk path: write compact IR files directly (parallelized: JSON
@@ -1111,9 +1148,9 @@ def ingest_stage2_glyphs(
                     if ir_path.parent not in ensured_dirs:
                         ir_path.parent.mkdir(parents=True, exist_ok=True)
                         ensured_dirs.add(ir_path.parent)
-                n_workers = max(1, int(workers or 1))
-                if n_workers > 1 and len(pending) > 1:
-                    with ThreadPoolExecutor(max_workers=min(n_workers, len(pending))) as ex:
+                io_workers = min(n_workers, 16)
+                if io_workers > 1 and len(pending) > 1:
+                    with ThreadPoolExecutor(max_workers=min(io_workers, len(pending))) as ex:
                         written = list(ex.map(_write_ir_file, pending))
                 else:
                     written = [_write_ir_file(item) for item in pending]
@@ -1234,7 +1271,7 @@ def ingest_stage2_glyphs(
         "schema_version": SCHEMA_VERSION,
         "generated_utc": _utc_now(),
         "eligibility": "stage2_ok AND stage0_production_eligible AND canonical_5_script",
-        "target": {"scripts": script_list or list(CANONICAL_SCRIPTS), "master": master or None, "limit": limit, "force": force, "batch_size": batch_size, "workers": int(workers or 1)},
+        "target": {"scripts": script_list or list(CANONICAL_SCRIPTS), "master": master or None, "limit": limit, "force": force, "batch_size": batch_size, "workers": resolve_workers(workers)},
         "candidates": total_candidates,
         "scanned": seen,
         "persisted": persisted,
