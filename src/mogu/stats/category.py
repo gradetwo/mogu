@@ -13,6 +13,7 @@ import tempfile
 import time
 from array import array
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from mogu.parallel import resolve_workers
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -2433,7 +2434,7 @@ def build_category_skeleton(
     pass1_fp = _pass1_cache_fingerprint(cat, cfg, eligible_rows, chassis_file)
     state = _load_pass1_state_cache(pass1_cache_path, pass1_fp, n_eligible)
     pass1_cache_hit = state is not None
-    n_proc_workers = max(1, min(8, os.cpu_count() or 1)) if workers is None else max(1, int(workers))
+    n_proc_workers = resolve_workers(workers)
     if state is not None:
         t_marks["pass1_sec"] = 0.0
         t_marks["pass1_cache_hit"] = 1.0
@@ -2987,3 +2988,20 @@ def audit_category_skeleton(skeleton_jsonl: Path) -> dict[str, Any]:
         "passed": len(issues) == 0,
         "issues": issues,
     }
+
+
+def build_category_skeleton_job(payload: tuple[Any, ...]) -> dict[str, Any]:
+    """Top-level picklable job for parallel ``--all-scripts`` L1 builds."""
+    from mogu.store.repository import Repository
+
+    cfg, script, kwargs = payload
+    repo = None
+    try:
+        repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+        res = build_category_skeleton(cfg, repo, script=str(script), **dict(kwargs))
+        return {"ok": True, "script": str(script), "result": res}
+    except Exception as exc:  # noqa: BLE001 - batch isolates per-script failures
+        return {"ok": False, "script": str(script), "error": f"{type(exc).__name__}: {exc}"[:500]}
+    finally:
+        if repo is not None:
+            repo.close()

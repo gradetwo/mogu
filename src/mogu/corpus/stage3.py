@@ -22,6 +22,7 @@ exports (or a caller-supplied ``--export-dir``).
 
 from __future__ import annotations
 
+from mogu.parallel import resolve_workers
 import hashlib
 import json
 from mogu.ir import fast_json
@@ -1858,7 +1859,7 @@ def run_stage3(
                 r["morphology_metrics_json"],
             )
 
-        n_workers = max(1, min(8, os.cpu_count() or 1)) if workers is None else max(1, int(workers))
+        n_workers = resolve_workers(workers)
         # Stream the DuckDB cursor directly into bounded windows.  The previous
         # implementation collected all ~357k wide rows (strokes_z blobs + JSON)
         # in a Python list (5.5 GB peak RSS) and then forked workers, which

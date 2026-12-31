@@ -166,7 +166,8 @@ def test_topology_stats_calibrates_profile(tmp_path) -> None:
     assert load_topology_profile(tmp_path, "seal")["mode"] == "round"
 
 
-def test_builder_canonical_fallback_applies_script_topology(tmp_path) -> None:
+def test_builder_canonical_fallback_applies_script_topology(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("MOGU_SCRIPT_FONTS_DIR", str(tmp_path / "missing_fonts"))
     from mogu.config import MoguConfig, PathsConfig
     from mogu.font.builder import build_ttf_font
 
@@ -233,7 +234,8 @@ def test_bridge_honours_nested_l1_topology_and_does_not_double_apply() -> None:
         assert got.get("sym_pairs") == nested.get("sym_pairs")
 
 
-def test_builder_keeps_sparse_two_stroke_canonical_fallback(tmp_path) -> None:
+def test_builder_keeps_sparse_two_stroke_canonical_fallback(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("MOGU_SCRIPT_FONTS_DIR", str(tmp_path / "missing_fonts"))
     from mogu.config import MoguConfig, PathsConfig
     from mogu.font.builder import build_ttf_font
 

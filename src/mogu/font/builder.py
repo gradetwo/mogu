@@ -16,6 +16,7 @@ import time
 import statistics
 import unicodedata
 from concurrent.futures import ProcessPoolExecutor
+from mogu.parallel import resolve_workers
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -3056,8 +3057,8 @@ def build_ttf_font(
                 cfile.unlink(missing_ok=True)
         cold_entries.append(entry)
 
-    if len(cold_entries) >= 32:
-        workers = min(4, os.cpu_count() or 2, max(1, len(cold_entries) // 16))
+    if len(cold_entries) >= 8:
+        workers = resolve_workers(item_count=max(1, len(cold_entries) // 8))
         worker_args = [
             (e["ir"], e["gid"], e["ir_hash"], str(e["cache_file"]), _effective_min_area(e["char"]), max_area_ratio, float(upm), float(corner_dwell_gain), chisel_cfg, decarve_cfg)
             for e in cold_entries
@@ -3595,8 +3596,8 @@ def build_ttf_font(
                 chisel_cfg, decarve_cfg,
             ))
         alt_compiled: list[tuple[str, str, list[list[tuple[float, float]]]] | None] = []
-        alt_workers = min(4, os.cpu_count() or 1)
-        if alt_workers > 1 and len(alt_tasks) >= 16:
+        alt_workers = resolve_workers(item_count=len(alt_tasks))
+        if alt_workers > 1 and len(alt_tasks) >= 8:
             try:
                 mp_ctx = multiprocessing.get_context("spawn")
                 with ProcessPoolExecutor(max_workers=min(alt_workers, len(alt_tasks)), mp_context=mp_ctx) as pool:

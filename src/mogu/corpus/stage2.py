@@ -21,6 +21,7 @@ turns them into writing-direction aware, script-routed strokes:
 
 from __future__ import annotations
 
+from mogu.parallel import resolve_workers
 import concurrent.futures
 import json
 import math
@@ -848,7 +849,7 @@ def run_stage2(
             row_iter = None
             pwriter = None
         if workers is None:
-            workers = max(1, min(2, os.cpu_count() or 1))
+            workers = resolve_workers()
         workers = max(1, int(workers))
         processed = 0
         errors = 0

@@ -253,10 +253,12 @@ def direct_observed_canonical_row(
 def script_font_dirs(script: str, os_v2_dir: Path | None = None) -> list[Path]:
     sc = str(script or "kai").strip().lower()
     repo_root = Path(__file__).resolve().parents[3]
-    dirs: list[Path] = []
     env = os.environ.get("MOGU_SCRIPT_FONTS_DIR")
+    # An explicit environment directory is an override (useful for server-side
+    # custom fonts and for isolating tests from the bundled registry fonts).
     if env:
-        dirs.append(Path(env) / sc)
+        return [Path(env) / sc]
+    dirs: list[Path] = []
     if os_v2_dir is not None:
         dirs.append(Path(os_v2_dir) / "reference" / "script_fonts" / sc)
     dirs.append(repo_root / "registry" / "reference" / "script_fonts" / sc)

@@ -52,7 +52,8 @@ def _shape_ir(
     return ir
 
 
-def test_seal_and_cursive_apply_modern_simplified_guards(tmp_path: Path) -> None:
+def test_seal_and_cursive_apply_modern_simplified_guards(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MOGU_SCRIPT_FONTS_DIR", str(tmp_path / "missing_fonts"))
     cfg = _cfg(tmp_path)
     for sc in ("seal", "cursive"):
         # Authentic Traditional form (愛 under 爱) + tall-narrow small-seal proportions (x_scale=0.52).
@@ -99,7 +100,8 @@ def test_seal_and_cursive_apply_modern_simplified_guards(tmp_path: Path) -> None
             assert fb_by_char["爱"]["fallback_source"] == "canonical_medians", fb_by_char
 
 
-def test_vertical_spike_tangle_detector_and_builder_guard(tmp_path: Path) -> None:
+def test_vertical_spike_tangle_detector_and_builder_guard(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("MOGU_SCRIPT_FONTS_DIR", str(tmp_path / "missing_fonts"))
     # 1) Clean dense vertical calligraphy (5 bold vertical strokes, width 4px) -> False
     clean = np.zeros((64, 64), dtype=np.uint8)
     for x in (10, 20, 30, 40, 50):

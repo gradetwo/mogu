@@ -11,6 +11,7 @@ feature JSON and compressed stroke polylines are persisted to SQLite.
 
 from __future__ import annotations
 
+from mogu.parallel import resolve_workers
 import concurrent.futures
 import json
 import math
@@ -3184,7 +3185,7 @@ def run_stage01(
             default_snap = Path("os/v2/layer0_structural/char_prior_snapshot.jsonl")
         char_prior_snapshot_path = default_snap if default_snap.exists() else None
     if workers is None:
-        workers = max(1, min(4, os.cpu_count() or 1))
+        workers = resolve_workers()
 
     # Auto-discover the audited visual-grade sidecar next to the corpus DB / cwd.
     if visual_grades_path is None and mode in ("stage0", "stage01"):

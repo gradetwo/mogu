@@ -20,6 +20,7 @@ All values are derived features; no image bytes are stored in SQLite or git.
 
 from __future__ import annotations
 
+from mogu.parallel import resolve_workers
 import json
 import math
 import numpy as np
@@ -1310,7 +1311,7 @@ def run_morphology(
     t0 = time.time()
     db_path = Path(db_path)
     if workers is None:
-        workers = max(1, min(4, os.cpu_count() or 1))
+        workers = resolve_workers()
     cache_dir = Path(cache_dir) if cache_dir else (Path.home() / ".cache" / "mogu_corpus_images")
     from mogu.store import lakehouse as _lh
     lake = _lh.resolve_stage_lake_dir(db_path, lake_dir, stage_store=stage_store)

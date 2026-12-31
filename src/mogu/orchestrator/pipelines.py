@@ -2904,3 +2904,23 @@ def run_font_pipeline(
         if sm.state not in ("published", "failed"):
             sm.transition("failed", payload={"error": str(exc)})
         raise
+
+
+def run_font_pipeline_job(payload: tuple[Any, ...]) -> dict[str, Any]:
+    """Top-level picklable job for parallel ``pipeline font --all-masters``.
+
+    Each worker owns its Repository connection so SQLite reads and per-master
+    build directories stay isolated; failures are returned per master instead
+    of aborting the whole batch.
+    """
+    cfg, master_id, kwargs = payload
+    repo = None
+    try:
+        repo = Repository(cfg.paths.db_path, cfg.paths.os_v2)
+        res = run_font_pipeline(cfg, repo, master_id=str(master_id), **dict(kwargs))
+        return {"ok": True, "master_id": str(master_id), "result": res}
+    except Exception as exc:  # noqa: BLE001 - batch isolates per-master failures
+        return {"ok": False, "master_id": str(master_id), "error": f"{type(exc).__name__}: {exc}"[:500]}
+    finally:
+        if repo is not None:
+            repo.close()

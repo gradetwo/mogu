@@ -17,6 +17,7 @@ from mogu.benchmark.metrics import compute_pipeline_diagnostics
 from mogu.compose.candidates import CandidateRecord
 from mogu.compose.constraints import build_agent_constraints
 from mogu.compose.request_builder import build_style_fit_request
+from mogu.parallel import resolve_workers
 from mogu.config import load_config
 from mogu.font.builder import build_ttf_font
 from mogu.font.coverage import analyze_ttf_coverage
@@ -261,32 +262,58 @@ def _cmd_stats(args: argparse.Namespace) -> int:
         chars_arg = _parse_char_list_arg(getattr(args, "chars", None))
         try:
             if getattr(args, "all_scripts", False):
+                scripts = ("kai", "running", "cursive", "clerical", "seal")
                 results = {}
+                errors: list[dict[str, str]] = []
                 t_all = time.perf_counter()
-                for sc in ("kai", "running", "cursive", "clerical", "seal"):
-                    t_sc = time.perf_counter()
-                    print(f"[L1 build-category] {sc} started...", file=sys.stderr, flush=True)
-                    results[sc] = build_category_skeleton(
-                        cfg,
-                        repo,
-                        script=sc,
-                        full_charset=args.full_charset,
-                        version=args.out_version or "2.0.0",
-                        skip_fresh=bool(getattr(args, "skip_fresh", True)),
-                        chars=chars_arg,
-                    )
-                    results[sc]["elapsed_sec"] = round(time.perf_counter() - t_sc, 2)
-                    print(
-                        f"[L1 build-category] {sc} done in {results[sc]['elapsed_sec']}s",
-                        file=sys.stderr,
-                        flush=True,
-                    )
+                req_workers = getattr(args, "workers", None)
+                outer_workers = resolve_workers(req_workers, item_count=len(scripts))
+                common = dict(
+                    full_charset=args.full_charset,
+                    version=args.out_version or "2.0.0",
+                    skip_fresh=bool(getattr(args, "skip_fresh", True)),
+                    chars=chars_arg,
+                )
+                if outer_workers > 1 and len(scripts) > 1:
+                    from concurrent.futures import ProcessPoolExecutor
+                    from mogu.stats.category import build_category_skeleton_job
+
+                    # Outer pool parallelizes scripts; keep each child single-threaded
+                    # to avoid nested process pools and oversubscription.
+                    inner = dict(common, workers=1)
+                    payloads = [(cfg, sc, inner) for sc in scripts]
+                    with ProcessPoolExecutor(max_workers=outer_workers) as pool:
+                        for out in pool.map(build_category_skeleton_job, payloads, chunksize=1):
+                            sc = out.get("script")
+                            if out.get("ok"):
+                                results[sc] = out["result"]
+                                print(f"[L1 build-category] {sc} done in parallel", file=sys.stderr, flush=True)
+                            else:
+                                errors.append({"script": str(sc), "error": str(out.get("error") or "unknown")})
+                else:
+                    for sc in scripts:
+                        t_sc = time.perf_counter()
+                        print(f"[L1 build-category] {sc} started...", file=sys.stderr, flush=True)
+                        try:
+                            results[sc] = build_category_skeleton(
+                                cfg, repo, script=sc, workers=req_workers, **common
+                            )
+                            results[sc]["elapsed_sec"] = round(time.perf_counter() - t_sc, 2)
+                            print(
+                                f"[L1 build-category] {sc} done in {results[sc]['elapsed_sec']}s",
+                                file=sys.stderr,
+                                flush=True,
+                            )
+                        except Exception as exc:  # noqa: BLE001 - isolate per-script failure
+                            errors.append({"script": sc, "error": f"{type(exc).__name__}: {exc}"[:500]})
                 _print_json({
-                    "status": "built_all",
+                    "status": "built_all" if not errors else "built_all_with_errors",
+                    "workers": outer_workers,
                     "elapsed_sec": round(time.perf_counter() - t_all, 2),
+                    "errors": errors,
                     "scripts": results,
                 })
-                return 0
+                return 0 if not errors else 2
             if not args.script:
                 print("stats build-category requires --script <name> or --all-scripts", file=sys.stderr)
                 return 2
@@ -298,6 +325,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 version=args.out_version or "2.0.0",
                 skip_fresh=bool(getattr(args, "skip_fresh", True)),
                 chars=chars_arg,
+                workers=getattr(args, "workers", None),
             )
             _print_json(res)
             return 0
@@ -336,7 +364,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                     rows = rows[shard_index::shard_count]
                 out_rows: list[dict[str, Any]] = []
                 errors: list[dict[str, str]] = []
-                style_workers = max(1, int(getattr(args, "workers", 1) or 1))
+                style_workers = resolve_workers(getattr(args, "workers", None), item_count=len(rows))
                 version = args.out_version or "2.0.0"
                 if style_workers > 1 and len(rows) > 1:
                     from concurrent.futures import ProcessPoolExecutor
@@ -503,7 +531,7 @@ def _cmd_stats(args: argparse.Namespace) -> int:
                 work_size=int(args.work_size),
                 passes=int(args.passes),
                 skip_fresh=bool(write_sp and not args.no_skip_fresh),
-                workers=max(1, int(args.workers or 1)),
+                workers=resolve_workers(args.workers),
                 master_limit=args.master_limit,
                 progress=not bool(args.quiet),
             )
@@ -1093,9 +1121,20 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                 out_rows: list[dict] = []
                 errors: list[dict] = []
                 t_batch = time.perf_counter()
-                for mid in masters:
-                    try:
-                        res = run_font_pipeline(cfg, repo, master_id=mid, **font_kwargs)
+                batch_workers = resolve_workers(getattr(args, "workers", None), item_count=len(masters))
+                if batch_workers > 1 and len(masters) > 1:
+                    from concurrent.futures import ProcessPoolExecutor
+                    from mogu.orchestrator.pipelines import run_font_pipeline_job
+
+                    payloads = [(cfg, mid, font_kwargs) for mid in masters]
+                    with ProcessPoolExecutor(max_workers=batch_workers) as pool:
+                        batch_results = list(pool.map(run_font_pipeline_job, payloads, chunksize=1))
+                    for item in batch_results:
+                        mid = str(item.get("master_id") or "")
+                        if not item.get("ok"):
+                            errors.append({"master_id": mid, "error": str(item.get("error") or "unknown")[:300]})
+                            continue
+                        res = item.get("result") or {}
                         out_rows.append({
                             "master_id": mid,
                             "build_id": res.get("build_id"),
@@ -1105,10 +1144,24 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
                             "yanshi_qa_status": res.get("yanshi_qa_status"),
                             "manifest_path": res.get("manifest_path"),
                         })
-                    except Exception as exc:  # noqa: BLE001 - batch isolates per-master failures
-                        errors.append({"master_id": mid, "error": f"{type(exc).__name__}: {exc}"[:300]})
+                else:
+                    for mid in masters:
+                        try:
+                            res = run_font_pipeline(cfg, repo, master_id=mid, **font_kwargs)
+                            out_rows.append({
+                                "master_id": mid,
+                                "build_id": res.get("build_id"),
+                                "compiled_count": res.get("compiled_count"),
+                                "gb2312_coverage": res.get("gb2312_coverage"),
+                                "qa_status": res.get("qa_status"),
+                                "yanshi_qa_status": res.get("yanshi_qa_status"),
+                                "manifest_path": res.get("manifest_path"),
+                            })
+                        except Exception as exc:  # noqa: BLE001 - batch isolates per-master failures
+                            errors.append({"master_id": mid, "error": f"{type(exc).__name__}: {exc}"[:300]})
                 summary = {
                     "status": "built_all_fonts",
+                    "workers": batch_workers,
                     "requested": len(masters),
                     "built": len(out_rows),
                     "failed": len(errors),
@@ -1575,14 +1628,14 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
             chassis = Path(args.chassis) if getattr(args, "chassis", None) else None
             export_dir = Path(args.export_dir) if getattr(args, "export_dir", None) else None
             include_reference = bool(getattr(args, "include_reference", False))
-            workers = int(args.workers) if getattr(args, "workers", None) is not None else 2
+            workers = int(args.workers) if getattr(args, "workers", None) is not None else None
             cache_dir = Path(getattr(args, "cache_dir", None)) if getattr(args, "cache_dir", None) else (Path.home() / ".cache" / "mogu_corpus_images")
             s2 = sd = s3 = None
             if args.corpus_cmd in ("stage2", "stage23"):
                 s2 = run_stage2(
                     db_path,
                     datasets=datasets,
-                    workers=workers if workers != 2 else None,
+                    workers=workers,
                     limit=int(args.limit) if getattr(args, "limit", None) is not None else None,
                     skip_existing=bool(getattr(args, "resume", False)),
                     progress=not bool(args.quiet),
@@ -1617,6 +1670,7 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                     db_path,
                     chassis_path=chassis,
                     export_dir=export_dir,
+                    workers=workers,
                     include_reference=include_reference,
                     progress=not bool(args.quiet),
                     lake_dir=lake_dir,
@@ -1676,7 +1730,7 @@ def _cmd_corpus(args: argparse.Namespace) -> int:
                 db_path,
                 cache_dir,
                 datasets=datasets,
-                workers=int(args.workers) if getattr(args, "workers", None) is not None else 2,
+                workers=int(args.workers) if getattr(args, "workers", None) is not None else None,
                 limit_sources=int(args.limit) if getattr(args, "limit", None) is not None else None,
                 skip_existing=bool(getattr(args, "resume", False)),
                 progress=not bool(args.quiet),
@@ -1834,6 +1888,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sb = stats_sub.add_parser("build-category")
     p_sb.add_argument("--script", default=None)
     p_sb.add_argument("--all-scripts", action="store_true", help="Build all five canonical script skeletons")
+    p_sb.add_argument("--workers", type=int, default=None, help="Worker processes for L1 build-category (default: all CPUs, or $MOGU_WORKERS)")
     p_sb.add_argument("--full-charset", action="store_true")
     p_sb.add_argument("--out-version", default=None)
     p_sb.add_argument(
@@ -1854,7 +1909,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ss.add_argument("--shard-index", type=int, default=0, help="Shard index for parallel --all-corpus builds")
     p_ss.add_argument("--shard-count", type=int, default=1, help="Number of shards for parallel --all-corpus builds")
     p_ss.add_argument("--out-version", default=None)
-    p_ss.add_argument("--workers", type=int, default=1, help="Process workers for --all-corpus style pack builds")
+    p_ss.add_argument("--workers", type=int, default=None, help="Process workers for --all-corpus style pack builds (default: all CPUs, or $MOGU_WORKERS)")
     p_ss.add_argument(
         "--skip-fresh", action=argparse.BooleanOptionalAction, default=True,
         help="Skip masters whose style_pack input fingerprint is unchanged (default: on)",
@@ -1883,7 +1938,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Process every L2 master with a style_pack.json (default skips fresh embedded priors when writing)",
     )
     p_sp.add_argument("--master-limit", type=int, default=None, help="Optional master count cap for --all-corpus/--all-masters")
-    p_sp.add_argument("--workers", type=int, default=1, help="Worker processes for --all-corpus/--all-masters")
+    p_sp.add_argument("--workers", type=int, default=None, help="Worker processes for --all-corpus/--all-masters (default: all CPUs, or $MOGU_WORKERS)")
     p_sp.add_argument("--db", default=None)
     p_sp.add_argument("--cache-dir", default=None, help="External original-image cache dir (default: ~/.cache/mogu_corpus_images)")
     p_sp.add_argument("--limit", type=int, default=12, help="Max exemplar glyphs to plate-fit per master (auto-capped by sample-size tier)")
@@ -2052,6 +2107,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pf.add_argument("--master", default=None)
     p_pf.add_argument("--all-masters", action="store_true", help="Build + QA every L2 master with a style_pack.json")
     p_pf.add_argument("--master-limit", type=int, default=None, help="Optional master count cap for --all-masters")
+    p_pf.add_argument("--workers", type=int, default=None, help="Process workers for --all-masters font builds (default: all CPUs, or $MOGU_WORKERS)")
     p_pf.add_argument("--shard-index", type=int, default=0, help="Shard index for parallel --all-masters exports")
     p_pf.add_argument("--shard-count", type=int, default=1, help="Number of shards for parallel --all-masters exports")
     p_pf.add_argument("--out", default=None, help="Optional JSON summary path for --all-masters")
