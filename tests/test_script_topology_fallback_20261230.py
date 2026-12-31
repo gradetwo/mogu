@@ -121,13 +121,23 @@ def test_script_aware_l1_gate_preserves_matching_non_kai_and_rejects_garbled() -
         "seal", "observed", explicit_ok=False, count_diff=0, d64=1.2,
         aggregation_coverage=0.30,
     )
-    # Clear structural divergence: fall back to script-topology canonical scaffold.
-    assert should_replace_with_canonical_script(
+    # Native script divergence up to the severe threshold is preserved (the
+    # reference is only a fallback scaffold, not MakeMeAHanzi ground truth).
+    assert not should_replace_with_canonical_script(
         "seal", "observed", explicit_ok=False, count_diff=0, d64=3.0,
         aggregation_coverage=0.80,
     )
-    # Single wrong-form observation is rejected.
+    # Catastrophic divergence is still rejected.
     assert should_replace_with_canonical_script(
+        "seal", "observed", explicit_ok=False, count_diff=0, d64=5.2,
+        aggregation_coverage=0.80,
+    )
+    # A single observation with both low coverage and severe divergence is rejected.
+    assert should_replace_with_canonical_script(
+        "clerical", "mixed", explicit_ok=False, count_diff=0, d64=3.2,
+        aggregation_coverage=0.20, single_obs=True,
+    )
+    assert not should_replace_with_canonical_script(
         "clerical", "mixed", explicit_ok=False, count_diff=0, d64=1.62,
         aggregation_coverage=1.0, single_obs=True,
     )

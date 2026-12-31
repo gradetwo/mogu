@@ -695,7 +695,7 @@ _INK_NORM_FACTOR_MAX = 1.50
 _INK_NORM_MAX_RETRIES = 2
 
 # Final outline cache revision: bumped when post-compilation outline guards change.
-_FINAL_CACHE_REV = 6
+_FINAL_CACHE_REV = 8
 # Rubbing/Hough fence artifact guard.  A fence glyph emits many thin, tall contour
 # slivers (w<25 UPM, h>=30 UPM, h/w>3.4), which come from high-frequency zigzag
 # oscillation in Stage 1 Hough centreline tracking.  Detect and repair at compile
@@ -2383,7 +2383,7 @@ def build_ttf_font(
         cache_key_val = hashlib.sha256(_ck_prefix.encode("utf-8")).hexdigest()[:24]
         _final_tag = hashlib.sha256(
             (
-                f"final-v3:{cache_key_val}:hom{int(bool(homogenize))}"
+                f"final-v5:{cache_key_val}:hom{int(bool(homogenize))}"
                 f":ex{float(exemplar_taming):.4f}:sr{float(synth_rhythm):.4f}"
                 f":norm{_INK_NORM_TARGET:.4f}:{_INK_NORM_TOLERANCE:.4f}"
                 f":{_INK_NORM_FACTOR_MIN:.3f}:{_INK_NORM_FACTOR_MAX:.3f}:{_INK_NORM_MAX_RETRIES}"
@@ -2650,90 +2650,179 @@ def build_ttf_font(
                     continue
                 if allowed_chars is not None and ch_k not in allowed_chars:
                     continue
+                _fallback_origin = "canonical_medians"
+                _fallback_source_label = "canonical_medians"
+                _fallback_prov_extra: dict[str, Any] = {}
+                _seed_ch = ch_k
+                _script_topo_ev = None
+                fb_ir = None
                 try:
-                    _seed_ch = ch_k
-                    if str(script or "kai").strip().lower() == "seal":
-                        try:
-                            _tv = _guard_resources["canonical_traditional_variants"](ch_k)
-                        except Exception:  # noqa: BLE001
-                            _tv = ()
-                        if _tv:
-                            _seed_ch = str(_tv[0])
-                    canon_strokes = canonical_skeleton_strokes(
-                        _seed_ch, _script_stroke_stats, width_scale=1.0
+                    # Fallback hierarchy: corpus-manufactured per-script canonical
+                    # skeleton first, script-native external fonts second, and the
+                    # legacy MakeMeAHanzi-derived scaffold only as an extreme
+                    # last resort (normally only Kai / missing external assets).
+                    try:
+                        from mogu.stats.script_canonical import (
+                            corpus_canonical_row,
+                            direct_observed_canonical_row,
+                            external_font_canonical_row,
+                        )
+                    except Exception:  # noqa: BLE001
+                        corpus_canonical_row = None  # type: ignore[assignment]
+                        direct_observed_canonical_row = None  # type: ignore[assignment]
+                        external_font_canonical_row = None  # type: ignore[assignment]
+                    _canon_row = (
+                        corpus_canonical_row(ch_k, str(script or "kai"), cfg.paths.layer1_dir)
+                        if corpus_canonical_row is not None
+                        else None
                     )
-                    if not canon_strokes:
-                        continue
-                    canon_strokes = _fit_canonical_strokes_to_em(canon_strokes)
-                    _script_topo_ev = None
-                    _fallback_script = str(script or "kai").strip().lower()
-                    if _fallback_script != "kai":
-                        # Replace the MakeMeAHanzi Kai topology with this script's
-                        # topology before bridging: Running ligatures, Cursive
-                        # merges, Clerical wave tails, Seal rounded symmetry.
-                        try:
-                            from mogu.stats.script_topology import (
-                                apply_script_topology_grammar,
-                                load_topology_profile,
+                    _canon_origin_detail = "l1_corpus_skeleton"
+                    if _canon_row is None and direct_observed_canonical_row is not None:
+                        _canon_row = direct_observed_canonical_row(
+                            ch_k,
+                            str(script or "kai"),
+                            cfg.paths.db_path,
+                            cfg.paths.os_v2,
+                        )
+                        if _canon_row is not None:
+                            _canon_origin_detail = "corpus_observed_direct"
+                    if _canon_row is not None:
+                        fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
+                            _canon_row, script=script or "kai"
+                        )
+                        if fb_ir:
+                            _fallback_origin = "corpus_canonical"
+                            _fallback_source_label = "corpus_canonical"
+                            _fallback_prov_extra = {
+                                "corpus_canonical_origin": _canon_origin_detail,
+                                "corpus_canonical_source": str(_canon_row.get("source") or ""),
+                                "corpus_canonical_confidence": _canon_row.get("confidence"),
+                                "corpus_canonical_n_observed": _canon_row.get("n_observed_glyphs"),
+                                "corpus_canonical_n_masters": _canon_row.get("n_observed_masters"),
+                            }
+                            if _canon_origin_detail == "corpus_observed_direct":
+                                _fallback_prov_extra.update(
+                                    (_canon_row.get("evidence") or {}).get("script_canonical") or {}
+                                )
+                    if fb_ir is None and external_font_canonical_row is not None:
+                        _ext_row = external_font_canonical_row(
+                            ch_k, str(script or "kai"), cfg.paths.os_v2
+                        )
+                        if _ext_row is not None:
+                            fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
+                                _ext_row, script=script or "kai"
                             )
+                            if fb_ir:
+                                _fallback_origin = "external_font_canonical"
+                                _fallback_source_label = "external_font_canonical"
+                                _fallback_prov_extra = dict(
+                                    (_ext_row.get("evidence") or {}).get("script_canonical") or {}
+                                )
+                    if fb_ir is None:
+                        _seed_ch = ch_k
+                        if str(script or "kai").strip().lower() == "seal":
+                            try:
+                                _tv = _guard_resources["canonical_traditional_variants"](ch_k)
+                            except Exception:  # noqa: BLE001
+                                _tv = ()
+                            if _tv:
+                                _seed_ch = str(_tv[0])
+                        canon_strokes = canonical_skeleton_strokes(
+                            _seed_ch, _script_stroke_stats, width_scale=1.0
+                        )
+                        if not canon_strokes:
+                            continue
+                        canon_strokes = _fit_canonical_strokes_to_em(canon_strokes)
+                        _script_topo_ev = None
+                        _fallback_script = str(script or "kai").strip().lower()
+                        if _fallback_script != "kai":
+                            # Replace the MakeMeAHanzi Kai topology with this script's
+                            # topology before bridging: Running ligatures, Cursive
+                            # merges, Clerical wave tails, Seal rounded symmetry.
+                            try:
+                                from mogu.stats.script_topology import (
+                                    apply_script_topology_grammar,
+                                    load_topology_profile,
+                                )
 
-                            _topo_prof = load_topology_profile(
-                                cfg.paths.layer1_dir / _fallback_script,
-                                _fallback_script,
-                            )
-                            _topo_rec = {
+                                _topo_prof = load_topology_profile(
+                                    cfg.paths.layer1_dir / _fallback_script,
+                                    _fallback_script,
+                                )
+                                _topo_rec = {
+                                    "char": ch_k,
+                                    "script": _fallback_script,
+                                    "source": "assembled",
+                                    "strokes": canon_strokes,
+                                    "layout": {},
+                                    "evidence": {},
+                                }
+                                apply_script_topology_grammar(
+                                    _topo_rec, profile=_topo_prof, force=True
+                                )
+                                canon_strokes = _topo_rec.get("strokes") or canon_strokes
+                                _script_topo_ev = (
+                                    (_topo_rec.get("evidence") or {}).get("script_topology")
+                                )
+                            except Exception:  # noqa: BLE001 - additive prior
+                                _script_topo_ev = None
+                        _bridge_ev = {
+                            "canonical_medians": {"reason": "canonical_medians_builder_fallback"},
+                            # The topology pass already ran on L1-style strokes above;
+                            # geometry is applied once with the live style-pack profile
+                            # below, so tell bridge not to repeat either transform.
+                            "script_topology": _script_topo_ev or {"applied": True, "mode": "none"},
+                            "script_grammar": {"applied": True},
+                        }
+                        fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
+                            {
                                 "char": ch_k,
-                                "script": _fallback_script,
                                 "source": "assembled",
                                 "strokes": canon_strokes,
-                                "layout": {},
-                                "evidence": {},
-                            }
-                            apply_script_topology_grammar(
-                                _topo_rec, profile=_topo_prof, force=True
-                            )
-                            canon_strokes = _topo_rec.get("strokes") or canon_strokes
-                            _script_topo_ev = (
-                                (_topo_rec.get("evidence") or {}).get("script_topology")
-                            )
-                        except Exception:  # noqa: BLE001 - additive prior
-                            _script_topo_ev = None
-                    _bridge_ev = {
-                        "canonical_medians": {"reason": "canonical_medians_builder_fallback"},
-                        # The topology pass already ran on L1-style strokes above;
-                        # geometry is applied once with the live style-pack profile
-                        # below, so tell bridge not to repeat either transform.
-                        "script_topology": _script_topo_ev or {"applied": True, "mode": "none"},
-                        "script_grammar": {"applied": True},
-                    }
-                    fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
-                        {
-                            "char": ch_k,
-                            "source": "assembled",
-                            "strokes": canon_strokes,
-                            "builder_version": "canonical_medians_builder_fallback",
-                            "n_observed_glyphs": 0,
-                            "evidence": _bridge_ev,
-                        },
-                        script=script or "kai",
-                    )
+                                "builder_version": "canonical_medians_builder_fallback",
+                                "n_observed_glyphs": 0,
+                                "evidence": _bridge_ev,
+                            },
+                            script=script or "kai",
+                        )
                 except Exception:  # noqa: BLE001
                     fb_ir = None
                     _script_topo_ev = None
                 if not fb_ir:
                     continue
                 prov = fb_ir.setdefault("provenance", {})
-                prov["generated_from"] = "mogu_canonical_medians_fallback"
-                prov["skeleton_source"] = "canonical_medians"
+                if _fallback_origin == "corpus_canonical":
+                    prov["generated_from"] = "mogu_corpus_script_canonical_fallback"
+                    prov["skeleton_source"] = f"corpus_canonical_{str(script or 'kai').strip().lower()}"
+                elif _fallback_origin == "external_font_canonical":
+                    prov["generated_from"] = "mogu_external_font_canonical_fallback"
+                    prov["skeleton_source"] = "external_font_canonical"
+                else:
+                    prov["generated_from"] = "mogu_canonical_medians_fallback"
+                    prov["skeleton_source"] = "canonical_medians"
                 if _seed_ch != ch_k:
                     prov["canonical_seed_char"] = _seed_ch
                 prov["canonical_fallback"] = True
+                prov["canonical_fallback_origin"] = _fallback_origin
+                if _fallback_prov_extra:
+                    prov["canonical_fallback_source_detail"] = _fallback_prov_extra
                 if _script_topo_ev:
                     prov["fallback_script_topology"] = dict(_script_topo_ev)
-                fb_ir, _gram = _apply_script_geometry_to_ir(fb_ir, _script_profile)
-                fb_ir = _script_flavor_canonical_ir(fb_ir, script, profile=_script_profile)
-                # Canonical-median fallbacks are synthetic skeletons too: inject the
-                # same measured per-kind width/taper/asymmetry/terminal/dryness priors
+                if _fallback_origin in ("corpus_canonical", "external_font_canonical"):
+                    # Corpus canonical skeletons already carry real script topology
+                    # and proportions; only apply the light geometry grammar (no
+                    # aspect force / width rescale) so the observed structure is kept.
+                    fb_ir, _gram = _apply_script_geometry_to_ir(
+                        fb_ir,
+                        _script_profile,
+                        apply_script_width_scale=False,
+                        apply_aspect_force=False,
+                    )
+                else:
+                    fb_ir, _gram = _apply_script_geometry_to_ir(fb_ir, _script_profile)
+                    fb_ir = _script_flavor_canonical_ir(fb_ir, script, profile=_script_profile)
+                # Canonical fallbacks are synthetic skeletons too: inject the same
+                # measured per-kind width/taper/asymmetry/terminal/dryness priors
                 # before physics tip micro-contours, otherwise full-charset fallback
                 # glyphs ship as flat script-flavored monoline strokes.
                 if brush_prior:
@@ -2750,7 +2839,7 @@ def build_ttf_font(
                             )
                     except Exception as exc:  # noqa: BLE001 - additive prior
                         logger.debug("canonical fallback brush prior injection skipped for %s: %s", ch_k, exc)
-                    if str(script or "kai").strip().lower() == "seal" and len(fb_ir.get("strokes") or []) >= 8:
+                    if _fallback_origin != "corpus_canonical" and str(script or "kai").strip().lower() == "seal" and len(fb_ir.get("strokes") or []) >= 8:
                         # Dense seal fallback (e.g. traditional 書/飛 with 9-10 strokes):
                         # brush prior restores the pack mean width which fuses adjacent
                         # seal columns into blobs; keep a readable stroke/gap ratio.
@@ -2781,9 +2870,18 @@ def build_ttf_font(
                 # healthy observed/L1 candidate, so it only takes over when guards or
                 # raster validation reject the primary alternatives.
                 fb_entry["selection_key"] = (-1,)
-                fb_entry["fallback_source"] = "canonical_medians"
+                fb_entry["fallback_source"] = _fallback_source_label
+                fb_entry["canonical_fallback_origin"] = _fallback_origin
                 fallback_by_cp.setdefault(cp, []).append(fb_entry)
                 candidate_guard_stats["canonical_fallbacks_added"] += 1
+                if _fallback_origin == "corpus_canonical":
+                    candidate_guard_stats["corpus_canonical_fallbacks_added"] = (
+                        int(candidate_guard_stats.get("corpus_canonical_fallbacks_added", 0)) + 1
+                    )
+                elif _fallback_origin == "external_font_canonical":
+                    candidate_guard_stats["external_font_canonical_fallbacks_added"] = (
+                        int(candidate_guard_stats.get("external_font_canonical_fallbacks_added", 0)) + 1
+                    )
             for cp, lst in fallback_by_cp.items():
                 lst.sort(key=lambda e: e["selection_key"], reverse=True)
 
@@ -3333,14 +3431,19 @@ def build_ttf_font(
         for fg in fallback_glyphs:
             fg_ch = str(fg.get("char") or "")
             fg_src = str(fg.get("fallback_source") or "")
-            if fg_src not in ("canonical_medians", "l1_skeleton"):
+            if fg_src not in (
+                "canonical_medians",
+                "l1_skeleton",
+                "corpus_canonical",
+                "external_font_canonical",
+            ):
                 continue
             cand_fb = chosen_cand_by_char.get(fg_ch)
             if cand_fb is None:
                 continue
             tier_fb = (
                 "tier4_canonical_stylefit"
-                if fg_src == "canonical_medians"
+                if fg_src in ("canonical_medians", "external_font_canonical")
                 else "tier3_l1_stylefit"
             )
             try:
@@ -3384,7 +3487,7 @@ def build_ttf_font(
                 )
                 fg["style_transfer_tier"] = tier_fb
                 fg["style_transfer_applied"] = True
-                if fg_src == "canonical_medians":
+                if fg_src in ("canonical_medians", "external_font_canonical"):
                     fallback_style_transfer_stats["tier4_canonical_styled"] += 1
                 else:
                     fallback_style_transfer_stats["tier3_l1_skeleton_styled"] += 1

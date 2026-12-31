@@ -2297,26 +2297,29 @@ def should_replace_with_canonical_script(
     if source == "assembled":
         if explicit_ok:
             return False
+        # Assembled rows with full corpus-derived component templates are a
+        # valid per-script canonical source; only incomplete assemblies (missing
+        # components / fallback templates) may be replaced by the legacy scaffold.
         if has_fallback_components or template_coverage < 1.0:
             return True
-        if d64 is None:
-            return True
-        return d64 > 2.8 or (count_diff >= 2 and d64 > 2.2)
+        return False
     if source in ("observed", "mixed"):
         if explicit_ok:
             return False
         if d64 is None:
-            return aggregation_coverage < MIN_OBSERVED_AGGREGATION_COVERAGE
-        if single_obs:
-            # Single-observation aggregates have no cross-sample consensus; keep
-            # only shapes that fit the script reference tightly (v18 clerical 丽
-            # was a single wrong-form observation at d64=1.62).
-            return d64 > 1.55 or (count_diff >= 1 and d64 > 1.35)
-        if aggregation_coverage < 0.25 and d64 > 1.6:
+            return aggregation_coverage < 0.15
+        # The reference was historically a MakeMeAHanzi-derived script-topology
+        # transform; using a tight gate here overwrote genuine Running/Cursive/
+        # Clerical/Seal observations with Kai topology.  Only reject observations
+        # whose divergence is catastrophic (e.g. wrong character / collapsed
+        # glyph), never merely because native script structure differs from Kai.
+        if d64 > 4.8:
             return True
-        if d64 > 2.6:
+        if count_diff >= 3 and d64 > 3.4:
             return True
-        if count_diff >= 2 and d64 > 1.9:
+        if single_obs and aggregation_coverage < 0.25 and d64 > 3.0:
+            return True
+        if aggregation_coverage < 0.15 and d64 > 3.2:
             return True
         return False
     return False
