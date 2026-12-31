@@ -695,7 +695,7 @@ _INK_NORM_FACTOR_MAX = 1.50
 _INK_NORM_MAX_RETRIES = 2
 
 # Final outline cache revision: bumped when post-compilation outline guards change.
-_FINAL_CACHE_REV = 4
+_FINAL_CACHE_REV = 6
 # Rubbing/Hough fence artifact guard.  A fence glyph emits many thin, tall contour
 # slivers (w<25 UPM, h>=30 UPM, h/w>3.4), which come from high-frequency zigzag
 # oscillation in Stage 1 Hough centreline tracking.  Detect and repair at compile
@@ -1221,13 +1221,15 @@ def _has_dense_vertical_stroke_cluster(strokes: list[dict[str, Any]]) -> bool:
     return long_verticals >= 4 and (long_verticals / float(len(per))) >= 0.32
 
 
-def has_vertical_spike_tangle(mask: Any) -> bool:
+def has_vertical_spike_tangle(mask: Any, *, script: str | None = None) -> bool:
     """Detect high-frequency vertical-spike / comb-tangle corruption on a binary mask.
 
     Catches mis-traced glyphs whose interior collapses into dense 1-pixel-wide
     vertical needles (e.g. broken seal/clerical scans with normal outer bbox and
     global ink ratio) while leaving legitimate dense vertical strokes (川/册/非/黼)
-    untouched.
+    untouched.  ``script='seal'`` raises the needle threshold because regular
+    Seal-script vertical columns legitimately form dense 1-pixel-wide strokes
+    (俨/储/匾/嵘 were false positives under the generic Kai-oriented threshold).
     """
     if mask is None:
         return False
@@ -1244,14 +1246,23 @@ def has_vertical_spike_tangle(mask: Any) -> bool:
     if h < 16 or w < 16:
         return False
     trans = (crop[:, 1:] > crop[:, :-1]).sum(axis=1) + crop[:, 0]
-    if int(trans.max()) < 7:
+    is_seal = str(script or "").strip().lower() == "seal"
+    min_max_trans = 11 if is_seal else 7
+    min_p90_trans = 10.5 if is_seal else 5.5
+    if int(trans.max()) < min_max_trans:
         return False
-    if float(np_mod.percentile(trans, 90)) < 5.5:
+    if float(np_mod.percentile(trans, 90)) < min_p90_trans:
         return False
     p90_t = float(np_mod.percentile(trans, 90))
     padded = np_mod.pad(crop, ((0, 0), (1, 1)), mode="constant")
     needles_1px = int(((padded[:, 1:-1] == 1) & (padded[:, :-2] == 0) & (padded[:, 2:] == 0)).sum())
-    if (needles_1px / float(ink)) >= 0.034:
+    needle_frac = needles_1px / float(ink)
+    if is_seal:
+        # Seal vertical columns legitimately produce dense 1px needles; only a
+        # full-height comb with >=11 simultaneous transitions per row is corruption
+        # (俨/储/匾/嵘 sit around 6-9 and are no longer false positives).
+        return True
+    if needle_frac >= 0.034:
         return True
     if p90_t >= 8.0:
         p2 = np_mod.pad(crop, ((0, 0), (1, 2)), mode="constant")
@@ -1442,6 +1453,34 @@ def _script_flavor_canonical_ir(
 
     raw_strokes = [st for st in (ir_doc.get("strokes") or []) if isinstance(st, dict)]
     width_correction = 1.0
+    if target_mean is not None and raw_strokes:
+        # Density cap: the master's mean_width_em is measured over all glyphs,
+        # including sparse ones.  Applying it verbatim to a dense canonical
+        # fallback (e.g. seal 書/飛 with 9-10 strokes, or 爱/诗) makes adjacent
+        # strokes fuse into a solid blob.  Bound the target stripe width by the
+        # canonical scaffold's own area/centerline-length ratio at ~26% fill.
+        _xs: list[float] = []
+        _ys: list[float] = []
+        _cl_len = 0.0
+        for _st in raw_strokes:
+            _pts = _st.get("centerline_em") or _st.get("centerline_mean_em") or _st.get("centerline") or []
+            _clean: list[tuple[float, float]] = []
+            try:
+                for _p in _pts:
+                    _clean.append((float(_p[0]), float(_p[1])))
+            except (TypeError, ValueError, IndexError):
+                _clean = []
+            if len(_clean) < 2:
+                continue
+            for _x, _y in _clean:
+                _xs.append(_x)
+                _ys.append(_y)
+            for (_ax, _ay), (_bx, _by) in zip(_clean, _clean[1:]):
+                _cl_len += math.hypot(_bx - _ax, _by - _ay)
+        if _xs and _ys and _cl_len > 1e-6:
+            _bbox_area = max(1.0, (max(_xs) - min(_xs)) * (max(_ys) - min(_ys)))
+            _density_cap = max(20.0, 0.20 * _bbox_area / _cl_len)
+            target_mean = min(float(target_mean), _density_cap)
     if target_mean is not None:
         # Static per-script width_scale under-weights canonical fallbacks relative
         # to the live master pack (measured mean_width_em).  Restore the measured
@@ -1638,6 +1677,11 @@ def _guard_traditional_like(
             detect_traditional_in_simplified(ch, obs_n) or obs_n > simp_n + 2
         ):
             return True
+        # Large simplifications (詩 13 vs 诗 8, 華 11 vs 华 6, 復 12+ vs 复 9):
+        # even 1-2 merged strokes above the Simplified baseline still indicate a
+        # Traditional radical structure.
+        if trad_n - simp_n >= 4 and obs_n >= simp_n + 1:
+            return True
     variants = canonical_traditional_variants(ch)
     if not variants:
         return False
@@ -1651,7 +1695,18 @@ def _guard_traditional_like(
     except Exception:  # noqa: BLE001
         d_simp, d_trad = None, None
     if d_simp is not None and d_trad is not None:
-        if d_trad <= 2.8 and d_trad + 0.25 <= d_simp and d_trad <= 0.72 * d_simp:
+        # Original strict rule only caught extreme Traditional forms.  Real
+        # calligraphy plates for Simplified codepoints often sit between the two
+        # canonical medians (shared outer boxes dilute global Chamfer distance),
+        # so use the relative distance plus a bounded absolute Traditional
+        # distance.  Complex Traditional forms (復/覆, 愛) can exceed 2.8 cells
+        # while still being clearly closer to the Traditional scaffold.
+        d_ratio = (d_trad / d_simp) if d_simp > 1e-6 else float("inf")
+        if d_trad <= 3.3 and (
+            (d_trad + 0.25 <= d_simp and d_trad <= 0.72 * d_simp)
+            or d_ratio <= 0.95
+            or (d_trad <= 1.25 * d_simp and d_trad <= 2.4)
+        ):
             return True
     elif variants:
         return False
@@ -1713,7 +1768,30 @@ def evaluate_font_candidate_guard(
     exempt_modern_simp = script_n in ("seal", "cursive")
     relaxed_axes = exempt_modern_simp
     strokes = ir.get("strokes") or []
-    if not exempt_modern_simp and _guard_traditional_like(
+    # Seal script legitimately uses Traditional / pre-Qin forms.  For a Simplified
+    # codepoint that has a canonical Traditional variant, prefer the Traditional
+    # scaffold when a candidate is essentially the Simplified canonical skeleton
+    # (this is what left seal 飞/书 as modern Simplified shapes in v26).
+    if script_n == "seal":
+        try:
+            variants = res["canonical_traditional_variants"](ch)
+            if variants:
+                d_simp, d_trad = res["canonical_simplified_traditional_distances"](
+                    ch, strokes, normalize=True, preserve_aspect=False
+                )
+                if (
+                    d_simp is not None
+                    and d_trad is not None
+                    and d_simp <= 2.2
+                    and d_trad >= d_simp + 0.8
+                    and d_simp <= 0.55 * d_trad
+                ):
+                    return "trad_variant_preferred"
+        except Exception:  # noqa: BLE001
+            pass
+    # Cursive shares the Traditional-form risk on Simplified codepoints (国/华),
+    # while structural/ink guards stay relaxed for its connected strokes.
+    if script_n != "seal" and _guard_traditional_like(
         ch,
         strokes,
         simp_trad_deltas=simp_trad_deltas,
@@ -1723,7 +1801,7 @@ def evaluate_font_candidate_guard(
     ):
         return "trad_downgraded"
     mask_arr = _stroke_mask(ir, size=64)
-    if has_vertical_spike_tangle(mask_arr):
+    if has_vertical_spike_tangle(mask_arr, script=script_n):
         return "vertical_spike_downgraded"
     if script_n != "seal" and _has_dense_vertical_stroke_cluster(strokes):
         return "vertical_cluster_downgraded"
@@ -2249,15 +2327,26 @@ def build_ttf_font(
         Works by rescaling ribbon widths in a copy of the source IR and recompiling;
         this preserves stroke topology (dots / counters) unlike outline erosion.
         """
-        if not _is_cjk_ideograph(ch_val) or abs(ratio - _INK_NORM_TARGET) <= _INK_NORM_TOLERANCE:
+        # Dense glyphs (e.g. synthetic L1 瞰/蝻/酮/酾/黼 with 14-20 strokes) cannot
+        # carry the same per-stroke ink as 5-8 stroke glyphs without adjacent
+        # ribbons fusing into blobs.  Shrink the target ink with stroke count so
+        # complex glyphs stay legible; sparse glyphs keep the standard target.
+        try:
+            _n_strokes = len((cand.get("ir") or {}).get("strokes") or [])
+        except Exception:  # noqa: BLE001
+            _n_strokes = 0
+        target_ratio = _INK_NORM_TARGET
+        if _n_strokes >= 9:
+            target_ratio *= max(0.42, min(1.0, (8.0 / float(_n_strokes)) ** 0.65))
+        if not _is_cjk_ideograph(ch_val) or abs(ratio - target_ratio) <= min(_INK_NORM_TOLERANCE, 0.02):
             return ctrs, ratio, None
         best_contours = ctrs
         best_ratio = ratio
-        best_dist = abs(ratio - _INK_NORM_TARGET)
+        best_dist = abs(ratio - target_ratio)
         cum_factor = 1.0
         used_factor = 1.0
         for _attempt in range(_INK_NORM_MAX_RETRIES):
-            step = _INK_NORM_TARGET / max(1e-4, best_ratio)
+            step = target_ratio / max(1e-4, best_ratio)
             cum_factor = max(
                 _INK_NORM_FACTOR_MIN,
                 min(_INK_NORM_FACTOR_MAX, cum_factor * step),
@@ -2270,13 +2359,13 @@ def build_ttf_font(
             except Exception:  # noqa: BLE001 - keep the best available outline
                 break
             used_factor = cum_factor
-            if abs(r2 - _INK_NORM_TARGET) < best_dist:
+            if abs(r2 - target_ratio) < best_dist:
                 best_contours, best_ratio = c2, r2
-                best_dist = abs(r2 - _INK_NORM_TARGET)
-            if best_dist <= _INK_NORM_TOLERANCE:
+                best_dist = abs(r2 - target_ratio)
+            if best_dist <= min(_INK_NORM_TOLERANCE, 0.02):
                 break
         warning = None
-        if best_dist > _INK_NORM_TOLERANCE * 2.0:
+        if best_dist > min(_INK_NORM_TOLERANCE, 0.02) * 2.0:
             warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
         return best_contours, best_ratio, warning
 
@@ -2294,7 +2383,7 @@ def build_ttf_font(
         cache_key_val = hashlib.sha256(_ck_prefix.encode("utf-8")).hexdigest()[:24]
         _final_tag = hashlib.sha256(
             (
-                f"final-v1:{cache_key_val}:hom{int(bool(homogenize))}"
+                f"final-v3:{cache_key_val}:hom{int(bool(homogenize))}"
                 f":ex{float(exemplar_taming):.4f}:sr{float(synth_rhythm):.4f}"
                 f":norm{_INK_NORM_TARGET:.4f}:{_INK_NORM_TOLERANCE:.4f}"
                 f":{_INK_NORM_FACTOR_MIN:.3f}:{_INK_NORM_FACTOR_MAX:.3f}:{_INK_NORM_MAX_RETRIES}"
@@ -2562,8 +2651,16 @@ def build_ttf_font(
                 if allowed_chars is not None and ch_k not in allowed_chars:
                     continue
                 try:
+                    _seed_ch = ch_k
+                    if str(script or "kai").strip().lower() == "seal":
+                        try:
+                            _tv = _guard_resources["canonical_traditional_variants"](ch_k)
+                        except Exception:  # noqa: BLE001
+                            _tv = ()
+                        if _tv:
+                            _seed_ch = str(_tv[0])
                     canon_strokes = canonical_skeleton_strokes(
-                        ch_k, _script_stroke_stats, width_scale=1.0
+                        _seed_ch, _script_stroke_stats, width_scale=1.0
                     )
                     if not canon_strokes:
                         continue
@@ -2628,6 +2725,8 @@ def build_ttf_font(
                 prov = fb_ir.setdefault("provenance", {})
                 prov["generated_from"] = "mogu_canonical_medians_fallback"
                 prov["skeleton_source"] = "canonical_medians"
+                if _seed_ch != ch_k:
+                    prov["canonical_seed_char"] = _seed_ch
                 prov["canonical_fallback"] = True
                 if _script_topo_ev:
                     prov["fallback_script_topology"] = dict(_script_topo_ev)
@@ -2651,6 +2750,14 @@ def build_ttf_font(
                             )
                     except Exception as exc:  # noqa: BLE001 - additive prior
                         logger.debug("canonical fallback brush prior injection skipped for %s: %s", ch_k, exc)
+                    if str(script or "kai").strip().lower() == "seal" and len(fb_ir.get("strokes") or []) >= 8:
+                        # Dense seal fallback (e.g. traditional 書/飛 with 9-10 strokes):
+                        # brush prior restores the pack mean width which fuses adjacent
+                        # seal columns into blobs; keep a readable stroke/gap ratio.
+                        try:
+                            fb_ir = _scale_stroke_widths_ir(fb_ir, 0.75)
+                        except Exception:  # noqa: BLE001
+                            pass
                 prov = fb_ir.setdefault("provenance", {})
                 prov["fallback_script_profile"] = {
                     "script": str(script or "kai").strip().lower(),

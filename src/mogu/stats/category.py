@@ -1109,7 +1109,9 @@ def _filter_ambiguous_source_locators(
     return kept, removed
 
 
-def _ir_has_vertical_spike_tangle(ir: dict[str, Any], canvas: int = 64) -> bool:
+def _ir_has_vertical_spike_tangle(
+    ir: dict[str, Any], canvas: int = 64, *, script: str | None = None
+) -> bool:
     """Rasterize an observation IR's centerlines and detect needle-comb corruption."""
     strokes = ir.get("strokes") or []
     if not strokes:
@@ -1133,7 +1135,7 @@ def _ir_has_vertical_spike_tangle(ir: dict[str, Any], canvas: int = 64) -> bool:
         drawn += 1
     if drawn == 0:
         return False
-    return bool(has_vertical_spike_tangle(np.asarray(im) > 0))
+    return bool(has_vertical_spike_tangle(np.asarray(im) > 0, script=script))
 
 
 def _category_build_char_record(
@@ -1220,7 +1222,7 @@ def _category_build_char_record(
             }
         obs_irs = kept
     if obs_irs:
-        spike_kept = [ir for ir in obs_irs if not _ir_has_vertical_spike_tangle(ir)]
+        spike_kept = [ir for ir in obs_irs if not _ir_has_vertical_spike_tangle(ir, script=cat)]
         if len(spike_kept) < len(obs_irs):
             spike_info = {
                 "mode": "vertical_spike_rejected",
