@@ -1646,9 +1646,11 @@ def _guard_traditional_like(
     pair = simp_trad_deltas.get(ch)
     if pair:
         simp_n, trad_n = pair
-        if trad_n - simp_n >= 3 and (
-            detect_traditional_in_simplified(ch, obs_n) or obs_n > simp_n + 2
-        ):
+        # Only trust the stroke-count heuristic when it genuinely sees the
+        # Traditional topology.  A bare ``obs_n > simp_n + 2`` check misclassified
+        # legitimately over-segmented Simplified calligraphy (志/险/见) as
+        # Traditional and caused the v27 style-collapse regression.
+        if trad_n - simp_n >= 3 and detect_traditional_in_simplified(ch, obs_n):
             return True
     variants = canonical_traditional_variants(ch)
     if not variants:
@@ -1665,9 +1667,16 @@ def _guard_traditional_like(
     if d_simp is not None and d_trad is not None:
         if d_trad <= 2.8 and d_trad + 0.25 <= d_simp and d_trad <= 0.72 * d_simp:
             return True
+        # Simplified must be *clearly* the closer scaffold.  Shared radicals and
+        # outer boxes dilute the margin on many Traditional forms (國/詩/該/復),
+        # while healthy Simplified glyphs normally sit closer to their own
+        # canonical median; ambiguity is resolved by the clean Simplified fallback
+        # chain rather than gambling on a Traditional corpus plate.
+        if d_trad + 0.10 <= d_simp:
+            return True
     elif variants:
         return False
-    if pair and obs_n >= pair[0] + 2 and abs(obs_n - pair[1]) <= 1:
+    if pair and obs_n >= pair[0] + 3 and abs(obs_n - pair[1]) <= 1:
         return True
     return False
 
@@ -1830,6 +1839,20 @@ def evaluate_font_candidate_guard(
         axis_floor = 0.25 if relaxed_axes else 0.62
         if (cw >= 250.0 and sw < axis_floor * cw) or (chh >= 250.0 and sh < axis_floor * chh):
             return "canonical_incomplete_downgraded"
+    # Cursive/Seal are exempt from modern Simplified structural checks, but an
+    # L1 category skeleton that collapsed into a few tiny disconnected fragments
+    # (e.g. cursive 犭 with 4 fragments / 0.18x canonical ink) must not slip
+    # through: it passes the relaxed guard and later fails raster QA, taking the
+    # whole font down with ultra_light_or_broken.
+    if is_l1_skeleton and exempt_modern_simp:
+        try:
+            _l1_cp = res["canonical_ink_proxy"](ch)
+        except Exception:  # noqa: BLE001
+            _l1_cp = None
+        if _l1_cp:
+            _l1_proxy = _guard_strokes_ink_proxy(strokes)
+            if _l1_proxy > 0.0 and (_l1_proxy / _l1_cp) < 0.35:
+                return "canonical_incomplete_downgraded"
     if not exempt_modern_simp and ch in lr_structure_chars:
         if mask_arr is not None and mask_arr.shape[0] >= 16:
             np_mod = __import__("numpy")
@@ -2473,7 +2496,51 @@ def build_ttf_font(
         )
         if reason:
             entry["selection_key"] = (-10,)
+            entry["guard_reason"] = reason
             candidate_guard_stats[reason] = candidate_guard_stats.get(reason, 0) + 1
+
+    def _fallback_candidate_safe(ir_doc: dict[str, Any], ch_k: str) -> bool:
+        """Reject polluted corpus/external canonical fallbacks.
+
+        L1 category medians and external script fonts are corpus-majority shapes;
+        for a Simplified codepoint whose corpus is dominated by Traditional forms
+        they can be Traditional (or fragmented) themselves.  Such rows must be
+        skipped so the hierarchy falls through to a clean Simplified scaffold.
+        Seal intentionally keeps Traditional/pre-Qin forms.
+        """
+        if not isinstance(ir_doc, dict):
+            return False
+        sn = str(script or "kai").strip().lower()
+        if sn == "seal":
+            return True
+        strokes = ir_doc.get("strokes") or []
+        if not strokes:
+            return False
+        try:
+            variants = _guard_resources["canonical_traditional_variants"](ch_k)
+        except Exception:  # noqa: BLE001
+            variants = ()
+        if variants:
+            try:
+                d_simp, d_trad = _guard_resources["canonical_simplified_traditional_distances"](
+                    ch_k, strokes, normalize=True, preserve_aspect=False
+                )
+            except Exception:  # noqa: BLE001
+                d_simp, d_trad = None, None
+            # Corpus canonical medians and external script fonts must be
+            # *clearly* Simplified for a Simplified codepoint; near-ties are
+            # usually Traditional corpus-majority shapes (running/clerical 國/愛).
+            if d_simp is not None and d_trad is not None and d_trad <= d_simp + 0.15:
+                return False
+        try:
+            cp = _canon_ink_proxy(ch_k)
+        except Exception:  # noqa: BLE001
+            cp = None
+        if cp:
+            proxy = _guard_strokes_ink_proxy(strokes)
+            if proxy > 0.0 and (proxy / cp) < 0.25:
+                return False
+        return True
 
     primary_entries: list[dict[str, Any]] = []
     primary_index: dict[int, int] = {}
@@ -2512,8 +2579,13 @@ def build_ttf_font(
     for cp, group in duplicate_groups.items():
         if len(group) < 3:
             continue
-        best_prefix = max(e["rank"][:3] for e in group)
-        eligible = [e for e in group if e["rank"][:3] == best_prefix]
+        # Never let a candidate that was downgraded by the guard chain back into
+        # the primary slot through consensus re-selection.
+        unguarded = [e for e in group if not e.get("guard_reason")]
+        if len(unguarded) < 3:
+            continue
+        best_prefix = max(e["rank"][:3] for e in unguarded)
+        eligible = [e for e in unguarded if e["rank"][:3] == best_prefix]
         if len(eligible) < 3:
             continue
         winner = _consensus_variant(eligible)
@@ -2650,6 +2722,8 @@ def build_ttf_font(
                                 _fallback_prov_extra.update(
                                     (_canon_row.get("evidence") or {}).get("script_canonical") or {}
                                 )
+                            if not _fallback_candidate_safe(fb_ir, ch_k):
+                                fb_ir = None
                     if fb_ir is None and external_font_canonical_row is not None:
                         _ext_row = external_font_canonical_row(
                             ch_k, str(script or "kai"), cfg.paths.os_v2
@@ -2664,8 +2738,13 @@ def build_ttf_font(
                                 _fallback_prov_extra = dict(
                                     (_ext_row.get("evidence") or {}).get("script_canonical") or {}
                                 )
+                                if not _fallback_candidate_safe(fb_ir, ch_k):
+                                    fb_ir = None
                     if fb_ir is None:
                         _seed_ch = ch_k
+                        _fallback_origin = "canonical_medians"
+                        _fallback_source_label = "canonical_medians"
+                        _fallback_prov_extra = {}
                         if str(script or "kai").strip().lower() == "seal":
                             try:
                                 _tv = _guard_resources["canonical_traditional_variants"](ch_k)
