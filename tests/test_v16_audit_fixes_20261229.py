@@ -228,8 +228,13 @@ def test_middle_dot_and_quote_placement_in_injected_basic_glyphs(tmp_path: Path)
 
     g2018 = glyf[cmap[0x2018]]
     g2019 = glyf[cmap[0x2019]]
-    assert g2018.xMin < 300 and g2018.xMax < 400  # opening quote at left of cell
-    assert g2019.xMin > 600 and g2019.xMax > 700  # closing quote at right of cell
+    g201c = glyf[cmap[0x201C]]
+    g201d = glyf[cmap[0x201D]]
+    # GB/T 15834 / CLREQ: opening quotes hug right side, closing quotes hug left side
+    assert g2018.xMin > 600 and g2018.xMax > 700
+    assert g2019.xMin < 300 and g2019.xMax < 400
+    assert g201c.xMin > 550 and g201c.xMax > 850
+    assert g201d.xMin < 150 and g201d.xMax < 450
     font.close()
 
     contour = _middle_dot_contour(1000.0)

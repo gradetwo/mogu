@@ -1948,14 +1948,14 @@ def apply_master_calligraphy_calibration(
             u_asp = ((h_seed >> 4) & 0xFF) / 255.0        # [0, 1]
             n_st = len(strokes)
             if n_st <= 4:
-                org_scale = 0.76 + 0.16 * u_size   # compact nimble 0.76..0.92 (小字灵动)
+                org_scale = 0.82 + 0.15 * u_size   # compact nimble 0.82..0.97 (小字灵动不失度)
             elif n_st <= 8:
-                org_scale = 0.84 + 0.28 * u_size   # expressive mid 0.84..1.12
+                org_scale = 0.86 + 0.26 * u_size   # expressive mid 0.86..1.12
             else:
                 org_scale = 0.98 + 0.24 * u_size   # bold anchor 0.98..1.22 (大字撑格)
-            asp_jitter = 0.86 + 0.30 * u_asp       # dramatic tall-whip vs sprawling sway 0.86..1.16
-            eff_sx = org_scale * asp_jitter
-            eff_sy = org_scale / math.sqrt(asp_jitter)
+            asp_jitter = 0.88 + 0.26 * u_asp       # dramatic tall-whip vs sprawling sway 0.88..1.14
+            eff_sx = max(0.78, org_scale * asp_jitter)
+            eff_sy = max(0.78, org_scale / math.sqrt(asp_jitter))
             # Override kangjian_shear_deg with organic alternating Fu Shan shear (-9.5°..+9.5°)
             kangjian_shear_deg = -9.5 + 19.0 * u_tilt
         elif is_plump and raw_aspect < 0.98 and len(strokes) >= 4:

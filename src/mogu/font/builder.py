@@ -524,16 +524,12 @@ def _load_basic_glyphs() -> dict[str, Any]:
 
 
 # Horizontal translation (in 1000-UPM units) for quote glyphs in the Noto SC
-# extraction.  Noto CJK places opening marks flush-right and closing marks
-# flush-left (its vertical-typography convention); in horizontal Simplified
-# Chinese text U+2018/U+201C must sit at the left of their cell and U+2019/U+201D
-# at the right, otherwise ``‘`` visually disappears into the following glyph.
-_BASIC_GLYPH_DX = {
-    0x2018: -759.0,
-    0x2019: 759.0,
-    0x201C: -587.0,
-    0x201D: 587.0,
-}
+# extraction.  Per GB/T 15834 and W3C CLREQ for horizontal Simplified Chinese
+# typography, opening quotes (U+2018/U+201C) sit on the right half of the
+# fullwidth em-square (hugging the following character) and closing quotes
+# (U+2019/U+201D) sit on the left half (hugging the preceding character).
+# Noto Sans CJK SC already encodes these exact positions, so no shift is needed.
+_BASIC_GLYPH_DX: dict[int, float] = {}
 
 # Missing in the Noto extraction but part of GB2312/common Chinese punctuation.
 _EXTRA_BASIC_GLYPHS: dict[int, dict[str, Any]] = {
@@ -2448,15 +2444,18 @@ def build_ttf_font(
         else:
             if 1 <= n_strokes <= 4:
                 glyph_target *= (0.60 + 0.085 * n_strokes) if slender else (0.56 + 0.095 * n_strokes)
-            elif ultra_slender and n_strokes >= 14:
-                # Dense multi-stroke Shoujin glyphs (e.g. 癫/薇/羲/鬟) need slightly more total em-ink
-                # so individual iron-wire strokes stay continuous instead of shattering into speckles.
-                glyph_target *= min(1.38, 1.0 + 0.040 * (n_strokes - 13))
+            elif ultra_slender and n_strokes >= 8:
+                # Medium-to-dense Shoujin glyphs (8+ strokes, e.g. 教/集/象/家/属/确/效/般/验/癫/薇)
+                # need proportionally more total em-ink and a higher width floor so iron-wire
+                # strokes stay continuous instead of shattering into hairline speckles.
+                glyph_target *= min(1.42, 1.0 + 0.032 * (n_strokes - 7))
             elif not slender and n_strokes >= 9:
                 glyph_target *= max(0.84, 1.0 - 0.022 * (n_strokes - 8))
             tol = 0.022 if slender else _INK_NORM_TOLERANCE
-            if ultra_slender and n_strokes >= 14:
-                fmin = 0.46
+            if ultra_slender and n_strokes >= 8:
+                fmin = 0.50
+            elif ultra_slender:
+                fmin = 0.40
             else:
                 fmin = 0.34 if slender else 0.45
             if 1 <= n_strokes <= 3:

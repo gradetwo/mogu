@@ -591,3 +591,36 @@ def test_flagship_kai_masters_have_distinct_bilingual_family_names(tmp_path):
         zh_fams.add(nt.getName(1, 3, 1, 0x0804).toUnicode())
     assert len(en_fams) == 3, f"Expected 3 distinct English family names, got {en_fams}"
     assert zh_fams == {"玄和瘦金体", "九成宫欧楷", "灵飞经小楷"}
+
+
+def test_shoujin_medium_dense_anti_fracture_and_fushan_min_scale():
+    """Verify Shoujin 8-13 stroke anti-fracture floor and Fu Shan small-glyph scale floor."""
+    from mogu.compose.style_program import (
+        apply_master_calligraphy_calibration,
+        compile_multistage_style_program,
+    )
+
+    # Fu Shan small-glyph (<=4 strokes) scale floor prevents tiny shrinkage on 六/与
+    base_sp = {"script": "cursive", "metrics": {}}
+    _, prog_fs = compile_multistage_style_program(
+        base_sp,
+        {"master_id": "fushan_cursive", "glyph_count": 900, "confidence": 0.95, "macro_metrics": {}},
+        master_id="fushan_cursive",
+        script="cursive",
+    )
+    for ch in ("六", "与", "口", "旧"):
+        ir = {
+            "char": ch,
+            "strokes": [
+                {"kind": "heng", "centerline_em": [[180.0, 220.0], [820.0, 220.0]], "widths_em": [30.0, 30.0]},
+                {"kind": "shu", "centerline_em": [[500.0, 200.0], [500.0, 820.0]], "widths_em": [30.0, 30.0]},
+                {"kind": "pie", "centerline_em": [[420.0, 420.0], [200.0, 780.0]], "widths_em": [28.0, 28.0]},
+                {"kind": "na", "centerline_em": [[560.0, 420.0], [800.0, 780.0]], "widths_em": [28.0, 28.0]},
+            ],
+        }
+        cal = apply_master_calligraphy_calibration(ir, prog_fs, width_scale=1.0)
+        xs = [p[0] for st in cal["strokes"] for p in st["centerline_em"]]
+        ys = [p[1] for st in cal["strokes"] for p in st["centerline_em"]]
+        # Raw span is 640x620; with eff_sx/eff_sy >= 0.78, span must stay >= 480
+        assert (max(xs) - min(xs)) >= 480.0, f"{ch} shrunk too narrow: {max(xs)-min(xs):.1f}"
+        assert (max(ys) - min(ys)) >= 460.0, f"{ch} shrunk too short: {max(ys)-min(ys):.1f}"
