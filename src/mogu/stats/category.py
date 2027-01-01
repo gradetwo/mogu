@@ -2314,13 +2314,26 @@ def should_replace_with_canonical_script(
         # Clerical/Seal observations with Kai topology.  Only reject observations
         # whose divergence is catastrophic (e.g. wrong character / collapsed
         # glyph), never merely because native script structure differs from Kai.
-        if d64 > 4.8:
+        _catastrophic_d64 = {
+            "running": 2.6,
+            "clerical": 2.8,
+            "cursive": 3.2,
+            "seal": 4.8,
+        }.get(sc, 3.2)
+        if d64 > _catastrophic_d64:
             return True
-        if count_diff >= 3 and d64 > 3.4:
+        if count_diff >= 3 and d64 > min(3.4, _catastrophic_d64 - 0.3):
             return True
-        if single_obs and aggregation_coverage < 0.25 and d64 > 3.0:
+        if single_obs and aggregation_coverage < 0.25 and d64 > min(3.0, _catastrophic_d64 - 0.2):
             return True
-        if aggregation_coverage < 0.15 and d64 > 3.2:
+        # Multi-master low-coverage chimeras: when <28% of input strokes align
+        # across dozens of masters and the median diverges markedly from the
+        # script-topology scaffold (e.g. mixed traditional/simplified forms),
+        # fall back to the script-topology stylized scaffold instead of emitting
+        # an unreadable Frankenstein median.
+        if sc != "seal" and aggregation_coverage < 0.28 and d64 > 1.95:
+            return True
+        if aggregation_coverage < 0.18 and d64 > 3.0:
             return True
         return False
     return False

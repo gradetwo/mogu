@@ -276,3 +276,30 @@ def test_builder_keeps_sparse_two_stroke_canonical_fallback(tmp_path, monkeypatc
         assert captured_irs, f"canonical 人 fallback was skipped for {script}"
         topo = (captured_irs[0].get("provenance") or {}).get("fallback_script_topology") or {}
         assert topo.get("applied") and topo.get("script") == script
+
+
+def test_script_aware_l1_gate_rejects_low_coverage_chimera_and_traditional_leaks() -> None:
+    # Multi-master Running/Cursive/Clerical chimeras with low alignment coverage
+    # (e.g. 15-22% matched strokes across mixed traditional/simplified masters)
+    # must fall back to script-topology scaffolds rather than emitting garbled medians.
+    assert should_replace_with_canonical_script(
+        "running", "observed", explicit_ok=False, count_diff=0, d64=2.53,
+        aggregation_coverage=0.181,
+    )
+    assert should_replace_with_canonical_script(
+        "cursive", "observed", explicit_ok=False, count_diff=0, d64=2.95,
+        aggregation_coverage=0.149,
+    )
+    assert should_replace_with_canonical_script(
+        "running", "observed", explicit_ok=False, count_diff=0, d64=3.23,
+        aggregation_coverage=0.55,
+    )
+    # Healthy high-coverage native Running/Cursive/Clerical observations are still kept.
+    assert not should_replace_with_canonical_script(
+        "running", "observed", explicit_ok=False, count_diff=0, d64=1.75,
+        aggregation_coverage=0.62,
+    )
+    assert not should_replace_with_canonical_script(
+        "cursive", "observed", explicit_ok=False, count_diff=0, d64=2.40,
+        aggregation_coverage=0.55,
+    )
