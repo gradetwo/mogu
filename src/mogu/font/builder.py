@@ -3808,23 +3808,38 @@ def build_ttf_font(
     fb.setupHorizontalHeader(ascent=ascender, descent=descender, lineGap=line_gap)
     fb.setupVerticalMetrics(vmtx)
     fb.setupVerticalHeader(ascent=upm // 2, descent=-(upm // 2), lineGap=0)
-    _script_labels = {
-        "kai": "Kai", "kaishu": "Kai", "running": "Xing", "xingshu": "Xing",
-        "cursive": "Cao", "caoshu": "Cao", "clerical": "Li", "lishu": "Li",
-        "seal": "Zhuan", "zhuanshu": "Zhuan",
+    _MASTER_DISPLAY_NAMES = {
+        "xuanhe_shoujin": ("Xuanhe Shoujin", "玄和瘦金体", "XuanheShoujin"),
+        "dongpo_running": ("Dongpo Running", "东坡行书", "DongpoRunning"),
+        "jiuchenggong_oukai": ("Jiuchenggong Oukai", "九成宫欧楷", "JiuchenggongOukai"),
+        "lingfei_xiaokai": ("Lingfei Xiaokai", "灵飞经小楷", "LingfeiXiaokai"),
+        "fushan_cursive": ("Fushan Cursive", "傅山草书", "FushanCursive"),
     }
-    _fam_label = _script_labels.get(str(script or "").strip().lower(), master_id)
+    _mid_key = str(master_id or "").strip().lower()
+    if _mid_key in _MASTER_DISPLAY_NAMES:
+        _en_fam, _zh_fam, _ps_base = _MASTER_DISPLAY_NAMES[_mid_key]
+    else:
+        _en_fam = "Mogu " + " ".join(w.capitalize() for w in re.split(r"[^A-Za-z0-9]+", str(master_id or "Calligraphy")) if w)
+        _zh_fam = None
+        _ps_base = re.sub(r"[^A-Za-z0-9]+", "", _en_fam) or "MoguCalligraphy"
+    _ps_name = f"{_ps_base}-{weight}"[:63]
     fb.setupNameTable(
         {
-            "familyName": f"Mogu {_fam_label}",
+            "familyName": _en_fam,
             "styleName": weight,
-            "uniqueFontIdentifier": f"Mogu-{master_id}-{weight}-{bid}",
-            "fullName": f"Mogu {master_id} {weight}",
+            "uniqueFontIdentifier": f"{_ps_name}-{bid}",
+            "fullName": f"{_en_fam} {weight}",
             "version": f"Version {MOGU_VERSION}",
-            "psName": (re.sub(r"[^A-Za-z0-9_-]+", "", f"Mogu-{master_id}-{weight}") or "MoguCalligraphy")[:63],
+            "psName": _ps_name,
             "licenseDescription": "MITNC-1.0",
         }
     )
+    if _zh_fam:
+        _nt = fb.font["name"]
+        _nt.setName(_zh_fam, 1, 3, 1, 0x0804)
+        _nt.setName(weight, 2, 3, 1, 0x0804)
+        _nt.setName(f"{_zh_fam} {weight}", 4, 3, 1, 0x0804)
+        _nt.setName(_zh_fam, 16, 3, 1, 0x0804)
     _WEIGHT_CLASS_MAP = {
         "thin": 100,
         "extralight": 200,

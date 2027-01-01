@@ -2468,11 +2468,15 @@ def apply_master_calligraphy_calibration(
                             if "width_right_em" in k:
                                 k["width_right_em"] = round(float(k["width_right_em"]) * _boost, 3)
 
-    # Fu Shan wild cursive: round sharp Kai corners (篆籀圆转) & synthesize intra-glyph 游丝牵丝 ligatures
-    if is_wild_cursive and len(strokes) >= 2:
-        for st in strokes:
+    # Fu Shan wild cursive: round sharp Kai corners (篆籀圆转), add subtle organic S-wave (宁拙毋巧涩行),
+    # and synthesize intra-glyph 游丝牵丝 ligatures
+    if is_wild_cursive and len(strokes) >= 1:
+        ch_w = str(g.get("char") or "")
+        h_wave = sum((idx + 11) * ord(c) for idx, c in enumerate(ch_w)) * 1664525
+        for s_idx, st in enumerate(strokes):
             pts_s = st.get("centerline_em")
             if isinstance(pts_s, list) and len(pts_s) >= 5:
+                # 1. Corner rounding (篆籀圆转)
                 sm = [pts_s[0]]
                 for k in range(1, len(pts_s) - 1):
                     sm.append([
@@ -2480,6 +2484,20 @@ def apply_master_calligraphy_calibration(
                         round(0.22 * pts_s[k - 1][1] + 0.56 * pts_s[k][1] + 0.22 * pts_s[k + 1][1], 2),
                     ])
                 sm.append(pts_s[-1])
+                # 2. Subtle organic brush wave (宁拙毋巧) on long strokes to break ruler-straight digital feel
+                cdx = sm[-1][0] - sm[0][0]
+                cdy = sm[-1][1] - sm[0][1]
+                clen = math.hypot(cdx, cdy)
+                if clen >= 135.0:
+                    nx, ny = -cdy / clen, cdx / clen
+                    phase = 1.0 if ((h_wave >> (s_idx % 16)) & 1) else -1.0
+                    amp = min(13.5, clen * 0.026) * phase
+                    n_sm = len(sm)
+                    for k in range(1, n_sm - 1):
+                        u = k / (n_sm - 1)
+                        # Gentle S-arch + single bow so brush path feels alive on Xuan paper
+                        disp = amp * (0.65 * math.sin(u * math.pi) + 0.35 * math.sin(u * 2.0 * math.pi))
+                        sm[k] = [round(sm[k][0] + nx * disp, 2), round(sm[k][1] + ny * disp, 2)]
                 st["centerline_em"] = sm
                 if isinstance(st.get("centerline"), dict) and isinstance(st["centerline"].get("knots"), list):
                     ks = st["centerline"]["knots"]

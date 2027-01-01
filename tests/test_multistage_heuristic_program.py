@@ -558,3 +558,36 @@ def test_fushan_wild_cursive_ligatures_and_organic_variation():
     for lig in ligs:
         assert len(lig["centerline_em"]) == 7
         assert all(w >= 4.5 for w in lig["widths_em"])
+
+
+def test_flagship_kai_masters_have_distinct_bilingual_family_names(tmp_path):
+    """Ensure all Kai flagship masters get distinct English + zh-CN family names (no OS install collision)."""
+    from fontTools.ttLib import TTFont
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+
+    raw_st = canonical_skeleton_strokes("永") or []
+    strokes = [
+        {
+            "index": i,
+            "kind": st.get("kind", "heng"),
+            "centerline_em": st.get("centerline_em") or st.get("centerline_mean_em"),
+            "widths_em": [28.0] * len(st.get("centerline_em") or st.get("centerline_mean_em") or []),
+        }
+        for i, st in enumerate(raw_st)
+        if (st.get("centerline_em") or st.get("centerline_mean_em"))
+    ]
+    ir = {"glyph_id": "uni6C38", "char": "永", "script": "kai", "strokes": strokes}
+
+    en_fams = set()
+    zh_fams = set()
+    for mid in ("xuanhe_shoujin", "jiuchenggong_oukai", "lingfei_xiaokai"):
+        cfg = load_config(root_override=tmp_path / mid)
+        res = build_ttf_font(cfg, master_id=mid, glyph_irs=[ir], build_id="name_chk", charset="gb2312", script="kai")
+        tt = TTFont(str(res.ttf_path))
+        nt = tt["name"]
+        en_fams.add(nt.getName(1, 3, 1, 0x0409).toUnicode())
+        zh_fams.add(nt.getName(1, 3, 1, 0x0804).toUnicode())
+    assert len(en_fams) == 3, f"Expected 3 distinct English family names, got {en_fams}"
+    assert zh_fams == {"玄和瘦金体", "九成宫欧楷", "灵飞经小楷"}
