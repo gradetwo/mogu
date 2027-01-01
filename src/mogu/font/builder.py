@@ -2329,6 +2329,13 @@ def build_ttf_font(
     # Strictly opt-in multistage ink-target calibration: activates ONLY when the
     # caller passes a style_program carrying multistage_priors.recommended_builder_ink_target.
     # Builds without multistage_priors remain 100% bit-for-bit identical to default _INK_NORM_TARGET.
+    _eff_script = str(script or _sc_for_prior or "kai").strip().lower()
+    _DEFAULT_SCRIPT_CHAMFER_MAX: dict[str, float] = {
+        "kai": 1.38,
+        "running": 1.48,
+        "cursive": 1.75,
+        "clerical": 1.55,
+    }
     _ms_ink_target: float | None = None
     _ms_chamfer_max: float | None = None
     for _cand_prog in (style_program, _prog_for_prior):
@@ -2357,6 +2364,8 @@ def build_ttf_font(
                         )
                     except (TypeError, ValueError):
                         pass
+    if _ms_chamfer_max is None:
+        _ms_chamfer_max = _DEFAULT_SCRIPT_CHAMFER_MAX.get(_eff_script)
 
     def _normalize_ink_weight(
         cand: dict[str, Any], ctrs, ch_val: str, ratio: float
@@ -2371,17 +2380,28 @@ def build_ttf_font(
         if not _is_cjk_ideograph(ch_val):
             return ctrs, ratio, None
         if _ms_ink_target is None:
-            if abs(ratio - _INK_NORM_TARGET) <= _INK_NORM_TOLERANCE:
-                return ctrs, ratio, None
+            _is_heavy_script = _eff_script in ("clerical", "seal")
+            _gen_target = (
+                _INK_NORM_TARGET * (0.84 if _eff_script == "seal" else 0.88)
+                if _is_heavy_script
+                else _INK_NORM_TARGET
+            )
+            _gen_fmin = 0.38 if _is_heavy_script else _INK_NORM_FACTOR_MIN
+            _gen_bb_cap = 0.38 if _is_heavy_script else 1.0
             best_contours = ctrs
             best_ratio = ratio
-            best_dist = abs(ratio - _INK_NORM_TARGET)
+            best_bb = _contour_tight_bbox_ink_ratio(ctrs, float(upm)) if _is_heavy_script else 0.0
+            if abs(best_ratio - _gen_target) <= _INK_NORM_TOLERANCE and best_bb <= _gen_bb_cap:
+                return ctrs, ratio, None
+            best_score = abs(best_ratio - _gen_target) + (max(0.0, best_bb - _gen_bb_cap) * 2.5 if _is_heavy_script else 0.0)
             cum_factor = 1.0
             used_factor = 1.0
-            for _attempt in range(_INK_NORM_MAX_RETRIES):
-                step = _INK_NORM_TARGET / max(1e-4, best_ratio)
+            for _attempt in range(max(3, _INK_NORM_MAX_RETRIES) if _is_heavy_script else _INK_NORM_MAX_RETRIES):
+                step = _gen_target / max(1e-4, best_ratio)
+                if _is_heavy_script and best_bb > _gen_bb_cap:
+                    step = min(step, (_gen_bb_cap / max(1e-4, best_bb)) ** 0.85)
                 cum_factor = max(
-                    _INK_NORM_FACTOR_MIN,
+                    _gen_fmin,
                     min(_INK_NORM_FACTOR_MAX, cum_factor * step),
                 )
                 try:
@@ -2389,16 +2409,17 @@ def build_ttf_font(
                     c2 = _compile_direct(adj_ir, ch_val)
                     c2 = _finalize_contours(c2, ch_val, adj_ir)
                     r2 = _contour_net_area_ratio(c2, float(upm))
+                    bb2 = _contour_tight_bbox_ink_ratio(c2, float(upm)) if _is_heavy_script else 0.0
                 except Exception:  # noqa: BLE001 - keep the best available outline
                     break
                 used_factor = cum_factor
-                if abs(r2 - _INK_NORM_TARGET) < best_dist:
-                    best_contours, best_ratio = c2, r2
-                    best_dist = abs(r2 - _INK_NORM_TARGET)
-                if best_dist <= _INK_NORM_TOLERANCE:
+                s2 = abs(r2 - _gen_target) + (max(0.0, bb2 - _gen_bb_cap) * 2.5 if _is_heavy_script else 0.0)
+                if s2 < best_score:
+                    best_contours, best_ratio, best_bb, best_score = c2, r2, bb2, s2
+                if abs(best_ratio - _gen_target) <= _INK_NORM_TOLERANCE and best_bb <= _gen_bb_cap:
                     break
             warning = None
-            if best_dist > _INK_NORM_TOLERANCE * 2.0:
+            if abs(best_ratio - _gen_target) > _INK_NORM_TOLERANCE * 2.0 and best_bb <= _gen_bb_cap:
                 warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
             return best_contours, best_ratio, warning
 
@@ -2739,7 +2760,19 @@ def build_ttf_font(
     # only compiled when topology/raster guards reject all higher-ranked candidates
     # (Traditional forms under Simplified codepoints, wrong-char plates, collapsed
     # radicals, sparse dots, ink blobs, or missing major bbox axes).
-    need_canonical: set[int] = set(primary_index) if (_canon_counts and fallback_glyph_irs is not None) else set()
+    need_canonical: set[int] = (
+        set(primary_index)
+        if (_canon_counts and fallback_glyph_irs is not None)
+        else (
+            {
+                cp
+                for cp, pi in primary_index.items()
+                if primary_entries[pi].get("selection_key") == (-10,)
+            }
+            if _canon_counts
+            else set()
+        )
+    )
     _canon_bp_glyphs = 0
     _canon_bp_strokes = 0
     if need_canonical:
@@ -3814,9 +3847,19 @@ def build_ttf_font(
         "lingfei_xiaokai": ("Lingfei Xiaokai", "灵飞经小楷", "LingfeiXiaokai"),
         "fushan_cursive": ("Fushan Cursive", "傅山草书", "FushanCursive"),
     }
+    _GENERIC_SCRIPT_DISPLAY_NAMES = {
+        "kai": ("Mogu Kai", "墨骨楷书", "MoguKai"),
+        "running": ("Mogu Xing", "墨骨行书", "MoguXing"),
+        "cursive": ("Mogu Cao", "墨骨草书", "MoguCao"),
+        "clerical": ("Mogu Li", "墨骨隶书", "MoguLi"),
+        "seal": ("Mogu Zhuan", "墨骨篆书", "MoguZhuan"),
+    }
     _mid_key = str(master_id or "").strip().lower()
+    _generic_script_match = re.fullmatch(r"(?:m_[0-9a-f]+_)?(kai|running|cursive|clerical|seal)", _mid_key)
     if _mid_key in _MASTER_DISPLAY_NAMES:
         _en_fam, _zh_fam, _ps_base = _MASTER_DISPLAY_NAMES[_mid_key]
+    elif _generic_script_match:
+        _en_fam, _zh_fam, _ps_base = _GENERIC_SCRIPT_DISPLAY_NAMES[_generic_script_match.group(1)]
     else:
         _en_fam = "Mogu " + " ".join(w.capitalize() for w in re.split(r"[^A-Za-z0-9]+", str(master_id or "Calligraphy")) if w)
         _zh_fam = None

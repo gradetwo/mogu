@@ -624,3 +624,83 @@ def test_shoujin_medium_dense_anti_fracture_and_fushan_min_scale():
         # Raw span is 640x620; with eff_sx/eff_sy >= 0.78, span must stay >= 480
         assert (max(xs) - min(xs)) >= 480.0, f"{ch} shrunk too narrow: {max(xs)-min(xs):.1f}"
         assert (max(ys) - min(ys)) >= 460.0, f"{ch} shrunk too short: {max(ys)-min(ys):.1f}"
+
+
+def test_generic_five_scripts_bilingual_names_and_default_legibility_guard(tmp_path):
+    """Verify generic 5-script bilingual names, default chamfer legibility guard, and Seal/Clerical anti-clog."""
+    import json
+    from fontTools.ttLib import TTFont
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+
+    raw_st = canonical_skeleton_strokes("永") or []
+    clean_strokes = [
+        {
+            "index": i,
+            "kind": st.get("kind", "heng"),
+            "centerline_em": st.get("centerline_em") or st.get("centerline_mean_em"),
+            "widths_em": [28.0] * len(st.get("centerline_em") or st.get("centerline_mean_em") or []),
+        }
+        for i, st in enumerate(raw_st)
+        if (st.get("centerline_em") or st.get("centerline_mean_em"))
+    ]
+    clean_ir = {"glyph_id": "uni6C38_clean", "char": "永", "script": "kai", "strokes": clean_strokes}
+    # Moderately drifted glyph: passes coarse structural guard but exceeds default kai chamfer_max (1.38)
+    drifted_strokes = [
+        {
+            "index": i,
+            "kind": st["kind"],
+            "centerline_em": [
+                [max(60.0, min(940.0, p[0] + (65.0 if i % 2 == 0 else -65.0))), p[1]]
+                for p in st["centerline_em"]
+            ],
+            "widths_em": list(st["widths_em"]),
+        }
+        for i, st in enumerate(clean_strokes)
+    ]
+    drifted_ir = {"glyph_id": "uni6C38_drift", "char": "永", "script": "kai", "strokes": drifted_strokes}
+    # Heavy-width Seal glyph to verify tight-bbox anti-clog cap (bb_cap = 0.38)
+    heavy_seal_ir = {
+        "glyph_id": "uni6C38_heavy_seal",
+        "char": "永",
+        "script": "seal",
+        "strokes": [
+            {
+                "index": st["index"],
+                "kind": st["kind"],
+                "centerline_em": st["centerline_em"],
+                "widths_em": [95.0] * len(st["centerline_em"]),
+            }
+            for st in clean_strokes
+        ],
+    }
+
+    expected = [
+        ("m_6b31ef77bbba_kai", "kai", "Mogu Kai", "墨骨楷书"),
+        ("m_58137f9e5e82_running", "running", "Mogu Xing", "墨骨行书"),
+        ("m_d3ef2b3f52fe_cursive", "cursive", "Mogu Cao", "墨骨草书"),
+        ("m_ea59ef3074ee_clerical", "clerical", "Mogu Li", "墨骨隶书"),
+        ("m_acef115de9a0_seal", "seal", "Mogu Zhuan", "墨骨篆书"),
+    ]
+    for mid, sc, en_exp, zh_exp in expected:
+        cfg = load_config(root_override=tmp_path / mid)
+        glyphs = [drifted_ir] if sc == "kai" else ([heavy_seal_ir] if sc == "seal" else [clean_ir])
+        res = build_ttf_font(
+            cfg,
+            master_id=mid,
+            glyph_irs=glyphs,
+            fallback_glyph_irs={"永": clean_ir} if sc == "kai" else None,
+            build_id=f"gen_{sc}",
+            charset="永",
+            script=sc,
+        )
+        tt = TTFont(str(res.ttf_path))
+        nt = tt["name"]
+        assert nt.getName(1, 3, 1, 0x0409).toUnicode() == en_exp
+        assert nt.getName(1, 3, 1, 0x0804).toUnicode() == zh_exp
+        tt.close()
+        if sc == "kai":
+            man = json.loads(res.manifest_path.read_text(encoding="utf-8"))
+            stats = man.get("candidate_guard_stats") or {}
+            assert stats.get("chamfer_legibility_downgraded", 0) >= 1
