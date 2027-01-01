@@ -2364,7 +2364,8 @@ def build_ttf_font(
                         )
                     except (TypeError, ValueError):
                         pass
-    if _ms_chamfer_max is None:
+    _ms_chamfer_explicit = _ms_chamfer_max is not None
+    if _ms_chamfer_max is None and fallback_glyph_irs is not None:
         _ms_chamfer_max = _DEFAULT_SCRIPT_CHAMFER_MAX.get(_eff_script)
 
     def _normalize_ink_weight(
@@ -2386,6 +2387,14 @@ def build_ttf_font(
                 if _is_heavy_script
                 else _INK_NORM_TARGET
             )
+            _gen_n_st = len((cand.get("ir") or {}).get("strokes") or [])
+            _gen_fmax = _INK_NORM_FACTOR_MAX
+            if 1 <= _gen_n_st <= 4:
+                _gen_target *= (0.45 + 0.085 * _gen_n_st)
+                _gen_fmax = min(_gen_fmax, 1.18)
+            elif 5 <= _gen_n_st <= 7:
+                _gen_target *= (0.80 + 0.055 * (_gen_n_st - 4))
+                _gen_fmax = min(_gen_fmax, 1.32)
             _gen_fmin = 0.38 if _is_heavy_script else _INK_NORM_FACTOR_MIN
             _gen_bb_cap = 0.38 if _is_heavy_script else 1.0
             best_contours = ctrs
@@ -2402,7 +2411,7 @@ def build_ttf_font(
                     step = min(step, (_gen_bb_cap / max(1e-4, best_bb)) ** 0.85)
                 cum_factor = max(
                     _gen_fmin,
-                    min(_INK_NORM_FACTOR_MAX, cum_factor * step),
+                    min(_gen_fmax, cum_factor * step),
                 )
                 try:
                     adj_ir = _scale_stroke_widths_ir(cand.get("ir") or {}, cum_factor)
@@ -2675,7 +2684,12 @@ def build_ttf_font(
             detect_traditional_in_simplified=detect_traditional_in_simplified,
             resources=_guard_resources,
         )
-        if not reason and _ms_chamfer_max is not None and not _is_canonical_fallback(ir):
+        if (
+            not reason
+            and _ms_chamfer_max is not None
+            and (_ms_chamfer_explicit or not is_l1_fallback)
+            and not _is_canonical_fallback(ir)
+        ):
             try:
                 _cd = canonical_chamfer_distance(ch, ir.get("strokes") or [])
                 if _cd is not None and float(_cd) > _ms_chamfer_max:
@@ -2760,19 +2774,7 @@ def build_ttf_font(
     # only compiled when topology/raster guards reject all higher-ranked candidates
     # (Traditional forms under Simplified codepoints, wrong-char plates, collapsed
     # radicals, sparse dots, ink blobs, or missing major bbox axes).
-    need_canonical: set[int] = (
-        set(primary_index)
-        if (_canon_counts and fallback_glyph_irs is not None)
-        else (
-            {
-                cp
-                for cp, pi in primary_index.items()
-                if primary_entries[pi].get("selection_key") == (-10,)
-            }
-            if _canon_counts
-            else set()
-        )
-    )
+    need_canonical: set[int] = set(primary_index) if (_canon_counts and fallback_glyph_irs is not None) else set()
     _canon_bp_glyphs = 0
     _canon_bp_strokes = 0
     if need_canonical:
@@ -2812,6 +2814,23 @@ def build_ttf_font(
                 "style_pack"
                 if isinstance(_script_pack, dict) and _script_pack.get("style_tokens")
                 else "script_constant"
+            )
+            _primary_w_samples: list[float] = []
+            for _pe in primary_entries:
+                if _pe.get("selection_key") == (-10,):
+                    continue
+                for _pst in ((_pe.get("ir") or {}).get("strokes") or []):
+                    for _pw in (_pst.get("widths_em") or []):
+                        try:
+                            _pwf = float(_pw)
+                            if _pwf > 2.0:
+                                _primary_w_samples.append(_pwf)
+                        except (TypeError, ValueError):
+                            pass
+            _primary_w_med: float | None = (
+                float(sorted(_primary_w_samples)[len(_primary_w_samples) // 2])
+                if len(_primary_w_samples) >= 8
+                else None
             )
             for cp in sorted(need_canonical):
                 ch_k = chr(cp)
@@ -2959,6 +2978,19 @@ def build_ttf_font(
                     _script_topo_ev = None
                 if not fb_ir:
                     continue
+                if _primary_w_med is not None and _fallback_origin == "canonical_medians":
+                    _fb_ws = [
+                        float(_w)
+                        for _fst in (fb_ir.get("strokes") or [])
+                        for _w in (_fst.get("widths_em") or [])
+                        if isinstance(_w, (int, float)) and float(_w) > 2.0
+                    ]
+                    if _fb_ws:
+                        _fb_w_med = float(sorted(_fb_ws)[len(_fb_ws) // 2])
+                        if _fb_w_med > 2.0:
+                            _w_ratio = max(0.58, min(1.32, _primary_w_med / _fb_w_med))
+                            if abs(_w_ratio - 1.0) > 0.04:
+                                fb_ir = _scale_stroke_widths_ir(fb_ir, _w_ratio)
                 prov = fb_ir.setdefault("provenance", {})
                 if _fallback_origin == "corpus_canonical":
                     prov["generated_from"] = "mogu_corpus_script_canonical_fallback"

@@ -704,3 +704,50 @@ def test_generic_five_scripts_bilingual_names_and_default_legibility_guard(tmp_p
             man = json.loads(res.manifest_path.read_text(encoding="utf-8"))
             stats = man.get("candidate_guard_stats") or {}
             assert stats.get("chamfer_legibility_downgraded", 0) >= 1
+
+
+def test_generic_sparse_taper_and_fallback_width_alignment(tmp_path):
+    """Sparse generic glyphs (e.g. 不/山) must not bloat, and canonical fallbacks match primary stroke weight."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+
+    def make_ir(ch, width_em, drift=0.0):
+        sts = []
+        for i, st in enumerate(canonical_skeleton_strokes(ch) or []):
+            pts = st.get("centerline_em") or st.get("centerline_mean_em")
+            if not pts:
+                continue
+            sx = drift if (i % 2 == 0) else -drift
+            sts.append({
+                "index": i,
+                "kind": st.get("kind", "heng"),
+                "centerline_em": [[max(60.0, min(940.0, p[0] + sx)), p[1]] for p in pts],
+                "widths_em": [width_em] * len(pts),
+            })
+        return {"glyph_id": f"g_{ord(ch):04X}", "char": ch, "script": "kai", "strokes": sts}
+
+    # Build a font with slender primary glyphs (width=24) and one drifted sparse glyph "不" (4 strokes)
+    # that triggers chamfer fallback. "不" must stay optically light (em < 18%), not bloated dark.
+    irs = [make_ir(ch, 24.0) for ch in "春眠觉晓闻啼鸟夜来风"]
+    irs.append(make_ir("不", 24.0, drift=75.0))
+    cfg = load_config(root_override=tmp_path / "sparse_taper")
+    res = build_ttf_font(
+        cfg,
+        master_id="m_6b31ef77bbba_kai",
+        glyph_irs=irs,
+        fallback_glyph_irs={},
+        build_id="sparse_taper_test",
+        charset="春眠觉晓闻啼鸟夜来风不",
+        script="kai",
+    )
+    fnt = ImageFont.truetype(str(res.ttf_path), 72)
+    def em_ratio(ch):
+        im = Image.new("L", (96, 96), 255)
+        ImageDraw.Draw(im).text((12, 10), ch, fill=0, font=fnt)
+        return float((np.array(im) < 128).mean())
+    bu_em = em_ratio("不")
+    chun_em = em_ratio("春")
+    assert bu_em <= chun_em * 1.15, f"Sparse fallback '不' bloated: {bu_em:.4f} vs '春' {chun_em:.4f}"
