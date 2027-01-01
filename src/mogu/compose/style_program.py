@@ -1948,23 +1948,23 @@ def apply_master_calligraphy_calibration(
             u_asp = ((h_seed >> 4) & 0xFF) / 255.0        # [0, 1]
             n_st = len(strokes)
             if n_st <= 4:
-                org_scale = 0.78 + 0.16 * u_size   # compact nimble 0.78..0.94
+                org_scale = 0.76 + 0.16 * u_size   # compact nimble 0.76..0.92 (小字灵动)
             elif n_st <= 8:
-                org_scale = 0.88 + 0.24 * u_size   # expressive mid 0.88..1.12
+                org_scale = 0.84 + 0.28 * u_size   # expressive mid 0.84..1.12
             else:
-                org_scale = 0.96 + 0.20 * u_size   # bold anchor 0.96..1.16
-            asp_jitter = 0.92 + 0.20 * u_asp       # natural wide/tall sway 0.92..1.12
+                org_scale = 0.98 + 0.24 * u_size   # bold anchor 0.98..1.22 (大字撑格)
+            asp_jitter = 0.86 + 0.30 * u_asp       # dramatic tall-whip vs sprawling sway 0.86..1.16
             eff_sx = org_scale * asp_jitter
             eff_sy = org_scale / math.sqrt(asp_jitter)
-            # Override kangjian_shear_deg with organic alternating Fu Shan axis tilt (-8.5°..+8.5°)
-            kangjian_shear_deg = -8.5 + 17.0 * u_tilt
+            # Override kangjian_shear_deg with organic alternating Fu Shan shear (-9.5°..+9.5°)
+            kangjian_shear_deg = -9.5 + 19.0 * u_tilt
         elif is_plump and raw_aspect < 0.98 and len(strokes) >= 4:
             # Su Shi Dongpo: grounded, slightly broad-settled posture
             eff_sx = min(1.07, max(1.02, 0.99 / max(0.75, raw_aspect)))
             if h_raw >= 720.0:
                 eff_sy = 0.96
     # Never squash already-compact glyphs vertically below safe canonical height bounds
-    if eff_sy < 1.0 and (h_raw < 680.0 or h_raw < 0.80 * w_raw):
+    if not is_wild_cursive and eff_sy < 1.0 and (h_raw < 680.0 or h_raw < 0.80 * w_raw):
         eff_sy = 1.0
     cx, cy = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
 
@@ -1975,11 +1975,11 @@ def apply_master_calligraphy_calibration(
         u_rot = ((h_rot >> 8) & 0xFFFF) / 65535.0
         u_sx = ((h_rot >> 16) & 0xFF) / 255.0
         u_sy = ((h_rot >> 24) & 0xFF) / 255.0
-        rot_rad = math.radians(-7.0 + 14.0 * u_rot)
+        rot_rad = math.radians(-10.5 + 21.0 * u_rot)
         rot_cos = math.cos(rot_rad)
         rot_sin = math.sin(rot_rad)
-        shift_x = -22.0 + 44.0 * u_sx
-        shift_y = -22.0 + 44.0 * u_sy
+        shift_x = -32.0 + 64.0 * u_sx
+        shift_y = -28.0 + 56.0 * u_sy
 
     def _xform_xy(x: float, y: float) -> tuple[float, float]:
         dx = (x - cx) * eff_sx
@@ -2371,19 +2371,27 @@ def apply_master_calligraphy_calibration(
                         elif dist_c == 1:
                             mod = max(mod, 1.06)
                 elif is_wild_cursive:
-                    # Grounded in authentic cursive Shupu & Fu Shan rhythm: 宁拙毋巧、连绵纵逸
-                    if t <= 0.16:
-                        mod = 0.76 + 0.28 * (t / 0.16)
-                    elif t <= 0.84:
-                        mod = 0.92 + 0.18 * math.sin(((t - 0.16) / 0.68) * math.pi)
+                    # Fu Shan wild cursive (涨墨重按 vs 游丝轻提): 3x expressive thick-thin contrast
+                    if kind in ("shu", "pie", "na", "zhe", "gou", "zhe_gou"):
+                        if t <= 0.18:
+                            mod = 0.62 + 0.72 * (t / 0.18)
+                        elif t <= 0.72:
+                            mod = 1.18 + 0.30 * math.sin(((t - 0.18) / 0.54) * math.pi)
+                        else:
+                            mod = max(0.42, 1.18 - 0.76 * ((t - 0.72) / 0.28))
                     else:
-                        mod = max(0.76, 1.02 - 0.24 * ((t - 0.84) / 0.16))
+                        if t <= 0.15:
+                            mod = 0.56 + 0.48 * (t / 0.15)
+                        elif t <= 0.78:
+                            mod = 0.82 + 0.24 * math.sin(((t - 0.15) / 0.63) * math.pi)
+                        else:
+                            mod = max(0.46, 0.90 - 0.44 * ((t - 0.78) / 0.22))
                     for ci in corner_map:
                         dist_c = abs(i - ci)
                         if dist_c == 0:
-                            mod = max(mod, 1.18)
+                            mod = max(mod, 1.32)
                         elif dist_c == 1:
-                            mod = max(mod, 1.08)
+                            mod = max(mod, 1.14)
                 else:
                     mod = 1.0
                 out_wl.append(round(max(0.5, wl[i] * float(width_scale) * mod), 3))
@@ -2440,7 +2448,7 @@ def apply_master_calligraphy_calibration(
             m_w = sum(float(v) for v in warr) / len(warr)
             if m_w > 0.5:
                 _st_means.append((st, m_w))
-    if len(_st_means) >= 4:
+    if not is_wild_cursive and len(_st_means) >= 4:
         _sorted_m = sorted(m for _, m in _st_means)
         _med_w = _sorted_m[len(_sorted_m) // 2]
         _floor_w = _med_w * 0.82
@@ -2459,6 +2467,73 @@ def apply_master_calligraphy_calibration(
                                 k["width_left_em"] = round(float(k["width_left_em"]) * _boost, 3)
                             if "width_right_em" in k:
                                 k["width_right_em"] = round(float(k["width_right_em"]) * _boost, 3)
+
+    # Fu Shan wild cursive: round sharp Kai corners (篆籀圆转) & synthesize intra-glyph 游丝牵丝 ligatures
+    if is_wild_cursive and len(strokes) >= 2:
+        for st in strokes:
+            pts_s = st.get("centerline_em")
+            if isinstance(pts_s, list) and len(pts_s) >= 5:
+                sm = [pts_s[0]]
+                for k in range(1, len(pts_s) - 1):
+                    sm.append([
+                        round(0.22 * pts_s[k - 1][0] + 0.56 * pts_s[k][0] + 0.22 * pts_s[k + 1][0], 2),
+                        round(0.22 * pts_s[k - 1][1] + 0.56 * pts_s[k][1] + 0.22 * pts_s[k + 1][1], 2),
+                    ])
+                sm.append(pts_s[-1])
+                st["centerline_em"] = sm
+                if isinstance(st.get("centerline"), dict) and isinstance(st["centerline"].get("knots"), list):
+                    ks = st["centerline"]["knots"]
+                    if len(ks) == len(sm):
+                        for k_i, k_obj in enumerate(ks):
+                            k_obj["x_em"] = sm[k_i][0]
+                            k_obj["y_em"] = sm[k_i][1]
+
+        ch_val = str(g.get("char") or "")
+        h_lig = sum((idx + 7) * ord(c) for idx, c in enumerate(ch_val)) * 1103515245
+        max_ligs = min(5, max(1, len(strokes) // 2))
+        lig_strokes: list[dict[str, Any]] = []
+        for k in range(len(strokes) - 1):
+            if len(lig_strokes) >= max_ligs:
+                break
+            p_a = strokes[k].get("centerline_em") or []
+            p_b = strokes[k + 1].get("centerline_em") or []
+            if len(p_a) < 2 or len(p_b) < 2:
+                continue
+            x0, y0 = float(p_a[-1][0]), float(p_a[-1][1])
+            x1, y1 = float(p_b[0][0]), float(p_b[0][1])
+            dist = math.hypot(x1 - x0, y1 - y0)
+            if not (16.0 <= dist <= 265.0):
+                continue
+            if ((h_lig >> (k % 16)) + k) % 5 in (1, 3):
+                continue
+            ex = x0 - float(p_a[-2][0])
+            ey = y0 - float(p_a[-2][1])
+            elen = max(1e-4, math.hypot(ex, ey))
+            bow = min(52.0, dist * 0.28)
+            mx = 0.5 * (x0 + x1) + (ex / elen) * bow
+            my = 0.5 * (y0 + y1) + (ey / elen) * bow
+            lig_pts: list[list[float]] = []
+            for j in range(7):
+                u = j / 6.0
+                inv = 1.0 - u
+                bx = inv * inv * x0 + 2.0 * inv * u * mx + u * u * x1
+                by = inv * inv * y0 + 2.0 * inv * u * my + u * u * y1
+                lig_pts.append([round(bx, 2), round(by, 2)])
+            wa_list = strokes[k].get("widths_em") or [24.0]
+            base_w = float(wa_list[-1]) if wa_list else 24.0
+            hair_w = max(6.8, min(14.5, base_w * 0.30))
+            lig_w = [
+                round(hair_w * (1.15 - 0.38 * math.sin((j / 6.0) * math.pi)), 3)
+                for j in range(7)
+            ]
+            lig_strokes.append({
+                "index": len(strokes) + len(lig_strokes),
+                "kind": "ligature",
+                "centerline_em": lig_pts,
+                "widths_em": lig_w,
+            })
+        if lig_strokes:
+            strokes.extend(lig_strokes)
 
     prov = g.setdefault("provenance", {})
     prov["master_calligraphy_calibrated"] = True

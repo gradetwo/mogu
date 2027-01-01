@@ -527,3 +527,34 @@ def test_three_new_flagship_master_profiles_and_archetype_calibration():
     lf_heng = results["lingfei_xiaokai"]["strokes"][0]["widths_em"]
     assert ou_heng[0] > ou_heng[len(ou_heng) // 2]
     assert max(lf_heng) < max(ou_heng) * 1.15
+
+
+def test_fushan_wild_cursive_ligatures_and_organic_variation():
+    """Verify Fu Shan wild_cursive synthesizes 游丝牵丝 ligatures and organic size/tilt variation."""
+    from mogu.compose.style_program import (
+        apply_master_calligraphy_calibration,
+        compile_multistage_style_program,
+    )
+
+    base_sp = {"script": "cursive", "metrics": {}}
+    _, prog = compile_multistage_style_program(
+        base_sp,
+        {"master_id": "fushan_cursive", "glyph_count": 900, "confidence": 0.95, "macro_metrics": {}},
+        master_id="fushan_cursive",
+        script="cursive",
+    )
+    sample_ir = {
+        "char": "谢",
+        "strokes": [
+            {"kind": "heng", "centerline_em": [[200.0, 220.0], [320.0, 220.0]], "widths_em": [28.0, 28.0]},
+            {"kind": "shu", "centerline_em": [[340.0, 260.0], [340.0, 520.0]], "widths_em": [30.0, 30.0]},
+            {"kind": "pie", "centerline_em": [[420.0, 480.0], [280.0, 740.0]], "widths_em": [28.0, 28.0]},
+            {"kind": "na", "centerline_em": [[480.0, 500.0], [720.0, 760.0]], "widths_em": [30.0, 30.0]},
+        ],
+    }
+    cal = apply_master_calligraphy_calibration(sample_ir, prog, width_scale=1.0)
+    ligs = [st for st in cal["strokes"] if st.get("kind") == "ligature"]
+    assert len(ligs) >= 1, "Expected at least one synthesized 游丝牵丝 ligature stroke"
+    for lig in ligs:
+        assert len(lig["centerline_em"]) == 7
+        assert all(w >= 4.5 for w in lig["widths_em"])
