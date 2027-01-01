@@ -1703,13 +1703,19 @@ def apply_master_calligraphy_calibration(
     is_slender = ink_density <= 0.155
     is_plump = ink_density >= 0.22
 
+    eff_sx = float(aspect_scale_x)
     eff_sy = float(aspect_scale_y)
     if len(strokes) <= 3 and eff_sy < 1.0:
         eff_sy = 1.0
 
     if kangjian_shear_deg is None:
         raw_kj = float(mp.get("target_kangjian_deg", -4.0) or -4.0)
-        kangjian_shear_deg = max(-7.5, min(2.0, raw_kj * (0.72 if is_slender else 0.55)))
+        if is_slender:
+            kangjian_shear_deg = max(-9.2, min(2.0, raw_kj * 0.85))
+        elif is_plump:
+            kangjian_shear_deg = max(-4.0, min(1.5, raw_kj * 0.78))
+        else:
+            kangjian_shear_deg = max(-7.5, min(2.0, raw_kj * 0.60))
 
     tan_kj = math.tan(math.radians(float(kangjian_shear_deg)))
 
@@ -1766,13 +1772,24 @@ def apply_master_calligraphy_calibration(
         return g
     w_raw = max(1.0, max(xs) - min(xs))
     h_raw = max(1.0, max(ys) - min(ys))
+    # Auto-align unseen glyph proportions to authentic master posture when caller leaves aspect scales at 1.0
+    raw_aspect = w_raw / max(1.0, h_raw)
+    if eff_sx == 1.0 and eff_sy == 1.0 and len(strokes) >= 3:
+        if is_slender and raw_aspect > 0.86:
+            # Zhao Ji Shoujin: slender, tall-proportioned posture (qianziwen mean aspect ~0.91-0.93)
+            eff_sx = max(0.89, min(0.95, 0.90 / raw_aspect))
+        elif is_plump and raw_aspect < 0.98 and len(strokes) >= 4:
+            # Su Shi Dongpo: grounded, slightly broad-settled posture
+            eff_sx = min(1.07, max(1.02, 0.99 / max(0.75, raw_aspect)))
+            if h_raw >= 720.0:
+                eff_sy = 0.96
     # Never squash already-compact glyphs vertically below safe canonical height bounds
     if eff_sy < 1.0 and (h_raw < 680.0 or h_raw < 0.80 * w_raw):
         eff_sy = 1.0
     cx, cy = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
 
     def _xform_xy(x: float, y: float) -> tuple[float, float]:
-        dx = (x - cx) * float(aspect_scale_x)
+        dx = (x - cx) * eff_sx
         dy = (y - cy) * eff_sy
         return cx + dx, cy + dy + dx * tan_kj
 
@@ -1865,17 +1882,19 @@ def apply_master_calligraphy_calibration(
         chord_len = math.hypot(chord_dx, chord_dy)
 
         if is_slender:
-            if kind == "heng" and len(pts) >= 7 and chord_len >= 160.0 and chord_dx > 0 and not corners:
-                pts[-2][1] = round(pts[-2][1] + min(14.0, chord_len * 0.028), 2)
-                pts[-1][1] = round(pts[-1][1] + min(10.0, chord_len * 0.020), 2)
+            if kind == "heng" and len(pts) >= 7 and chord_len >= 150.0 and chord_dx > 0 and not corners:
+                # Authentic Zhao Ji exit downward pause hook (收笔回顿)
+                pts[-2][1] = round(pts[-2][1] + min(18.0, chord_len * 0.036), 2)
+                pts[-1][1] = round(pts[-1][1] + min(12.0, chord_len * 0.024), 2)
             for ci, turn_deg, in_dx, out_dy in corners:
-                if in_dx > 0.45 and out_dy > 0.45:
-                    lift = min(16.0, 7.0 + (turn_deg - 38.0) * 0.16)
-                    pts[ci][0] = round(pts[ci][0] + lift * 0.85, 2)
-                    pts[ci][1] = round(pts[ci][1] - lift * 0.70, 2)
+                if in_dx > 0.42 and out_dy > 0.42:
+                    # Authentic Zhao Ji raised bamboo-joint shoulder (竹节折肩)
+                    lift = min(20.0, 9.0 + (turn_deg - 38.0) * 0.20)
+                    pts[ci][0] = round(pts[ci][0] + lift * 0.88, 2)
+                    pts[ci][1] = round(pts[ci][1] - lift * 0.76, 2)
         elif is_plump:
-            if kind == "heng" and len(pts) >= 7 and chord_len >= 180.0 and abs(chord_dx) > 2.0 * abs(chord_dy) and not corners:
-                arch_amp = min(15.0, chord_len * 0.024)
+            if kind == "heng" and len(pts) >= 7 and chord_len >= 170.0 and abs(chord_dx) > 2.0 * abs(chord_dy) and not corners:
+                arch_amp = min(16.0, chord_len * 0.026)
                 n_p = len(pts)
                 for i in range(1, n_p - 1):
                     t = i / (n_p - 1)
@@ -1890,68 +1909,101 @@ def apply_master_calligraphy_calibration(
             for i in range(n):
                 t = i / max(1, n - 1)
                 if is_slender:
+                    # Calibrated to authentic Qianziwen DNA: razor-thin waist + sharp entry/exit pause knots
                     if kind in ("pie", "ti"):
                         if t <= 0.14:
-                            mod = 1.28
+                            mod = 1.38
                         elif t <= 0.65:
-                            mod = 0.84 - 0.20 * ((t - 0.14) / 0.51)
+                            mod = 0.70 - 0.24 * ((t - 0.14) / 0.51)
                         else:
-                            mod = max(0.38, 0.64 - 0.26 * ((t - 0.65) / 0.35))
+                            mod = max(0.28, 0.46 - 0.18 * ((t - 0.65) / 0.35))
                     elif kind == "na":
                         if t <= 0.22:
-                            mod = 0.68
-                        elif t <= 0.72:
-                            mod = 0.68 + 0.52 * ((t - 0.22) / 0.50)
-                        elif t <= 0.88:
-                            mod = 1.50
+                            mod = 0.56
+                        elif t <= 0.74:
+                            mod = 0.56 + 0.68 * ((t - 0.22) / 0.52)
+                        elif t <= 0.89:
+                            mod = 1.62
                         else:
-                            mod = 0.44
+                            mod = 0.34
                     elif kind == "shu":
                         if t <= 0.14:
-                            mod = 1.30
+                            mod = 1.42
                         elif t <= 0.82:
-                            mod = 0.74
+                            mod = 0.62
                         else:
-                            mod = 1.12 if t <= 0.92 else 0.70
+                            mod = 1.22 if t <= 0.92 else 0.58
                     elif kind == "heng" and not corners:
                         if t <= 0.06:
-                            mod = 0.74
-                        elif t <= 0.16:
-                            mod = 1.18
-                        elif t <= 0.78:
                             mod = 0.72
+                        elif t <= 0.16:
+                            mod = 1.32
+                        elif t <= 0.78:
+                            mod = 0.56
                         elif t <= 0.94:
-                            mod = 1.54
+                            mod = 1.76
                         else:
-                            mod = 0.88
+                            mod = 0.82
                     else:
                         if t <= 0.12:
-                            mod = 1.22
+                            mod = 1.32
                         elif t >= 0.88:
-                            mod = 1.34 if t <= 0.95 else 0.76
+                            mod = 1.48 if t <= 0.95 else 0.68
                         else:
-                            mod = 0.74
+                            mod = 0.62
                     for ci in corner_map:
                         dist_c = abs(i - ci)
                         if dist_c == 0:
-                            mod = max(mod, 1.62)
+                            mod = max(mod, 1.82)
                         elif dist_c == 1:
-                            mod = max(mod, 1.24)
-                elif is_plump:
-                    if t <= 0.15:
-                        mod = 1.08
-                    elif t <= 0.75:
-                        mod = 0.95
-                    elif t <= 0.93:
-                        mod = 1.12
-                    else:
-                        mod = 0.84
-                    for ci in corner_map:
-                        dist_c = abs(i - ci)
-                        if dist_c == 0:
                             mod = max(mod, 1.30)
+                elif is_plump:
+                    # Calibrated to authentic Hanshi Tie DNA: nimble light entry, meaty press-lift contrast
+                    if kind == "heng" and not corners:
+                        if t <= 0.14:
+                            mod = 0.86
+                        elif t <= 0.72:
+                            mod = 0.82
+                        elif t <= 0.92:
+                            mod = 1.26
+                        else:
+                            mod = 0.88
+                    elif kind == "shu":
+                        if t <= 0.16:
+                            mod = 1.24
+                        elif t <= 0.82:
+                            mod = 1.04
+                        else:
+                            mod = 1.18 if t <= 0.93 else 0.80
+                    elif kind in ("pie", "ti"):
+                        if t <= 0.18:
+                            mod = 1.28
+                        elif t <= 0.70:
+                            mod = 0.92 - 0.24 * ((t - 0.18) / 0.52)
+                        else:
+                            mod = max(0.46, 0.68 - 0.22 * ((t - 0.70) / 0.30))
+                    elif kind in ("na", "dian"):
+                        if t <= 0.25:
+                            mod = 0.82
+                        elif t <= 0.85:
+                            mod = 1.32
+                        else:
+                            mod = 0.72
+                    else:
+                        if t <= 0.15:
+                            mod = 1.12
+                        elif t <= 0.75:
+                            mod = 0.92
+                        elif t <= 0.93:
+                            mod = 1.18
+                        else:
+                            mod = 0.82
+                    for ci in corner_map:
+                        dist_c = abs(i - ci)
+                        if dist_c == 0:
+                            mod = max(mod, 1.38)
                         elif dist_c == 1:
-                            mod = max(mod, 1.15)
+                            mod = max(mod, 1.18)
                 else:
                     mod = 1.0
                 out_wl.append(round(max(0.5, wl[i] * float(width_scale) * mod), 3))

@@ -269,3 +269,12 @@ def test_narrow_component_stroke_weight_floor_lifts_thin_left_radical():
 def test_counter_preservation_penalty_catches_collapsed_counters():
     assert evaluate_counter_preservation_penalty({"holes": 0}, ref_holes=2) >= 4.0
     assert evaluate_counter_preservation_penalty({"holes": 2}, ref_holes=2) == 0.0
+
+
+def test_builder_contour_tight_bbox_ink_ratio_and_opt_in_ink_target():
+    from mogu.font.builder import _contour_tight_bbox_ink_ratio
+
+    # 200x200 solid square inside 1000 UPM -> tight bbox ratio == 1.0
+    sq = [[(100.0, 100.0), (300.0, 100.0), (300.0, 300.0), (100.0, 300.0)]]
+    assert abs(_contour_tight_bbox_ink_ratio(sq, 1000.0) - 1.0) < 1e-6
+    assert _contour_tight_bbox_ink_ratio([], 1000.0) == 0.0

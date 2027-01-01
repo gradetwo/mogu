@@ -1004,6 +1004,24 @@ def _contour_net_area_ratio(contours: list[list[tuple[float, float]]] | list[lis
     return abs(0.5 * total) / max(1.0, float(upm) * float(upm))
 
 
+def _contour_tight_bbox_ink_ratio(
+    contours: list[list[tuple[float, float]]] | list[list[list[float]]], upm: float
+) -> float:
+    """Return net contour area divided by the glyph's tight bounding-box area."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for ring in contours:
+        for pt in ring:
+            xs.append(float(pt[0]))
+            ys.append(float(pt[1]))
+    if not xs or not ys:
+        return 0.0
+    bw = max(1.0, max(xs) - min(xs))
+    bh = max(1.0, max(ys) - min(ys))
+    net_area = _contour_net_area_ratio(contours, float(upm)) * float(upm) * float(upm)
+    return net_area / max(1.0, bw * bh)
+
+
 def _contours_signature(contours: list[list[tuple[float, float]]] | list[list[list[float]]]) -> str:
     # Quantise to 0.5 UPM so byte-level duplicates (from shared source IRs) collapse.
     rings = []
@@ -2312,42 +2330,114 @@ def build_ttf_font(
         )
         return ctrs
 
+    # Strictly opt-in multistage ink-target calibration: activates ONLY when the
+    # caller passes a style_program carrying multistage_priors.recommended_builder_ink_target.
+    # Builds without multistage_priors remain 100% bit-for-bit identical to default _INK_NORM_TARGET.
+    _ms_ink_target: float | None = None
+    for _cand_prog in (style_program, _prog_for_prior):
+        if isinstance(_cand_prog, dict):
+            _ms_priors = _cand_prog.get("multistage_priors")
+            if (
+                isinstance(_ms_priors, dict)
+                and _ms_priors.get("recommended_builder_ink_target") is not None
+            ):
+                try:
+                    _ms_ink_target = max(
+                        0.08,
+                        min(0.32, float(_ms_priors["recommended_builder_ink_target"])),
+                    )
+                    break
+                except (TypeError, ValueError):
+                    pass
+
     def _normalize_ink_weight(
         cand: dict[str, Any], ctrs, ch_val: str, ratio: float
     ) -> tuple[Any, float, str | None]:
-        """Optically pull a CJK glyph's ink ratio toward ``_INK_NORM_TARGET``.
+        """Optically pull a CJK glyph's ink ratio toward the active ink target.
 
         Works by rescaling ribbon widths in a copy of the source IR and recompiling;
         this preserves stroke topology (dots / counters) unlike outline erosion.
+        When ``_ms_ink_target`` is active (opt-in via multistage style_program),
+        applies stroke-count taper/decay and a 38.5% tight-bbox anti-clog cap.
         """
-        if not _is_cjk_ideograph(ch_val) or abs(ratio - _INK_NORM_TARGET) <= _INK_NORM_TOLERANCE:
+        if not _is_cjk_ideograph(ch_val):
             return ctrs, ratio, None
+        if _ms_ink_target is None:
+            if abs(ratio - _INK_NORM_TARGET) <= _INK_NORM_TOLERANCE:
+                return ctrs, ratio, None
+            best_contours = ctrs
+            best_ratio = ratio
+            best_dist = abs(ratio - _INK_NORM_TARGET)
+            cum_factor = 1.0
+            used_factor = 1.0
+            for _attempt in range(_INK_NORM_MAX_RETRIES):
+                step = _INK_NORM_TARGET / max(1e-4, best_ratio)
+                cum_factor = max(
+                    _INK_NORM_FACTOR_MIN,
+                    min(_INK_NORM_FACTOR_MAX, cum_factor * step),
+                )
+                try:
+                    adj_ir = _scale_stroke_widths_ir(cand.get("ir") or {}, cum_factor)
+                    c2 = _compile_direct(adj_ir, ch_val)
+                    c2 = _finalize_contours(c2, ch_val, adj_ir)
+                    r2 = _contour_net_area_ratio(c2, float(upm))
+                except Exception:  # noqa: BLE001 - keep the best available outline
+                    break
+                used_factor = cum_factor
+                if abs(r2 - _INK_NORM_TARGET) < best_dist:
+                    best_contours, best_ratio = c2, r2
+                    best_dist = abs(r2 - _INK_NORM_TARGET)
+                if best_dist <= _INK_NORM_TOLERANCE:
+                    break
+            warning = None
+            if best_dist > _INK_NORM_TOLERANCE * 2.0:
+                warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
+            return best_contours, best_ratio, warning
+
+        # Opt-in multistage calibration path
+        n_strokes = len((cand.get("ir") or {}).get("strokes") or [])
+        slender = _ms_ink_target < 0.19
+        glyph_target = _ms_ink_target
+        if 1 <= n_strokes <= 4:
+            glyph_target *= (0.60 + 0.085 * n_strokes) if slender else (0.56 + 0.095 * n_strokes)
+        elif not slender and n_strokes >= 9:
+            glyph_target *= max(0.84, 1.0 - 0.022 * (n_strokes - 8))
+        tol = 0.025 if slender else _INK_NORM_TOLERANCE
+        fmin = 0.45
+        if 1 <= n_strokes <= 3:
+            fmax = 1.22
+        else:
+            fmax = 1.55 if slender else 1.38
+        bb_cap = 0.385
         best_contours = ctrs
         best_ratio = ratio
-        best_dist = abs(ratio - _INK_NORM_TARGET)
+        best_bb = _contour_tight_bbox_ink_ratio(ctrs, float(upm))
+        if abs(best_ratio - glyph_target) <= tol and best_bb <= bb_cap:
+            return ctrs, ratio, None
+        best_score = abs(best_ratio - glyph_target) + max(0.0, best_bb - bb_cap) * 2.5
         cum_factor = 1.0
         used_factor = 1.0
-        for _attempt in range(_INK_NORM_MAX_RETRIES):
-            step = _INK_NORM_TARGET / max(1e-4, best_ratio)
-            cum_factor = max(
-                _INK_NORM_FACTOR_MIN,
-                min(_INK_NORM_FACTOR_MAX, cum_factor * step),
-            )
+        for _attempt in range(max(3, _INK_NORM_MAX_RETRIES)):
+            step = glyph_target / max(1e-4, best_ratio)
+            if best_bb > bb_cap:
+                step = min(step, (bb_cap / max(1e-4, best_bb)) ** 0.85)
+            cum_factor = max(fmin, min(fmax, cum_factor * step))
             try:
                 adj_ir = _scale_stroke_widths_ir(cand.get("ir") or {}, cum_factor)
                 c2 = _compile_direct(adj_ir, ch_val)
                 c2 = _finalize_contours(c2, ch_val, adj_ir)
                 r2 = _contour_net_area_ratio(c2, float(upm))
+                bb2 = _contour_tight_bbox_ink_ratio(c2, float(upm))
             except Exception:  # noqa: BLE001 - keep the best available outline
                 break
             used_factor = cum_factor
-            if abs(r2 - _INK_NORM_TARGET) < best_dist:
-                best_contours, best_ratio = c2, r2
-                best_dist = abs(r2 - _INK_NORM_TARGET)
-            if best_dist <= _INK_NORM_TOLERANCE:
+            s2 = abs(r2 - glyph_target) + max(0.0, bb2 - bb_cap) * 2.5
+            if s2 < best_score:
+                best_contours, best_ratio, best_bb, best_score = c2, r2, bb2, s2
+            if abs(best_ratio - glyph_target) <= tol and best_bb <= bb_cap:
                 break
         warning = None
-        if best_dist > _INK_NORM_TOLERANCE * 2.0:
+        if abs(best_ratio - glyph_target) > tol * 2.2 and best_bb <= bb_cap:
             warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
         return best_contours, best_ratio, warning
 
@@ -2363,12 +2453,14 @@ def build_ttf_font(
             else f"v2:{gid_val}:{ir_hash_val}:{_effective_min_area(ch_val):.4f}:{max_area_ratio:.4f}"
         ) + _upm_tag + _chisel_tag + _decarve_tag
         cache_key_val = hashlib.sha256(_ck_prefix.encode("utf-8")).hexdigest()[:24]
+        _ms_ink_tag = f":msink{_ms_ink_target:.4f}" if _ms_ink_target is not None else ""
         _final_tag = hashlib.sha256(
             (
                 f"final-v1:{cache_key_val}:hom{int(bool(homogenize))}"
                 f":ex{float(exemplar_taming):.4f}:sr{float(synth_rhythm):.4f}"
                 f":norm{_INK_NORM_TARGET:.4f}:{_INK_NORM_TOLERANCE:.4f}"
                 f":{_INK_NORM_FACTOR_MIN:.3f}:{_INK_NORM_FACTOR_MAX:.3f}:{_INK_NORM_MAX_RETRIES}"
+                f"{_ms_ink_tag}"
             ).encode("utf-8")
         ).hexdigest()[:24]
         desc = glyph_style_descriptor(ir_doc)
