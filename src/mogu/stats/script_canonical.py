@@ -80,6 +80,47 @@ def _clean_index(layer1_dir: Path, script: str) -> dict[str, tuple[int, int, int
     return idx
 
 
+_CLEAN_CACHE: dict[tuple[str, str, int, int], bool] = {}
+
+
+def _strokes_simplified_safe(ch: str, script: str, strokes: Any) -> bool:
+    """False when a Simplified codepoint carries a Traditional-like skeleton.
+
+    Corpus-majority L1 medians (running/clerical 國/愛/詩) and Traditional-only
+    external fonts can be Traditional under a Simplified codepoint.  Seal keeps
+    Traditional/pre-Qin forms intentionally.  Require the Simplified canonical
+    median to be clearly closer; near-ties are rejected and callers fall through
+    to the clean Simplified scaffold.
+    """
+    sc = str(script or "kai").strip().lower()
+    if sc == "seal" or not isinstance(strokes, list) or not strokes:
+        return True
+    try:
+        from mogu.stats.canonical_medians import (
+            canonical_simplified_traditional_distances,
+            canonical_skeleton_strokes,
+            canonical_traditional_variants,
+        )
+        variants = canonical_traditional_variants(ch)
+        if not variants:
+            return True
+        # Cheap stroke-count prefilter: Traditional forms of these codepoints
+        # almost always add >=2 strokes (國 11 vs 国 8, 詩 13 vs 诗 8, 華 10 vs
+        # 华 6, 愛 13 vs 爱 10, 軍 9 vs 军 6).  Only rasterize near counts.
+        n = len(strokes)
+        ns = len(canonical_skeleton_strokes(ch))
+        if abs(n - ns) >= 2:
+            return False
+        d_simp, d_trad = canonical_simplified_traditional_distances(
+            ch, strokes, normalize=True, preserve_aspect=False
+        )
+    except Exception:  # noqa: BLE001
+        return True
+    if d_simp is None or d_trad is None:
+        return True
+    return bool(d_trad > d_simp + 0.15)
+
+
 def corpus_canonical_row(
     ch: str, script: str, layer1_dir: Path | None
 ) -> dict[str, Any] | None:
@@ -101,6 +142,21 @@ def corpus_canonical_row(
         return None
     ev = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
     if isinstance(ev.get("canonical_medians"), dict):
+        return None
+    # Cache shape validation per (skeleton file, char) so repeated font builds do
+    # not re-rasterize the same medians; mtime/size invalidate after a rebuild.
+    try:
+        st = p.stat()
+        ck = (str(p), ch, int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        ck = ("", ch, 0, 0)
+    ok = _CLEAN_CACHE.get(ck)
+    if ok is None:
+        ok = _strokes_simplified_safe(ch, sc, row.get("strokes"))
+        if len(_CLEAN_CACHE) > 50000:
+            _CLEAN_CACHE.clear()
+        _CLEAN_CACHE[ck] = bool(ok)
+    if not ok:
         return None
     return row
 
@@ -243,6 +299,8 @@ def direct_observed_canonical_row(
             },
         )
         if row is None:
+            continue
+        if not _strokes_simplified_safe(ch, sc, row.get("strokes")):
             continue
         # Prefer the most common stroke count in the accepted pool, then confidence.
         score = float(conf or 0.0) + 0.03 * seen_counts[n]

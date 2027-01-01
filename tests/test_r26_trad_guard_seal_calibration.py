@@ -24,6 +24,9 @@ def test_tightened_trad_guard_rejects_overrelaxed_distance_rule() -> None:
     # rejected so it falls through to a clean Simplified fallback.
     assert _guard("军", 2.09, 2.21) is False
     assert _guard("国", 1.01, 1.20) is False
+    # Near-tie where the Traditional median is 0.02 cells closer (running 國/愛):
+    # must still fall back to the clean Simplified scaffold.
+    assert _guard("国", 1.46, 1.44) is True
     assert _guard("复", 5.11, 3.24) is True
     assert _guard("国", 1.2, 2.0) is False
     assert _guard("爱", 2.0, 1.0) is True

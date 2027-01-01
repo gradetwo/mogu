@@ -1669,10 +1669,11 @@ def _guard_traditional_like(
             return True
         # Simplified must be *clearly* the closer scaffold.  Shared radicals and
         # outer boxes dilute the margin on many Traditional forms (國/詩/該/復),
-        # while healthy Simplified glyphs normally sit closer to their own
-        # canonical median; ambiguity is resolved by the clean Simplified fallback
-        # chain rather than gambling on a Traditional corpus plate.
-        if d_trad + 0.10 <= d_simp:
+        # and Traditional corpus medians can even sit 0.02 cells closer than the
+        # Simplified median (running 國).  Near-ties are therefore rejected and
+        # resolved by the clean Simplified fallback chain instead of gambling on
+        # a Traditional corpus plate.
+        if d_trad <= d_simp + 0.10:
             return True
     elif variants:
         return False
@@ -1936,6 +1937,29 @@ def build_ttf_font(
     ``fallback_glyph_irs`` supplies per-character backup IRs (typically L1 category
     skeletons) tried when every observed duplicate fails outline validation.
     """
+    # Snapshot raw strokes/provenance before geometry and brush-prior transforms.
+    # Candidate guards must classify the original corpus/skeleton shape; after
+    # priors rewrite endpoints and widths, a Traditional skeleton can drift close
+    # to the Simplified canonical median and silently bypass the shape guard.
+    _guard_ir_snapshot: dict[str, dict[str, Any]] = {}
+
+    def _snapshot_guard_irs(irs_iter: Any) -> None:
+        for _ir in irs_iter:
+            if not isinstance(_ir, dict):
+                continue
+            _gid = str(_ir.get("glyph_id") or "")
+            if not _gid or _gid in _guard_ir_snapshot:
+                continue
+            # Geometry/brush-prior helpers rebuild IR and stroke dicts rather
+            # than mutating their inputs in place, so retaining the original IR
+            # object is enough and avoids duplicating every stroke point.
+            _guard_ir_snapshot[_gid] = _ir
+
+    _snapshot_guard_irs(glyph_irs)
+    if alt_glyph_irs:
+        _snapshot_guard_irs(alt_glyph_irs.values())
+    if fallback_glyph_irs:
+        _snapshot_guard_irs(fallback_glyph_irs.values())
     resolved_chisel = resolve_chisel_profile(chisel)
     resolved_decarve = resolve_decarve_profile(decarve)
     chisel_cfg: dict[str, Any] | None = resolved_chisel.to_dict() if resolved_chisel is not None else None
@@ -2481,8 +2505,11 @@ def build_ttf_font(
     def _apply_candidate_guards(entry: dict[str, Any], *, is_l1_fallback: bool = False) -> None:
         ch = entry["char"]
         ir = entry["ir"]
+        # Classify the pre-prior shape captured at function entry; canonical
+        # fallbacks built below are not in the snapshot and use their own IR.
+        _guard_ir = _guard_ir_snapshot.get(str(entry.get("gid") or ""), ir)
         reason = evaluate_font_candidate_guard(
-            ir,
+            _guard_ir,
             char=ch,
             script=_resolved_script,
             cfg=cfg,
