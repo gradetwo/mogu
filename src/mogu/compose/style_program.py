@@ -1999,6 +1999,35 @@ def apply_master_calligraphy_calibration(
                      round(_xform_xy(float(p[0]), float(p[1]))[1], 2)]
                     for p in poly if len(p) >= 2
                 ]
+    # Gentle stroke-weight floor for narrow components (e.g. left 日/目 in 明/眠):
+    # lift under-weighted strokes (<82% of glyph median stroke width) toward 90% of median.
+    _st_means: list[tuple[dict[str, Any], float]] = []
+    for st in strokes:
+        warr = st.get("widths_em") or st.get("widths")
+        if isinstance(warr, list) and warr:
+            m_w = sum(float(v) for v in warr) / len(warr)
+            if m_w > 0.5:
+                _st_means.append((st, m_w))
+    if len(_st_means) >= 4:
+        _sorted_m = sorted(m for _, m in _st_means)
+        _med_w = _sorted_m[len(_sorted_m) // 2]
+        _floor_w = _med_w * 0.82
+        _target_w = _med_w * 0.90
+        for st, m_w in _st_means:
+            if m_w < _floor_w:
+                _boost = min(1.28, _target_w / max(1.0, m_w))
+                for wk in ("widths", "widths_em", "width_left_em", "width_right_em", "half_widths"):
+                    if isinstance(st.get(wk), list):
+                        st[wk] = [round(float(v) * _boost, 3) for v in st[wk]]
+                cl_d = st.get("centerline")
+                if isinstance(cl_d, dict) and isinstance(cl_d.get("knots"), list):
+                    for k in cl_d["knots"]:
+                        if isinstance(k, dict):
+                            if "width_left_em" in k:
+                                k["width_left_em"] = round(float(k["width_left_em"]) * _boost, 3)
+                            if "width_right_em" in k:
+                                k["width_right_em"] = round(float(k["width_right_em"]) * _boost, 3)
+
     prov = g.setdefault("provenance", {})
     prov["master_calligraphy_calibrated"] = True
     prov["kangjian_shear_deg"] = round(float(kangjian_shear_deg), 2)
@@ -2030,3 +2059,74 @@ def candidate_has_blocking_guard_hit(manifest: dict[str, Any]) -> bool:
     if not isinstance(gstats, dict):
         return False
     return any(int(gstats.get(k) or 0) > 0 for k in _BLOCKING_CANDIDATE_GUARD_KEYS)
+
+
+def measure_glyph_raster_quality(
+    ttf_path: Path | str,
+    ch: str,
+    *,
+    size: int = 100,
+) -> dict[str, float | int]:
+    """Measure em-box ink, tight-bbox ink, local blob fraction, enclosed white counters, and box dimensions."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+    from scipy import ndimage
+
+    img = Image.new("L", (size, size), 255)
+    try:
+        font = ImageFont.truetype(str(ttf_path), int(size * 0.78))
+    except Exception:
+        return {"em_ink": 0.0, "bb_ink": 0.0, "blob11": 0.0, "holes": 0, "aspect": 1.0, "bw": 0.0, "bh": 0.0}
+    draw = ImageDraw.Draw(img)
+    bbox = draw.textbbox((0, 0), ch, font=font)
+    w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    draw.text(((size - w) / 2 - bbox[0], (size - h) / 2 - bbox[1]), ch, font=font, fill=0)
+    arr = np.asarray(img) < 128
+    ys, xs = np.where(arr)
+    if len(xs) <= 5:
+        return {"em_ink": 0.0, "bb_ink": 0.0, "blob11": 0.0, "holes": 0, "aspect": 1.0, "bw": 0.0, "bh": 0.0}
+    x0, x1, y0, y1 = int(xs.min()), int(xs.max()), int(ys.min()), int(ys.max())
+    bw, bh = float(x1 - x0 + 1), float(y1 - y0 + 1)
+    crop = arr[y0:y1 + 1, x0:x1 + 1]
+    em_ink = float(arr.sum()) / float((size * 0.78) ** 2)
+    bb_ink = float(crop.mean())
+    k = max(5, int(round(11 * (size / 120.0))))
+    if k % 2 == 0:
+        k += 1
+    eroded = ndimage.binary_erosion(crop, structure=np.ones((k, k)))
+    blob11 = float(eroded.sum()) / max(1.0, float(crop.sum()))
+
+    # Count enclosed white counters (holes not touching tight-bbox border)
+    inv = ~crop
+    labeled, n_bg = ndimage.label(inv)
+    border = set(labeled[0, :]) | set(labeled[-1, :]) | set(labeled[:, 0]) | set(labeled[:, -1])
+    min_hole_px = max(4, int((size / 100.0) ** 2 * 5))
+    holes = 0
+    for lbl in range(1, n_bg + 1):
+        if lbl not in border and int((labeled == lbl).sum()) >= min_hole_px:
+            holes += 1
+
+    return {
+        "em_ink": round(em_ink, 4),
+        "bb_ink": round(bb_ink, 4),
+        "blob11": round(blob11, 4),
+        "holes": int(holes),
+        "aspect": round(bw / max(1.0, bh), 4),
+        "bw": bw,
+        "bh": bh,
+    }
+
+
+def evaluate_counter_preservation_penalty(
+    cand_metrics: dict[str, float | int],
+    ref_holes: int,
+) -> float:
+    """Return a strong penalty when a candidate collapses enclosed white counters (e.g. L1 泉 losing 白's counters)."""
+    if ref_holes <= 0:
+        return 0.0
+    cand_holes = int(cand_metrics.get("holes", 0) or 0)
+    if cand_holes == 0:
+        return 3.5 + 0.6 * min(3, ref_holes)
+    if cand_holes < ref_holes and ref_holes >= 2:
+        return 0.8 * (ref_holes - cand_holes)
+    return 0.0

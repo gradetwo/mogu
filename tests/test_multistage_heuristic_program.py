@@ -8,6 +8,7 @@ from mogu.compose.style_program import (
     apply_master_calligraphy_calibration,
     candidate_has_blocking_guard_hit,
     check_glyph_structural_completeness,
+    evaluate_counter_preservation_penalty,
     normalize_glyph_optical_box,
 )
 
@@ -245,3 +246,26 @@ def test_candidate_has_blocking_guard_hit_ignores_benign_counters():
         "candidate_guard_stats": {"near_duplicate_repaired": 0, "local_blob_downgraded": 1},
     }
     assert candidate_has_blocking_guard_hit(blobbed) is True
+
+def test_narrow_component_stroke_weight_floor_lifts_thin_left_radical():
+    ir = {
+        "char": "明",
+        "strokes": [
+            {"kind": "shu", "centerline": [[180.0, 220.0], [180.0, 720.0]], "widths": [10.0, 10.0]},
+            {"kind": "heng", "centerline": [[180.0, 450.0], [380.0, 450.0]], "widths": [10.0, 10.0]},
+            {"kind": "shu", "centerline": [[560.0, 160.0], [560.0, 840.0]], "widths": [24.0, 24.0]},
+            {"kind": "heng", "centerline": [[560.0, 460.0], [820.0, 460.0]], "widths": [24.0, 24.0]},
+            {"kind": "heng", "centerline": [[560.0, 640.0], [820.0, 640.0]], "widths": [24.0, 24.0]},
+        ],
+    }
+    prog = {"multistage_priors": {"target_ink_density": 0.129, "target_kangjian_deg": -7.0}}
+    cal = apply_master_calligraphy_calibration(ir, prog, width_scale=1.0)
+    left_mean = sum(cal["strokes"][0]["widths"]) / len(cal["strokes"][0]["widths"])
+    right_mean = sum(cal["strokes"][2]["widths"]) / len(cal["strokes"][2]["widths"])
+    # Left radical was 10/24 = 0.417x; weight floor boosts it noticeably toward right radical
+    assert left_mean / right_mean > 0.50
+
+
+def test_counter_preservation_penalty_catches_collapsed_counters():
+    assert evaluate_counter_preservation_penalty({"holes": 0}, ref_holes=2) >= 4.0
+    assert evaluate_counter_preservation_penalty({"holes": 2}, ref_holes=2) == 0.0
