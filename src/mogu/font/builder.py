@@ -1646,9 +1646,16 @@ def _guard_traditional_like(
     pair = simp_trad_deltas.get(ch)
     if pair:
         simp_n, trad_n = pair
-        if trad_n - simp_n >= 3 and (
-            detect_traditional_in_simplified(ch, obs_n) or obs_n > simp_n + 2
-        ):
+        # A severely truncated plate (e.g. one stroke of 风) has no meaningful
+        # Traditional/Simplified topology; leave it to the structural guards so
+        # the downgrade reason stays canonical_* instead of trad_*.
+        if obs_n <= max(1, simp_n // 2):
+            return False
+        # Only trust the stroke-count heuristic when it genuinely sees the
+        # Traditional topology.  A bare ``obs_n > simp_n + 2`` check misclassified
+        # legitimately over-segmented Simplified calligraphy (志/险/见) as
+        # Traditional and caused the v27 style-collapse regression.
+        if trad_n - simp_n >= 3 and detect_traditional_in_simplified(ch, obs_n):
             return True
     variants = canonical_traditional_variants(ch)
     if not variants:
@@ -1665,9 +1672,24 @@ def _guard_traditional_like(
     if d_simp is not None and d_trad is not None:
         if d_trad <= 2.8 and d_trad + 0.25 <= d_simp and d_trad <= 0.72 * d_simp:
             return True
+        # Simplified must be *clearly* the closer scaffold.  Shared radicals and
+        # outer boxes dilute the margin on many Traditional forms (國/詩/該/復),
+        # and Traditional corpus medians can even sit 0.02 cells closer than the
+        # Simplified median (running 國).  Near-ties are therefore rejected and
+        # resolved by the clean Simplified fallback chain instead of gambling on
+        # a Traditional corpus plate.
+        if d_trad <= d_simp + 0.10:
+            return True
+        # When the plate also carries an extra-stroke Traditional topology
+        # (running 华 n=9 vs simp=6; 華=11), the shape margin can still be small
+        # (ds 2.09 vs dt 2.21) because shared strokes dilute Chamfer.  Relax the
+        # distance margin only in this +3-stroke case; over-segmented healthy
+        # Simplified plates (险 n=12) sit much closer to their own median.
+        if pair and obs_n >= pair[0] + 3 and d_trad <= d_simp + 0.35:
+            return True
     elif variants:
         return False
-    if pair and obs_n >= pair[0] + 2 and abs(obs_n - pair[1]) <= 1:
+    if pair and obs_n >= pair[0] + 3 and abs(obs_n - pair[1]) <= 1:
         return True
     return False
 
@@ -1830,6 +1852,20 @@ def evaluate_font_candidate_guard(
         axis_floor = 0.25 if relaxed_axes else 0.62
         if (cw >= 250.0 and sw < axis_floor * cw) or (chh >= 250.0 and sh < axis_floor * chh):
             return "canonical_incomplete_downgraded"
+        # Whole-axis shrinkage above misses partial radical drops (e.g. missing
+        # 宀/艹 leaves a 22%+ empty band at the top while height is still 70% of
+        # the canonical box).  Mirror style_program.check_glyph_structural_completeness:
+        # require both a large edge recession and a contracted candidate span so
+        # legitimate calligraphy margins/tall-narrow proportions stay accepted.
+        if not relaxed_axes and cw >= 250.0 and chh >= 250.0:
+            edge_tol = 0.22
+            if (
+                ((sb[1] - cb[1]) / chh > edge_tol and sh < 0.82 * chh)
+                or ((cb[3] - sb[3]) / chh > edge_tol and sh < 0.82 * chh)
+                or ((sb[0] - cb[0]) / cw > edge_tol and sw < 0.82 * cw)
+                or ((cb[2] - sb[2]) / cw > edge_tol and sw < 0.82 * cw)
+            ):
+                return "canonical_structural_downgraded"
     if not exempt_modern_simp and ch in lr_structure_chars:
         if mask_arr is not None and mask_arr.shape[0] >= 16:
             np_mod = __import__("numpy")

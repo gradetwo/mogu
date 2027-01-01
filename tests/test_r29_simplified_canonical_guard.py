@@ -126,3 +126,21 @@ def test_direct_observed_prefers_clean_shape_over_high_confidence_plate(tmp_path
     assert row is not None
     sc_ev = (row.get("evidence") or {}).get("script_canonical") or {}
     assert sc_ev.get("glyph_id") == "clean", sc_ev
+
+
+def test_guard_rejects_missing_top_radical_edge_recession() -> None:
+    from mogu.font.builder import evaluate_font_candidate_guard
+
+    # 字 built from 子 drops the 宀 radical: height stays above the whole-axis
+    # floor but the top edge recedes >22% while the span contracts <82%.
+    raw = canonical_skeleton_strokes("子")
+    assert (
+        evaluate_font_candidate_guard({"char": "字", "strokes": raw}, char="字", script="kai")
+        == "canonical_structural_downgraded"
+    )
+    assert (
+        evaluate_font_candidate_guard(
+            {"char": "字", "strokes": canonical_skeleton_strokes("字")}, char="字", script="kai"
+        )
+        is None
+    )

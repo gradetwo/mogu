@@ -617,6 +617,19 @@ def apply_script_geometry_grammar(
         except (TypeError, ValueError, KeyError):
             oc_info = {}
     if not (aspect_changed or extra_changed):
+        # Preserve the evidence contract even when the skeleton already sits at
+        # the script's target aspect (e.g. seal topology-expanded fallback):
+        # callers and manifests rely on geometry.aspect_after being recorded.
+        if not isinstance(rec.get("evidence"), dict):
+            rec["evidence"] = {}
+        rec["evidence"]["script_grammar"] = {
+            "script": script,
+            "aspect_before": round(aspect, 4),
+            "aspect_after": round(aspect, 4),
+            "x_scale": 1.0,
+            "center_pull": cw,
+            "forced": bool(force),
+        }
         return rec
     if script == "shoujin" and force and apply_script_width_scale:
         # canonical MakeMeAHanzi skeletons carry ~70 UPM Kai weights; Shoujin's

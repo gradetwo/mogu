@@ -104,10 +104,14 @@ def _strokes_simplified_safe(ch: str, script: str, strokes: Any) -> bool:
         variants = canonical_traditional_variants(ch)
         if not variants:
             return True
+        # Too few segments to judge stroke-count/shape fidelity (and typical of
+        # placeholder rows); structural guards handle collapsed glyphs later.
+        n = len(strokes)
+        if n < 3:
+            return True
         # Cheap stroke-count prefilter: Traditional forms of these codepoints
         # almost always add >=2 strokes (國 11 vs 国 8, 詩 13 vs 诗 8, 華 10 vs
         # 华 6, 愛 13 vs 爱 10, 軍 9 vs 军 6).  Only rasterize near counts.
-        n = len(strokes)
         ns = len(canonical_skeleton_strokes(ch))
         if abs(n - ns) >= 2:
             return False
@@ -322,17 +326,23 @@ def direct_observed_canonical_row(
         )
         if row is None:
             continue
-        try:
-            d_simp, d_trad = canonical_simplified_traditional_distances(
-                ch, row.get("strokes"), normalize=True, preserve_aspect=False
-            )
-        except Exception:  # noqa: BLE001
-            continue
-        if sc != "seal" and variants and d_simp is not None and d_trad is not None:
-            if d_trad <= d_simp + 0.15:
+        if sc != "seal":
+            try:
+                d_simp, d_trad = canonical_simplified_traditional_distances(
+                    ch, row.get("strokes"), normalize=True, preserve_aspect=False
+                )
+            except Exception:  # noqa: BLE001
                 continue
-        if d_simp is None or d_simp > max_ds:
-            continue
+            if variants and d_simp is not None and d_trad is not None:
+                if d_trad <= d_simp + 0.15:
+                    continue
+            if d_simp is None or d_simp > max_ds:
+                continue
+        else:
+            # Seal uses pre-Qin / Traditional forms whose distance to the modern
+            # Simplified canonical scaffold is meaningless; rank only by
+            # consensus stroke count and confidence.
+            d_simp = 0.0
         candidates.append((float(d_simp), n, float(conf or 0.0), row))
         counts[n] = counts.get(n, 0) + 1
     if not candidates:
