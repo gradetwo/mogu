@@ -345,3 +345,91 @@ def test_dongpo_hanshi_smooth_calligraphic_profile():
     assert heng_w[4] >= heng_w[0] and heng_w[4] > heng_w[-1], f"Unexpected Dongpo heng profile: {heng_w}"
     # Hanshi Tie pie stays lush (>= 60% of peak at tip, not needle-thin)
     assert pie_w[-1] >= max(pie_w) * 0.60, f"Dongpo pie too sharp/spindly: {pie_w}"
+
+
+def test_master_build_profiles_and_chamfer_gate_defaults():
+    """Verified production presets must lock exact ink targets and chamfer gates for Shoujin and Dongpo."""
+    from mogu.compose.style_program import (
+        MASTER_BUILD_PROFILES,
+        compile_multistage_style_program,
+        resolve_master_build_profile,
+        should_route_skeleton_to_canonical,
+    )
+
+    assert MASTER_BUILD_PROFILES["xuanhe_shoujin"]["recommended_builder_ink_target"] == 0.078
+    assert MASTER_BUILD_PROFILES["xuanhe_shoujin"]["recommended_chamfer_max"] == 1.35
+    assert MASTER_BUILD_PROFILES["dongpo_running"]["recommended_builder_ink_target"] == 0.195
+    assert MASTER_BUILD_PROFILES["dongpo_running"]["recommended_chamfer_max"] == 1.18
+
+    sj_prof = resolve_master_build_profile("xuanhe_shoujin")
+    ss_prof = resolve_master_build_profile("dongpo_running")
+    assert sj_prof["recommended_builder_ink_target"] == 0.078
+    assert sj_prof["recommended_chamfer_max"] == 1.35
+    assert ss_prof["recommended_builder_ink_target"] == 0.195
+    assert ss_prof["recommended_chamfer_max"] == 1.18
+
+    # compile_multistage_style_program propagates both defaults into multistage_priors
+    _, sj_prog = compile_multistage_style_program(
+        {"style_tokens": {"by_stroke_kind": {}}},
+        _sample_stage3_asset(628, 0.129),
+        master_id="xuanhe_shoujin",
+        script="kai",
+    )
+    assert sj_prog["multistage_priors"]["recommended_builder_ink_target"] == 0.078
+    assert sj_prog["multistage_priors"]["recommended_chamfer_max"] == 1.35
+
+    _, ss_prog = compile_multistage_style_program(
+        {"style_tokens": {"by_stroke_kind": {}}},
+        _sample_stage3_asset(1820, 0.247),
+        master_id="dongpo_running",
+        script="running",
+    )
+    assert ss_prog["multistage_priors"]["recommended_builder_ink_target"] == 0.195
+    assert ss_prog["multistage_priors"]["recommended_chamfer_max"] == 1.18
+
+    # Helper cleanly flags wildly distorted skeleton while passing empty/None chamfer_max
+    wild_strokes = [{"centerline_em": [[50.0, 50.0], [950.0, 950.0]], "widths_em": [20.0, 20.0]}]
+    routed, dist = should_route_skeleton_to_canonical("噪", wild_strokes, chamfer_max=1.35)
+    assert routed is True and dist is not None and dist > 1.35
+    not_routed, _ = should_route_skeleton_to_canonical("噪", wild_strokes, chamfer_max=None)
+    assert not_routed is False
+
+
+def test_builder_opt_in_chamfer_legibility_guard(tmp_path):
+    """Builder must downgrade high-chamfer L1 candidates when multistage_priors.recommended_chamfer_max is set."""
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+
+    canon_strokes = canonical_skeleton_strokes("永")
+    assert canon_strokes, "Expected canonical skeleton for 永"
+    wild_ir = {
+        "glyph_id": "wild_yong",
+        "char": "永",
+        "strokes": [
+            {"kind": "heng", "centerline_em": [[80.0, 120.0], [920.0, 120.0]], "widths_em": [30.0, 30.0]},
+            {"kind": "shu", "centerline_em": [[120.0, 120.0], [120.0, 900.0]], "widths_em": [30.0, 30.0]},
+        ],
+    }
+    canon_ir = {
+        "glyph_id": "canon_yong",
+        "char": "永",
+        "strokes": canon_strokes,
+        "provenance": {"canonical_fallback": True},
+    }
+    cfg = load_config(root_override=tmp_path)
+    prog = {"multistage_priors": {"recommended_builder_ink_target": 0.195, "recommended_chamfer_max": 1.18}}
+    res = build_ttf_font(
+        cfg,
+        master_id="dongpo_running",
+        glyph_irs=[wild_ir],
+        fallback_glyph_irs={"永": canon_ir},
+        style_program=prog,
+        build_id="chamfer_gate_test",
+        charset="gb2312",
+        script="running",
+    )
+    assert res.compiled_count == 1
+    manifest = __import__("json").loads(res.manifest_path.read_text(encoding="utf-8"))
+    gstats = manifest.get("candidate_guard_stats") or {}
+    assert gstats.get("chamfer_legibility_downgraded", 0) >= 1 or gstats.get("canonical_structural_downgraded", 0) >= 1

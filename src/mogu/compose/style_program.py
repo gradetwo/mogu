@@ -1450,6 +1450,80 @@ def graft_radical_prototype(
     return out_ir
 
 
+
+MASTER_BUILD_PROFILES: dict[str, dict[str, Any]] = {
+    "xuanhe_shoujin": {
+        "script": "kai",
+        "recommended_builder_ink_target": 0.078,
+        "recommended_chamfer_max": 1.35,
+    },
+    "dongpo_running": {
+        "script": "running",
+        "recommended_builder_ink_target": 0.195,
+        "recommended_chamfer_max": 1.18,
+    },
+}
+
+_MASTER_PROFILE_ALIASES: dict[str, str] = {
+    "xuanhe_shoujin": "xuanhe_shoujin",
+    "shoujin_zhao_ji": "xuanhe_shoujin",
+    "dongpo_running": "dongpo_running",
+    "sushi_dongpo": "dongpo_running",
+}
+
+
+def resolve_master_build_profile(
+    master_id: str,
+    *,
+    script: str | None = None,
+    ink_density: float | None = None,
+) -> dict[str, Any]:
+    """Return verified production build defaults (ink target & skeleton chamfer gate) for a master.
+
+    Exact production presets apply to ``xuanhe_shoujin`` (target=0.078, chamfer_max=1.35)
+    and ``dongpo_running`` (target=0.195, chamfer_max=1.18). Generic masters fall back to
+    the continuous ink-density mapping and script-level legibility defaults.
+    """
+    key = _MASTER_PROFILE_ALIASES.get(str(master_id or "").strip().lower())
+    if key and key in MASTER_BUILD_PROFILES:
+        return dict(MASTER_BUILD_PROFILES[key])
+
+    sc = str(script or "kai").strip().lower()
+    dens = float(ink_density if ink_density is not None else 0.20)
+    rec_ink = round(max(0.145, min(0.245, 0.78 * dens + 0.048)), 4)
+    if sc == "running":
+        rec_chamfer: float | None = 1.18
+    elif sc in ("kai", "shoujin"):
+        rec_chamfer = 1.35
+    else:
+        rec_chamfer = None
+    return {
+        "script": sc,
+        "recommended_builder_ink_target": rec_ink,
+        "recommended_chamfer_max": rec_chamfer,
+    }
+
+
+def should_route_skeleton_to_canonical(
+    ch: str,
+    strokes: list[dict[str, Any]],
+    *,
+    chamfer_max: float | None = None,
+) -> tuple[bool, float | None]:
+    """Check whether an L1 skeleton exceeds the legibility chamfer gate and should route to canonical."""
+    if chamfer_max is None or not strokes:
+        return False, None
+    try:
+        from mogu.stats.canonical_medians import canonical_chamfer_distance
+
+        dist = canonical_chamfer_distance(ch, strokes)
+    except Exception:  # noqa: BLE001
+        return False, None
+    if dist is None:
+        return False, None
+    return bool(float(dist) > float(chamfer_max)), float(dist)
+
+
 def compile_multistage_style_program(
     base_style_pack: dict[str, Any],
     stage3_asset: dict[str, Any],
@@ -1479,10 +1553,11 @@ def compile_multistage_style_program(
     pointed_tip = float((morph.get("pointed_tip_ratio") or {}).get("mean", 0.40) or 0.40)
     sq_turn = float((morph.get("square_turn_ratio") or {}).get("mean", 0.75) or 0.75)
 
-    # Map Stage-3 em-level ink density onto builder em-box ink target [0.145, 0.245].
-    # Grounded against authentic Shoujin (~12.1% em / 25% bbox -> 0.149) and Su Shi
-    # (~16.6-24.7% -> 0.241, ~34-36% bbox) so plump masters stay lush without clogging counters.
-    rec_ink_target = round(max(0.145, min(0.245, 0.78 * ink_density + 0.048)), 4)
+    build_profile = resolve_master_build_profile(
+        master_id, script=script, ink_density=ink_density
+    )
+    rec_ink_target = float(build_profile["recommended_builder_ink_target"])
+    rec_chamfer_max = build_profile.get("recommended_chamfer_max")
 
     sp.setdefault("arch_bowing_coeff", {})["heng"] = round(arch, 4)
     st = sp.setdefault("style_tokens", {})
@@ -1521,6 +1596,7 @@ def compile_multistage_style_program(
         "support_chars": int(stage3_asset.get("support_chars", 0) or 0),
         "target_ink_density": round(ink_density, 4),
         "recommended_builder_ink_target": rec_ink_target,
+        "recommended_chamfer_max": rec_chamfer_max,
         "target_aspect_ratio": round(aspect, 4),
         "target_kangjian_deg": round(kangjian, 2),
         "target_thick_thin": round(thick_thin, 3),

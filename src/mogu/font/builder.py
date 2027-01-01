@@ -2334,21 +2334,33 @@ def build_ttf_font(
     # caller passes a style_program carrying multistage_priors.recommended_builder_ink_target.
     # Builds without multistage_priors remain 100% bit-for-bit identical to default _INK_NORM_TARGET.
     _ms_ink_target: float | None = None
+    _ms_chamfer_max: float | None = None
     for _cand_prog in (style_program, _prog_for_prior):
         if isinstance(_cand_prog, dict):
             _ms_priors = _cand_prog.get("multistage_priors")
-            if (
-                isinstance(_ms_priors, dict)
-                and _ms_priors.get("recommended_builder_ink_target") is not None
-            ):
-                try:
-                    _ms_ink_target = max(
-                        0.065,
-                        min(0.32, float(_ms_priors["recommended_builder_ink_target"])),
-                    )
-                    break
-                except (TypeError, ValueError):
-                    pass
+            if isinstance(_ms_priors, dict):
+                if (
+                    _ms_ink_target is None
+                    and _ms_priors.get("recommended_builder_ink_target") is not None
+                ):
+                    try:
+                        _ms_ink_target = max(
+                            0.065,
+                            min(0.32, float(_ms_priors["recommended_builder_ink_target"])),
+                        )
+                    except (TypeError, ValueError):
+                        pass
+                if (
+                    _ms_chamfer_max is None
+                    and _ms_priors.get("recommended_chamfer_max") is not None
+                ):
+                    try:
+                        _ms_chamfer_max = max(
+                            0.5,
+                            min(5.0, float(_ms_priors["recommended_chamfer_max"])),
+                        )
+                    except (TypeError, ValueError):
+                        pass
 
     def _normalize_ink_weight(
         cand: dict[str, Any], ctrs, ch_val: str, ratio: float
@@ -2513,6 +2525,7 @@ def build_ttf_font(
         "vertical_spike_downgraded": 0,
         "vertical_cluster_downgraded": 0,
         "local_blob_downgraded": 0,
+        "chamfer_legibility_downgraded": 0,
         "near_duplicate_repaired": 0,
         "canonical_fallbacks_added": 0,
     }
@@ -2599,6 +2612,13 @@ def build_ttf_font(
             detect_traditional_in_simplified=detect_traditional_in_simplified,
             resources=_guard_resources,
         )
+        if not reason and _ms_chamfer_max is not None and not _is_canonical_fallback(ir):
+            try:
+                _cd = canonical_chamfer_distance(ch, ir.get("strokes") or [])
+                if _cd is not None and float(_cd) > _ms_chamfer_max:
+                    reason = "chamfer_legibility_downgraded"
+            except Exception:  # noqa: BLE001
+                pass
         if reason:
             entry["selection_key"] = (-10,)
             candidate_guard_stats[reason] = candidate_guard_stats.get(reason, 0) + 1
