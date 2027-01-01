@@ -696,7 +696,7 @@ _INK_NORM_FACTOR_MAX = 1.50
 _INK_NORM_MAX_RETRIES = 2
 
 # Final outline cache revision: bumped when post-compilation outline guards change.
-_FINAL_CACHE_REV = 10
+_FINAL_CACHE_REV = 12
 # Rubbing/Hough fence artifact guard.  A fence glyph emits many thin, tall contour
 # slivers (w<25 UPM, h>=30 UPM, h/w>3.4), which come from high-frequency zigzag
 # oscillation in Stage 1 Hough centreline tracking.  Detect and repair at compile
@@ -2382,17 +2382,31 @@ def build_ttf_font(
         except Exception:  # noqa: BLE001
             _n_strokes = 0
         target_ratio = _base_ink_target
-        # Gentle high-stroke decay starting at >=13 strokes (keeps 9-12 stroke chars uniform
-        # while preventing 14-20 stroke dense glyphs from fusing into blobs).
-        if _n_strokes >= 13:
-            target_ratio *= max(0.62, min(1.0, (12.0 / float(_n_strokes)) ** 0.45))
+        # High-stroke decay: plump/normal masters (>=0.19) taper gently from >=9 strokes
+        # to keep counters open (食/亭/雪/寒/道), while slender masters (<0.19) stay steady
+        # up to 17 strokes so dense slender glyphs (e.g. 壁) do not turn ghostly thin.
+        if _base_ink_target >= 0.19 and _n_strokes >= 9:
+            target_ratio *= max(0.72, min(1.0, (8.0 / float(_n_strokes)) ** 0.28))
+        elif _base_ink_target < 0.19 and _n_strokes >= 18:
+            target_ratio *= max(0.86, min(1.0, (17.0 / float(_n_strokes)) ** 0.25))
         # Low-stroke-count taper (<=4 strokes): sparse glyphs (飞/九/大/山) naturally carry less
         # total black area at constant brush diameter; tapering avoids sausage-thick strokes.
         elif 0 < _n_strokes <= 4:
-            if _base_ink_target < 0.20:
+            if _base_ink_target < 0.19:
                 target_ratio *= max(0.58, min(0.96, 0.56 + 0.10 * float(_n_strokes)))
             else:
-                target_ratio *= max(0.76, min(0.98, 0.72 + 0.065 * float(_n_strokes)))
+                target_ratio *= max(0.74, min(0.96, 0.68 + 0.07 * float(_n_strokes)))
+
+        # Anti-clog tight-bbox density cap: never inflate a glyph past 38.5% tight-bbox ink
+        # (prevents compact or counter-rich glyphs like 食/亭/皿/国 from clogging into solid blobs).
+        if ctrs:
+            _cxs = [float(pt[0]) for ring in ctrs for pt in ring]
+            _cys = [float(pt[1]) for ring in ctrs for pt in ring]
+            if _cxs and _cys:
+                _bb_area = max(1.0, (max(_cxs) - min(_cxs)) * (max(_cys) - min(_cys)))
+                _bb_cap_em = 0.385 * (_bb_area / max(1.0, float(upm) * float(upm)))
+                if _bb_cap_em > 0.08:
+                    target_ratio = min(target_ratio, _bb_cap_em)
 
         _eff_tol = min(_INK_NORM_TOLERANCE, 0.020)
         if not _is_cjk_ideograph(ch_val) or abs(ratio - target_ratio) <= _eff_tol:
@@ -2400,10 +2414,12 @@ def build_ttf_font(
 
         _fmin = float(ink_norm_factor_min) if ink_norm_factor_min is not None else _INK_NORM_FACTOR_MIN
         _fmax = float(ink_norm_factor_max) if ink_norm_factor_max is not None else _INK_NORM_FACTOR_MAX
-        if _base_ink_target < 0.20 and 0 < _n_strokes <= 4:
-            _fmin = min(_fmin, 0.24)
-        elif _base_ink_target > 0.27:
-            _fmax = max(_fmax, 1.85)
+        if _base_ink_target < 0.19:
+            if 0 < _n_strokes <= 4:
+                _fmin = min(_fmin, 0.24)
+            _fmax = max(_fmax, 1.65)
+        else:
+            _fmax = min(_fmax, 1.45)
 
         best_contours = ctrs
         best_ratio = ratio
@@ -2445,7 +2461,7 @@ def build_ttf_font(
         cache_key_val = hashlib.sha256(_ck_prefix.encode("utf-8")).hexdigest()[:24]
         _final_tag = hashlib.sha256(
             (
-                f"final-v7:{cache_key_val}:hom{int(bool(homogenize))}"
+                f"final-v9:{cache_key_val}:hom{int(bool(homogenize))}"
                 f":ex{float(exemplar_taming):.4f}:sr{float(synth_rhythm):.4f}"
                 f":norm{_resolved_ink_target:.4f}:{_INK_NORM_TOLERANCE:.4f}"
                 f":{float(ink_norm_factor_min) if ink_norm_factor_min is not None else _INK_NORM_FACTOR_MIN:.3f}"

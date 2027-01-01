@@ -5,6 +5,8 @@ from mogu.compose.style_program import (
     extract_clean_radical_bank,
     graft_radical_prototype,
     merge_stage3_master_assets,
+    apply_master_calligraphy_calibration,
+    check_glyph_structural_completeness,
     normalize_glyph_optical_box,
 )
 
@@ -74,7 +76,7 @@ def test_merge_stage3_master_assets_and_multistage_program():
     )
     priors = prog["multistage_priors"]
     assert priors["glyph_count"] == 628
-    assert 0.16 <= priors["recommended_builder_ink_target"] <= 0.20
+    assert 0.145 <= priors["recommended_builder_ink_target"] <= 0.170
     assert "氵" in priors["clean_radicals"]
     leg = sp_out["style_tokens"]["advanced"]["by_stroke_kind"]["heng"]["log_width_legendre"]
     assert len(leg) == 5
@@ -128,3 +130,72 @@ def test_normalize_glyph_optical_box_scales_small_authentic_glyph():
     span = max(max(xs) - min(xs), max(ys) - min(ys))
     assert span >= 700.0
     assert norm["provenance"]["optical_box_scale"] > 1.2
+
+
+def test_graft_radical_emits_skeleton_prior_fields_for_compose():
+    scaffold = {
+        "char": "寒",
+        "script": "kai",
+        "strokes": [
+            {"kind": "dian", "centerline_mean_em": [[480.0, 90.0], [510.0, 140.0]], "width_mean_em": 20.0},
+            {"kind": "dian", "centerline_mean_em": [[180.0, 160.0], [160.0, 240.0]], "width_mean_em": 20.0},
+            {"kind": "heng", "centerline_mean_em": [[180.0, 175.0], [820.0, 165.0]], "width_mean_em": 20.0},
+            {"kind": "heng", "centerline_mean_em": [[300.0, 360.0], [700.0, 350.0]], "width_mean_em": 20.0},
+            {"kind": "heng", "centerline_mean_em": [[240.0, 560.0], [760.0, 550.0]], "width_mean_em": 20.0},
+        ],
+    }
+    proto = {
+        "component": "宀",
+        "source_glyph_id": "auth_1",
+        "strokes": [
+            {"kind": "dian", "centerline": [[500.0, 100.0], [520.0, 150.0]], "widths": [16.0, 22.0]},
+            {"kind": "dian", "centerline": [[200.0, 180.0], [180.0, 250.0]], "widths": [16.0, 20.0]},
+            {"kind": "heng", "centerline": [[200.0, 190.0], [800.0, 170.0]], "widths": [18.0, 20.0]},
+        ],
+    }
+    grafted = graft_radical_prototype(scaffold, proto, target_stroke_indices=[0, 1, 2])
+    assert grafted is not None
+    assert len(grafted["strokes"]) == 5
+    for st in grafted["strokes"][:3]:
+        assert "centerline_mean_em" in st and len(st["centerline_mean_em"]) >= 2
+        assert "width_mean_em" in st and st["width_mean_em"] > 0
+
+
+def test_check_glyph_structural_completeness_catches_missing_top_radical():
+    ref = {
+        "char": "寒",
+        "strokes": [
+            {"kind": "dian", "centerline_em": [[480.0, 90.0], [510.0, 140.0]]},
+            {"kind": "heng", "centerline_em": [[180.0, 170.0], [820.0, 160.0]]},
+            {"kind": "heng", "centerline_em": [[300.0, 380.0], [700.0, 370.0]]},
+            {"kind": "shu", "centerline_em": [[400.0, 320.0], [400.0, 560.0]]},
+            {"kind": "heng", "centerline_em": [[240.0, 560.0], [760.0, 550.0]]},
+            {"kind": "pie", "centerline_em": [[380.0, 580.0], [180.0, 780.0]]},
+            {"kind": "na", "centerline_em": [[560.0, 580.0], [840.0, 780.0]]},
+            {"kind": "dian", "centerline_em": [[460.0, 740.0], [540.0, 860.0]]},
+        ],
+    }
+    # Missing top 宀 strokes -> top edge recedes from y=90 to y=320 (>22% of height)
+    headless = {"char": "寒", "strokes": ref["strokes"][2:]}
+    ok, reason = check_glyph_structural_completeness(headless, ref)
+    assert ok is False and reason is not None and "top_component_missing" in reason
+    ok_full, reason_full = check_glyph_structural_completeness(ref, ref)
+    assert ok_full is True and reason_full is None
+
+
+def test_apply_master_calligraphy_calibration_keeps_vertical_upright():
+    ir = {
+        "char": "十",
+        "strokes": [
+            {"kind": "heng", "centerline": [[200.0, 500.0], [500.0, 500.0], [800.0, 500.0]], "widths": [20.0, 20.0, 20.0]},
+            {"kind": "shu", "centerline": [[500.0, 200.0], [500.0, 500.0], [500.0, 800.0]], "widths": [20.0, 20.0, 20.0]},
+        ],
+    }
+    prog = {"multistage_priors": {"target_ink_density": 0.129, "target_kangjian_deg": -7.0, "target_thick_thin": 2.2}}
+    cal = apply_master_calligraphy_calibration(ir, prog, width_scale=0.9)
+    heng_pts = cal["strokes"][0]["centerline"]
+    shu_pts = cal["strokes"][1]["centerline"]
+    # Horizontal tilts left-low -> right-high (smaller y in top-down coords)
+    assert heng_pts[-1][1] < heng_pts[0][1]
+    # Vertical stays completely upright (x unchanged across top->bottom)
+    assert abs(shu_pts[-1][0] - shu_pts[0][0]) < 1e-6

@@ -1327,7 +1327,13 @@ def graft_radical_prototype(
         return None
 
     def _pts_of(st: dict[str, Any]) -> list[tuple[float, float]]:
-        pts_raw = st.get("centerline_em") or st.get("centerline") or st.get("points") or []
+        pts_raw = (
+            st.get("centerline_em")
+            or st.get("centerline_mean_em")
+            or st.get("centerline")
+            or st.get("points")
+            or []
+        )
         out: list[tuple[float, float]] = []
         for p in pts_raw:
             if isinstance(p, (list, tuple)) and len(p) >= 2:
@@ -1344,10 +1350,12 @@ def graft_radical_prototype(
         for x, y in _pts_of(st):
             txs.append(x)
             tys.append(y)
-        for wk in ("widths", "half_widths"):
+        for wk in ("widths_em", "widths", "half_widths"):
             warr = st.get(wk)
             if isinstance(warr, list) and warr:
                 ref_widths.extend(float(w) for w in warr if isinstance(w, (int, float)))
+        if isinstance(st.get("width_mean_em"), (int, float)) and float(st["width_mean_em"]) > 0:
+            ref_widths.append(float(st["width_mean_em"]))
     if not txs or not tys:
         return None
     tx0, tx1, ty0, ty1 = min(txs), max(txs), min(tys), max(tys)
@@ -1366,6 +1374,15 @@ def graft_radical_prototype(
         return None
     px0, px1, py0, py1 = min(pxs), max(pxs), min(pys), max(pys)
     pw, ph = max(12.0, px1 - px0), max(12.0, py1 - py0)
+    # Reject severe aspect-ratio distortion (>1.65x) so compact/closed radicals (e.g. 口 in 和)
+    # are never squished into twisted hooks when mapped onto an incompatible slot.
+    proto_asp = pw / ph
+    slot_asp = tw / th
+    if abs(math.log(max(1e-4, proto_asp / max(1e-4, slot_asp)))) > 0.50:
+        return None
+    rad_comp = str(radical_proto.get("component") or "")
+    if rad_comp in ("口", "日", "目", "田") and len(proto_strokes) != len(target_stroke_indices):
+        return None
 
     mean_w = sum(ref_widths) / len(ref_widths) if ref_widths else 18.0
     grafted_strokes: list[dict[str, Any]] = []
@@ -1388,15 +1405,28 @@ def graft_radical_prototype(
             widths = [round(max(2.0, float(v) * scale), 2) for v in raw_w]
         else:
             widths = [round(mean_w, 2)] * len(mapped)
+        w_mean_st = round(sum(widths) / max(1, len(widths)), 2)
         grafted_strokes.append({
             "stroke_id": f"rad_{j}",
             "kind": str(pst.get("kind") or "dian"),
             "centerline": mapped,
+            "centerline_em": mapped,
+            "centerline_mean_em": mapped,
             "widths": widths,
+            "widths_em": widths,
+            "width_mean_em": w_mean_st,
             "source": "stage3_radical_bank",
         })
 
     if not grafted_strokes:
+        return None
+    # Structural sanity check: ensure grafted strokes actually occupy the target radical slot
+    gxs = [pt[0] for gs in grafted_strokes for pt in gs["centerline"]]
+    gys = [pt[1] for gs in grafted_strokes for pt in gs["centerline"]]
+    if not gxs or not gys:
+        return None
+    gw, gh = max(gxs) - min(gxs), max(gys) - min(gys)
+    if (tw > 80.0 and gw < 0.45 * tw) or (th > 80.0 and gh < 0.45 * th):
         return None
 
     out_ir = json.loads(json.dumps(scaffold_ir, ensure_ascii=False))
@@ -1449,9 +1479,10 @@ def compile_multistage_style_program(
     pointed_tip = float((morph.get("pointed_tip_ratio") or {}).get("mean", 0.40) or 0.40)
     sq_turn = float((morph.get("square_turn_ratio") or {}).get("mean", 0.75) or 0.75)
 
-    # Map Stage-3 em-level ink density to builder bbox-level ink target
-    # (empirically bbox_target ~= 1.28 * stage3_ink_density + 0.015, clamped [0.16, 0.34])
-    rec_ink_target = round(max(0.16, min(0.34, 1.28 * ink_density + 0.015)), 4)
+    # Map Stage-3 em-level ink density onto builder em-box ink target [0.145, 0.245].
+    # Grounded against authentic Shoujin (~12.1% em / 25% bbox -> 0.149) and Su Shi
+    # (~16.6-24.7% -> 0.241, ~34-36% bbox) so plump masters stay lush without clogging counters.
+    rec_ink_target = round(max(0.145, min(0.245, 0.78 * ink_density + 0.048)), 4)
 
     sp.setdefault("arch_bowing_coeff", {})["heng"] = round(arch, 4)
     st = sp.setdefault("style_tokens", {})
@@ -1577,4 +1608,258 @@ def normalize_glyph_optical_box(
                 st[ok] = [list(_map_xy(float(p[0]), float(p[1]))) for p in poly if len(p) >= 2]
     prov = g.setdefault("provenance", {})
     prov["optical_box_scale"] = round(scale, 4)
+    return g
+
+
+def check_glyph_structural_completeness(
+    cand_ir: dict[str, Any],
+    ref_ir: dict[str, Any],
+    *,
+    min_stroke_ratio: float = 0.65,
+    max_edge_recession: float = 0.22,
+) -> tuple[bool, str | None]:
+    """Verify a candidate GlyphIR did not drop a radical (e.g. missing top 宀 or left 氵).
+
+    Compares stroke count and 4-edge bounding-box coverage against a canonical reference IR.
+    """
+    c_sts = cand_ir.get("strokes") or []
+    r_sts = ref_ir.get("strokes") or []
+    if not c_sts or not r_sts:
+        return False, "empty_strokes"
+    if len(r_sts) >= 4 and len(c_sts) < max(2, int(math.floor(len(r_sts) * min_stroke_ratio))):
+        return False, f"stroke_drop:{len(c_sts)}<{len(r_sts)}"
+
+    def _bbox(sts: list[dict[str, Any]]) -> tuple[float, float, float, float] | None:
+        xs: list[float] = []
+        ys: list[float] = []
+        for st in sts:
+            pts = (
+                st.get("centerline_em")
+                or st.get("centerline_mean_em")
+                or st.get("centerline")
+                or st.get("points")
+                or []
+            )
+            for p in pts:
+                if isinstance(p, (list, tuple)) and len(p) >= 2:
+                    xs.append(float(p[0]))
+                    ys.append(float(p[1]))
+                elif isinstance(p, dict) and "x" in p and "y" in p:
+                    xs.append(float(p["x"]))
+                    ys.append(float(p["y"]))
+        if len(xs) < 2:
+            return None
+        return min(xs), max(xs), min(ys), max(ys)
+
+    cb = _bbox(c_sts)
+    rb = _bbox(r_sts)
+    if cb is None or rb is None:
+        return False, "degenerate_bbox"
+    rx0, rx1, ry0, ry1 = rb
+    cx0, cx1, cy0, cy1 = cb
+    rw, rh = max(100.0, rx1 - rx0), max(100.0, ry1 - ry0)
+    # Normalize both boxes to their own centers/spans? No: canonical and yanshi-fit share the 0..1000 em space.
+    # A missing top radical (e.g. 宀 in 寒) leaves a large gap at the top edge (cy0 >> ry0) and shrinks height.
+    if (cy0 - ry0) / rh > max_edge_recession and (cy1 - cy0) < 0.82 * rh:
+        return False, f"top_component_missing:{(cy0 - ry0) / rh:.2f}"
+    if (ry1 - cy1) / rh > max_edge_recession and (cy1 - cy0) < 0.82 * rh:
+        return False, f"bottom_component_missing:{(ry1 - cy1) / rh:.2f}"
+    if (cx0 - rx0) / rw > max_edge_recession and (cx1 - cx0) < 0.82 * rw:
+        return False, f"left_component_missing:{(cx0 - rx0) / rw:.2f}"
+    if (rx1 - cx1) / rw > max_edge_recession and (cx1 - cx0) < 0.82 * rw:
+        return False, f"right_component_missing:{(rx1 - cx1) / rw:.2f}"
+    return True, None
+
+
+def apply_master_calligraphy_calibration(
+    ir_doc: dict[str, Any],
+    style_program: dict[str, Any],
+    *,
+    aspect_scale_x: float = 1.0,
+    aspect_scale_y: float = 1.0,
+    kangjian_shear_deg: float | None = None,
+    width_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Transfer Stage-3 master posture (horizontal-only kangjian shear) and brush-tip dynamics.
+
+    - Applies horizontal-only vertical shear ``y' = y + (x - cx) * tan(kangjian)`` so horizontal
+      strokes rise left-to-right while vertical strokes stay upright.
+    - For slender masters (e.g. Zhao Ji Shoujin), resamples short polylines and injects
+      characteristic bamboo-joint / crane-knee terminal press (鹤膝顿笔) on ``heng`` plus
+      razor-sharp ``pie``/``na`` exit tapers.
+    - Protects sparse <=3-stroke glyphs (e.g. 山) from vertical squashing.
+    """
+    g = json.loads(json.dumps(ir_doc, ensure_ascii=False))
+    strokes = g.get("strokes")
+    if not isinstance(strokes, list) or not strokes:
+        return g
+
+    mp = (style_program.get("multistage_priors") or {}) if isinstance(style_program, dict) else {}
+    ink_density = float(mp.get("target_ink_density", 0.20) or 0.20)
+    is_slender = ink_density <= 0.155
+    is_plump = ink_density >= 0.22
+
+    eff_sy = float(aspect_scale_y)
+    if len(strokes) <= 3 and eff_sy < 1.0:
+        eff_sy = 1.0
+
+    if kangjian_shear_deg is None:
+        raw_kj = float(mp.get("target_kangjian_deg", -4.0) or -4.0)
+        kangjian_shear_deg = max(-7.5, min(2.0, raw_kj * (0.72 if is_slender else 0.55)))
+
+    tan_kj = math.tan(math.radians(float(kangjian_shear_deg)))
+
+    xs: list[float] = []
+    ys: list[float] = []
+    for st in strokes:
+        pts = st.get("centerline") or st.get("centerline_em") or st.get("points") or []
+        for pt in pts:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                xs.append(float(pt[0]))
+                ys.append(float(pt[1]))
+            elif isinstance(pt, dict) and "x" in pt and "y" in pt:
+                xs.append(float(pt["x"]))
+                ys.append(float(pt["y"]))
+    if len(xs) < 2:
+        return g
+    cx, cy = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
+
+    def _xform_xy(x: float, y: float) -> tuple[float, float]:
+        dx = (x - cx) * float(aspect_scale_x)
+        dy = (y - cy) * eff_sy
+        return cx + dx, cy + dy + dx * tan_kj
+
+    def _resample_poly(pts: list[list[float]], ws: list[float] | None, target_n: int) -> tuple[list[list[float]], list[float] | None]:
+        if len(pts) >= target_n or len(pts) < 2:
+            return pts, ws
+        dists = [0.0]
+        for a, b in zip(pts, pts[1:]):
+            dists.append(dists[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+        total = dists[-1]
+        if total < 1e-6:
+            return pts, ws
+        out_p: list[list[float]] = []
+        out_w: list[float] | None = [] if (ws is not None and len(ws) == len(pts)) else None
+        for k in range(target_n):
+            u = total * (k / (target_n - 1))
+            seg = 0
+            while seg + 1 < len(dists) - 1 and dists[seg + 1] < u:
+                seg += 1
+            seg_len = max(1e-6, dists[seg + 1] - dists[seg])
+            alpha = max(0.0, min(1.0, (u - dists[seg]) / seg_len))
+            nx = pts[seg][0] + (pts[seg + 1][0] - pts[seg][0]) * alpha
+            ny = pts[seg][1] + (pts[seg + 1][1] - pts[seg][1]) * alpha
+            out_p.append([round(nx, 2), round(ny, 2)])
+            if out_w is not None and ws is not None:
+                nw = ws[seg] + (ws[seg + 1] - ws[seg]) * alpha
+                out_w.append(round(nw, 3))
+        return out_p, out_w
+
+    for st in strokes:
+        kind = str(st.get("kind") or "").lower()
+        # Extract & transform primary centerline
+        base_cl = st.get("centerline") or st.get("centerline_em") or st.get("centerline_mean_em")
+        if isinstance(base_cl, list) and len(base_cl) >= 2 and isinstance(base_cl[0], (list, tuple)):
+            pts = [[round(_xform_xy(float(p[0]), float(p[1]))[0], 2),
+                    round(_xform_xy(float(p[0]), float(p[1]))[1], 2)] for p in base_cl if len(p) >= 2]
+            raw_w = None
+            for wk in ("widths", "widths_em", "half_widths"):
+                if isinstance(st.get(wk), list) and len(st[wk]) == len(pts):
+                    raw_w = [float(v) for v in st[wk]]
+                    break
+            # Resample slender strokes to >=9 samples so crane-knee press & sharp tip tapers resolve cleanly
+            if is_slender and len(pts) < 9:
+                pts, raw_w = _resample_poly(pts, raw_w, 9)
+            # Subtle crane-knee (鹤膝顿笔) downward-right press kick at the end of long slender heng
+            if is_slender and kind == "heng" and len(pts) >= 7:
+                chord_len = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+                if chord_len >= 160.0 and pts[-1][0] > pts[0][0]:
+                    # Subtle downward press at t ~ 0.88..0.95 (authentic Zhao Ji terminal pause)
+                    pts[-2][1] = round(pts[-2][1] + min(14.0, chord_len * 0.028), 2)
+                    pts[-1][1] = round(pts[-1][1] + min(10.0, chord_len * 0.020), 2)
+            for ck in ("centerline", "centerline_em", "centerline_mean_em"):
+                if ck in st:
+                    st[ck] = pts
+            if "centerline" not in st:
+                st["centerline"] = pts
+
+            if raw_w is not None:
+                n = len(raw_w)
+                out_w = []
+                for i, w in enumerate(raw_w):
+                    t = i / max(1, n - 1)
+                    if is_slender:
+                        if kind in ("pie", "ti"):
+                            if t <= 0.14:
+                                mod = 1.28
+                            elif t <= 0.65:
+                                mod = 0.84 - 0.20 * ((t - 0.14) / 0.51)
+                            else:
+                                mod = max(0.38, 0.64 - 0.26 * ((t - 0.65) / 0.35))
+                        elif kind == "na":
+                            if t <= 0.22:
+                                mod = 0.68
+                            elif t <= 0.72:
+                                mod = 0.68 + 0.52 * ((t - 0.22) / 0.50)
+                            elif t <= 0.88:
+                                mod = 1.50
+                            else:
+                                mod = 0.44
+                        elif kind == "shu":
+                            if t <= 0.14:
+                                mod = 1.28
+                            elif t <= 0.82:
+                                mod = 0.76
+                            else:
+                                mod = 1.08 if t <= 0.92 else 0.72
+                        elif kind == "heng":
+                            if t <= 0.06:
+                                mod = 0.74
+                            elif t <= 0.16:
+                                mod = 1.18
+                            elif t <= 0.78:
+                                mod = 0.72
+                            elif t <= 0.94:
+                                mod = 1.54
+                            else:
+                                mod = 0.88
+                        else:
+                            if t <= 0.14:
+                                mod = 1.18
+                            elif t <= 0.75:
+                                mod = 0.78
+                            elif t <= 0.93:
+                                mod = 1.38
+                            else:
+                                mod = 0.84
+                    elif is_plump:
+                        if t <= 0.15:
+                            mod = 1.06
+                        elif t <= 0.75:
+                            mod = 0.96
+                        elif t <= 0.93:
+                            mod = 1.10
+                        else:
+                            mod = 0.84
+                    else:
+                        mod = 1.0
+                    out_w.append(round(max(0.5, w * float(width_scale) * mod), 3))
+                for wk in ("widths", "widths_em"):
+                    if wk in st:
+                        st[wk] = out_w
+                if "widths" not in st:
+                    st["widths"] = out_w
+        if isinstance(st.get("width"), (int, float)):
+            st["width"] = round(max(0.8, float(st["width"]) * float(width_scale)), 3)
+        for ok in ("outline", "polygon", "contour"):
+            poly = st.get(ok)
+            if isinstance(poly, list) and poly and isinstance(poly[0], (list, tuple)):
+                st[ok] = [
+                    [round(_xform_xy(float(p[0]), float(p[1]))[0], 2),
+                     round(_xform_xy(float(p[0]), float(p[1]))[1], 2)]
+                    for p in poly if len(p) >= 2
+                ]
+    prov = g.setdefault("provenance", {})
+    prov["master_calligraphy_calibrated"] = True
+    prov["kangjian_shear_deg"] = round(float(kangjian_shear_deg), 2)
     return g
