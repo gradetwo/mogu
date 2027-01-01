@@ -1675,6 +1675,13 @@ def _guard_traditional_like(
         # a Traditional corpus plate.
         if d_trad <= d_simp + 0.10:
             return True
+        # When the plate also carries an extra-stroke Traditional topology
+        # (running 华 n=9 vs simp=6; 華=11), the shape margin can still be small
+        # (ds 2.09 vs dt 2.21) because shared strokes dilute Chamfer.  Relax the
+        # distance margin only in this +3-stroke case; over-segmented healthy
+        # Simplified plates (险 n=12) sit much closer to their own median.
+        if pair and obs_n >= pair[0] + 3 and d_trad <= d_simp + 0.35:
+            return True
     elif variants:
         return False
     if pair and obs_n >= pair[0] + 3 and abs(obs_n - pair[1]) <= 1:

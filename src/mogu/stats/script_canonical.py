@@ -251,9 +251,12 @@ def direct_observed_canonical_row(
 ) -> dict[str, Any] | None:
     """Recover a corpus canonical skeleton from accepted raw observations.
 
-    Used when the L1 row was overwritten by the legacy MakeMeAHanzi scaffold.
-    Prefer high-confidence, multi-master observations and reject corrupted
-    stroke counts; this keeps the canonical layer grounded in the huge corpus.
+    Used when the L1 row was overwritten by the legacy MakeMeAHanzi scaffold or
+    rejected as Traditional-polluted.  Candidates are filtered for Simplified
+    shape safety, then ranked by modal stroke count and Chamfer proximity to the
+    Simplified canonical median instead of taking whichever observation happens
+    to appear last in the confidence-sorted pool (which could select a broken
+    single-master plate such as running 国 with an open outer box).
     """
     if not ch or len(ch) != 1 or db_path is None:
         return None
@@ -274,9 +277,25 @@ def direct_observed_canonical_row(
         return None
     if not rows:
         return None
-    # Count distinct masters / candidates to prefer consensus stroke counts.
-    best: tuple[float, dict[str, Any]] | None = None
-    seen_counts: dict[int, int] = {}
+    try:
+        from mogu.stats.canonical_medians import (
+            canonical_simplified_traditional_distances,
+            canonical_skeleton_strokes,
+            canonical_traditional_variants,
+        )
+        variants = canonical_traditional_variants(ch)
+        ns = len(canonical_skeleton_strokes(ch))
+    except Exception:  # noqa: BLE001
+        variants = ()
+        ns = 0
+    # Max normalized Chamfer distance for a usable single-observation scaffold.
+    # A single corpus plate must be *close* to the Simplified canonical shape:
+    # loose thresholds admit distorted plates (running 爱 clean candidate 2.46
+    # rendered as a 重-like blob) which are worse than the clean script-topology
+    # fallback.  Seal is exempt (Traditional/pre-Qin shapes are expected).
+    max_ds = {"kai": 1.8, "running": 1.8, "cursive": 1.9, "clerical": 1.8, "seal": 4.0}.get(sc, 1.8)
+    candidates: list[tuple[float, int, float, dict[str, Any]]] = []
+    counts: dict[int, int] = {}
     for gid, mid, pgrade, ir_path, conf in rows[:40]:
         if str(pgrade or "") in ("synthetic",):
             continue
@@ -290,7 +309,10 @@ def direct_observed_canonical_row(
         n = len(ir.get("strokes") or [])
         if n < 2 or n > 32:
             continue
-        seen_counts[n] = seen_counts.get(n, 0) + 1
+        # Cheap rejection of Traditional-stroke-count plates under Simplified
+        # codepoints; exact shape safety is checked below by Chamfer.
+        if sc != "seal" and variants and ns and abs(n - ns) >= 2:
+            continue
         row = _ir_to_observed_row(
             ir, ch=ch, script=sc,
             meta={
@@ -300,13 +322,29 @@ def direct_observed_canonical_row(
         )
         if row is None:
             continue
-        if not _strokes_simplified_safe(ch, sc, row.get("strokes")):
+        try:
+            d_simp, d_trad = canonical_simplified_traditional_distances(
+                ch, row.get("strokes"), normalize=True, preserve_aspect=False
+            )
+        except Exception:  # noqa: BLE001
             continue
-        # Prefer the most common stroke count in the accepted pool, then confidence.
-        score = float(conf or 0.0) + 0.03 * seen_counts[n]
-        if best is None or score > best[0]:
-            best = (score, row)
-    return best[1] if best else None
+        if sc != "seal" and variants and d_simp is not None and d_trad is not None:
+            if d_trad <= d_simp + 0.15:
+                continue
+        if d_simp is None or d_simp > max_ds:
+            continue
+        candidates.append((float(d_simp), n, float(conf or 0.0), row))
+        counts[n] = counts.get(n, 0) + 1
+    if not candidates:
+        return None
+    # Prefer the consensus stroke count among clean observations, then the
+    # observation closest to the Simplified canonical scaffold (confidence is a
+    # final tie-breaker), rather than the highest raw confidence plate.
+    mode_n = max(counts, key=lambda k: (counts[k], -abs(k - ns) if ns else 0))
+    pool = [c for c in candidates if c[1] == mode_n] or candidates
+    pool.sort(key=lambda c: (round(c[0], 3), -c[2]))
+    return pool[0][3]
+
 
 def script_font_dirs(script: str, os_v2_dir: Path | None = None) -> list[Path]:
     sc = str(script or "kai").strip().lower()

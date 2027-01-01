@@ -50,6 +50,25 @@ def test_trad_guard_stroke_count_branch_does_not_misclassify_healthy_simplified(
     # Only when the stroke-count predicate itself confirms Traditional topology.
     assert guard("诗", 11, (8, 13), detect=True) is True
 
+    # Extra-stroke Traditional shape whose shared strokes dilute Chamfer (running
+    # 华 n=9 vs simp 6, ds 2.09 vs dt 2.21): reject when +3 strokes and dt <= ds+0.35.
+    assert _guard_traditional_like(
+        "华",
+        [{"centerline_em": [[100, 100], [900, 500]]} for _ in range(9)],
+        simp_trad_deltas={"华": (6, 11)},
+        detect_traditional_in_simplified=lambda *_a, **_k: False,
+        canonical_traditional_variants=lambda _c: ("華",),
+        canonical_simplified_traditional_distances=lambda *_a, **_k: (2.09, 2.21),
+    ) is True
+    assert _guard_traditional_like(
+        "险",
+        [{"centerline_em": [[100, 100], [900, 500]]} for _ in range(12)],
+        simp_trad_deltas={"险": (9, 15)},
+        detect_traditional_in_simplified=lambda *_a, **_k: False,
+        canonical_traditional_variants=lambda _c: ("險",),
+        canonical_simplified_traditional_distances=lambda *_a, **_k: (1.0, 1.8),
+    ) is False
+
 
 def test_l1_cursive_fragmented_skeleton_is_downgraded() -> None:
     from mogu.font.builder import evaluate_font_candidate_guard

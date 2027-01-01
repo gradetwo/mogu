@@ -80,3 +80,49 @@ def test_guard_classifies_raw_shape_before_prior_mutation(tmp_path: Path, monkey
     assert stats["trad_downgraded"] >= 2, stats
     fb = {g["char"]: g for g in manifest["fallback_glyphs"]}
     assert fb["爱"]["fallback_source"] == "canonical_medians", fb
+
+
+def test_direct_observed_prefers_clean_shape_over_high_confidence_plate(tmp_path: Path) -> None:
+    import sqlite3
+
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+    from mogu.stats.script_canonical import direct_observed_canonical_row
+
+    corpus = tmp_path / "os_v2"
+    ir_dir = corpus / "glyphs"
+    ir_dir.mkdir(parents=True)
+
+    def _write_ir(name: str, strokes: list[dict]) -> str:
+        p = ir_dir / f"{name}.json"
+        p.write_text(
+            json.dumps({"char": "国", "strokes": strokes}, ensure_ascii=False), encoding="utf-8"
+        )
+        return str(p)
+
+    clean = canonical_skeleton_strokes("国")
+    # Drop one outer-box stroke: still a Simplified-like plate and within the
+    # script distance gate, but a visibly broken scaffold.
+    broken = [st for st in clean if st.get("slot") != 0]
+    if len(broken) == len(clean):
+        broken = clean[:-1]
+    clean_path = _write_ir("clean", clean)
+    broken_path = _write_ir("broken", broken)
+    db = corpus / "index.sqlite"
+    con = sqlite3.connect(str(db))
+    con.execute(
+        "CREATE TABLE glyphs (char TEXT, script TEXT, accepted INT, glyph_id TEXT, "
+        "master_id TEXT, provenance_grade TEXT, ir_path TEXT, confidence REAL)"
+    )
+    con.executemany(
+        "INSERT INTO glyphs VALUES (?,?,?,?,?,?,?,?)",
+        [
+            ("国", "running", 1, "broken", "m_bad", "authentic", broken_path, 0.99),
+            ("国", "running", 1, "clean", "m_good", "authentic", clean_path, 0.80),
+        ],
+    )
+    con.commit()
+    con.close()
+    row = direct_observed_canonical_row("国", "running", db, corpus)
+    assert row is not None
+    sc_ev = (row.get("evidence") or {}).get("script_canonical") or {}
+    assert sc_ev.get("glyph_id") == "clean", sc_ev
