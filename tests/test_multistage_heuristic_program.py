@@ -433,3 +433,32 @@ def test_builder_opt_in_chamfer_legibility_guard(tmp_path):
     manifest = __import__("json").loads(res.manifest_path.read_text(encoding="utf-8"))
     gstats = manifest.get("candidate_guard_stats") or {}
     assert gstats.get("chamfer_legibility_downgraded", 0) >= 1 or gstats.get("canonical_structural_downgraded", 0) >= 1
+
+
+def test_normalize_glyph_optical_box_lifts_compact_6dof_without_disturbing_normal():
+    """6-DoF/canonical compact boxes (span < 620) must lift gently while normal glyphs stay unchanged."""
+    from mogu.compose.style_program import normalize_glyph_optical_box
+
+    compact_ir = {
+        "char": "口",
+        "strokes": [
+            {"kind": "shu", "centerline_em": [[300.0, 300.0], [300.0, 700.0]], "widths_em": [20.0, 20.0]},
+            {"kind": "zhe", "centerline_em": [[300.0, 300.0], [700.0, 300.0], [700.0, 700.0]], "widths_em": [20.0, 20.0, 20.0]},
+            {"kind": "heng", "centerline_em": [[300.0, 700.0], [700.0, 700.0]], "widths_em": [20.0, 20.0]},
+        ],
+    }
+    out_c = normalize_glyph_optical_box(compact_ir)
+    xs = [p[0] for st in out_c["strokes"] for p in st["centerline_em"]]
+    assert (max(xs) - min(xs)) > 440.0  # lifted gently from 400.0 toward ~488.0
+
+    normal_ir = {
+        "char": "国",
+        "strokes": [
+            {"kind": "shu", "centerline_em": [[140.0, 140.0], [140.0, 860.0]], "widths_em": [20.0, 20.0]},
+            {"kind": "zhe", "centerline_em": [[140.0, 140.0], [860.0, 140.0], [860.0, 860.0]], "widths_em": [20.0, 20.0, 20.0]},
+            {"kind": "heng", "centerline_em": [[140.0, 860.0], [860.0, 860.0]], "widths_em": [20.0, 20.0]},
+        ],
+    }
+    out_n = normalize_glyph_optical_box(normal_ir)
+    xs_n = [p[0] for st in out_n["strokes"] for p in st["centerline_em"]]
+    assert abs((max(xs_n) - min(xs_n)) - 720.0) < 1e-3  # untouched

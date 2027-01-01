@@ -2412,10 +2412,17 @@ def build_ttf_font(
         glyph_target = _ms_ink_target
         if 1 <= n_strokes <= 4:
             glyph_target *= (0.60 + 0.085 * n_strokes) if slender else (0.56 + 0.095 * n_strokes)
+        elif slender and n_strokes >= 14:
+            # Dense multi-stroke slender glyphs (e.g. 癫/薇/羲/鬟) need slightly more total em-ink
+            # so individual iron-wire strokes stay continuous instead of shattering into speckles.
+            glyph_target *= min(1.38, 1.0 + 0.040 * (n_strokes - 13))
         elif not slender and n_strokes >= 9:
             glyph_target *= max(0.84, 1.0 - 0.022 * (n_strokes - 8))
         tol = 0.022 if slender else _INK_NORM_TOLERANCE
-        fmin = 0.34 if slender else 0.45
+        if slender and n_strokes >= 14:
+            fmin = 0.46
+        else:
+            fmin = 0.34 if slender else 0.45
         if 1 <= n_strokes <= 3:
             fmax = 1.18 if slender else 1.22
         else:

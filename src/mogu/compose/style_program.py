@@ -1632,14 +1632,30 @@ def normalize_glyph_optical_box(
         return g
     xs: list[float] = []
     ys: list[float] = []
+    is_6dof_or_em = False
     for st in strokes:
-        for pt in st.get("centerline") or st.get("points") or []:
-            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                xs.append(float(pt[0]))
-                ys.append(float(pt[1]))
-            elif isinstance(pt, dict) and "x" in pt and "y" in pt:
-                xs.append(float(pt["x"]))
-                ys.append(float(pt["y"]))
+        cl_em = st.get("centerline_em")
+        cl = st.get("centerline")
+        if isinstance(cl_em, list) and cl_em and isinstance(cl_em[0], (list, tuple)):
+            is_6dof_or_em = True
+            for pt in cl_em:
+                if len(pt) >= 2:
+                    xs.append(float(pt[0]))
+                    ys.append(float(pt[1]))
+        elif isinstance(cl, dict) and isinstance(cl.get("knots"), list):
+            is_6dof_or_em = True
+            for k in cl["knots"]:
+                if isinstance(k, dict) and "x_em" in k and "y_em" in k:
+                    xs.append(float(k["x_em"]))
+                    ys.append(float(k["y_em"]))
+        else:
+            for pt in (cl if isinstance(cl, list) else None) or st.get("points") or []:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    xs.append(float(pt[0]))
+                    ys.append(float(pt[1]))
+                elif isinstance(pt, dict) and "x" in pt and "y" in pt:
+                    xs.append(float(pt["x"]))
+                    ys.append(float(pt["y"]))
     if len(xs) < 2:
         return g
     x0, x1 = min(xs), max(xs)
@@ -1647,7 +1663,15 @@ def normalize_glyph_optical_box(
     span = max(x1 - x0, y1 - y0)
     if span < 20.0:
         return g
-    scale = max(float(min_scale), min(float(max_scale), float(target_span) / span))
+    # For already em-normalized 6-DoF/canonical glyphs, only gently lift overly tiny compact boxes
+    # (e.g. 口/旧/四/曰/回/田 with span < 580) without disturbing normal full-span glyphs.
+    if is_6dof_or_em:
+        if len(strokes) < 3 or span >= 620.0:
+            return g
+        eff_target = 640.0 if len(strokes) <= 5 else 680.0
+        scale = max(1.0, min(1.22, eff_target / span))
+    else:
+        scale = max(float(min_scale), min(float(max_scale), float(target_span) / span))
     w_span, h_span = max(20.0, x1 - x0), max(20.0, y1 - y0)
     scale_x = scale
     scale_y = scale
@@ -1662,6 +1686,13 @@ def normalize_glyph_optical_box(
         return round(tcx + (x - cx) * scale_x, 2), round(tcy + (y - cy) * scale_y, 2)
 
     for st in strokes:
+        cl_d = st.get("centerline")
+        if isinstance(cl_d, dict) and isinstance(cl_d.get("knots"), list):
+            for k in cl_d["knots"]:
+                if isinstance(k, dict) and "x_em" in k and "y_em" in k:
+                    nx, ny = _map_xy(float(k["x_em"]), float(k["y_em"]))
+                    k["x_em"] = nx
+                    k["y_em"] = ny
         for ck in ("centerline", "centerline_em", "centerline_mean_em"):
             cl = st.get(ck)
             if isinstance(cl, list):
