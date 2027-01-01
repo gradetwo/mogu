@@ -6,6 +6,7 @@ from mogu.compose.style_program import (
     graft_radical_prototype,
     merge_stage3_master_assets,
     apply_master_calligraphy_calibration,
+    candidate_has_blocking_guard_hit,
     check_glyph_structural_completeness,
     normalize_glyph_optical_box,
 )
@@ -199,3 +200,48 @@ def test_apply_master_calligraphy_calibration_keeps_vertical_upright():
     assert heng_pts[-1][1] < heng_pts[0][1]
     # Vertical stays completely upright (x unchanged across top->bottom)
     assert abs(shu_pts[-1][0] - shu_pts[0][0]) < 1e-6
+
+
+def test_apply_master_calligraphy_calibration_handles_polyline_6dof_corners():
+    ir = {
+        "char": "口",
+        "strokes": [
+            {
+                "kind": "hengzhe",
+                "centerline": {
+                    "parameterization": "polyline_6dof",
+                    "knots": [
+                        {"x_em": 200.0, "y_em": 200.0, "width_left_em": 15.0, "width_right_em": 15.0},
+                        {"x_em": 500.0, "y_em": 200.0, "width_left_em": 15.0, "width_right_em": 15.0},
+                        {"x_em": 800.0, "y_em": 200.0, "width_left_em": 15.0, "width_right_em": 15.0},
+                        {"x_em": 800.0, "y_em": 500.0, "width_left_em": 15.0, "width_right_em": 15.0},
+                        {"x_em": 800.0, "y_em": 800.0, "width_left_em": 15.0, "width_right_em": 15.0},
+                    ],
+                },
+                "centerline_em": [[200.0, 200.0], [500.0, 200.0], [800.0, 200.0], [800.0, 500.0], [800.0, 800.0]],
+                "width_left_em": [15.0, 15.0, 15.0, 15.0, 15.0],
+                "width_right_em": [15.0, 15.0, 15.0, 15.0, 15.0],
+                "widths_em": [30.0, 30.0, 30.0, 30.0, 30.0],
+            }
+        ],
+    }
+    prog = {"multistage_priors": {"target_ink_density": 0.129, "target_kangjian_deg": -7.0}}
+    cal = apply_master_calligraphy_calibration(ir, prog, width_scale=1.0)
+    st = cal["strokes"][0]
+    assert len(st["centerline"]["knots"]) >= 11
+    assert len(st["centerline_em"]) == len(st["centerline"]["knots"])
+    # Corner knot should get crane-shoulder boost (> mid-shaft width)
+    ws = st["widths_em"]
+    assert max(ws) > 1.5 * min(ws)
+
+def test_candidate_has_blocking_guard_hit_ignores_benign_counters():
+    clean = {
+        "fallback_glyphs": [],
+        "candidate_guard_stats": {"near_duplicate_repaired": 2, "canonical_fallbacks_added": 1, "local_blob_downgraded": 0},
+    }
+    assert candidate_has_blocking_guard_hit(clean) is False
+    blobbed = {
+        "fallback_glyphs": [],
+        "candidate_guard_stats": {"near_duplicate_repaired": 0, "local_blob_downgraded": 1},
+    }
+    assert candidate_has_blocking_guard_hit(blobbed) is True

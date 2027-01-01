@@ -1572,31 +1572,39 @@ def normalize_glyph_optical_box(
     if span < 20.0:
         return g
     scale = max(float(min_scale), min(float(max_scale), float(target_span) / span))
+    w_span, h_span = max(20.0, x1 - x0), max(20.0, y1 - y0)
+    scale_x = scale
+    scale_y = scale
+    # Gentle optical height recovery for naturally wide authentic glyphs (e.g. 和)
+    # so they keep their wide character without looking noticeably short on the same line.
+    if w_span > 1.15 * h_span:
+        scale_y = scale * min(1.14, (w_span / h_span) ** 0.32)
     cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
     tcx, tcy = float(target_center[0]), float(target_center[1])
 
     def _map_xy(x: float, y: float) -> tuple[float, float]:
-        return round(tcx + (x - cx) * scale, 2), round(tcy + (y - cy) * scale, 2)
+        return round(tcx + (x - cx) * scale_x, 2), round(tcy + (y - cy) * scale_y, 2)
 
     for st in strokes:
-        cl = st.get("centerline")
-        if isinstance(cl, list):
-            new_cl = []
-            for pt in cl:
-                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                    nx, ny = _map_xy(float(pt[0]), float(pt[1]))
-                    new_cl.append([nx, ny] + list(pt[2:]))
-                elif isinstance(pt, dict) and "x" in pt and "y" in pt:
-                    nx, ny = _map_xy(float(pt["x"]), float(pt["y"]))
-                    p2 = dict(pt)
-                    p2["x"], p2["y"] = nx, ny
-                    new_cl.append(p2)
-                else:
-                    new_cl.append(pt)
-            st["centerline"] = new_cl
+        for ck in ("centerline", "centerline_em", "centerline_mean_em"):
+            cl = st.get(ck)
+            if isinstance(cl, list):
+                new_cl = []
+                for pt in cl:
+                    if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                        nx, ny = _map_xy(float(pt[0]), float(pt[1]))
+                        new_cl.append([nx, ny] + list(pt[2:]))
+                    elif isinstance(pt, dict) and "x" in pt and "y" in pt:
+                        nx, ny = _map_xy(float(pt["x"]), float(pt["y"]))
+                        p2 = dict(pt)
+                        p2["x"], p2["y"] = nx, ny
+                        new_cl.append(p2)
+                    else:
+                        new_cl.append(pt)
+                st[ck] = new_cl
         # Scale widths proportionally with optical box (with slight damping so strokes stay crisp)
         w_scale = scale ** 0.85
-        for wk in ("widths", "half_widths", "radii"):
+        for wk in ("widths", "widths_em", "width_left_em", "width_right_em", "half_widths", "radii"):
             warr = st.get(wk)
             if isinstance(warr, list):
                 st[wk] = [round(max(1.0, float(w) * w_scale), 3) for w in warr]
@@ -1680,14 +1688,10 @@ def apply_master_calligraphy_calibration(
     kangjian_shear_deg: float | None = None,
     width_scale: float = 1.0,
 ) -> dict[str, Any]:
-    """Transfer Stage-3 master posture (horizontal-only kangjian shear) and brush-tip dynamics.
+    """Transfer Stage-3 master posture (horizontal-only kangjian shear) and corner-aware brush dynamics.
 
-    - Applies horizontal-only vertical shear ``y' = y + (x - cx) * tan(kangjian)`` so horizontal
-      strokes rise left-to-right while vertical strokes stay upright.
-    - For slender masters (e.g. Zhao Ji Shoujin), resamples short polylines and injects
-      characteristic bamboo-joint / crane-knee terminal press (鹤膝顿笔) on ``heng`` plus
-      razor-sharp ``pie``/``na`` exit tapers.
-    - Protects sparse <=3-stroke glyphs (e.g. 山) from vertical squashing.
+    Supports both simple list ``centerline``/``widths`` IRs and ``yanshi-fit`` 6-DoF
+    ``polyline_6dof`` IRs (``centerline.knots`` + ``centerline_em`` + ``widths_em``/``width_left_em``/``width_right_em``).
     """
     g = json.loads(json.dumps(ir_doc, ensure_ascii=False))
     strokes = g.get("strokes")
@@ -1709,19 +1713,62 @@ def apply_master_calligraphy_calibration(
 
     tan_kj = math.tan(math.radians(float(kangjian_shear_deg)))
 
+    def _extract_pts(st: dict[str, Any]) -> list[list[float]]:
+        cl_em = st.get("centerline_em")
+        if isinstance(cl_em, list) and len(cl_em) >= 2 and isinstance(cl_em[0], (list, tuple)):
+            return [[float(p[0]), float(p[1])] for p in cl_em if len(p) >= 2]
+        cl = st.get("centerline")
+        if isinstance(cl, dict) and isinstance(cl.get("knots"), list) and len(cl["knots"]) >= 2:
+            out = []
+            for k in cl["knots"]:
+                if isinstance(k, dict) and "x_em" in k and "y_em" in k:
+                    out.append([float(k["x_em"]), float(k["y_em"])])
+            if len(out) >= 2:
+                return out
+        if isinstance(cl, list) and len(cl) >= 2:
+            if isinstance(cl[0], (list, tuple)):
+                return [[float(p[0]), float(p[1])] for p in cl if len(p) >= 2]
+            if isinstance(cl[0], dict) and "x" in cl[0] and "y" in cl[0]:
+                return [[float(p["x"]), float(p["y"])] for p in cl if "x" in p and "y" in p]
+        cl_m = st.get("centerline_mean_em")
+        if isinstance(cl_m, list) and len(cl_m) >= 2 and isinstance(cl_m[0], (list, tuple)):
+            return [[float(p[0]), float(p[1])] for p in cl_m if len(p) >= 2]
+        return []
+
+    def _extract_widths(st: dict[str, Any], n_pts: int) -> tuple[list[float] | None, list[float] | None]:
+        """Return (left_widths, right_widths) aligned to n_pts."""
+        wl = st.get("width_left_em")
+        wr = st.get("width_right_em")
+        if isinstance(wl, list) and isinstance(wr, list) and len(wl) == n_pts and len(wr) == n_pts:
+            return [float(v) for v in wl], [float(v) for v in wr]
+        cl = st.get("centerline")
+        if isinstance(cl, dict) and isinstance(cl.get("knots"), list) and len(cl["knots"]) == n_pts:
+            if all(isinstance(k, dict) and "width_left_em" in k and "width_right_em" in k for k in cl["knots"]):
+                return [float(k["width_left_em"]) for k in cl["knots"]], [float(k["width_right_em"]) for k in cl["knots"]]
+        for wk in ("widths_em", "widths"):
+            warr = st.get(wk)
+            if isinstance(warr, list) and len(warr) == n_pts:
+                half = [float(v) * 0.5 for v in warr]
+                return half, list(half)
+        hw = st.get("half_widths")
+        if isinstance(hw, list) and len(hw) == n_pts:
+            vals = [float(v) for v in hw]
+            return vals, list(vals)
+        return None, None
+
     xs: list[float] = []
     ys: list[float] = []
     for st in strokes:
-        pts = st.get("centerline") or st.get("centerline_em") or st.get("points") or []
-        for pt in pts:
-            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                xs.append(float(pt[0]))
-                ys.append(float(pt[1]))
-            elif isinstance(pt, dict) and "x" in pt and "y" in pt:
-                xs.append(float(pt["x"]))
-                ys.append(float(pt["y"]))
+        for pt in _extract_pts(st):
+            xs.append(pt[0])
+            ys.append(pt[1])
     if len(xs) < 2:
         return g
+    w_raw = max(1.0, max(xs) - min(xs))
+    h_raw = max(1.0, max(ys) - min(ys))
+    # Never squash already-compact glyphs vertically below safe canonical height bounds
+    if eff_sy < 1.0 and (h_raw < 680.0 or h_raw < 0.80 * w_raw):
+        eff_sy = 1.0
     cx, cy = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
 
     def _xform_xy(x: float, y: float) -> tuple[float, float]:
@@ -1729,17 +1776,25 @@ def apply_master_calligraphy_calibration(
         dy = (y - cy) * eff_sy
         return cx + dx, cy + dy + dx * tan_kj
 
-    def _resample_poly(pts: list[list[float]], ws: list[float] | None, target_n: int) -> tuple[list[list[float]], list[float] | None]:
+    def _resample_poly_lr(
+        pts: list[list[float]],
+        wl: list[float] | None,
+        wr: list[float] | None,
+        knots_orig: list[dict[str, Any]] | None,
+        target_n: int,
+    ) -> tuple[list[list[float]], list[float] | None, list[float] | None, list[dict[str, Any]] | None]:
         if len(pts) >= target_n or len(pts) < 2:
-            return pts, ws
+            return pts, wl, wr, knots_orig
         dists = [0.0]
         for a, b in zip(pts, pts[1:]):
             dists.append(dists[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
         total = dists[-1]
         if total < 1e-6:
-            return pts, ws
+            return pts, wl, wr, knots_orig
         out_p: list[list[float]] = []
-        out_w: list[float] | None = [] if (ws is not None and len(ws) == len(pts)) else None
+        out_wl: list[float] | None = [] if (wl is not None and len(wl) == len(pts)) else None
+        out_wr: list[float] | None = [] if (wr is not None and len(wr) == len(pts)) else None
+        out_k: list[dict[str, Any]] | None = [] if (knots_orig is not None and len(knots_orig) == len(pts)) else None
         for k in range(target_n):
             u = total * (k / (target_n - 1))
             seg = 0
@@ -1750,105 +1805,190 @@ def apply_master_calligraphy_calibration(
             nx = pts[seg][0] + (pts[seg + 1][0] - pts[seg][0]) * alpha
             ny = pts[seg][1] + (pts[seg + 1][1] - pts[seg][1]) * alpha
             out_p.append([round(nx, 2), round(ny, 2)])
-            if out_w is not None and ws is not None:
-                nw = ws[seg] + (ws[seg + 1] - ws[seg]) * alpha
-                out_w.append(round(nw, 3))
-        return out_p, out_w
+            if out_wl is not None and wl is not None:
+                out_wl.append(round(wl[seg] + (wl[seg + 1] - wl[seg]) * alpha, 3))
+            if out_wr is not None and wr is not None:
+                out_wr.append(round(wr[seg] + (wr[seg + 1] - wr[seg]) * alpha, 3))
+            if out_k is not None and knots_orig is not None:
+                base_k = dict(knots_orig[seg])
+                base_k["x_em"] = round(nx, 2)
+                base_k["y_em"] = round(ny, 2)
+                if out_wl is not None and out_wr is not None:
+                    base_k["width_left_em"] = out_wl[-1]
+                    base_k["width_right_em"] = out_wr[-1]
+                out_k.append(base_k)
+        return out_p, out_wl, out_wr, out_k
+
+    def _find_corner_indices(pts: list[list[float]], min_turn_deg: float = 38.0) -> list[tuple[int, float, float, float]]:
+        n = len(pts)
+        if n < 5:
+            return []
+        corners: list[tuple[int, float, float, float]] = []
+        win = 1 if n <= 10 else 2
+        for i in range(win, n - win):
+            v1x = pts[i][0] - pts[i - win][0]
+            v1y = pts[i][1] - pts[i - win][1]
+            v2x = pts[i + win][0] - pts[i][0]
+            v2y = pts[i + win][1] - pts[i][1]
+            l1 = math.hypot(v1x, v1y)
+            l2 = math.hypot(v2x, v2y)
+            if l1 < 18.0 or l2 < 18.0:
+                continue
+            cos_t = max(-1.0, min(1.0, (v1x * v2x + v1y * v2y) / (l1 * l2)))
+            turn = math.degrees(math.acos(cos_t))
+            if turn >= min_turn_deg:
+                corners.append((i, turn, v1x / l1, v2y / l2))
+        kept: list[tuple[int, float, float, float]] = []
+        for item in sorted(corners, key=lambda c: c[1], reverse=True):
+            if all(abs(item[0] - k[0]) > 2 for k in kept):
+                kept.append(item)
+        return sorted(kept, key=lambda c: c[0])
 
     for st in strokes:
         kind = str(st.get("kind") or "").lower()
-        # Extract & transform primary centerline
-        base_cl = st.get("centerline") or st.get("centerline_em") or st.get("centerline_mean_em")
-        if isinstance(base_cl, list) and len(base_cl) >= 2 and isinstance(base_cl[0], (list, tuple)):
-            pts = [[round(_xform_xy(float(p[0]), float(p[1]))[0], 2),
-                    round(_xform_xy(float(p[0]), float(p[1]))[1], 2)] for p in base_cl if len(p) >= 2]
-            raw_w = None
-            for wk in ("widths", "widths_em", "half_widths"):
-                if isinstance(st.get(wk), list) and len(st[wk]) == len(pts):
-                    raw_w = [float(v) for v in st[wk]]
-                    break
-            # Resample slender strokes to >=9 samples so crane-knee press & sharp tip tapers resolve cleanly
-            if is_slender and len(pts) < 9:
-                pts, raw_w = _resample_poly(pts, raw_w, 9)
-            # Subtle crane-knee (鹤膝顿笔) downward-right press kick at the end of long slender heng
-            if is_slender and kind == "heng" and len(pts) >= 7:
-                chord_len = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
-                if chord_len >= 160.0 and pts[-1][0] > pts[0][0]:
-                    # Subtle downward press at t ~ 0.88..0.95 (authentic Zhao Ji terminal pause)
-                    pts[-2][1] = round(pts[-2][1] + min(14.0, chord_len * 0.028), 2)
-                    pts[-1][1] = round(pts[-1][1] + min(10.0, chord_len * 0.020), 2)
-            for ck in ("centerline", "centerline_em", "centerline_mean_em"):
-                if ck in st:
-                    st[ck] = pts
-            if "centerline" not in st:
-                st["centerline"] = pts
+        raw_pts = _extract_pts(st)
+        if len(raw_pts) < 2:
+            continue
+        pts = [[round(_xform_xy(p[0], p[1])[0], 2), round(_xform_xy(p[0], p[1])[1], 2)] for p in raw_pts]
+        wl, wr = _extract_widths(st, len(pts))
+        cl_dict = st.get("centerline") if isinstance(st.get("centerline"), dict) else None
+        knots_orig = cl_dict.get("knots") if (cl_dict and isinstance(cl_dict.get("knots"), list) and len(cl_dict["knots"]) == len(pts)) else None
 
-            if raw_w is not None:
-                n = len(raw_w)
-                out_w = []
-                for i, w in enumerate(raw_w):
-                    t = i / max(1, n - 1)
-                    if is_slender:
-                        if kind in ("pie", "ti"):
-                            if t <= 0.14:
-                                mod = 1.28
-                            elif t <= 0.65:
-                                mod = 0.84 - 0.20 * ((t - 0.14) / 0.51)
-                            else:
-                                mod = max(0.38, 0.64 - 0.26 * ((t - 0.65) / 0.35))
-                        elif kind == "na":
-                            if t <= 0.22:
-                                mod = 0.68
-                            elif t <= 0.72:
-                                mod = 0.68 + 0.52 * ((t - 0.22) / 0.50)
-                            elif t <= 0.88:
-                                mod = 1.50
-                            else:
-                                mod = 0.44
-                        elif kind == "shu":
-                            if t <= 0.14:
-                                mod = 1.28
-                            elif t <= 0.82:
-                                mod = 0.76
-                            else:
-                                mod = 1.08 if t <= 0.92 else 0.72
-                        elif kind == "heng":
-                            if t <= 0.06:
-                                mod = 0.74
-                            elif t <= 0.16:
-                                mod = 1.18
-                            elif t <= 0.78:
-                                mod = 0.72
-                            elif t <= 0.94:
-                                mod = 1.54
-                            else:
-                                mod = 0.88
+        target_n = 11 if is_slender else 9
+        if len(pts) < target_n:
+            pts, wl, wr, knots_orig = _resample_poly_lr(pts, wl, wr, knots_orig, target_n)
+
+        corners = _find_corner_indices(pts, min_turn_deg=38.0)
+        corner_map = {c[0]: c for c in corners}
+        chord_dx = pts[-1][0] - pts[0][0]
+        chord_dy = pts[-1][1] - pts[0][1]
+        chord_len = math.hypot(chord_dx, chord_dy)
+
+        if is_slender:
+            if kind == "heng" and len(pts) >= 7 and chord_len >= 160.0 and chord_dx > 0 and not corners:
+                pts[-2][1] = round(pts[-2][1] + min(14.0, chord_len * 0.028), 2)
+                pts[-1][1] = round(pts[-1][1] + min(10.0, chord_len * 0.020), 2)
+            for ci, turn_deg, in_dx, out_dy in corners:
+                if in_dx > 0.45 and out_dy > 0.45:
+                    lift = min(16.0, 7.0 + (turn_deg - 38.0) * 0.16)
+                    pts[ci][0] = round(pts[ci][0] + lift * 0.85, 2)
+                    pts[ci][1] = round(pts[ci][1] - lift * 0.70, 2)
+        elif is_plump:
+            if kind == "heng" and len(pts) >= 7 and chord_len >= 180.0 and abs(chord_dx) > 2.0 * abs(chord_dy) and not corners:
+                arch_amp = min(15.0, chord_len * 0.024)
+                n_p = len(pts)
+                for i in range(1, n_p - 1):
+                    t = i / (n_p - 1)
+                    pts[i][1] = round(pts[i][1] - arch_amp * math.sin(math.pi * t), 2)
+
+        # Modulate widths along stroke (both left & right)
+        out_wl: list[float] | None = None
+        out_wr: list[float] | None = None
+        if wl is not None and wr is not None:
+            n = len(wl)
+            out_wl, out_wr = [], []
+            for i in range(n):
+                t = i / max(1, n - 1)
+                if is_slender:
+                    if kind in ("pie", "ti"):
+                        if t <= 0.14:
+                            mod = 1.28
+                        elif t <= 0.65:
+                            mod = 0.84 - 0.20 * ((t - 0.14) / 0.51)
                         else:
-                            if t <= 0.14:
-                                mod = 1.18
-                            elif t <= 0.75:
-                                mod = 0.78
-                            elif t <= 0.93:
-                                mod = 1.38
-                            else:
-                                mod = 0.84
-                    elif is_plump:
-                        if t <= 0.15:
-                            mod = 1.06
-                        elif t <= 0.75:
-                            mod = 0.96
-                        elif t <= 0.93:
-                            mod = 1.10
+                            mod = max(0.38, 0.64 - 0.26 * ((t - 0.65) / 0.35))
+                    elif kind == "na":
+                        if t <= 0.22:
+                            mod = 0.68
+                        elif t <= 0.72:
+                            mod = 0.68 + 0.52 * ((t - 0.22) / 0.50)
+                        elif t <= 0.88:
+                            mod = 1.50
                         else:
-                            mod = 0.84
+                            mod = 0.44
+                    elif kind == "shu":
+                        if t <= 0.14:
+                            mod = 1.30
+                        elif t <= 0.82:
+                            mod = 0.74
+                        else:
+                            mod = 1.12 if t <= 0.92 else 0.70
+                    elif kind == "heng" and not corners:
+                        if t <= 0.06:
+                            mod = 0.74
+                        elif t <= 0.16:
+                            mod = 1.18
+                        elif t <= 0.78:
+                            mod = 0.72
+                        elif t <= 0.94:
+                            mod = 1.54
+                        else:
+                            mod = 0.88
                     else:
-                        mod = 1.0
-                    out_w.append(round(max(0.5, w * float(width_scale) * mod), 3))
-                for wk in ("widths", "widths_em"):
-                    if wk in st:
-                        st[wk] = out_w
-                if "widths" not in st:
-                    st["widths"] = out_w
+                        if t <= 0.12:
+                            mod = 1.22
+                        elif t >= 0.88:
+                            mod = 1.34 if t <= 0.95 else 0.76
+                        else:
+                            mod = 0.74
+                    for ci in corner_map:
+                        dist_c = abs(i - ci)
+                        if dist_c == 0:
+                            mod = max(mod, 1.62)
+                        elif dist_c == 1:
+                            mod = max(mod, 1.24)
+                elif is_plump:
+                    if t <= 0.15:
+                        mod = 1.08
+                    elif t <= 0.75:
+                        mod = 0.95
+                    elif t <= 0.93:
+                        mod = 1.12
+                    else:
+                        mod = 0.84
+                    for ci in corner_map:
+                        dist_c = abs(i - ci)
+                        if dist_c == 0:
+                            mod = max(mod, 1.30)
+                        elif dist_c == 1:
+                            mod = max(mod, 1.15)
+                else:
+                    mod = 1.0
+                out_wl.append(round(max(0.5, wl[i] * float(width_scale) * mod), 3))
+                out_wr.append(round(max(0.5, wr[i] * float(width_scale) * mod), 3))
+
+        # Write back to ALL geometry representations (6-DoF knots + flat arrays)
+        if cl_dict is not None:
+            if knots_orig is not None and len(knots_orig) == len(pts):
+                new_knots = []
+                for idx_k, k in enumerate(knots_orig):
+                    nk = dict(k)
+                    nk["x_em"] = pts[idx_k][0]
+                    nk["y_em"] = pts[idx_k][1]
+                    if out_wl is not None and out_wr is not None:
+                        nk["width_left_em"] = out_wl[idx_k]
+                        nk["width_right_em"] = out_wr[idx_k]
+                    new_knots.append(nk)
+                cl_dict["knots"] = new_knots
+        elif isinstance(st.get("centerline"), list):
+            st["centerline"] = pts
+        if "centerline_em" in st or cl_dict is not None:
+            st["centerline_em"] = pts
+        if "centerline_mean_em" in st:
+            st["centerline_mean_em"] = pts
+
+        if out_wl is not None and out_wr is not None:
+            full_w = [round(l + r, 3) for l, r in zip(out_wl, out_wr)]
+            if "width_left_em" in st or cl_dict is not None:
+                st["width_left_em"] = out_wl
+            if "width_right_em" in st or cl_dict is not None:
+                st["width_right_em"] = out_wr
+            if "widths_em" in st or cl_dict is not None:
+                st["widths_em"] = full_w
+            if "widths" in st:
+                st["widths"] = full_w
+            if "half_widths" in st:
+                st["half_widths"] = out_wl
         if isinstance(st.get("width"), (int, float)):
             st["width"] = round(max(0.8, float(st["width"]) * float(width_scale)), 3)
         for ok in ("outline", "polygon", "contour"):
@@ -1863,3 +2003,30 @@ def apply_master_calligraphy_calibration(
     prov["master_calligraphy_calibrated"] = True
     prov["kangjian_shear_deg"] = round(float(kangjian_shear_deg), 2)
     return g
+
+
+_BLOCKING_CANDIDATE_GUARD_KEYS = (
+    "local_blob_downgraded",
+    "trad_downgraded",
+    "left_radical_downgraded",
+    "canonical_structural_downgraded",
+    "canonical_incomplete_downgraded",
+    "vertical_spike_downgraded",
+    "vertical_cluster_downgraded",
+)
+
+
+def candidate_has_blocking_guard_hit(manifest: dict[str, Any]) -> bool:
+    """Return True if a compiled font manifest recorded any blocking candidate guard downgrade.
+
+    Ignores benign counters such as ``near_duplicate_repaired`` or ``canonical_fallbacks_added``
+    so heuristic candidate probing accurately rejects only genuinely defective glyphs (e.g. local_blob).
+    """
+    if not isinstance(manifest, dict):
+        return False
+    if manifest.get("fallback_glyphs"):
+        return True
+    gstats = manifest.get("candidate_guard_stats") or {}
+    if not isinstance(gstats, dict):
+        return False
+    return any(int(gstats.get(k) or 0) > 0 for k in _BLOCKING_CANDIDATE_GUARD_KEYS)
