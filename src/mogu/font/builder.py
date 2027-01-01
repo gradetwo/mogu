@@ -696,7 +696,7 @@ _INK_NORM_FACTOR_MAX = 1.50
 _INK_NORM_MAX_RETRIES = 2
 
 # Final outline cache revision: bumped when post-compilation outline guards change.
-_FINAL_CACHE_REV = 12
+_FINAL_CACHE_REV = 4
 # Rubbing/Hough fence artifact guard.  A fence glyph emits many thin, tall contour
 # slivers (w<25 UPM, h>=30 UPM, h/w>3.4), which come from high-frequency zigzag
 # oscillation in Stage 1 Hough centreline tracking.  Detect and repair at compile
@@ -1454,31 +1454,6 @@ def _script_flavor_canonical_ir(
 
     raw_strokes = [st for st in (ir_doc.get("strokes") or []) if isinstance(st, dict)]
     width_correction = 1.0
-    if target_mean is not None and raw_strokes:
-        # Density cap: bound target stripe width by canonical scaffold area/length ratio
-        # so dense canonical fallbacks (e.g. seal 書/飛, 爱/诗) do not fuse into blobs.
-        _xs: list[float] = []
-        _ys: list[float] = []
-        _cl_len = 0.0
-        for _st in raw_strokes:
-            _pts = _st.get("centerline_em") or _st.get("centerline_mean_em") or _st.get("centerline") or []
-            _clean: list[tuple[float, float]] = []
-            try:
-                for _p in _pts:
-                    _clean.append((float(_p[0]), float(_p[1])))
-            except (TypeError, ValueError, IndexError):
-                _clean = []
-            if len(_clean) < 2:
-                continue
-            for _x, _y in _clean:
-                _xs.append(_x)
-                _ys.append(_y)
-            for (_ax, _ay), (_bx, _by) in zip(_clean, _clean[1:]):
-                _cl_len += math.hypot(_bx - _ax, _by - _ay)
-        if _xs and _ys and _cl_len > 1e-6:
-            _bbox_area = max(1.0, (max(_xs) - min(_xs)) * (max(_ys) - min(_ys)))
-            _density_cap = max(20.0, 0.20 * _bbox_area / _cl_len)
-            target_mean = min(float(target_mean), _density_cap)
     if target_mean is not None:
         # Static per-script width_scale under-weights canonical fallbacks relative
         # to the live master pack (measured mean_width_em).  Restore the measured
@@ -1671,11 +1646,9 @@ def _guard_traditional_like(
     pair = simp_trad_deltas.get(ch)
     if pair:
         simp_n, trad_n = pair
-        # Only trust the stroke-count heuristic when it genuinely sees the
-        # Traditional topology.  A bare ``obs_n > simp_n + 2`` check misclassified
-        # legitimately over-segmented Simplified calligraphy (志/险/见) as
-        # Traditional and caused the v27 style-collapse regression.
-        if trad_n - simp_n >= 3 and detect_traditional_in_simplified(ch, obs_n):
+        if trad_n - simp_n >= 3 and (
+            detect_traditional_in_simplified(ch, obs_n) or obs_n > simp_n + 2
+        ):
             return True
     variants = canonical_traditional_variants(ch)
     if not variants:
@@ -1692,24 +1665,9 @@ def _guard_traditional_like(
     if d_simp is not None and d_trad is not None:
         if d_trad <= 2.8 and d_trad + 0.25 <= d_simp and d_trad <= 0.72 * d_simp:
             return True
-        # Simplified must be *clearly* the closer scaffold.  Shared radicals and
-        # outer boxes dilute the margin on many Traditional forms (國/詩/該/復),
-        # and Traditional corpus medians can even sit 0.02 cells closer than the
-        # Simplified median (running 國).  Near-ties are therefore rejected and
-        # resolved by the clean Simplified fallback chain instead of gambling on
-        # a Traditional corpus plate.
-        if d_trad <= d_simp + 0.10:
-            return True
-        # When the plate also carries an extra-stroke Traditional topology
-        # (running 华 n=9 vs simp=6; 華=11), the shape margin can still be small
-        # (ds 2.09 vs dt 2.21) because shared strokes dilute Chamfer.  Relax the
-        # distance margin only in this +3-stroke case; over-segmented healthy
-        # Simplified plates (险 n=12) sit much closer to their own median.
-        if pair and obs_n >= pair[0] + 3 and d_trad <= d_simp + 0.35:
-            return True
     elif variants:
         return False
-    if pair and obs_n >= pair[0] + 3 and abs(obs_n - pair[1]) <= 1:
+    if pair and obs_n >= pair[0] + 2 and abs(obs_n - pair[1]) <= 1:
         return True
     return False
 
@@ -1872,20 +1830,6 @@ def evaluate_font_candidate_guard(
         axis_floor = 0.25 if relaxed_axes else 0.62
         if (cw >= 250.0 and sw < axis_floor * cw) or (chh >= 250.0 and sh < axis_floor * chh):
             return "canonical_incomplete_downgraded"
-    # Cursive/Seal are exempt from modern Simplified structural checks, but an
-    # L1 category skeleton that collapsed into a few tiny disconnected fragments
-    # (e.g. cursive 犭 with 4 fragments / 0.18x canonical ink) must not slip
-    # through: it passes the relaxed guard and later fails raster QA, taking the
-    # whole font down with ultra_light_or_broken.
-    if is_l1_skeleton and exempt_modern_simp:
-        try:
-            _l1_cp = res["canonical_ink_proxy"](ch)
-        except Exception:  # noqa: BLE001
-            _l1_cp = None
-        if _l1_cp:
-            _l1_proxy = _guard_strokes_ink_proxy(strokes)
-            if _l1_proxy > 0.0 and (_l1_proxy / _l1_cp) < 0.35:
-                return "canonical_incomplete_downgraded"
     if not exempt_modern_simp and ch in lr_structure_chars:
         if mask_arr is not None and mask_arr.shape[0] >= 16:
             np_mod = __import__("numpy")
@@ -1960,9 +1904,6 @@ def build_ttf_font(
     corner_dwell_gain: float = 0.0,
     chisel: Any = None,
     decarve: Any = None,
-    ink_norm_target: float | None = None,
-    ink_norm_factor_min: float | None = None,
-    ink_norm_factor_max: float | None = None,
 ) -> FontBuildResult:
     """Compile accepted GlyphIR records into a real TTF with vhea/vmtx and manifest.json.
 
@@ -1972,45 +1913,12 @@ def build_ttf_font(
     ``fallback_glyph_irs`` supplies per-character backup IRs (typically L1 category
     skeletons) tried when every observed duplicate fails outline validation.
     """
-    # Snapshot raw strokes/provenance before geometry and brush-prior transforms.
-    # Candidate guards must classify the original corpus/skeleton shape; after
-    # priors rewrite endpoints and widths, a Traditional skeleton can drift close
-    # to the Simplified canonical median and silently bypass the shape guard.
-    _guard_ir_snapshot: dict[str, dict[str, Any]] = {}
-
-    def _snapshot_guard_irs(irs_iter: Any) -> None:
-        for _ir in irs_iter:
-            if not isinstance(_ir, dict):
-                continue
-            _gid = str(_ir.get("glyph_id") or "")
-            if not _gid or _gid in _guard_ir_snapshot:
-                continue
-            # Geometry/brush-prior helpers rebuild IR and stroke dicts rather
-            # than mutating their inputs in place, so retaining the original IR
-            # object is enough and avoids duplicating every stroke point.
-            _guard_ir_snapshot[_gid] = _ir
-
-    _snapshot_guard_irs(glyph_irs)
-    if alt_glyph_irs:
-        _snapshot_guard_irs(alt_glyph_irs.values())
-    if fallback_glyph_irs:
-        _snapshot_guard_irs(fallback_glyph_irs.values())
     resolved_chisel = resolve_chisel_profile(chisel)
     resolved_decarve = resolve_decarve_profile(decarve)
     chisel_cfg: dict[str, Any] | None = resolved_chisel.to_dict() if resolved_chisel is not None else None
     decarve_cfg: dict[str, Any] | None = resolved_decarve.to_dict() if resolved_decarve is not None else None
     _chisel_tag = f":ch{canonical_sha256(chisel_cfg)[:8]}" if chisel_cfg is not None else ""
     _decarve_tag = f":dc{canonical_sha256(decarve_cfg)[:8]}" if decarve_cfg is not None else ""
-    _resolved_ink_target = _INK_NORM_TARGET
-    if ink_norm_target is not None and math.isfinite(float(ink_norm_target)):
-        _resolved_ink_target = max(0.08, min(0.42, float(ink_norm_target)))
-    elif isinstance(style_program, dict):
-        _ms_priors = style_program.get("multistage_priors")
-        if isinstance(_ms_priors, dict) and _ms_priors.get("recommended_builder_ink_target") is not None:
-            try:
-                _resolved_ink_target = max(0.08, min(0.42, float(_ms_priors["recommended_builder_ink_target"])))
-            except (TypeError, ValueError):
-                pass
 
     # Inject measured brush priors BEFORE physics-prior tip micro-contours:
     # inject_physics_prior_tips() sets entry_style/exit_style on every stroke, and
@@ -2376,59 +2284,19 @@ def build_ttf_font(
         Works by rescaling ribbon widths in a copy of the source IR and recompiling;
         this preserves stroke topology (dots / counters) unlike outline erosion.
         """
-        _base_ink_target = _resolved_ink_target
-        try:
-            _n_strokes = len((cand.get("ir") or {}).get("strokes") or [])
-        except Exception:  # noqa: BLE001
-            _n_strokes = 0
-        target_ratio = _base_ink_target
-        # High-stroke decay: plump/normal masters (>=0.19) taper gently from >=9 strokes
-        # to keep counters open (食/亭/雪/寒/道), while slender masters (<0.19) stay steady
-        # up to 17 strokes so dense slender glyphs (e.g. 壁) do not turn ghostly thin.
-        if _base_ink_target >= 0.19 and _n_strokes >= 9:
-            target_ratio *= max(0.72, min(1.0, (8.0 / float(_n_strokes)) ** 0.28))
-        elif _base_ink_target < 0.19 and _n_strokes >= 18:
-            target_ratio *= max(0.86, min(1.0, (17.0 / float(_n_strokes)) ** 0.25))
-        # Low-stroke-count taper (<=4 strokes): sparse glyphs (飞/九/大/山) naturally carry less
-        # total black area at constant brush diameter; tapering avoids sausage-thick strokes.
-        elif 0 < _n_strokes <= 4:
-            if _base_ink_target < 0.19:
-                target_ratio *= max(0.58, min(0.96, 0.56 + 0.10 * float(_n_strokes)))
-            else:
-                target_ratio *= max(0.74, min(0.96, 0.68 + 0.07 * float(_n_strokes)))
-
-        # Anti-clog tight-bbox density cap: never inflate a glyph past 38.5% tight-bbox ink
-        # (prevents compact or counter-rich glyphs like 食/亭/皿/国 from clogging into solid blobs).
-        if ctrs:
-            _cxs = [float(pt[0]) for ring in ctrs for pt in ring]
-            _cys = [float(pt[1]) for ring in ctrs for pt in ring]
-            if _cxs and _cys:
-                _bb_area = max(1.0, (max(_cxs) - min(_cxs)) * (max(_cys) - min(_cys)))
-                _bb_cap_em = 0.385 * (_bb_area / max(1.0, float(upm) * float(upm)))
-                if _bb_cap_em > 0.08:
-                    target_ratio = min(target_ratio, _bb_cap_em)
-
-        _eff_tol = min(_INK_NORM_TOLERANCE, 0.020)
-        if not _is_cjk_ideograph(ch_val) or abs(ratio - target_ratio) <= _eff_tol:
+        if not _is_cjk_ideograph(ch_val) or abs(ratio - _INK_NORM_TARGET) <= _INK_NORM_TOLERANCE:
             return ctrs, ratio, None
-
-        _fmin = float(ink_norm_factor_min) if ink_norm_factor_min is not None else _INK_NORM_FACTOR_MIN
-        _fmax = float(ink_norm_factor_max) if ink_norm_factor_max is not None else _INK_NORM_FACTOR_MAX
-        if _base_ink_target < 0.19:
-            if 0 < _n_strokes <= 4:
-                _fmin = min(_fmin, 0.24)
-            _fmax = max(_fmax, 1.65)
-        else:
-            _fmax = min(_fmax, 1.45)
-
         best_contours = ctrs
         best_ratio = ratio
-        best_dist = abs(ratio - target_ratio)
+        best_dist = abs(ratio - _INK_NORM_TARGET)
         cum_factor = 1.0
         used_factor = 1.0
-        for _attempt in range(_INK_NORM_MAX_RETRIES + 1):
-            step = target_ratio / max(1e-4, best_ratio)
-            cum_factor = max(_fmin, min(_fmax, cum_factor * step))
+        for _attempt in range(_INK_NORM_MAX_RETRIES):
+            step = _INK_NORM_TARGET / max(1e-4, best_ratio)
+            cum_factor = max(
+                _INK_NORM_FACTOR_MIN,
+                min(_INK_NORM_FACTOR_MAX, cum_factor * step),
+            )
             try:
                 adj_ir = _scale_stroke_widths_ir(cand.get("ir") or {}, cum_factor)
                 c2 = _compile_direct(adj_ir, ch_val)
@@ -2437,13 +2305,13 @@ def build_ttf_font(
             except Exception:  # noqa: BLE001 - keep the best available outline
                 break
             used_factor = cum_factor
-            if abs(r2 - target_ratio) < best_dist:
+            if abs(r2 - _INK_NORM_TARGET) < best_dist:
                 best_contours, best_ratio = c2, r2
-                best_dist = abs(r2 - target_ratio)
-            if best_dist <= _eff_tol:
+                best_dist = abs(r2 - _INK_NORM_TARGET)
+            if best_dist <= _INK_NORM_TOLERANCE:
                 break
         warning = None
-        if best_dist > _eff_tol * 2.0:
+        if best_dist > _INK_NORM_TOLERANCE * 2.0:
             warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
         return best_contours, best_ratio, warning
 
@@ -2461,11 +2329,10 @@ def build_ttf_font(
         cache_key_val = hashlib.sha256(_ck_prefix.encode("utf-8")).hexdigest()[:24]
         _final_tag = hashlib.sha256(
             (
-                f"final-v9:{cache_key_val}:hom{int(bool(homogenize))}"
+                f"final-v1:{cache_key_val}:hom{int(bool(homogenize))}"
                 f":ex{float(exemplar_taming):.4f}:sr{float(synth_rhythm):.4f}"
-                f":norm{_resolved_ink_target:.4f}:{_INK_NORM_TOLERANCE:.4f}"
-                f":{float(ink_norm_factor_min) if ink_norm_factor_min is not None else _INK_NORM_FACTOR_MIN:.3f}"
-                f":{float(ink_norm_factor_max) if ink_norm_factor_max is not None else _INK_NORM_FACTOR_MAX:.3f}:{_INK_NORM_MAX_RETRIES}"
+                f":norm{_INK_NORM_TARGET:.4f}:{_INK_NORM_TOLERANCE:.4f}"
+                f":{_INK_NORM_FACTOR_MIN:.3f}:{_INK_NORM_FACTOR_MAX:.3f}:{_INK_NORM_MAX_RETRIES}"
             ).encode("utf-8")
         ).hexdigest()[:24]
         desc = glyph_style_descriptor(ir_doc)
@@ -2591,11 +2458,8 @@ def build_ttf_font(
     def _apply_candidate_guards(entry: dict[str, Any], *, is_l1_fallback: bool = False) -> None:
         ch = entry["char"]
         ir = entry["ir"]
-        # Classify the pre-prior shape captured at function entry; canonical
-        # fallbacks built below are not in the snapshot and use their own IR.
-        _guard_ir = _guard_ir_snapshot.get(str(entry.get("gid") or ""), ir)
         reason = evaluate_font_candidate_guard(
-            _guard_ir,
+            ir,
             char=ch,
             script=_resolved_script,
             cfg=cfg,
@@ -2609,51 +2473,7 @@ def build_ttf_font(
         )
         if reason:
             entry["selection_key"] = (-10,)
-            entry["guard_reason"] = reason
             candidate_guard_stats[reason] = candidate_guard_stats.get(reason, 0) + 1
-
-    def _fallback_candidate_safe(ir_doc: dict[str, Any], ch_k: str) -> bool:
-        """Reject polluted corpus/external canonical fallbacks.
-
-        L1 category medians and external script fonts are corpus-majority shapes;
-        for a Simplified codepoint whose corpus is dominated by Traditional forms
-        they can be Traditional (or fragmented) themselves.  Such rows must be
-        skipped so the hierarchy falls through to a clean Simplified scaffold.
-        Seal intentionally keeps Traditional/pre-Qin forms.
-        """
-        if not isinstance(ir_doc, dict):
-            return False
-        sn = str(script or "kai").strip().lower()
-        if sn == "seal":
-            return True
-        strokes = ir_doc.get("strokes") or []
-        if not strokes:
-            return False
-        try:
-            variants = _guard_resources["canonical_traditional_variants"](ch_k)
-        except Exception:  # noqa: BLE001
-            variants = ()
-        if variants:
-            try:
-                d_simp, d_trad = _guard_resources["canonical_simplified_traditional_distances"](
-                    ch_k, strokes, normalize=True, preserve_aspect=False
-                )
-            except Exception:  # noqa: BLE001
-                d_simp, d_trad = None, None
-            # Corpus canonical medians and external script fonts must be
-            # *clearly* Simplified for a Simplified codepoint; near-ties are
-            # usually Traditional corpus-majority shapes (running/clerical 國/愛).
-            if d_simp is not None and d_trad is not None and d_trad <= d_simp + 0.15:
-                return False
-        try:
-            cp = _canon_ink_proxy(ch_k)
-        except Exception:  # noqa: BLE001
-            cp = None
-        if cp:
-            proxy = _guard_strokes_ink_proxy(strokes)
-            if proxy > 0.0 and (proxy / cp) < 0.25:
-                return False
-        return True
 
     primary_entries: list[dict[str, Any]] = []
     primary_index: dict[int, int] = {}
@@ -2692,13 +2512,8 @@ def build_ttf_font(
     for cp, group in duplicate_groups.items():
         if len(group) < 3:
             continue
-        # Never let a candidate that was downgraded by the guard chain back into
-        # the primary slot through consensus re-selection.
-        unguarded = [e for e in group if not e.get("guard_reason")]
-        if len(unguarded) < 3:
-            continue
-        best_prefix = max(e["rank"][:3] for e in unguarded)
-        eligible = [e for e in unguarded if e["rank"][:3] == best_prefix]
+        best_prefix = max(e["rank"][:3] for e in group)
+        eligible = [e for e in group if e["rank"][:3] == best_prefix]
         if len(eligible) < 3:
             continue
         winner = _consensus_variant(eligible)
@@ -2835,8 +2650,6 @@ def build_ttf_font(
                                 _fallback_prov_extra.update(
                                     (_canon_row.get("evidence") or {}).get("script_canonical") or {}
                                 )
-                            if not _fallback_candidate_safe(fb_ir, ch_k):
-                                fb_ir = None
                     if fb_ir is None and external_font_canonical_row is not None:
                         _ext_row = external_font_canonical_row(
                             ch_k, str(script or "kai"), cfg.paths.os_v2
@@ -2851,13 +2664,8 @@ def build_ttf_font(
                                 _fallback_prov_extra = dict(
                                     (_ext_row.get("evidence") or {}).get("script_canonical") or {}
                                 )
-                                if not _fallback_candidate_safe(fb_ir, ch_k):
-                                    fb_ir = None
                     if fb_ir is None:
                         _seed_ch = ch_k
-                        _fallback_origin = "canonical_medians"
-                        _fallback_source_label = "canonical_medians"
-                        _fallback_prov_extra = {}
                         if str(script or "kai").strip().lower() == "seal":
                             try:
                                 _tv = _guard_resources["canonical_traditional_variants"](ch_k)
