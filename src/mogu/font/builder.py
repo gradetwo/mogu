@@ -696,7 +696,7 @@ _INK_NORM_FACTOR_MAX = 1.50
 _INK_NORM_MAX_RETRIES = 2
 
 # Final outline cache revision: bumped when post-compilation outline guards change.
-_FINAL_CACHE_REV = 4
+_FINAL_CACHE_REV = 10
 # Rubbing/Hough fence artifact guard.  A fence glyph emits many thin, tall contour
 # slivers (w<25 UPM, h>=30 UPM, h/w>3.4), which come from high-frequency zigzag
 # oscillation in Stage 1 Hough centreline tracking.  Detect and repair at compile
@@ -1454,6 +1454,31 @@ def _script_flavor_canonical_ir(
 
     raw_strokes = [st for st in (ir_doc.get("strokes") or []) if isinstance(st, dict)]
     width_correction = 1.0
+    if target_mean is not None and raw_strokes:
+        # Density cap: bound target stripe width by canonical scaffold area/length ratio
+        # so dense canonical fallbacks (e.g. seal 書/飛, 爱/诗) do not fuse into blobs.
+        _xs: list[float] = []
+        _ys: list[float] = []
+        _cl_len = 0.0
+        for _st in raw_strokes:
+            _pts = _st.get("centerline_em") or _st.get("centerline_mean_em") or _st.get("centerline") or []
+            _clean: list[tuple[float, float]] = []
+            try:
+                for _p in _pts:
+                    _clean.append((float(_p[0]), float(_p[1])))
+            except (TypeError, ValueError, IndexError):
+                _clean = []
+            if len(_clean) < 2:
+                continue
+            for _x, _y in _clean:
+                _xs.append(_x)
+                _ys.append(_y)
+            for (_ax, _ay), (_bx, _by) in zip(_clean, _clean[1:]):
+                _cl_len += math.hypot(_bx - _ax, _by - _ay)
+        if _xs and _ys and _cl_len > 1e-6:
+            _bbox_area = max(1.0, (max(_xs) - min(_xs)) * (max(_ys) - min(_ys)))
+            _density_cap = max(20.0, 0.20 * _bbox_area / _cl_len)
+            target_mean = min(float(target_mean), _density_cap)
     if target_mean is not None:
         # Static per-script width_scale under-weights canonical fallbacks relative
         # to the live master pack (measured mean_width_em).  Restore the measured
@@ -1935,6 +1960,9 @@ def build_ttf_font(
     corner_dwell_gain: float = 0.0,
     chisel: Any = None,
     decarve: Any = None,
+    ink_norm_target: float | None = None,
+    ink_norm_factor_min: float | None = None,
+    ink_norm_factor_max: float | None = None,
 ) -> FontBuildResult:
     """Compile accepted GlyphIR records into a real TTF with vhea/vmtx and manifest.json.
 
@@ -1973,6 +2001,16 @@ def build_ttf_font(
     decarve_cfg: dict[str, Any] | None = resolved_decarve.to_dict() if resolved_decarve is not None else None
     _chisel_tag = f":ch{canonical_sha256(chisel_cfg)[:8]}" if chisel_cfg is not None else ""
     _decarve_tag = f":dc{canonical_sha256(decarve_cfg)[:8]}" if decarve_cfg is not None else ""
+    _resolved_ink_target = _INK_NORM_TARGET
+    if ink_norm_target is not None and math.isfinite(float(ink_norm_target)):
+        _resolved_ink_target = max(0.08, min(0.42, float(ink_norm_target)))
+    elif isinstance(style_program, dict):
+        _ms_priors = style_program.get("multistage_priors")
+        if isinstance(_ms_priors, dict) and _ms_priors.get("recommended_builder_ink_target") is not None:
+            try:
+                _resolved_ink_target = max(0.08, min(0.42, float(_ms_priors["recommended_builder_ink_target"])))
+            except (TypeError, ValueError):
+                pass
 
     # Inject measured brush priors BEFORE physics-prior tip micro-contours:
     # inject_physics_prior_tips() sets entry_style/exit_style on every stroke, and
@@ -2338,19 +2376,43 @@ def build_ttf_font(
         Works by rescaling ribbon widths in a copy of the source IR and recompiling;
         this preserves stroke topology (dots / counters) unlike outline erosion.
         """
-        if not _is_cjk_ideograph(ch_val) or abs(ratio - _INK_NORM_TARGET) <= _INK_NORM_TOLERANCE:
+        _base_ink_target = _resolved_ink_target
+        try:
+            _n_strokes = len((cand.get("ir") or {}).get("strokes") or [])
+        except Exception:  # noqa: BLE001
+            _n_strokes = 0
+        target_ratio = _base_ink_target
+        # Gentle high-stroke decay starting at >=13 strokes (keeps 9-12 stroke chars uniform
+        # while preventing 14-20 stroke dense glyphs from fusing into blobs).
+        if _n_strokes >= 13:
+            target_ratio *= max(0.62, min(1.0, (12.0 / float(_n_strokes)) ** 0.45))
+        # Low-stroke-count taper (<=4 strokes): sparse glyphs (飞/九/大/山) naturally carry less
+        # total black area at constant brush diameter; tapering avoids sausage-thick strokes.
+        elif 0 < _n_strokes <= 4:
+            if _base_ink_target < 0.20:
+                target_ratio *= max(0.58, min(0.96, 0.56 + 0.10 * float(_n_strokes)))
+            else:
+                target_ratio *= max(0.76, min(0.98, 0.72 + 0.065 * float(_n_strokes)))
+
+        _eff_tol = min(_INK_NORM_TOLERANCE, 0.020)
+        if not _is_cjk_ideograph(ch_val) or abs(ratio - target_ratio) <= _eff_tol:
             return ctrs, ratio, None
+
+        _fmin = float(ink_norm_factor_min) if ink_norm_factor_min is not None else _INK_NORM_FACTOR_MIN
+        _fmax = float(ink_norm_factor_max) if ink_norm_factor_max is not None else _INK_NORM_FACTOR_MAX
+        if _base_ink_target < 0.20 and 0 < _n_strokes <= 4:
+            _fmin = min(_fmin, 0.24)
+        elif _base_ink_target > 0.27:
+            _fmax = max(_fmax, 1.85)
+
         best_contours = ctrs
         best_ratio = ratio
-        best_dist = abs(ratio - _INK_NORM_TARGET)
+        best_dist = abs(ratio - target_ratio)
         cum_factor = 1.0
         used_factor = 1.0
-        for _attempt in range(_INK_NORM_MAX_RETRIES):
-            step = _INK_NORM_TARGET / max(1e-4, best_ratio)
-            cum_factor = max(
-                _INK_NORM_FACTOR_MIN,
-                min(_INK_NORM_FACTOR_MAX, cum_factor * step),
-            )
+        for _attempt in range(_INK_NORM_MAX_RETRIES + 1):
+            step = target_ratio / max(1e-4, best_ratio)
+            cum_factor = max(_fmin, min(_fmax, cum_factor * step))
             try:
                 adj_ir = _scale_stroke_widths_ir(cand.get("ir") or {}, cum_factor)
                 c2 = _compile_direct(adj_ir, ch_val)
@@ -2359,13 +2421,13 @@ def build_ttf_font(
             except Exception:  # noqa: BLE001 - keep the best available outline
                 break
             used_factor = cum_factor
-            if abs(r2 - _INK_NORM_TARGET) < best_dist:
+            if abs(r2 - target_ratio) < best_dist:
                 best_contours, best_ratio = c2, r2
-                best_dist = abs(r2 - _INK_NORM_TARGET)
-            if best_dist <= _INK_NORM_TOLERANCE:
+                best_dist = abs(r2 - target_ratio)
+            if best_dist <= _eff_tol:
                 break
         warning = None
-        if best_dist > _INK_NORM_TOLERANCE * 2.0:
+        if best_dist > _eff_tol * 2.0:
             warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
         return best_contours, best_ratio, warning
 
@@ -2383,10 +2445,11 @@ def build_ttf_font(
         cache_key_val = hashlib.sha256(_ck_prefix.encode("utf-8")).hexdigest()[:24]
         _final_tag = hashlib.sha256(
             (
-                f"final-v1:{cache_key_val}:hom{int(bool(homogenize))}"
+                f"final-v7:{cache_key_val}:hom{int(bool(homogenize))}"
                 f":ex{float(exemplar_taming):.4f}:sr{float(synth_rhythm):.4f}"
-                f":norm{_INK_NORM_TARGET:.4f}:{_INK_NORM_TOLERANCE:.4f}"
-                f":{_INK_NORM_FACTOR_MIN:.3f}:{_INK_NORM_FACTOR_MAX:.3f}:{_INK_NORM_MAX_RETRIES}"
+                f":norm{_resolved_ink_target:.4f}:{_INK_NORM_TOLERANCE:.4f}"
+                f":{float(ink_norm_factor_min) if ink_norm_factor_min is not None else _INK_NORM_FACTOR_MIN:.3f}"
+                f":{float(ink_norm_factor_max) if ink_norm_factor_max is not None else _INK_NORM_FACTOR_MAX:.3f}:{_INK_NORM_MAX_RETRIES}"
             ).encode("utf-8")
         ).hexdigest()[:24]
         desc = glyph_style_descriptor(ir_doc)

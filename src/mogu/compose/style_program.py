@@ -1108,3 +1108,473 @@ def adapt_style_program_residual(
 
 def program_byte_size(program: dict[str, Any]) -> int:
     return len(json.dumps(program, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Multi-Stage (Stage 0-3) Style Program Synthesis & Radical-Bank Grafting
+# ---------------------------------------------------------------------------
+
+_CANONICAL_RADICAL_MIN_STROKES: dict[str, tuple[int, int]] = {
+    "氵": (3, 4),
+    "讠": (2, 3),
+    "亻": (2, 3),
+    "辶": (3, 4),
+    "宀": (3, 4),
+    "雨": (7, 9),
+    "囗": (3, 4),
+    "口": (3, 4),
+    "亠": (2, 3),
+    "木": (4, 5),
+    "扌": (3, 4),
+    "忄": (3, 4),
+    "纟": (3, 4),
+    "艹": (3, 4),
+    "彳": (3, 4),
+    "日": (4, 5),
+    "月": (4, 5),
+    "皿": (5, 6),
+    "心": (4, 5),
+    "火": (4, 5),
+    "土": (3, 4),
+    "女": (3, 4),
+    "禾": (5, 6),
+    "钅": (5, 6),
+    "礻": (4, 5),
+    "刂": (2, 3),
+}
+
+
+def _fit_legendre5_from_envelope(env: list[float], *, contrast_boost: float = 1.0) -> list[float]:
+    """Fit 5-term Legendre polynomial coefficients to a Stage-3 pressure envelope."""
+    vals: list[float] = []
+    for v in env:
+        try:
+            fv = float(v)
+            if math.isfinite(fv):
+                vals.append(max(0.25, min(3.0, fv)))
+        except (TypeError, ValueError):
+            continue
+    if len(vals) < 4:
+        return [0.0, 0.0, 0.0, 0.0, 0.0]
+    logs = [math.log(v) for v in vals]
+    mean_l = sum(logs) / len(logs)
+    ys = [mean_l + (v - mean_l) * float(contrast_boost) for v in logs]
+    n = len(ys)
+    xs = [-1.0 + 2.0 * i / max(1, n - 1) for i in range(n)]
+
+    def _p(k: int, x: float) -> float:
+        if k == 0:
+            return 1.0
+        if k == 1:
+            return x
+        if k == 2:
+            return 0.5 * (3.0 * x * x - 1.0)
+        if k == 3:
+            return 0.5 * (5.0 * x * x * x - 3.0 * x)
+        return 0.125 * (35.0 * x**4 - 30.0 * x * x + 3.0)
+
+    # Normal equations for 5x5 Legendre projection
+    ata = [[0.0] * 5 for _ in range(5)]
+    aty = [0.0] * 5
+    for x, y in zip(xs, ys):
+        row = [_p(k, x) for k in range(5)]
+        for i in range(5):
+            aty[i] += row[i] * y
+            for j in range(5):
+                ata[i][j] += row[i] * row[j]
+
+    # Solve 5x5 linear system with Gaussian elimination + partial pivoting
+    aug = [ata[i] + [aty[i]] for i in range(5)]
+    for col in range(5):
+        piv = max(range(col, 5), key=lambda r: abs(aug[r][col]))
+        aug[col], aug[piv] = aug[piv], aug[col]
+        denom = aug[col][col]
+        if abs(denom) < 1e-12:
+            return [0.0, 0.0, 0.0, 0.0, 0.0]
+        for r in range(col + 1, 5):
+            fac = aug[r][col] / denom
+            for c in range(col, 6):
+                aug[r][c] -= fac * aug[col][c]
+    coefs = [0.0] * 5
+    for r in range(4, -1, -1):
+        s = aug[r][5] - sum(aug[r][c] * coefs[c] for c in range(r + 1, 5))
+        coefs[r] = round(s / aug[r][r], 4)
+    return coefs
+
+
+def merge_stage3_master_assets(assets: list[dict[str, Any]]) -> dict[str, Any]:
+    """Confidence- and glyph-weighted merge of Stage-3 master assets (e.g. calligrapher aliases)."""
+    valid = [a for a in assets if isinstance(a, dict)]
+    if not valid:
+        return {}
+    if len(valid) == 1:
+        return json.loads(json.dumps(valid[0], ensure_ascii=False))
+    weights = [max(1.0, float(a.get("glyph_count", 1) or 1) * float(a.get("confidence", 0.5) or 0.5)) for a in valid]
+    merged = json.loads(json.dumps(valid[0], ensure_ascii=False))
+    merged["glyph_count"] = sum(int(a.get("glyph_count", 0) or 0) for a in valid)
+    merged["work_count"] = sum(int(a.get("work_count", 0) or 0) for a in valid)
+    merged["support_chars"] = max(int(a.get("support_chars", 0) or 0) for a in valid)
+
+    mm_keys = sorted({k for a in valid for k in (a.get("macro_metrics") or {}).keys()})
+    mm_out: dict[str, float] = {}
+    for k in mm_keys:
+        vals = [(float(a["macro_metrics"][k]), w) for a, w in zip(valid, weights)
+                if isinstance(a.get("macro_metrics"), dict) and a["macro_metrics"].get(k) is not None]
+        if vals:
+            mm_out[k] = round(sum(v * w for v, w in vals) / sum(w for _, w in vals), 6)
+    merged["macro_metrics"] = mm_out
+
+    morph_keys = sorted({k for a in valid for k in (a.get("morphology_macro") or {}).keys()})
+    morph_out: dict[str, dict[str, float]] = {}
+    for k in morph_keys:
+        vals = [
+            (float(a["morphology_macro"][k]["mean"]), w)
+            for a, w in zip(valid, weights)
+            if isinstance((a.get("morphology_macro") or {}).get(k), dict)
+            and a["morphology_macro"][k].get("mean") is not None
+        ]
+        if vals:
+            morph_out[k] = {"mean": round(sum(v * w for v, w in vals) / sum(w for _, w in vals), 6)}
+    merged["morphology_macro"] = morph_out
+
+    sa_keys = sorted({k for a in valid for k in (a.get("stroke_atoms") or {}).keys()})
+    sa_out: dict[str, dict[str, Any]] = {}
+    for sk in sa_keys:
+        items = [
+            (a["stroke_atoms"][sk], max(1.0, float(a["stroke_atoms"][sk].get("sample_count", 1) or 1)))
+            for a in valid
+            if isinstance((a.get("stroke_atoms") or {}).get(sk), dict)
+        ]
+        if not items:
+            continue
+        nsum = sum(n for _, n in items)
+        atom = json.loads(json.dumps(items[0][0], ensure_ascii=False))
+        atom["sample_count"] = int(nsum)
+        for fk in ("angle_mean_deg", "arc_chord_ratio_mean", "chord_len_mean", "radius_mean_px"):
+            fvals = [(float(it[fk]), n) for it, n in items if it.get(fk) is not None]
+            if fvals:
+                atom[fk] = round(sum(v * n for v, n in fvals) / sum(n for _, n in fvals), 4)
+        envs = [(it["pressure_envelope_mean"], n) for it, n in items if isinstance(it.get("pressure_envelope_mean"), list) and it["pressure_envelope_mean"]]
+        if envs and all(len(e) == len(envs[0][0]) for e, _ in envs):
+            esum = sum(n for _, n in envs)
+            atom["pressure_envelope_mean"] = [
+                round(sum(float(e[i]) * n for e, n in envs) / esum, 4)
+                for i in range(len(envs[0][0]))
+            ]
+        sa_out[sk] = atom
+    merged["stroke_atoms"] = sa_out
+
+    # Concatenate radical_banks from all aliases so downstream deduplication picks the cleanest prototype
+    merged_rb: list[dict[str, Any]] = []
+    for a in valid:
+        for entry in (a.get("radical_bank") or []):
+            if isinstance(entry, dict):
+                merged_rb.append(entry)
+    merged["radical_bank"] = merged_rb
+    return merged
+
+
+def extract_clean_radical_bank(
+    stage3_asset: dict[str, Any],
+    *,
+    min_confidence: float = 0.60,
+) -> dict[str, dict[str, Any]]:
+    """Filter Stage-3 radical_bank prototypes by stroke-count integrity and confidence.
+
+    Returns ``{component_char: best_prototype_dict}`` keeping the highest-weight
+    authentic prototype whose stroke count falls inside the canonical range.
+    """
+    best: dict[str, tuple[float, dict[str, Any]]] = {}
+    for entry in (stage3_asset.get("radical_bank") or []):
+        if not isinstance(entry, dict):
+            continue
+        comp = str(entry.get("component") or "").strip()
+        if not comp or len(comp) != 1:
+            continue
+        strokes = entry.get("strokes")
+        if not isinstance(strokes, list) or not strokes:
+            continue
+        conf = float(entry.get("confidence", 0.0) or 0.0)
+        if conf < min_confidence:
+            continue
+        n_st = len(strokes)
+        if comp in _CANONICAL_RADICAL_MIN_STROKES:
+            lo, hi = _CANONICAL_RADICAL_MIN_STROKES[comp]
+            if not (lo <= n_st <= hi):
+                continue
+        score = float(entry.get("weight", 0.0) or 0.0) * conf + float(entry.get("count", 0) or 0) * 0.1
+        if comp not in best or score > best[comp][0]:
+            best[comp] = (score, entry)
+    return {k: v for k, (_, v) in best.items()}
+
+
+def graft_radical_prototype(
+    scaffold_ir: dict[str, Any],
+    radical_proto: dict[str, Any],
+    *,
+    target_stroke_indices: list[int],
+) -> dict[str, Any] | None:
+    """Affine-fit a Stage-3 authentic radical prototype into a scaffold GlyphIR's component slot.
+
+    Replaces ``target_stroke_indices`` in ``scaffold_ir`` with the master's authentic
+    ``radical-proto/2.0`` strokes mapped onto the exact target bounding box.
+    """
+    orig_strokes = scaffold_ir.get("strokes")
+    proto_strokes = radical_proto.get("strokes")
+    if not isinstance(orig_strokes, list) or not isinstance(proto_strokes, list) or not target_stroke_indices:
+        return None
+    if any(i < 0 or i >= len(orig_strokes) for i in target_stroke_indices):
+        return None
+
+    def _pts_of(st: dict[str, Any]) -> list[tuple[float, float]]:
+        pts_raw = st.get("centerline_em") or st.get("centerline") or st.get("points") or []
+        out: list[tuple[float, float]] = []
+        for p in pts_raw:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                out.append((float(p[0]), float(p[1])))
+            elif isinstance(p, dict) and "x" in p and "y" in p:
+                out.append((float(p["x"]), float(p["y"])))
+        return out
+
+    # Target slot bbox from the scaffold strokes being replaced
+    txs, tys = [], []
+    ref_widths: list[float] = []
+    for idx in target_stroke_indices:
+        st = orig_strokes[idx]
+        for x, y in _pts_of(st):
+            txs.append(x)
+            tys.append(y)
+        for wk in ("widths", "half_widths"):
+            warr = st.get(wk)
+            if isinstance(warr, list) and warr:
+                ref_widths.extend(float(w) for w in warr if isinstance(w, (int, float)))
+    if not txs or not tys:
+        return None
+    tx0, tx1, ty0, ty1 = min(txs), max(txs), min(tys), max(tys)
+    # Inset inner edge by 6% when radical sits in left half so grafted strokes don't crowd right side
+    if tx1 < 540.0 and (tx1 - tx0) > 40.0:
+        tx1 = tx1 - 0.06 * (tx1 - tx0)
+    tw, th = max(12.0, tx1 - tx0), max(12.0, ty1 - ty0)
+
+    # Source prototype bbox
+    pxs, pys = [], []
+    for pst in proto_strokes:
+        for x, y in _pts_of(pst):
+            pxs.append(x)
+            pys.append(y)
+    if not pxs or not pys:
+        return None
+    px0, px1, py0, py1 = min(pxs), max(pxs), min(pys), max(pys)
+    pw, ph = max(12.0, px1 - px0), max(12.0, py1 - py0)
+
+    mean_w = sum(ref_widths) / len(ref_widths) if ref_widths else 18.0
+    grafted_strokes: list[dict[str, Any]] = []
+    for j, pst in enumerate(proto_strokes):
+        pts = _pts_of(pst)
+        if len(pts) < 2:
+            continue
+        mapped = [
+            [
+                round(tx0 + (x - px0) / pw * tw, 2),
+                round(ty0 + (y - py0) / ph * th, 2),
+            ]
+            for x, y in pts
+        ]
+        # Preserve prototype pressure profile if present, scaled to scaffold width
+        raw_w = pst.get("widths_em") or pst.get("widths") or pst.get("radii_em") or []
+        if isinstance(raw_w, list) and len(raw_w) == len(mapped):
+            rm = sum(float(v) for v in raw_w) / max(1, len(raw_w))
+            scale = mean_w / max(1.0, rm)
+            widths = [round(max(2.0, float(v) * scale), 2) for v in raw_w]
+        else:
+            widths = [round(mean_w, 2)] * len(mapped)
+        grafted_strokes.append({
+            "stroke_id": f"rad_{j}",
+            "kind": str(pst.get("kind") or "dian"),
+            "centerline": mapped,
+            "widths": widths,
+            "source": "stage3_radical_bank",
+        })
+
+    if not grafted_strokes:
+        return None
+
+    out_ir = json.loads(json.dumps(scaffold_ir, ensure_ascii=False))
+    drop_set = set(target_stroke_indices)
+    first_pos = min(target_stroke_indices)
+    new_strokes: list[dict[str, Any]] = []
+    inserted = False
+    for idx, st in enumerate(out_ir["strokes"]):
+        if idx == first_pos and not inserted:
+            new_strokes.extend(grafted_strokes)
+            inserted = True
+        if idx in drop_set:
+            continue
+        new_strokes.append(st)
+    if not inserted:
+        new_strokes = grafted_strokes + new_strokes
+    out_ir["strokes"] = new_strokes
+    prov = out_ir.setdefault("provenance", {})
+    prov["radical_grafted"] = str(radical_proto.get("component") or "")
+    prov["radical_source_glyph_id"] = str(radical_proto.get("source_glyph_id") or "")
+    return out_ir
+
+
+def compile_multistage_style_program(
+    base_style_pack: dict[str, Any],
+    stage3_asset: dict[str, Any],
+    category_baseline: dict[str, Any] | None = None,
+    *,
+    master_id: str,
+    script: str,
+    contrast_boost: float = 1.0,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Fuse HF Stage 0-3 master priors into an enriched style_pack + executable style_program.
+
+    Computes a master-aware ``recommended_builder_ink_target`` so slender masters
+    (e.g. Zhao Ji Shoujin, ink ~12.9%) are not bloated by the 24% global default
+    while plump masters (e.g. Su Shi Running, ink ~24.7%) preserve full weight.
+    """
+    sp = json.loads(json.dumps(base_style_pack, ensure_ascii=False))
+    mm = stage3_asset.get("macro_metrics") or {}
+    bmm = (category_baseline or {}).get("macro_metrics") or {}
+    morph = stage3_asset.get("morphology_macro") or {}
+    sa = stage3_asset.get("stroke_atoms") or {}
+
+    aspect = float(mm.get("aspect_mean", 1.0) or 1.0)
+    kangjian = float(mm.get("kangjian_mean", -5.0) or -5.0)
+    thick_thin = float(mm.get("thick_thin_mean", 1.9) or 1.9)
+    ink_density = float(mm.get("ink_density_mean", 0.20) or 0.20)
+    arch = float(mm.get("arch_mean", 0.02) or 0.02)
+    pointed_tip = float((morph.get("pointed_tip_ratio") or {}).get("mean", 0.40) or 0.40)
+    sq_turn = float((morph.get("square_turn_ratio") or {}).get("mean", 0.75) or 0.75)
+
+    # Map Stage-3 em-level ink density to builder bbox-level ink target
+    # (empirically bbox_target ~= 1.28 * stage3_ink_density + 0.015, clamped [0.16, 0.34])
+    rec_ink_target = round(max(0.16, min(0.34, 1.28 * ink_density + 0.015)), 4)
+
+    sp.setdefault("arch_bowing_coeff", {})["heng"] = round(arch, 4)
+    st = sp.setdefault("style_tokens", {})
+    bsk = st.setdefault("by_stroke_kind", {})
+    adv = st.setdefault("advanced", {}).setdefault("by_stroke_kind", {})
+
+    r_vals = [float(sa[k].get("radius_mean_px", 3.0)) for k in sa if isinstance(sa.get(k), dict) and sa[k].get("radius_mean_px") is not None]
+    r_mean = sum(r_vals) / max(1, len(r_vals))
+
+    is_slender = ink_density <= 0.155
+    for sk in ("heng", "shu", "pie", "na", "dian", "ti"):
+        atom = sa.get(sk)
+        if not isinstance(atom, dict):
+            continue
+        tok = bsk.setdefault(sk, {})
+        if sk == "heng":
+            tok["chord_angle_deg"] = {"median": round(kangjian, 2)}
+        tt_mul = 1.20 if is_slender else 1.0
+        tok["thick_thin_ratio"] = {"median": round(thick_thin * tt_mul * (1.08 if sk in ("pie", "na") else 1.0), 3)}
+        if pointed_tip >= 0.425:
+            tok["entry_style"] = {"exposed_sharp": 0.62, "pressed": 0.28, "round": 0.10}
+            tok["exit_style"] = {"pointed_hook": 0.58, "taper": 0.32, "round": 0.10}
+        elif ink_density >= 0.23:
+            tok["entry_style"] = {"pressed_heavy": 0.56, "round": 0.34, "exposed": 0.10}
+            tok["exit_style"] = {"round_press": 0.54, "taper": 0.31, "hook": 0.15}
+        env = atom.get("pressure_envelope_mean") or []
+        if isinstance(env, list) and len(env) >= 6:
+            leg = _fit_legendre5_from_envelope(env, contrast_boost=contrast_boost)
+            adv_tok = adv.setdefault(sk, {})
+            adv_tok["log_width_legendre"] = [{"median": c} for c in leg]
+
+    clean_radicals = extract_clean_radical_bank(stage3_asset)
+    prog = compile_style_program(sp, master_id=master_id, script=script)
+    prog["multistage_priors"] = {
+        "glyph_count": int(stage3_asset.get("glyph_count", 0) or 0),
+        "support_chars": int(stage3_asset.get("support_chars", 0) or 0),
+        "target_ink_density": round(ink_density, 4),
+        "recommended_builder_ink_target": rec_ink_target,
+        "target_aspect_ratio": round(aspect, 4),
+        "target_kangjian_deg": round(kangjian, 2),
+        "target_thick_thin": round(thick_thin, 3),
+        "target_pointed_tip": round(pointed_tip, 3),
+        "target_square_turn": round(sq_turn, 3),
+        "mean_radius_px": round(r_mean, 2),
+        "clean_radical_count": len(clean_radicals),
+        "clean_radicals": sorted(clean_radicals.keys()),
+        "delta_ink_vs_cat": round(ink_density - float(bmm.get("ink_density_mean", ink_density) or ink_density), 4),
+        "delta_aspect_vs_cat": round(aspect - float(bmm.get("aspect_mean", aspect) or aspect), 4),
+        "delta_kangjian_vs_cat": round(kangjian - float(bmm.get("kangjian_mean", kangjian) or kangjian), 2),
+    }
+    return sp, prog
+
+
+def normalize_glyph_optical_box(
+    ir_doc: dict[str, Any],
+    *,
+    target_span: float = 780.0,
+    target_center: tuple[float, float] = (500.0, 500.0),
+    min_scale: float = 0.85,
+    max_scale: float = 1.42,
+) -> dict[str, Any]:
+    """Uniformly scale and center a GlyphIR (e.g. authentic Tier-1/2 glyph) into a consistent optical em-box.
+
+    Preserves the glyph's exact aspect ratio and stroke proportions while preventing
+    authentic calligraphy crops from appearing visibly smaller than synthesized glyphs
+    when typeset on the same line.
+    """
+    g = json.loads(json.dumps(ir_doc, ensure_ascii=False))
+    strokes = g.get("strokes")
+    if not isinstance(strokes, list) or not strokes:
+        return g
+    xs: list[float] = []
+    ys: list[float] = []
+    for st in strokes:
+        for pt in st.get("centerline") or st.get("points") or []:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                xs.append(float(pt[0]))
+                ys.append(float(pt[1]))
+            elif isinstance(pt, dict) and "x" in pt and "y" in pt:
+                xs.append(float(pt["x"]))
+                ys.append(float(pt["y"]))
+    if len(xs) < 2:
+        return g
+    x0, x1 = min(xs), max(xs)
+    y0, y1 = min(ys), max(ys)
+    span = max(x1 - x0, y1 - y0)
+    if span < 20.0:
+        return g
+    scale = max(float(min_scale), min(float(max_scale), float(target_span) / span))
+    cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    tcx, tcy = float(target_center[0]), float(target_center[1])
+
+    def _map_xy(x: float, y: float) -> tuple[float, float]:
+        return round(tcx + (x - cx) * scale, 2), round(tcy + (y - cy) * scale, 2)
+
+    for st in strokes:
+        cl = st.get("centerline")
+        if isinstance(cl, list):
+            new_cl = []
+            for pt in cl:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    nx, ny = _map_xy(float(pt[0]), float(pt[1]))
+                    new_cl.append([nx, ny] + list(pt[2:]))
+                elif isinstance(pt, dict) and "x" in pt and "y" in pt:
+                    nx, ny = _map_xy(float(pt["x"]), float(pt["y"]))
+                    p2 = dict(pt)
+                    p2["x"], p2["y"] = nx, ny
+                    new_cl.append(p2)
+                else:
+                    new_cl.append(pt)
+            st["centerline"] = new_cl
+        # Scale widths proportionally with optical box (with slight damping so strokes stay crisp)
+        w_scale = scale ** 0.85
+        for wk in ("widths", "half_widths", "radii"):
+            warr = st.get(wk)
+            if isinstance(warr, list):
+                st[wk] = [round(max(1.0, float(w) * w_scale), 3) for w in warr]
+        if isinstance(st.get("width"), (int, float)):
+            st["width"] = round(max(1.0, float(st["width"]) * w_scale), 3)
+        for ok in ("outline", "polygon", "contour"):
+            poly = st.get(ok)
+            if isinstance(poly, list) and poly and isinstance(poly[0], (list, tuple)):
+                st[ok] = [list(_map_xy(float(p[0]), float(p[1]))) for p in poly if len(p) >= 2]
+    prov = g.setdefault("provenance", {})
+    prov["optical_box_scale"] = round(scale, 4)
+    return g
