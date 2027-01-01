@@ -1776,8 +1776,11 @@ def apply_master_calligraphy_calibration(
     raw_aspect = w_raw / max(1.0, h_raw)
     if eff_sx == 1.0 and eff_sy == 1.0 and len(strokes) >= 3:
         if is_slender and raw_aspect > 0.84:
-            # Zhao Ji Shoujin: tall, aristocratic slender posture
+            # Zhao Ji Shoujin: tall, aristocratic slender posture (dense glyphs breathe +4% fuller)
             eff_sx = max(0.85, min(0.93, 0.87 / raw_aspect))
+            if len(strokes) >= 10:
+                eff_sx = min(0.96, eff_sx * 1.04)
+                eff_sy = 1.04
         elif is_plump and raw_aspect < 0.98 and len(strokes) >= 4:
             # Su Shi Dongpo: grounded, slightly broad-settled posture
             eff_sx = min(1.07, max(1.02, 0.99 / max(0.75, raw_aspect)))
@@ -1943,11 +1946,11 @@ def apply_master_calligraphy_calibration(
                     # Grounded in authentic Zhao Ji Qianziwen r(s) profiles: 铁画银钩 (compact knots, taut wire, needle tips)
                     if kind in ("pie", "ti"):
                         if t <= 0.10:
-                            mod = 1.32
+                            mod = 1.34
                         elif t <= 0.58:
-                            mod = 0.50 - 0.18 * ((t - 0.10) / 0.48)
+                            mod = 0.56 - 0.18 * ((t - 0.10) / 0.48)
                         else:
-                            mod = max(0.16, 0.32 - 0.16 * ((t - 0.58) / 0.42))
+                            mod = max(0.24, 0.38 - 0.14 * ((t - 0.58) / 0.42))
                     elif kind == "na":
                         if t <= 0.24:
                             mod = 0.38
@@ -2016,52 +2019,54 @@ def apply_master_calligraphy_calibration(
                         elif dist_c == 1:
                             mod = max(mod, 1.02)
                 elif is_plump:
-                    # Calibrated to authentic Hanshi Tie DNA: nimble light entry, meaty press-lift contrast
+                    # Grounded in authentic Su Shi Hanshi Tie r(s) profiles:
+                    # smooth continuous press-lift (绵里藏针), nimble soft entry, plush resilient belly, rounded organic exit
                     if kind == "heng" and not corners:
-                        if t <= 0.14:
-                            mod = 0.86
-                        elif t <= 0.72:
-                            mod = 0.82
-                        elif t <= 0.92:
-                            mod = 1.26
+                        # Hanshi Tie heng: 0.77 -> 1.04 (mid-arch) -> 0.83 -> 0.62
+                        if t <= 0.35:
+                            mod = 0.78 + 0.28 * math.sin((t / 0.35) * (math.pi * 0.5))
+                        elif t <= 0.78:
+                            mod = 1.06 - 0.10 * ((t - 0.35) / 0.43)
                         else:
-                            mod = 0.88
+                            mod = max(0.64, 0.96 - 0.32 * ((t - 0.78) / 0.22))
                     elif kind == "shu":
-                        if t <= 0.16:
-                            mod = 1.24
-                        elif t <= 0.82:
-                            mod = 1.04
-                        else:
-                            mod = 1.18 if t <= 0.93 else 0.80
-                    elif kind in ("pie", "ti"):
+                        # Hanshi Tie shu: 0.74 -> 1.04 (meaty shaft) -> 0.74 rounded drop
                         if t <= 0.18:
-                            mod = 1.28
-                        elif t <= 0.70:
-                            mod = 0.92 - 0.24 * ((t - 0.18) / 0.52)
+                            mod = 0.78 + 0.28 * (t / 0.18)
+                        elif t <= 0.82:
+                            mod = 1.06 - 0.04 * abs(t - 0.50)
                         else:
-                            mod = max(0.46, 0.68 - 0.22 * ((t - 0.70) / 0.30))
-                    elif kind in ("na", "dian"):
-                        if t <= 0.25:
-                            mod = 0.82
-                        elif t <= 0.85:
-                            mod = 1.32
-                        else:
-                            mod = 0.72
-                    else:
-                        if t <= 0.15:
-                            mod = 1.12
+                            mod = max(0.72, 1.04 - 0.32 * ((t - 0.82) / 0.18))
+                    elif kind in ("pie", "ti"):
+                        # Hanshi Tie pie: lush rounded sweep (0.86 -> 1.06 -> 0.72)
+                        if t <= 0.20:
+                            mod = 0.88 + 0.18 * (t / 0.20)
                         elif t <= 0.75:
-                            mod = 0.92
-                        elif t <= 0.93:
-                            mod = 1.18
+                            mod = 1.06 - 0.16 * ((t - 0.20) / 0.55)
                         else:
-                            mod = 0.82
+                            mod = max(0.68, 0.90 - 0.22 * ((t - 0.75) / 0.25))
+                    elif kind in ("na", "dian"):
+                        # Hanshi Tie na/dian: grounded broad wave (0.78 -> 1.18 -> 0.74)
+                        if t <= 0.45:
+                            mod = 0.78 + 0.40 * math.sin((t / 0.45) * (math.pi * 0.5))
+                        elif t <= 0.82:
+                            mod = 1.18 - 0.14 * ((t - 0.45) / 0.37)
+                        else:
+                            mod = max(0.72, 1.04 - 0.32 * ((t - 0.82) / 0.18))
+                    else:
+                        # Smooth unhurried running-script transitions (zhe_gou: 0.92 -> 1.06 -> 0.82)
+                        if t <= 0.20:
+                            mod = 0.90 + 0.12 * (t / 0.20)
+                        elif t <= 0.84:
+                            mod = 1.02 + 0.06 * math.sin(((t - 0.20) / 0.64) * math.pi)
+                        else:
+                            mod = max(0.78, 1.02 - 0.24 * ((t - 0.84) / 0.16))
                     for ci in corner_map:
                         dist_c = abs(i - ci)
                         if dist_c == 0:
-                            mod = max(mod, 1.38)
-                        elif dist_c == 1:
                             mod = max(mod, 1.18)
+                        elif dist_c == 1:
+                            mod = max(mod, 1.08)
                 else:
                     mod = 1.0
                 out_wl.append(round(max(0.5, wl[i] * float(width_scale) * mod), 3))

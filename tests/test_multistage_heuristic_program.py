@@ -314,3 +314,34 @@ def test_shoujin_iron_wire_and_silver_hook_tips():
     assert shu_w[-1] <= shu_w[5] * 0.55, f"Long shu exit not needle-sharp: {shu_w}"
     # Silver hook must taper sharply at tip
     assert gou_w[-1] <= max(gou_w) * 0.35, f"Silver hook tip not razor-sharp: {gou_w}"
+
+
+def test_dongpo_hanshi_smooth_calligraphic_profile():
+    """Authentic Su Shi Hanshi Tie calibration must keep lush pie sweep and organic heng arch without stiff exit clubs."""
+    from mogu.compose.style_program import apply_master_calligraphy_calibration
+
+    prog = {"multistage_priors": {"target_ink_density": 0.247, "target_kangjian_deg": -2.6}}
+    ir = {
+        "char": "春",
+        "strokes": [
+            {
+                "kind": "heng",
+                "centerline_em": [[180.0 + i * 64.0, 300.0] for i in range(9)],
+                "width_left_em": [28.0] * 9,
+                "width_right_em": [28.0] * 9,
+            },
+            {
+                "kind": "pie",
+                "centerline_em": [[520.0 - i * 40.0, 200.0 + i * 70.0] for i in range(9)],
+                "width_left_em": [28.0] * 9,
+                "width_right_em": [28.0] * 9,
+            },
+        ],
+    }
+    out = apply_master_calligraphy_calibration(ir, prog, width_scale=1.0)
+    heng_w = out["strokes"][0]["width_left_em"]
+    pie_w = out["strokes"][1]["width_left_em"]
+    # Hanshi Tie heng swells gently in the middle and tapers softly at the exit (no stiff 1.26x end club)
+    assert heng_w[4] >= heng_w[0] and heng_w[4] > heng_w[-1], f"Unexpected Dongpo heng profile: {heng_w}"
+    # Hanshi Tie pie stays lush (>= 60% of peak at tip, not needle-thin)
+    assert pie_w[-1] >= max(pie_w) * 0.60, f"Dongpo pie too sharp/spindly: {pie_w}"
