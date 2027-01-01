@@ -1456,11 +1456,31 @@ MASTER_BUILD_PROFILES: dict[str, dict[str, Any]] = {
         "script": "kai",
         "recommended_builder_ink_target": 0.078,
         "recommended_chamfer_max": 1.35,
+        "brush_archetype": "shoujin",
     },
     "dongpo_running": {
         "script": "running",
         "recommended_builder_ink_target": 0.195,
         "recommended_chamfer_max": 1.18,
+        "brush_archetype": "dongpo",
+    },
+    "jiuchenggong_oukai": {
+        "script": "kai",
+        "recommended_builder_ink_target": 0.142,
+        "recommended_chamfer_max": 1.35,
+        "brush_archetype": "stele_kai",
+    },
+    "lingfei_xiaokai": {
+        "script": "kai",
+        "recommended_builder_ink_target": 0.110,
+        "recommended_chamfer_max": 1.35,
+        "brush_archetype": "xiaokai",
+    },
+    "fushan_cursive": {
+        "script": "cursive",
+        "recommended_builder_ink_target": 0.190,
+        "recommended_chamfer_max": 1.70,
+        "brush_archetype": "wild_cursive",
     },
 }
 
@@ -1469,6 +1489,15 @@ _MASTER_PROFILE_ALIASES: dict[str, str] = {
     "shoujin_zhao_ji": "xuanhe_shoujin",
     "dongpo_running": "dongpo_running",
     "sushi_dongpo": "dongpo_running",
+    "jiuchenggong_oukai": "jiuchenggong_oukai",
+    "jiuchenggong": "jiuchenggong_oukai",
+    "ouyang_xun": "jiuchenggong_oukai",
+    "lingfei_xiaokai": "lingfei_xiaokai",
+    "lingfei": "lingfei_xiaokai",
+    "zhong_shaojing": "lingfei_xiaokai",
+    "fushan_cursive": "fushan_cursive",
+    "fushan": "fushan_cursive",
+    "fu_shan": "fushan_cursive",
 }
 
 
@@ -1558,6 +1587,7 @@ def compile_multistage_style_program(
     )
     rec_ink_target = float(build_profile["recommended_builder_ink_target"])
     rec_chamfer_max = build_profile.get("recommended_chamfer_max")
+    brush_archetype = build_profile.get("brush_archetype")
 
     sp.setdefault("arch_bowing_coeff", {})["heng"] = round(arch, 4)
     st = sp.setdefault("style_tokens", {})
@@ -1597,6 +1627,7 @@ def compile_multistage_style_program(
         "target_ink_density": round(ink_density, 4),
         "recommended_builder_ink_target": rec_ink_target,
         "recommended_chamfer_max": rec_chamfer_max,
+        "brush_archetype": brush_archetype,
         "target_aspect_ratio": round(aspect, 4),
         "target_kangjian_deg": round(kangjian, 2),
         "target_thick_thin": round(thick_thin, 3),
@@ -1807,8 +1838,12 @@ def apply_master_calligraphy_calibration(
 
     mp = (style_program.get("multistage_priors") or {}) if isinstance(style_program, dict) else {}
     ink_density = float(mp.get("target_ink_density", 0.20) or 0.20)
-    is_slender = ink_density <= 0.155
-    is_plump = ink_density >= 0.22
+    archetype = str(mp.get("brush_archetype") or "").strip().lower()
+    is_stele_kai = archetype == "stele_kai"
+    is_xiaokai = archetype == "xiaokai"
+    is_wild_cursive = archetype == "wild_cursive"
+    is_slender = (not is_stele_kai and not is_xiaokai and not is_wild_cursive) and (archetype == "shoujin" or ink_density <= 0.155)
+    is_plump = (not is_stele_kai and not is_xiaokai and not is_wild_cursive) and (archetype == "dongpo" or ink_density >= 0.22)
 
     eff_sx = float(aspect_scale_x)
     eff_sy = float(aspect_scale_y)
@@ -1819,6 +1854,12 @@ def apply_master_calligraphy_calibration(
         raw_kj = float(mp.get("target_kangjian_deg", -4.0) or -4.0)
         if is_slender:
             kangjian_shear_deg = max(-9.2, min(2.0, raw_kj * 0.85))
+        elif is_stele_kai:
+            kangjian_shear_deg = max(-6.5, min(1.0, raw_kj * 0.82))
+        elif is_xiaokai:
+            kangjian_shear_deg = max(-4.5, min(1.0, raw_kj * 0.72))
+        elif is_wild_cursive:
+            kangjian_shear_deg = max(-4.0, min(2.0, raw_kj * 0.65))
         elif is_plump:
             kangjian_shear_deg = max(-4.0, min(1.5, raw_kj * 0.78))
         else:
@@ -1888,6 +1929,35 @@ def apply_master_calligraphy_calibration(
             if len(strokes) >= 10:
                 eff_sx = min(0.96, eff_sx * 1.04)
                 eff_sy = 1.04
+        elif is_stele_kai and raw_aspect > 0.84:
+            # Ouyang Xun Jiuchenggong: tall, erect, dignified Tang-stele posture
+            eff_sx = max(0.84, min(0.92, 0.87 / raw_aspect))
+        elif is_xiaokai and raw_aspect < 1.04 and len(strokes) >= 4:
+            # Zhong Shaojing Lingfei: graceful, slightly broad & airy Tang small-regular posture
+            eff_sx = min(1.06, max(1.01, 1.02 / max(0.80, raw_aspect)))
+            if h_raw >= 700.0:
+                eff_sy = 0.95
+        elif is_wild_cursive:
+            # Fu Shan wild cursive (宁拙毋巧、大小参差、倾侧跌宕):
+            # Preserve organic size contrast (small nimble connectors vs bold expansive anchors)
+            # and expressive axis tilt rather than Kai-style uniform centering.
+            ch_val = str(g.get("char") or "")
+            h_seed = sum((idx + 1) * ord(c) for idx, c in enumerate(ch_val)) * 2654435761
+            u_size = ((h_seed >> 8) & 0xFFFF) / 65535.0   # [0, 1]
+            u_tilt = ((h_seed >> 16) & 0xFFFF) / 65535.0  # [0, 1]
+            u_asp = ((h_seed >> 4) & 0xFF) / 255.0        # [0, 1]
+            n_st = len(strokes)
+            if n_st <= 4:
+                org_scale = 0.78 + 0.16 * u_size   # compact nimble 0.78..0.94
+            elif n_st <= 8:
+                org_scale = 0.88 + 0.24 * u_size   # expressive mid 0.88..1.12
+            else:
+                org_scale = 0.96 + 0.20 * u_size   # bold anchor 0.96..1.16
+            asp_jitter = 0.92 + 0.20 * u_asp       # natural wide/tall sway 0.92..1.12
+            eff_sx = org_scale * asp_jitter
+            eff_sy = org_scale / math.sqrt(asp_jitter)
+            # Override kangjian_shear_deg with organic alternating Fu Shan axis tilt (-8.5°..+8.5°)
+            kangjian_shear_deg = -8.5 + 17.0 * u_tilt
         elif is_plump and raw_aspect < 0.98 and len(strokes) >= 4:
             # Su Shi Dongpo: grounded, slightly broad-settled posture
             eff_sx = min(1.07, max(1.02, 0.99 / max(0.75, raw_aspect)))
@@ -1898,10 +1968,27 @@ def apply_master_calligraphy_calibration(
         eff_sy = 1.0
     cx, cy = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
 
+    rot_cos, rot_sin, shift_x, shift_y = 1.0, 0.0, 0.0, 0.0
+    if is_wild_cursive:
+        ch_val = str(g.get("char") or "")
+        h_rot = sum((idx + 3) * ord(c) for idx, c in enumerate(ch_val)) * 2246822519
+        u_rot = ((h_rot >> 8) & 0xFFFF) / 65535.0
+        u_sx = ((h_rot >> 16) & 0xFF) / 255.0
+        u_sy = ((h_rot >> 24) & 0xFF) / 255.0
+        rot_rad = math.radians(-7.0 + 14.0 * u_rot)
+        rot_cos = math.cos(rot_rad)
+        rot_sin = math.sin(rot_rad)
+        shift_x = -22.0 + 44.0 * u_sx
+        shift_y = -22.0 + 44.0 * u_sy
+
     def _xform_xy(x: float, y: float) -> tuple[float, float]:
         dx = (x - cx) * eff_sx
-        dy = (y - cy) * eff_sy
-        return cx + dx, cy + dy + dx * tan_kj
+        dy = (y - cy) * eff_sy + dx * tan_kj
+        if rot_sin != 0.0:
+            rx = dx * rot_cos - dy * rot_sin
+            ry = dx * rot_sin + dy * rot_cos
+            return cx + rx + shift_x, cy + ry + shift_y
+        return cx + dx, cy + dy
 
     def _resample_poly_lr(
         pts: list[list[float]],
@@ -2033,6 +2120,21 @@ def apply_master_calligraphy_calibration(
                     ext = min(16.0, vlen * 0.18)
                     pts[-1][0] = round(pts[-1][0] + (vx / vlen) * ext, 2)
                     pts[-1][1] = round(pts[-1][1] + (vy / vlen) * ext, 2)
+        elif is_stele_kai:
+            # Ouyang Xun crisp square-chiseled stele shoulder (方折)
+            for ci, turn_deg, in_dx, out_dy in corners:
+                if in_dx > 0.45 and out_dy > 0.45:
+                    lift = min(11.0, 5.0 + (turn_deg - 40.0) * 0.12)
+                    pts[ci][0] = round(pts[ci][0] + lift * 0.72, 2)
+                    pts[ci][1] = round(pts[ci][1] - lift * 0.55, 2)
+        elif is_xiaokai:
+            # Zhong Shaojing nimble gentle arch on long horizontals
+            if kind == "heng" and len(pts) >= 7 and chord_len >= 180.0 and abs(chord_dx) > 2.2 * abs(chord_dy) and not corners:
+                arch_amp = min(10.0, chord_len * 0.018)
+                n_p = len(pts)
+                for i in range(1, n_p - 1):
+                    t = i / (n_p - 1)
+                    pts[i][1] = round(pts[i][1] - arch_amp * math.sin(math.pi * t), 2)
         elif is_plump:
             if kind == "heng" and len(pts) >= 7 and chord_len >= 170.0 and abs(chord_dx) > 2.0 * abs(chord_dy) and not corners:
                 arch_amp = min(16.0, chord_len * 0.026)
@@ -2168,6 +2270,114 @@ def apply_master_calligraphy_calibration(
                             mod = 1.02 + 0.06 * math.sin(((t - 0.20) / 0.64) * math.pi)
                         else:
                             mod = max(0.78, 1.02 - 0.24 * ((t - 0.84) / 0.16))
+                    for ci in corner_map:
+                        dist_c = abs(i - ci)
+                        if dist_c == 0:
+                            mod = max(mod, 1.18)
+                        elif dist_c == 1:
+                            mod = max(mod, 1.08)
+                elif is_stele_kai:
+                    # Grounded in authentic Ouyang Xun Jiuchenggong 54 r(s) profiles: 方峻险绝
+                    if kind == "heng" and not corners:
+                        if t <= 0.14:
+                            mod = 1.38
+                        elif t <= 0.78:
+                            mod = 0.84
+                        elif t <= 0.93:
+                            mod = 1.26
+                        else:
+                            mod = 0.96
+                    elif kind == "shu":
+                        if t <= 0.14:
+                            mod = 1.28
+                        elif t <= 0.80:
+                            mod = 0.94
+                        else:
+                            mod = max(0.42, 0.94 - 0.52 * ((t - 0.80) / 0.20))
+                    elif kind in ("pie", "ti"):
+                        if t <= 0.16:
+                            mod = 1.24
+                        elif t <= 0.68:
+                            mod = 0.94 - 0.24 * ((t - 0.16) / 0.52)
+                        else:
+                            mod = max(0.38, 0.70 - 0.32 * ((t - 0.68) / 0.32))
+                    elif kind == "na":
+                        if t <= 0.24:
+                            mod = 0.70
+                        elif t <= 0.74:
+                            mod = 0.70 + 0.78 * ((t - 0.24) / 0.50)
+                        elif t <= 0.88:
+                            mod = 1.48
+                        else:
+                            mod = max(0.36, 1.48 - 1.12 * ((t - 0.88) / 0.12))
+                    else:
+                        if t <= 0.14:
+                            mod = 1.16
+                        elif t >= 0.86:
+                            mod = max(0.42, 0.96 - 0.54 * ((t - 0.86) / 0.14))
+                        else:
+                            mod = 0.90
+                    for ci in corner_map:
+                        dist_c = abs(i - ci)
+                        if dist_c == 0:
+                            mod = max(mod, 1.44)
+                        elif dist_c == 1:
+                            mod = max(mod, 1.14)
+                elif is_xiaokai:
+                    # Grounded in Zhong Shaojing Lingfei Jing: 清秀灵动、露锋轻盈
+                    if kind == "heng" and not corners:
+                        if t <= 0.10:
+                            mod = 0.74 + 0.36 * (t / 0.10)
+                        elif t <= 0.80:
+                            mod = 0.72
+                        elif t <= 0.93:
+                            mod = 1.14
+                        else:
+                            mod = 0.72
+                    elif kind == "shu":
+                        if t <= 0.12:
+                            mod = 1.14
+                        elif t <= 0.78:
+                            mod = 0.82
+                        else:
+                            mod = max(0.36, 0.82 - 0.46 * ((t - 0.78) / 0.22))
+                    elif kind in ("pie", "ti"):
+                        if t <= 0.14:
+                            mod = 1.16
+                        elif t <= 0.66:
+                            mod = 0.82 - 0.26 * ((t - 0.14) / 0.52)
+                        else:
+                            mod = max(0.28, 0.56 - 0.28 * ((t - 0.66) / 0.34))
+                    elif kind == "na":
+                        if t <= 0.22:
+                            mod = 0.58
+                        elif t <= 0.74:
+                            mod = 0.58 + 0.76 * ((t - 0.22) / 0.52)
+                        elif t <= 0.88:
+                            mod = 1.34
+                        else:
+                            mod = max(0.28, 1.34 - 1.06 * ((t - 0.88) / 0.12))
+                    else:
+                        if t <= 0.12:
+                            mod = 1.06
+                        elif t >= 0.86:
+                            mod = max(0.34, 0.80 - 0.46 * ((t - 0.86) / 0.14))
+                        else:
+                            mod = 0.78
+                    for ci in corner_map:
+                        dist_c = abs(i - ci)
+                        if dist_c == 0:
+                            mod = max(mod, 1.24)
+                        elif dist_c == 1:
+                            mod = max(mod, 1.06)
+                elif is_wild_cursive:
+                    # Grounded in authentic cursive Shupu & Fu Shan rhythm: 宁拙毋巧、连绵纵逸
+                    if t <= 0.16:
+                        mod = 0.76 + 0.28 * (t / 0.16)
+                    elif t <= 0.84:
+                        mod = 0.92 + 0.18 * math.sin(((t - 0.16) / 0.68) * math.pi)
+                    else:
+                        mod = max(0.76, 1.02 - 0.24 * ((t - 0.84) / 0.16))
                     for ci in corner_map:
                         dist_c = abs(i - ci)
                         if dist_c == 0:

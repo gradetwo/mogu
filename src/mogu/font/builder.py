@@ -2406,28 +2406,64 @@ def build_ttf_font(
                 warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
             return best_contours, best_ratio, warning
 
-        # Opt-in multistage calibration path
+        # Opt-in multistage calibration path (archetype-aware)
         n_strokes = len((cand.get("ir") or {}).get("strokes") or [])
-        slender = _ms_ink_target < 0.19
+        _mp = (style_program.get("multistage_priors") or {}) if isinstance(style_program, dict) else {}
+        _arch = str(_mp.get("brush_archetype") or "").strip().lower()
+        is_wild_cursive = _arch == "wild_cursive"
+        is_kai_uniform = _arch in ("stele_kai", "xiaokai")
+        ultra_slender = (_arch == "shoujin") or (not is_kai_uniform and not is_wild_cursive and _ms_ink_target <= 0.095)
+        slender = ultra_slender or (not is_kai_uniform and not is_wild_cursive and _ms_ink_target < 0.19)
+
         glyph_target = _ms_ink_target
-        if 1 <= n_strokes <= 4:
-            glyph_target *= (0.60 + 0.085 * n_strokes) if slender else (0.56 + 0.095 * n_strokes)
-        elif slender and n_strokes >= 14:
-            # Dense multi-stroke slender glyphs (e.g. 癫/薇/羲/鬟) need slightly more total em-ink
-            # so individual iron-wire strokes stay continuous instead of shattering into speckles.
-            glyph_target *= min(1.38, 1.0 + 0.040 * (n_strokes - 13))
-        elif not slender and n_strokes >= 9:
-            glyph_target *= max(0.84, 1.0 - 0.022 * (n_strokes - 8))
-        tol = 0.022 if slender else _INK_NORM_TOLERANCE
-        if slender and n_strokes >= 14:
-            fmin = 0.46
+        if is_wild_cursive:
+            # Fu Shan wild cursive: preserve natural light/heavy ink drama (浓淡枯润),
+            # never flatten glyphs into Kai-like uniformity, while capping extreme dense mud.
+            if 1 <= n_strokes <= 3:
+                glyph_target *= (0.58 + 0.10 * n_strokes)
+            elif n_strokes >= 13:
+                glyph_target *= max(0.80, 1.0 - 0.022 * (n_strokes - 12))
+            tol = 0.058
+            fmin, fmax = 0.60, 1.24
+            bb_cap = 0.385
+        elif is_kai_uniform:
+            # Jiuchenggong & Lingfei Kai: monotonic line-level optical grayness harmony.
+            # Prevent 5-7 stroke chars (e.g. 记/旦/充/宁/六/年) from inflating into chubby strokes,
+            # while keeping 12-24 stroke glyphs evenly balanced with 8-11 stroke neighbors.
+            if 1 <= n_strokes <= 4:
+                glyph_target *= (0.58 + 0.068 * n_strokes)   # 0.65..0.85
+            elif 5 <= n_strokes <= 7:
+                glyph_target *= (0.86 + 0.032 * (n_strokes - 4))  # 0.89..0.96
+            elif n_strokes >= 14:
+                glyph_target *= max(0.93, 1.0 - 0.008 * (n_strokes - 13))
+            tol = 0.011
+            fmin = 0.36
+            if n_strokes <= 4:
+                fmax = 1.12
+            elif n_strokes <= 7:
+                fmax = 1.16
+            else:
+                fmax = 1.36
+            bb_cap = 0.265 if _arch == "xiaokai" else 0.310
         else:
-            fmin = 0.34 if slender else 0.45
-        if 1 <= n_strokes <= 3:
-            fmax = 1.18 if slender else 1.22
-        else:
-            fmax = 1.45 if slender else 1.38
-        bb_cap = 0.285 if slender else 0.385
+            if 1 <= n_strokes <= 4:
+                glyph_target *= (0.60 + 0.085 * n_strokes) if slender else (0.56 + 0.095 * n_strokes)
+            elif ultra_slender and n_strokes >= 14:
+                # Dense multi-stroke Shoujin glyphs (e.g. 癫/薇/羲/鬟) need slightly more total em-ink
+                # so individual iron-wire strokes stay continuous instead of shattering into speckles.
+                glyph_target *= min(1.38, 1.0 + 0.040 * (n_strokes - 13))
+            elif not slender and n_strokes >= 9:
+                glyph_target *= max(0.84, 1.0 - 0.022 * (n_strokes - 8))
+            tol = 0.022 if slender else _INK_NORM_TOLERANCE
+            if ultra_slender and n_strokes >= 14:
+                fmin = 0.46
+            else:
+                fmin = 0.34 if slender else 0.45
+            if 1 <= n_strokes <= 3:
+                fmax = 1.18 if slender else 1.22
+            else:
+                fmax = 1.45 if slender else 1.38
+            bb_cap = 0.285 if slender else 0.385
         best_contours = ctrs
         best_ratio = ratio
         best_bb = _contour_tight_bbox_ink_ratio(ctrs, float(upm))

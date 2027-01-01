@@ -462,3 +462,68 @@ def test_normalize_glyph_optical_box_lifts_compact_6dof_without_disturbing_norma
     out_n = normalize_glyph_optical_box(normal_ir)
     xs_n = [p[0] for st in out_n["strokes"] for p in st["centerline_em"]]
     assert abs((max(xs_n) - min(xs_n)) - 720.0) < 1e-3  # untouched
+
+
+def test_three_new_flagship_master_profiles_and_archetype_calibration():
+    """Verify Jiuchenggong (stele_kai), Lingfei (xiaokai), and Fushan (wild_cursive) presets & stroke DNA."""
+    from mogu.compose.style_program import (
+        apply_master_calligraphy_calibration,
+        compile_multistage_style_program,
+        resolve_master_build_profile,
+    )
+
+    p_ou = resolve_master_build_profile("jiuchenggong_oukai")
+    assert p_ou["brush_archetype"] == "stele_kai"
+    assert abs(p_ou["recommended_builder_ink_target"] - 0.142) < 1e-6
+    assert abs(p_ou["recommended_chamfer_max"] - 1.35) < 1e-6
+
+    p_lf = resolve_master_build_profile("lingfei_xiaokai")
+    assert p_lf["brush_archetype"] == "xiaokai"
+    assert abs(p_lf["recommended_builder_ink_target"] - 0.110) < 1e-6
+    assert abs(p_lf["recommended_chamfer_max"] - 1.35) < 1e-6
+
+    p_fs = resolve_master_build_profile("fushan_cursive")
+    assert p_fs["brush_archetype"] == "wild_cursive"
+    assert abs(p_fs["recommended_builder_ink_target"] - 0.190) < 1e-6
+    assert abs(p_fs["recommended_chamfer_max"] - 1.70) < 1e-6
+
+    sample_ir = {
+        "char": "十",
+        "strokes": [
+            {
+                "kind": "heng",
+                "centerline_em": [[160.0, 480.0], [500.0, 480.0], [840.0, 480.0]],
+                "widths_em": [28.0, 28.0, 28.0],
+            },
+            {
+                "kind": "shu",
+                "centerline_em": [[500.0, 160.0], [500.0, 500.0], [500.0, 840.0]],
+                "widths_em": [30.0, 30.0, 30.0],
+            },
+        ],
+    }
+
+    base_sp = {"script": "kai", "metrics": {}}
+    results = {}
+    for mid, sc in [
+        ("jiuchenggong_oukai", "kai"),
+        ("lingfei_xiaokai", "kai"),
+        ("fushan_cursive", "cursive"),
+    ]:
+        _, prog = compile_multistage_style_program(
+            base_sp,
+            {"master_id": mid, "glyph_count": 500, "confidence": 0.95, "macro_metrics": {}},
+            master_id=mid,
+            script=sc,
+        )
+        cal = apply_master_calligraphy_calibration(sample_ir, prog, width_scale=1.0)
+        results[mid] = cal
+        assert len(cal["strokes"]) == 2
+        for st in cal["strokes"]:
+            assert all(w > 0 for w in st["widths_em"])
+
+    # Stele kai should have heavier square entry on heng than xiaokai
+    ou_heng = results["jiuchenggong_oukai"]["strokes"][0]["widths_em"]
+    lf_heng = results["lingfei_xiaokai"]["strokes"][0]["widths_em"]
+    assert ou_heng[0] > ou_heng[len(ou_heng) // 2]
+    assert max(lf_heng) < max(ou_heng) * 1.15
