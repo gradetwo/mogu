@@ -1775,9 +1775,9 @@ def apply_master_calligraphy_calibration(
     # Auto-align unseen glyph proportions to authentic master posture when caller leaves aspect scales at 1.0
     raw_aspect = w_raw / max(1.0, h_raw)
     if eff_sx == 1.0 and eff_sy == 1.0 and len(strokes) >= 3:
-        if is_slender and raw_aspect > 0.86:
-            # Zhao Ji Shoujin: slender, tall-proportioned posture (qianziwen mean aspect ~0.91-0.93)
-            eff_sx = max(0.89, min(0.95, 0.90 / raw_aspect))
+        if is_slender and raw_aspect > 0.84:
+            # Zhao Ji Shoujin: tall, aristocratic slender posture
+            eff_sx = max(0.85, min(0.93, 0.87 / raw_aspect))
         elif is_plump and raw_aspect < 0.98 and len(strokes) >= 4:
             # Su Shi Dongpo: grounded, slightly broad-settled posture
             eff_sx = min(1.07, max(1.02, 0.99 / max(0.75, raw_aspect)))
@@ -1881,17 +1881,48 @@ def apply_master_calligraphy_calibration(
         chord_dy = pts[-1][1] - pts[0][1]
         chord_len = math.hypot(chord_dx, chord_dy)
 
+        # Detect terminal silver-hook (银钩) geometrically or by stroke kind
+        hook_corner_idx: int | None = None
+        if is_slender and len(pts) >= 6:
+            tail_corners = [c for c in corners if c[0] >= int(len(pts) * 0.64)]
+            if tail_corners:
+                last_ci, last_turn, _in_dx, last_out_dy = tail_corners[-1]
+                # Acute flick (upward/inward hook or explicit gou/zhe_gou)
+                if "gou" in kind or last_out_dy < -0.15 or last_turn >= 58.0:
+                    hook_corner_idx = last_ci
+            elif "gou" in kind:
+                hook_corner_idx = max(1, len(pts) - 3)
+
         if is_slender:
             if kind == "heng" and len(pts) >= 7 and chord_len >= 150.0 and chord_dx > 0 and not corners:
-                # Authentic Zhao Ji exit downward pause hook (收笔回顿)
-                pts[-2][1] = round(pts[-2][1] + min(18.0, chord_len * 0.036), 2)
-                pts[-1][1] = round(pts[-1][1] + min(12.0, chord_len * 0.024), 2)
+                # Authentic Zhao Ji oblique entry tick (兰叶起笔) + crisp exit downward pause (收笔回顿)
+                pts[0][1] = round(pts[0][1] - min(6.0, chord_len * 0.013), 2)
+                pts[-2][1] = round(pts[-2][1] + min(15.0, chord_len * 0.030), 2)
+                pts[-1][1] = round(pts[-1][1] + min(10.0, chord_len * 0.020), 2)
+            elif kind in ("pie", "na") and len(pts) >= 6 and chord_len >= 240.0 and not corners:
+                # Authentic Zhao Ji graceful sweeping tail extension (长撇长捺舒展)
+                tx = pts[-1][0] - pts[-2][0]
+                ty = pts[-1][1] - pts[-2][1]
+                tlen = math.hypot(tx, ty)
+                if tlen > 1e-3:
+                    ext = min(22.0, chord_len * 0.055)
+                    pts[-1][0] = round(pts[-1][0] + (tx / tlen) * ext, 2)
+                    pts[-1][1] = round(pts[-1][1] + (ty / tlen) * ext, 2)
             for ci, turn_deg, in_dx, out_dy in corners:
-                if in_dx > 0.42 and out_dy > 0.42:
+                if in_dx > 0.40 and out_dy > 0.40:
                     # Authentic Zhao Ji raised bamboo-joint shoulder (竹节折肩)
-                    lift = min(20.0, 9.0 + (turn_deg - 38.0) * 0.20)
+                    lift = min(22.0, 10.0 + (turn_deg - 36.0) * 0.22)
                     pts[ci][0] = round(pts[ci][0] + lift * 0.88, 2)
-                    pts[ci][1] = round(pts[ci][1] - lift * 0.76, 2)
+                    pts[ci][1] = round(pts[ci][1] - lift * 0.78, 2)
+            if hook_corner_idx is not None and hook_corner_idx < len(pts) - 1:
+                # Sharpen silver-hook flick (银钩出锋) slightly along outgoing vector
+                vx = pts[-1][0] - pts[hook_corner_idx][0]
+                vy = pts[-1][1] - pts[hook_corner_idx][1]
+                vlen = math.hypot(vx, vy)
+                if 14.0 <= vlen <= 180.0 and vy < 0:
+                    ext = min(16.0, vlen * 0.18)
+                    pts[-1][0] = round(pts[-1][0] + (vx / vlen) * ext, 2)
+                    pts[-1][1] = round(pts[-1][1] + (vy / vlen) * ext, 2)
         elif is_plump:
             if kind == "heng" and len(pts) >= 7 and chord_len >= 170.0 and abs(chord_dx) > 2.0 * abs(chord_dy) and not corners:
                 arch_amp = min(16.0, chord_len * 0.026)
@@ -1909,54 +1940,81 @@ def apply_master_calligraphy_calibration(
             for i in range(n):
                 t = i / max(1, n - 1)
                 if is_slender:
-                    # Calibrated to authentic Qianziwen DNA: razor-thin waist + sharp entry/exit pause knots
+                    # Grounded in authentic Zhao Ji Qianziwen r(s) profiles: 铁画银钩 (compact knots, taut wire, needle tips)
                     if kind in ("pie", "ti"):
-                        if t <= 0.14:
-                            mod = 1.38
-                        elif t <= 0.65:
-                            mod = 0.70 - 0.24 * ((t - 0.14) / 0.51)
+                        if t <= 0.10:
+                            mod = 1.32
+                        elif t <= 0.58:
+                            mod = 0.50 - 0.18 * ((t - 0.10) / 0.48)
                         else:
-                            mod = max(0.28, 0.46 - 0.18 * ((t - 0.65) / 0.35))
+                            mod = max(0.16, 0.32 - 0.16 * ((t - 0.58) / 0.42))
                     elif kind == "na":
-                        if t <= 0.22:
-                            mod = 0.56
+                        if t <= 0.24:
+                            mod = 0.38
                         elif t <= 0.74:
-                            mod = 0.56 + 0.68 * ((t - 0.22) / 0.52)
-                        elif t <= 0.89:
-                            mod = 1.62
+                            mod = 0.38 + 0.72 * ((t - 0.24) / 0.50)
+                        elif t <= 0.87:
+                            mod = 1.38
                         else:
-                            mod = 0.34
-                    elif kind == "shu":
-                        if t <= 0.14:
-                            mod = 1.42
-                        elif t <= 0.82:
-                            mod = 0.62
+                            mod = max(0.16, 1.38 - 1.22 * ((t - 0.87) / 0.13))
+                    elif kind == "dian":
+                        if t <= 0.20:
+                            mod = 0.30
+                        elif t <= 0.84:
+                            mod = 0.30 + 0.86 * ((t - 0.20) / 0.64)
                         else:
-                            mod = 1.22 if t <= 0.92 else 0.58
-                    elif kind == "heng" and not corners:
-                        if t <= 0.06:
-                            mod = 0.72
-                        elif t <= 0.16:
-                            mod = 1.32
+                            mod = 0.58
+                    elif kind == "shu" and hook_corner_idx is None:
+                        if t <= 0.09:
+                            mod = 1.46
+                        elif t <= 0.18:
+                            mod = 1.46 - 1.00 * ((t - 0.09) / 0.09)
                         elif t <= 0.78:
-                            mod = 0.56
-                        elif t <= 0.94:
-                            mod = 1.76
+                            mod = 0.46
+                        elif chord_len >= 220.0:
+                            # Authentic Zhao Ji 悬针竖 needle-sharp exit (Qianziwen r_end/r_mid=0.30)
+                            mod = max(0.16, 0.46 - 0.30 * ((t - 0.78) / 0.22))
                         else:
-                            mod = 0.82
-                    else:
-                        if t <= 0.12:
-                            mod = 1.32
-                        elif t >= 0.88:
-                            mod = 1.48 if t <= 0.95 else 0.68
+                            mod = 0.46 - 0.08 * ((t - 0.78) / 0.22)
+                    elif kind == "heng" and not corners:
+                        # Authentic Zhao Ji 铁画: compact sharp entry + long razor-thin waist + compact exit pause (1.42x)
+                        if t <= 0.08:
+                            mod = 1.40
+                        elif t <= 0.16:
+                            mod = 1.40 - 0.98 * ((t - 0.08) / 0.08)
+                        elif t <= 0.84:
+                            mod = 0.42
+                        elif t <= 0.94:
+                            mod = 1.44
                         else:
                             mod = 0.62
+                    elif hook_corner_idx is not None:
+                        # Authentic Zhao Ji 银钩: taut wire shaft -> crisp heel knot -> razor-sharp hook tip
+                        t_hook = hook_corner_idx / max(1, n - 1)
+                        if t <= 0.09:
+                            mod = 1.34
+                        elif i < hook_corner_idx:
+                            mod = 0.44
+                        elif i == hook_corner_idx:
+                            mod = 1.46
+                        else:
+                            u = (t - t_hook) / max(1e-3, 1.0 - t_hook)
+                            mod = max(0.16, 1.02 - 0.86 * u)
+                    else:
+                        if t <= 0.09:
+                            mod = 1.30
+                        elif t >= 0.88:
+                            mod = max(0.24, 0.56 - 0.32 * ((t - 0.88) / 0.12))
+                        else:
+                            mod = 0.46
                     for ci in corner_map:
+                        if hook_corner_idx is not None and ci == hook_corner_idx:
+                            continue
                         dist_c = abs(i - ci)
                         if dist_c == 0:
-                            mod = max(mod, 1.82)
+                            mod = max(mod, 1.62)
                         elif dist_c == 1:
-                            mod = max(mod, 1.30)
+                            mod = max(mod, 1.02)
                 elif is_plump:
                     # Calibrated to authentic Hanshi Tie DNA: nimble light entry, meaty press-lift contrast
                     if kind == "heng" and not corners:

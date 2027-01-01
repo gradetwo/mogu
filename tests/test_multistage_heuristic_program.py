@@ -278,3 +278,39 @@ def test_builder_contour_tight_bbox_ink_ratio_and_opt_in_ink_target():
     sq = [[(100.0, 100.0), (300.0, 100.0), (300.0, 300.0), (100.0, 300.0)]]
     assert abs(_contour_tight_bbox_ink_ratio(sq, 1000.0) - 1.0) < 1e-6
     assert _contour_tight_bbox_ink_ratio([], 1000.0) == 0.0
+
+
+def test_shoujin_iron_wire_and_silver_hook_tips():
+    """Authentic Zhao Ji iron-wire & silver-hook calibration must taper long shu and gou tips sharply."""
+    from mogu.compose.style_program import apply_master_calligraphy_calibration
+
+    prog = {"multistage_priors": {"target_ink_density": 0.125, "target_kangjian_deg": -10.5}}
+    ir = {
+        "char": "永",
+        "strokes": [
+            {
+                "kind": "shu",
+                "centerline_em": [[500.0, 120.0 + i * 70.0] for i in range(11)],
+                "width_left_em": [20.0] * 11,
+                "width_right_em": [20.0] * 11,
+            },
+            {
+                "kind": "zhe_gou",
+                "centerline_em": [
+                    [300.0, 200.0], [450.0, 200.0], [600.0, 200.0],
+                    [600.0, 360.0], [600.0, 520.0], [600.0, 680.0],
+                    [600.0, 780.0], [540.0, 740.0], [490.0, 700.0],
+                ],
+                "width_left_em": [20.0] * 9,
+                "width_right_em": [20.0] * 9,
+            },
+        ],
+    }
+    out = apply_master_calligraphy_calibration(ir, prog, width_scale=1.0)
+    shu_w = out["strokes"][0]["width_left_em"]
+    gou_w = out["strokes"][1]["width_left_em"]
+    # Long shu must have crisp entry > mid waist > needle-sharp exit
+    assert shu_w[0] > shu_w[5] > shu_w[-1], f"Unexpected shu profile: {shu_w}"
+    assert shu_w[-1] <= shu_w[5] * 0.55, f"Long shu exit not needle-sharp: {shu_w}"
+    # Silver hook must taper sharply at tip
+    assert gou_w[-1] <= max(gou_w) * 0.35, f"Silver hook tip not razor-sharp: {gou_w}"

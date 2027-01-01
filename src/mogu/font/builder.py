@@ -1515,7 +1515,7 @@ def _script_flavor_canonical_ir(
             for key in ("widths_em", "width_left_em", "width_right_em"):
                 arr = st.get(key)
                 if isinstance(arr, list) and len(arr) == n:
-                    st2[key] = [round(max(12.0, float(w) * float(f)), 2) for w, f in zip(arr, factors)]
+                    st2[key] = [round(max(4.5 if sc == "shoujin" else 12.0, float(w) * float(f)), 2) for w, f in zip(arr, factors)]
                     scaled_any = True
             wmean = st.get("width_mean_em")
             if wmean is not None:
@@ -2343,7 +2343,7 @@ def build_ttf_font(
             ):
                 try:
                     _ms_ink_target = max(
-                        0.08,
+                        0.065,
                         min(0.32, float(_ms_priors["recommended_builder_ink_target"])),
                     )
                     break
@@ -2402,13 +2402,13 @@ def build_ttf_font(
             glyph_target *= (0.60 + 0.085 * n_strokes) if slender else (0.56 + 0.095 * n_strokes)
         elif not slender and n_strokes >= 9:
             glyph_target *= max(0.84, 1.0 - 0.022 * (n_strokes - 8))
-        tol = 0.025 if slender else _INK_NORM_TOLERANCE
-        fmin = 0.45
+        tol = 0.022 if slender else _INK_NORM_TOLERANCE
+        fmin = 0.34 if slender else 0.45
         if 1 <= n_strokes <= 3:
-            fmax = 1.22
+            fmax = 1.18 if slender else 1.22
         else:
-            fmax = 1.55 if slender else 1.38
-        bb_cap = 0.385
+            fmax = 1.45 if slender else 1.38
+        bb_cap = 0.285 if slender else 0.385
         best_contours = ctrs
         best_ratio = ratio
         best_bb = _contour_tight_bbox_ink_ratio(ctrs, float(upm))
