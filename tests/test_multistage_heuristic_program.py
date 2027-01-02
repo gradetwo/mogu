@@ -948,3 +948,32 @@ def test_outline_pinhole_and_sliver_hygiene_strips_cracks_keeps_real_counters() 
     crack_b = [(100.0, 151.0), (500.0, 151.0), (500.0, 200.0), (100.0, 200.0)]
     ctrs, _ = union_and_validate_polygons([crack_a, crack_b, bar_b, bar_l, bar_r], cleanup_radius=0.0, upm=1000.0)
     assert len(ctrs) == 2  # outer + 200x200 real counter; 2px crack dropped
+
+
+def test_vertical_bracket_and_semicolon_clreq_layout() -> None:
+    """CLREQ / GB/T 15834 vertical brackets cap width <= 0.72 em, tuck open/close, and cap ；/： height."""
+    from mogu.font.builder import _rotate_contours_for_vertical
+
+    upm = 1000
+    # Tall horizontal bracket (w=360, h=940 -> after 90° CW rotation raw width would be 940 em)
+    horiz_bracket = [[(320.0, 30.0), (680.0, 30.0), (680.0, 970.0), (320.0, 970.0)]]
+
+    v_open = _rotate_contours_for_vertical(horiz_bracket, upm, src_cp=0x300A)  # 《
+    open_xs = [p[0] for ring in v_open for p in ring]
+    open_ys = [p[1] for ring in v_open for p in ring]
+    assert max(open_xs) - min(open_xs) <= 720.1
+    assert abs(max(open_ys) - 900.0) <= 1.0  # tucked to lower half (IR y-down)
+
+    v_close = _rotate_contours_for_vertical(horiz_bracket, upm, src_cp=0x300B)  # 》
+    close_xs = [p[0] for ring in v_close for p in ring]
+    close_ys = [p[1] for ring in v_close for p in ring]
+    assert max(close_xs) - min(close_xs) <= 720.1
+    assert abs(min(close_ys) - 100.0) <= 1.0  # tucked to upper half (IR y-down)
+    assert (min(open_ys) + max(open_ys)) / 2.0 > (min(close_ys) + max(close_ys)) / 2.0
+
+    # Tall horizontal semicolon (h=800 -> upright centered and capped at <= 560 em)
+    tall_semi = [[(440.0, 100.0), (560.0, 100.0), (560.0, 900.0), (440.0, 900.0)]]
+    v_semi = _rotate_contours_for_vertical(tall_semi, upm, src_cp=0xFF1B)  # ；
+    semi_ys = [p[1] for ring in v_semi for p in ring]
+    assert max(semi_ys) - min(semi_ys) <= 560.1
+    assert abs((min(semi_ys) + max(semi_ys)) / 2.0 - 500.0) <= 1.0

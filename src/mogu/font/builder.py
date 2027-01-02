@@ -491,6 +491,15 @@ _VERTICAL_FORM_PAIRS: tuple[tuple[int, int], ...] = (
 _VERTICAL_UPRIGHT_UPPER_RIGHT: frozenset[int] = frozenset({0xFF0C, 0x3001, 0x3002})
 # CJK punctuation that stays upright and centered in vertical typesetting (never rotated sideways)
 _VERTICAL_UPRIGHT_CENTERED: frozenset[int] = frozenset({0xFF1A, 0xFF1B, 0xFF01, 0xFF1F})
+# Vertical opening/closing brackets: scale to match calligraphic column width (~0.72 em)
+# and tuck opening brackets into the lower half (hugging the following char) and closing
+# brackets into the upper half (hugging the preceding char), per W3C CLREQ / GB/T 15834.
+_VERTICAL_OPEN_BRACKETS: frozenset[int] = frozenset({
+    0xFF08, 0xFF3B, 0xFF5B, 0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014,
+})
+_VERTICAL_CLOSE_BRACKETS: frozenset[int] = frozenset({
+    0xFF09, 0xFF3D, 0xFF5D, 0x3009, 0x300B, 0x300D, 0x300F, 0x3011, 0x3015,
+})
 
 
 def _rotate_contours_for_vertical(
@@ -499,9 +508,12 @@ def _rotate_contours_for_vertical(
     """Derive a typographically accurate vertical presentation form in IR y-down coordinates.
 
     - Commas / ideographic stops (，、。): stay upright, shifted to upper-right quadrant.
-    - Colons / semicolons / exclamation / question (：；！？): stay upright, centered.
-    - Brackets, quotes, dashes, ellipsis (（）「」『』《》【】—―…): rotate 90° clockwise
-      around the em-box center: (x, y) -> (c - (y - c), c + (x - c)) in y-down space.
+    - Colons / semicolons / exclamation / question (：；！？): stay upright, centered
+      (compact vertical cap for ：/； so they never tower over surrounding characters).
+    - Opening/closing brackets (（）「」『』《》〈〉【】〔〕［］｛｝): rotate 90° CW,
+      harmonize width to <= 0.72 em, and tuck opening brackets toward the bottom half
+      (y_max = 0.90 em) and closing brackets toward the top half (y_min = 0.10 em).
+    - Dashes / ellipsis / tilde / hyphen (—―…～－): rotate 90° CW centered on column axis.
     """
     if not contours:
         return []
@@ -523,23 +535,56 @@ def _rotate_contours_for_vertical(
             for ring in contours
         ]
     if src_cp in _VERTICAL_UPRIGHT_CENTERED:
-        dx, dy = c - cx, c - cy
+        h = max(1.0, max(ys) - min(ys))
+        scale = min(1.0, (upm * 0.56) / h) if src_cp in (0xFF1A, 0xFF1B) else 1.0
         return [
-            [(max(0.0, min(float(upm), x + dx)), max(0.0, min(float(upm), y + dy))) for x, y in ring]
+            [
+                (
+                    max(0.0, min(float(upm), c + (x - cx) * scale)),
+                    max(0.0, min(float(upm), c + (y - cy) * scale)),
+                )
+                for x, y in ring
+            ]
             for ring in contours
         ]
 
-    # Rotate 90 degrees clockwise in IR y-down space around (cx, cy), then center in em box
+    # Rotate 90 degrees clockwise in IR y-down space around (cx, cy)
     bleed = 4.0 if src_cp in (0x2014, 0x2015) else 0.0
-    out: list[list[tuple[float, float]]] = []
-    for ring in contours:
-        nr = []
-        for x, y in ring:
-            rx = c - (y - cy)
-            ry = c + (x - cx)
-            nr.append((max(-bleed, min(float(upm) + bleed, rx)), max(-bleed, min(float(upm) + bleed, ry))))
-        out.append(nr)
-    return out
+    rot: list[list[tuple[float, float]]] = [
+        [(c - (y - cy), c + (x - cx)) for x, y in ring]
+        for ring in contours
+    ]
+    if src_cp in _VERTICAL_OPEN_BRACKETS or src_cp in _VERTICAL_CLOSE_BRACKETS:
+        rpts = [pt for ring in rot for pt in ring]
+        rxs = [p[0] for p in rpts]
+        rys = [p[1] for p in rpts]
+        rw = max(1.0, max(rxs) - min(rxs))
+        rcx = 0.5 * (min(rxs) + max(rxs))
+        rcy = 0.5 * (min(rys) + max(rys))
+        scale = min(1.0, (upm * 0.72) / rw)
+        scaled = [
+            [(c + (x - rcx) * scale, c + (y - rcy) * scale) for x, y in ring]
+            for ring in rot
+        ]
+        s_ys = [p[1] for ring in scaled for p in ring]
+        if src_cp in _VERTICAL_OPEN_BRACKETS:
+            # Tuck opening bracket toward bottom of em-box (hugging following character)
+            dy = (upm * 0.90) - max(s_ys)
+        else:
+            # Tuck closing bracket toward top of em-box (hugging preceding character)
+            dy = (upm * 0.10) - min(s_ys)
+        return [
+            [(max(0.0, min(float(upm), x)), max(0.0, min(float(upm), y + dy))) for x, y in ring]
+            for ring in scaled
+        ]
+
+    return [
+        [
+            (max(-bleed, min(float(upm) + bleed, rx)), max(-bleed, min(float(upm) + bleed, ry)))
+            for rx, ry in ring
+        ]
+        for ring in rot
+    ]
 
 
 def _load_basic_glyphs() -> dict[str, Any]:
@@ -794,8 +839,8 @@ def _build_vertical_gsub_features(
                 trim_r = max(0, min(440, (upm_val - int(glyf_tbl[g].xMax)) - 80))
                 if trim_r >= 60:
                     palt_rules.append(f"    pos {g} <0 0 -{trim_r} 0>;")
-        _vert_open = ("uniFE3D", "uniFE35", "uniFE3B", "uniFE41", "uniFE43", "uniFE39")
-        _vert_close = ("uniFE3E", "uniFE36", "uniFE3C", "uniFE42", "uniFE44", "uniFE3A", "uniFE10", "uniFE11", "uniFE12")
+        _vert_open = ("uniFE3D", "uniFE3F", "uniFE35", "uniFE3B", "uniFE41", "uniFE43", "uniFE39")
+        _vert_close = ("uniFE3E", "uniFE40", "uniFE36", "uniFE3C", "uniFE42", "uniFE44", "uniFE3A", "uniFE10", "uniFE11", "uniFE12")
         for g in _vert_open:
             if g in present and g in glyf_tbl and getattr(glyf_tbl[g], "numberOfContours", 0) > 0:
                 tsb = asc_val - int(glyf_tbl[g].yMax)
