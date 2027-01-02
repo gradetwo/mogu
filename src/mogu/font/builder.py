@@ -1250,10 +1250,8 @@ def harmonize_kai_stroke_weight_outliers(
                 poly = Polygon(pts)
                 if not poly.is_valid:
                     fixed = make_valid(poly)
-                    sub_polys = list(fixed.geoms) if hasattr(fixed, "geoms") else [fixed]
-                    for sp in sub_polys:
-                        if sp.geom_type == "Polygon" and not sp.is_empty and sp.area > 1.0:
-                            rings.append((pts, sp.area, sp))
+                    for sp in extract_polygons(fixed, min_area=1.0):
+                        rings.append((pts, sp.area, sp))
                 elif not poly.is_empty and poly.area > 1.0:
                     rings.append((pts, poly.area, poly))
         if not rings:
@@ -1280,15 +1278,15 @@ def harmonize_kai_stroke_weight_outliers(
             new_geom = geom.buffer(delta, join_style=2, mitre_limit=3.0, quad_segs=6)
             if new_geom.is_empty:
                 continue
-            polys = list(new_geom.geoms) if hasattr(new_geom, "geoms") else [new_geom]
-            kept = [p.simplify(0.8, preserve_topology=True) for p in polys if p.geom_type == "Polygon" and p.area >= 80.0]
+            polys = extract_polygons(new_geom, min_area=80.0)
+            kept = [p.simplify(0.8, preserve_topology=True) for p in polys]
             if not kept:
                 continue
             merged = unary_union(kept)
             if merged.area > geom.area * 1.65:
                 new_geom = geom.buffer(delta * 0.55, join_style=2, mitre_limit=3.0, quad_segs=6)
-                polys = list(new_geom.geoms) if hasattr(new_geom, "geoms") else [new_geom]
-                kept = [p.simplify(0.8, preserve_topology=True) for p in polys if p.geom_type == "Polygon" and p.area >= 80.0]
+                polys = extract_polygons(new_geom, min_area=80.0)
+                kept = [p.simplify(0.8, preserve_topology=True) for p in polys]
                 if not kept:
                     continue
         elif sw > max_sw:
@@ -1304,11 +1302,11 @@ def harmonize_kai_stroke_weight_outliers(
             if thick_seed.is_empty:
                 continue
             opened_thick = thick_seed.buffer(r_protect + 1.2, join_style=1, quad_segs=8)
-            orig_polys = list(geom.geoms) if hasattr(geom, "geoms") else [geom]
-            orig_n = sum(1 for p in orig_polys if p.geom_type == "Polygon" and p.area >= 80.0)
+            orig_polys = extract_polygons(geom, min_area=80.0)
+            orig_n = len(orig_polys)
             raw_thin = geom.difference(opened_thick)
-            thin_list = list(raw_thin.geoms) if hasattr(raw_thin, "geoms") else ([raw_thin] if not raw_thin.is_empty else [])
-            thin_parts = unary_union([p for p in thin_list if p.geom_type == "Polygon" and p.area >= 60.0])
+            thin_list = extract_polygons(raw_thin, min_area=60.0)
+            thin_parts = unary_union(thin_list) if thin_list else Polygon()
 
             best_kept: list[Any] | None = None
             step = 1.5
@@ -1318,8 +1316,8 @@ def harmonize_kai_stroke_weight_outliers(
                 cand = unary_union([slim_core, thin_parts]) if not thin_parts.is_empty else slim_core
                 if cand.is_empty:
                     break
-                c_polys = list(cand.geoms) if hasattr(cand, "geoms") else [cand]
-                c_kept = [p.simplify(0.8, preserve_topology=True) for p in c_polys if p.geom_type == "Polygon" and p.area >= 80.0]
+                c_polys = extract_polygons(cand, min_area=80.0)
+                c_kept = [p.simplify(0.8, preserve_topology=True) for p in c_polys]
                 if not c_kept or len(c_kept) != orig_n:
                     break
                 c_merged = unary_union(c_kept)
@@ -1456,8 +1454,8 @@ def harmonize_non_cjk_stroke_weight(
             continue
 
         orig_y_min = float(gl.yMin)
-        orig_polys = list(geom.geoms) if hasattr(geom, "geoms") else [geom]
-        orig_n = sum(1 for p in orig_polys if p.geom_type == "Polygon" and p.area >= 40.0)
+        orig_polys = extract_polygons(geom, min_area=40.0)
+        orig_n = len(orig_polys)
         best_kept = None
         step = 1.5
         cum = step
@@ -1465,8 +1463,8 @@ def harmonize_non_cjk_stroke_weight(
             cand = geom.buffer(-cum, join_style=2, mitre_limit=3.0, quad_segs=6)
             if cand.is_empty:
                 break
-            c_polys = list(cand.geoms) if hasattr(cand, "geoms") else [cand]
-            c_kept = [p.simplify(0.6, preserve_topology=True) for p in c_polys if p.geom_type == "Polygon" and p.area >= 40.0]
+            c_polys = extract_polygons(cand, min_area=40.0)
+            c_kept = [p.simplify(0.6, preserve_topology=True) for p in c_polys]
             if not c_kept or len(c_kept) != orig_n:
                 break
             c_merged = unary_union(c_kept)
@@ -1522,9 +1520,17 @@ def harmonize_non_cjk_stroke_weight(
     return {"ascii_trimmed": ascii_trimmed, "punct_trimmed": punct_trimmed}
 
 
+_MINIMAL_STROKE_CJK = frozenset(
+    "一二乙丨丶丿乛乚十丁七八九人入几刀力匕卜厂又了乃刁乜儿匚卩厶"
+    "三上下干工土士大寸小山川千万丈也于亡凡丸义之么丫夕久尸弓己已巳"
+    "巾幺广弋才女子口氵亻刂冫冖讠阝廴凵冂勹犭扌艹纟钅饣辶彳忄灬亠宀"
+)
+
+
 def audit_font_visual_harmony(
     tt: Any,
     style_key: str,
+    source_tt: Any = None,
 ) -> dict[str, Any]:
     """Shift-left visual harmony QA gate across TrueType winding, bounds, and stroke-weight balance."""
     from shapely.geometry import Polygon
@@ -1534,11 +1540,15 @@ def audit_font_visual_harmony(
     bad_outer = 0
     bad_hole = 0
     oob = 0
+    empty_cjk = 0
     cjk_sws: list[tuple[str, float]] = []
+    cjk_areas: list[tuple[str, float]] = []
+    cjk_area_map: dict[int, float] = {}
 
-    def _geom_and_winding(gname: str) -> tuple[Any, bool, bool]:
-        gl = glyf[gname]
-        coords, end_pts, _ = gl.getCoordinates(glyf)
+    def _geom_and_winding(gname: str, target_glyf: Any = None) -> tuple[Any, bool, bool]:
+        g_tbl = glyf if target_glyf is None else target_glyf
+        gl = g_tbl[gname]
+        coords, end_pts, _ = gl.getCoordinates(g_tbl)
         rings = []
         start = 0
         for ep in end_pts:
@@ -1549,8 +1559,8 @@ def audit_font_visual_harmony(
                 p = Polygon(pts)
                 if not p.is_valid:
                     p = p.buffer(0)
-                if not p.is_empty and p.area > 1.0:
-                    rings.append((a2 * 0.5, p.area, p))
+                for sp in extract_polygons(p, min_area=1.0):
+                    rings.append((a2 * 0.5, sp.area, sp))
         rings.sort(key=lambda r: -r[1])
         geom = None
         bo = bh = False
@@ -1573,6 +1583,7 @@ def audit_font_visual_harmony(
             continue
         gl = glyf[gname]
         if getattr(gl, "numberOfContours", 0) <= 0:
+            empty_cjk += 1
             continue
         if gl.yMin < -120 or gl.yMax > 880 or gl.xMin < 0 or gl.xMax > 1000:
             oob += 1
@@ -1582,13 +1593,43 @@ def audit_font_visual_harmony(
         if bh:
             bad_hole += 1
         if geom is not None and not geom.is_empty and geom.length > 1.0:
-            cjk_sws.append((chr(cp), 2.0 * geom.area / geom.length))
+            ch = chr(cp)
+            cjk_sws.append((ch, 2.0 * geom.area / geom.length))
+            cjk_areas.append((ch, geom.area))
+            cjk_area_map[cp] = geom.area
 
     cjk_sws.sort(key=lambda x: x[1])
+    cjk_areas.sort(key=lambda x: x[1])
     med = cjk_sws[len(cjk_sws) // 2][1] if cjk_sws else 1.0
+    med_area = cjk_areas[len(cjk_areas) // 2][1] if cjk_areas else 0.0
     is_kai = style_key in _KAI_STROKE_WEIGHT_GUARD
     heavy = [(c, round(s, 1)) for c, s in cjk_sws if s > med * 1.42] if is_kai else []
     thin = [(c, round(s, 1)) for c, s in cjk_sws if s < med * 0.58] if is_kai else []
+
+    # Low-ink / collapsed-body guard (catches missing strokes or GeometryCollection drops)
+    low_ink_floor = max(14000.0, med_area * 0.14) if med_area > 0 else 0.0
+    low_ink = [
+        (c, round(a))
+        for c, a in cjk_areas
+        if a < low_ink_floor and c not in _MINIMAL_STROKE_CJK
+    ]
+
+    # Optional source-retention guard when source_tt is supplied
+    source_drops: list[tuple[str, float]] = []
+    if source_tt is not None:
+        src_cmap = source_tt.getBestCmap() or {}
+        src_glyf = source_tt["glyf"]
+        min_ret = 0.28 if style_key == "xuanhe_shoujin" else (0.34 if is_kai else 0.52)
+        for cp, out_area in cjk_area_map.items():
+            sg = src_cmap.get(cp)
+            if not sg or getattr(src_glyf[sg], "numberOfContours", 0) <= 0:
+                continue
+            s_geom, _, _ = _geom_and_winding(sg, src_glyf)
+            if s_geom is not None and not s_geom.is_empty and s_geom.area >= 30000.0:
+                ratio = out_area / s_geom.area
+                if ratio < min_ret:
+                    source_drops.append((chr(cp), round(ratio, 2)))
+        source_drops.sort(key=lambda x: x[1])
 
     asc_sws = []
     for ch in "0123456789AHMXYagm":
@@ -1599,7 +1640,15 @@ def audit_font_visual_harmony(
                 asc_sws.append(2.0 * g.area / g.length)
     ascii_ratio = (sum(asc_sws) / len(asc_sws) / med) if asc_sws else 1.0
 
-    passed = (bad_outer == 0 and bad_hole == 0 and oob == 0 and len(thin) == 0)
+    passed = (
+        bad_outer == 0
+        and bad_hole == 0
+        and oob == 0
+        and empty_cjk == 0
+        and len(thin) == 0
+        and len(low_ink) == 0
+        and len(source_drops) == 0
+    )
     if is_kai:
         passed = passed and (len(heavy) <= max(5, int(len(cjk_sws) * 0.005))) and (ascii_ratio <= 1.50)
 
@@ -1608,9 +1657,15 @@ def audit_font_visual_harmony(
         "bad_outer_winding": bad_outer,
         "bad_hole_winding": bad_hole,
         "out_of_bounds": oob,
+        "empty_cjk_glyphs": empty_cjk,
         "cjk_median_sw": round(med, 1),
+        "cjk_median_area": round(med_area),
         "kai_heavy_outliers": len(heavy),
         "kai_thin_outliers": len(thin),
+        "low_ink_outliers": len(low_ink),
+        "worst_low_ink": low_ink[:8],
+        "source_area_drop_outliers": len(source_drops),
+        "worst_source_drops": source_drops[:8],
         "worst_heavy": heavy[-6:][::-1],
         "ascii_to_cjk_sw_ratio": round(ascii_ratio, 2),
     }
@@ -5550,6 +5605,21 @@ def build_ttf_font(
     )
 
 
+def extract_polygons(geom: Any, min_area: float = 0.0) -> list[Any]:
+    """Recursively extract all valid Polygon objects from Polygon/MultiPolygon/GeometryCollection."""
+    if geom is None or geom.is_empty:
+        return []
+    gt = getattr(geom, "geom_type", "")
+    if gt == "Polygon":
+        return [geom] if geom.area > min_area else []
+    if gt in ("MultiPolygon", "GeometryCollection") or hasattr(geom, "geoms"):
+        out: list[Any] = []
+        for sub in geom.geoms:
+            out.extend(extract_polygons(sub, min_area=min_area))
+        return out
+    return []
+
+
 def heal_stroke_pinholes(
     geom: Any,
     min_hole_area: float = 380.0,
@@ -5559,11 +5629,9 @@ def heal_stroke_pinholes(
     from shapely.geometry import Polygon
     from shapely.ops import unary_union
 
-    polys = list(geom.geoms) if hasattr(geom, "geoms") else [geom]
+    polys = extract_polygons(geom, min_area=15.0)
     cleaned = []
     for p in polys:
-        if p.geom_type != "Polygon" or p.is_empty or p.area < 15.0:
-            continue
         kept_holes = []
         for interior in p.interiors:
             hp = Polygon(interior)
@@ -5593,8 +5661,7 @@ def slim_geometry_zero_dead_zone(
     from shapely.validation import make_valid
 
     healed = heal_stroke_pinholes(geom, min_hole_area=min_hole_area, min_hole_sw=min_hole_sw)
-    orig_polys = list(healed.geoms) if hasattr(healed, "geoms") else [healed]
-    orig_polys = [p for p in orig_polys if p.geom_type == "Polygon" and p.area >= 15.0]
+    orig_polys = extract_polygons(healed, min_area=15.0)
     if not orig_polys:
         return healed
 
@@ -5611,8 +5678,7 @@ def slim_geometry_zero_dead_zone(
             if opened.is_empty:
                 break
             raw_thin = cur.difference(opened)
-            t_list = list(raw_thin.geoms) if hasattr(raw_thin, "geoms") else [raw_thin]
-            t_list = [q for q in t_list if q.geom_type == "Polygon" and q.area >= 45.0]
+            t_list = extract_polygons(raw_thin, min_area=45.0)
             thin_guard = unary_union(t_list) if t_list else None
             trim = min(max_step, 0.45 * (sw_c - target_sw))
             if trim < 1.2:
@@ -5627,8 +5693,7 @@ def slim_geometry_zero_dead_zone(
                     cand = make_valid(eroded)
             except Exception:
                 break
-            c_list = list(cand.geoms) if hasattr(cand, "geoms") else [cand]
-            c_list = [q for q in c_list if q.geom_type == "Polygon" and q.area >= 20.0]
+            c_list = extract_polygons(cand, min_area=20.0)
             if not c_list:
                 break
             cur = unary_union(c_list)

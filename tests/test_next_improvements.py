@@ -782,3 +782,45 @@ def test_slim_geometry_zero_dead_zone_preserves_medium_stroke_attached_to_thick_
     sw_before = 2.0 * g.area / g.length
     sw_after = 2.0 * slimmed.area / slimmed.length
     assert sw_after < sw_before * 0.65
+
+
+def test_extract_polygons_flattens_nested_geometry_collection():
+    from shapely.geometry import GeometryCollection, LineString, MultiPolygon, box
+    from mogu.font.builder import extract_polygons
+
+    p1 = box(0, 0, 100, 100)
+    p2 = box(200, 0, 320, 120)
+    tiny = box(400, 0, 400.5, 0.5)
+    nested = GeometryCollection([MultiPolygon([p1, p2]), LineString([(0, 0), (50, 50)]), tiny])
+    out = extract_polygons(nested, min_area=1.0)
+    assert len(out) == 2
+    assert round(sum(g.area for g in out)) == round(p1.area + p2.area)
+
+
+def test_audit_font_visual_harmony_catches_collapsed_low_ink_glyph(tmp_path: Path):
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.ttLib import TTFont
+    from mogu.config import load_config
+    from mogu.font.builder import audit_font_visual_harmony, build_ttf_font
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    chars = ["家", "着", "后", "否", "被", "速"]
+    irs = [make_sample_ir(char=ch, glyph_id=f"p/w/{ord(ch):x}/0", master="p") for ch in chars]
+    res = build_ttf_font(cfg, master_id="p", glyph_irs=irs, build_id="b_low_ink_gate", charset="".join(chars))
+    tt = TTFont(str(res.ttf_path))
+    # Replace '着' with a collapsed 50x50 speck (area=2500 << 14000)
+    gname = tt.getBestCmap()[ord("着")]
+    pen = TTGlyphPen(tt.getGlyphSet())
+    pen.moveTo((450, 450))
+    pen.lineTo((450, 500))
+    pen.lineTo((500, 500))
+    pen.lineTo((500, 450))
+    pen.closePath()
+    g = pen.glyph()
+    g.recalcBounds(tt["glyf"])
+    tt["glyf"][gname] = g
+    report = audit_font_visual_harmony(tt, "dongpo_running")
+    assert report["low_ink_outliers"] >= 1
+    assert any(ch == "着" for ch, _ in report["worst_low_ink"])
+    assert report["passed"] is False
