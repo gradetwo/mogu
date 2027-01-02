@@ -54,7 +54,7 @@ def _sample_style_pack() -> dict:
                     "chord_angle_deg": stat,
                     "nib_angle_deg": {**stat, "median": 43.0, "identified_rate": 0.9},
                     "nib_ar": {**stat, "median": 0.55, "identified_rate": 0.8},
-                    "entry_style": {"exposed_tip": 0.7, "hidden_tip": 0.3},
+                    "entry_style": {"lufeng": 0.7, "cangfeng": 0.3},
                     "exit_style": {"return_tip": 0.8},
                     "corner_style": {"round": 0.6},
                     "edge_mode": {"zhongfeng": 0.9},
@@ -131,7 +131,7 @@ def test_style_pack_conversion_and_request_contract(tmp_path: Path) -> None:
     assert heng["chord_angle_deg"]["median"] == 0.5
     assert heng["arc_chord_ratio"]["sample_count"] == 0
     assert heng["thick_thin_ratio"]["sample_count"] == 0
-    assert heng["dominant_entry_style"] == "exposed_tip"
+    assert heng["dominant_entry_style"] == "lufeng"
     assert "0" in y_sp["slot_distributions"]
     assert y_sp["slot_distributions"]["0"]["width_ratio"]["median"] == 0.3
     assert y_sp["created_at"] is None and y_sp["input_files"] == []

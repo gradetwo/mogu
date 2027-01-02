@@ -116,7 +116,7 @@ def test_font_build_emits_vertical_gsub_and_synthesizes_alternate(tmp_cfg: MoguC
     manifest = json.loads(res.manifest_path.read_text(encoding="utf-8"))
     caps = manifest["capabilities"]
     assert caps["vertical_gsub_supported"] is True
-    assert caps["vertical_gsub_features"] == ["vert", "vrt2"]
+    assert {"vert", "vrt2"}.issubset(set(caps["vertical_gsub_features"]))
     assert caps["vertical_gsub_substitutions"] >= 1
     tt = TTFont(str(res.ttf_path))
     order = tt.getGlyphOrder()
@@ -606,7 +606,7 @@ def test_vertical_specimen_renders_true_vertical_punctuation_without_libraqm(tmp
             "widths": [110.0, 110.0],
         }
     ]
-    res = build_ttf_font(cfg, master_id="v", glyph_irs=[quote_ir, comma_ir], charset="「，", build_id="b_vert_vis")
+    res = build_ttf_font(cfg, master_id="v", glyph_irs=[quote_ir, comma_ir], charset="「，", build_id="b_vert_vis", inject_basic_glyphs=False)
 
     # Synthesized vertical presentation forms must be mapped in cmap as well as GSUB vert/vrt2.
     tt = TTFont(str(res.ttf_path))

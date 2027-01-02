@@ -248,7 +248,7 @@ class YanshiFitRunner:
 
         def _listed_as_subcommand(subcmd: str) -> bool:
             import re as _re
-            pat = _re.compile(rf"(?:^|\s){_re.escape(subcmd)}(?:\s|$)")
+            pat = _re.compile(rf"(?:^|[\s|<\[]){_re.escape(subcmd)}(?:$|[\s|>\],])")
             return any(pat.search(ln) for ln in root_lines_clean)
 
         caps = {
@@ -302,7 +302,7 @@ class YanshiFitRunner:
             # Legacy single-mode binaries ignore unknown positional subcommands when
             # `--help` is passed and simply echo root help with exit code 0.
             sub_norm = sub_text.strip()
-            if root_norm and sub_norm == root_norm and not _listed_as_subcommand(subcmd):
+            if rc_sub == 0 and root_norm and sub_norm == root_norm and not _listed_as_subcommand(subcmd):
                 caps[key] = False
                 continue
             if rc_sub == 0 and ("--image" in sub_text or "--request" in sub_text):

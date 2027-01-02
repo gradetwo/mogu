@@ -847,3 +847,70 @@ def test_basic_punctuation_wires_real_vertical_gsub_mappings(tmp_path):
         g = cmap.get(ord(ch))
         assert g in vert_subs and vert_subs[g] != g, f"Missing real vert mapping for '{ch}'"
     tt.close()
+
+
+def test_os2_gb2312_codepage_bit_and_cjk_punctuation_kerning(tmp_path):
+    """Fonts must advertise Simplified Chinese CP936 in OS/2 and emit CLREQ CJK punctuation kerning."""
+    from fontTools.ttLib import TTFont
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+
+    raw_st = canonical_skeleton_strokes("永") or []
+    ir = {
+        "glyph_id": "uni6C38_os2",
+        "char": "永",
+        "script": "kai",
+        "strokes": [
+            {
+                "index": i,
+                "kind": st.get("kind", "heng"),
+                "centerline_em": st.get("centerline_em") or st.get("centerline_mean_em"),
+                "widths_em": [28.0] * len(st.get("centerline_em") or st.get("centerline_mean_em") or []),
+            }
+            for i, st in enumerate(raw_st)
+            if (st.get("centerline_em") or st.get("centerline_mean_em"))
+        ],
+    }
+    cfg = load_config(root_override=tmp_path / "os2_kern")
+    res = build_ttf_font(cfg, master_id="m_6b31ef77bbba_kai", glyph_irs=[ir], build_id="os2k", charset="永", script="kai")
+    tt = TTFont(str(res.ttf_path))
+    os2 = tt["OS/2"]
+    assert bool(os2.ulCodePageRange1 & (1 << 18)), "Missing Simplified Chinese CP936 codepage bit in OS/2"
+    assert bool(os2.ulUnicodeRange2 & (1 << (59 - 32))), "Missing CJK Unified Ideographs bit in OS/2"
+    kern_count = 0
+    for lkp in tt["GPOS"].table.LookupList.Lookup:
+        for st in lkp.SubTable:
+            if hasattr(st, "PairSet"):
+                kern_count += sum(len(ps.PairValueRecord) for ps in st.PairSet)
+    assert kern_count >= 120, f"Expected CLREQ CJK punctuation kerning pairs, got {kern_count}"
+    assert os2.version >= 4, f"Expected OS/2 v4+, got {os2.version}"
+    assert bool(os2.fsSelection & (1 << 7)), "Missing USE_TYPO_METRICS bit in OS/2.fsSelection"
+    assert os2.sCapHeight > 0 and os2.sxHeight > 0, f"Expected positive cap/x heights, got {os2.sCapHeight}/{os2.sxHeight}"
+    # Seamless GB/T 15834 Chinese em-dash (U+2014) centered at CJK optical midline
+    em_dash = tt["glyf"]["uni2014"]
+    em_adv = tt["hmtx"]["uni2014"][0]
+    assert em_adv == 1000 and em_dash.xMin <= 0 and em_dash.xMax >= 1000, (
+        f"Expected seamless full-em U+2014, got adv={em_adv} x=[{em_dash.xMin},{em_dash.xMax}]"
+    )
+    assert 350 <= (em_dash.yMin + em_dash.yMax) / 2.0 <= 410, (
+        f"Expected optically centered U+2014 around y=380, got y=[{em_dash.yMin},{em_dash.yMax}]"
+    )
+    gpos_tags = {r.FeatureTag for r in tt["GPOS"].table.FeatureList.FeatureRecord}
+    assert {"kern", "palt", "vpal", "halt", "vhal"}.issubset(gpos_tags), f"Missing CJK GPOS features: {gpos_tags}"
+    # Ideographic full-width space (U+3000) & NBSP (U+00A0) + vmtx vertical advance parity
+    cmap = tt.getBestCmap() or {}
+    assert 0x3000 in cmap and tt["hmtx"][cmap[0x3000]][0] == 1000
+    assert 0x00A0 in cmap and tt["hmtx"][cmap[0x00A0]][0] == 500
+    for d in "0123456789":
+        assert tt["vmtx"][cmap[ord(d)]][0] == 1000, f"Vertical advance collision on digit {d}"
+    assert os2.panose.bFamilyType == 2 and os2.panose.bWeight in (4, 5)
+    # FontBakery OpenType compliance: fsType=0, underline/strikeout, head flags, GDEF, name ID=16/17
+    assert os2.fsType == 0
+    assert os2.yStrikeoutPosition > 0 and os2.yStrikeoutSize > 0
+    assert tt["post"].underlinePosition < 0 and tt["post"].underlineThickness > 0
+    assert bool(tt["head"].flags & (1 << 3)) and tt["head"].lowestRecPPEM >= 8
+    assert "GDEF" in tt and len(tt["GDEF"].table.GlyphClassDef.classDefs) > 0
+    name_ids = {(r.nameID, r.langID) for r in tt["name"].names if r.platformID == 3}
+    assert (16, 0x0409) in name_ids and (17, 0x0409) in name_ids
+    tt.close()

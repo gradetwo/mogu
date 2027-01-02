@@ -54,7 +54,7 @@ def analyze_ttf_coverage(ttf_path: Path, *, font: TTFont | None = None) -> dict[
         outline_hashes: dict[str, list[str]] = {}
         if glyf is not None:
             for cp, gname in cmap.items():
-                if cp == 0x20:
+                if cp == 0x20 or chr(cp).isspace():
                     continue
                 g = glyf[gname]
                 if g.numberOfContours == 0:
@@ -143,7 +143,7 @@ def detect_near_duplicate_glyphs(
     finally:
         tt.close()
     if chars is None:
-        chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20]
+        chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20 and not chr(cp).isspace()]
     else:
         chars = [ch for ch in chars if ch and len(ch) == 1 and ord(ch) in cmap]
 

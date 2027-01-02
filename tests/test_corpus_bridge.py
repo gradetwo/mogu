@@ -41,11 +41,18 @@ def _seed_stage2(repo: Repository, *, record_id: str, char: str, script: str, ca
            VALUES (?, ?, ?, ?, ?, ?, ?, 0, '2026-01-01T00:00:00Z')""",
         (record_id, source_id, "test/dataset", char, prov, "A", eligible),
     )
-    strokes = [
-        _stroke("heng", [[180.0, 320.0], [420.0, 310.0], [780.0, 290.0]]),
-        _stroke("shu", [[500.0, 260.0], [502.0, 520.0], [495.0, 860.0]]),
-        _stroke("na", [[500.0, 520.0], [650.0, 680.0], [830.0, 820.0]]),
-    ]
+    if char == "大":
+        strokes = [
+            _stroke("heng", [[160.0, 380.0], [500.0, 370.0], [840.0, 360.0]]),
+            _stroke("pie", [[500.0, 180.0], [380.0, 560.0], [180.0, 860.0]]),
+            _stroke("na", [[500.0, 420.0], [660.0, 650.0], [840.0, 860.0]]),
+        ]
+    else:
+        strokes = [
+            _stroke("heng", [[180.0, 320.0], [420.0, 310.0], [780.0, 290.0]]),
+            _stroke("shu", [[500.0, 260.0], [502.0, 520.0], [495.0, 860.0]]),
+            _stroke("na", [[500.0, 520.0], [650.0, 680.0], [830.0, 820.0]]),
+        ]
     blob = zlib.compress(json.dumps(strokes, ensure_ascii=False).encode("utf-8"), 6)
     structural = {"ink_bbox": [180.0, 260.0, 830.0, 860.0], "aspect_ratio": 1.0, "zhonggong_ratio": 0.4}
     prior_log = {"rule_mode": "orthodox_hv_prior", "axis_jitter_after_deg": 2.0, "wobble_after": 4.0}
@@ -99,7 +106,7 @@ def test_stage2_row_to_glyph_ir_fields_and_validation() -> None:
 
 def test_ingest_builds_l1_l2_font_and_is_idempotent(tmp_cfg, tmp_repo) -> None:
     callig = "测试家"
-    for idx, ch in enumerate(("永", "水")):
+    for idx, ch in enumerate(("三", "大")):
         _seed_stage2(
             tmp_repo, record_id=f"rec{idx}00000000", char=ch, script="kai",
             callig=callig, source_id="src_kai",
@@ -140,7 +147,7 @@ def test_ingest_builds_l1_l2_font_and_is_idempotent(tmp_cfg, tmp_repo) -> None:
 
         # Font compilation from the bridged IRs succeeds and produces real outlines.
         irs = [repo_iface.load_ir(r) for r in rows]
-        fres = build_ttf_font(tmp_cfg, master_id=mid, glyph_irs=irs, charset="永水", script="kai")
+        fres = build_ttf_font(tmp_cfg, master_id=mid, glyph_irs=irs, charset="三大", script="kai")
         assert fres.compiled_count == 2 and not fres.failed_glyphs
     finally:
         repo_iface.close()
@@ -168,18 +175,20 @@ def test_font_pipeline_infers_script_from_master_glyphs(tmp_cfg, tmp_repo) -> No
         repo_iface.close()
 
 
-def test_font_pipeline_quarantines_fragmented_glyph_and_rebuilds(tmp_cfg, tmp_repo) -> None:
+def test_font_pipeline_quarantines_fragmented_glyph_and_rebuilds(tmp_cfg, tmp_repo, monkeypatch) -> None:
+    from mogu.stats import canonical_medians as _cm
+    monkeypatch.setattr(_cm, "canonical_skeleton_strokes", lambda *a, **kw: None)
     """A rare fragmented source glyph should be quarantined instead of failing the whole font."""
     callig = "隔离家"
     script = "kai"
     mid = master_key_for(callig, script)
     # Disconnected 20-dot glyph reproduces the Hough-spine fragmentation defect.
     fragmented_strokes = []
-    for gy in range(4):
+    for gy in range(5):
         for gx in range(5):
-            x = 90.0 + gx * 160.0
-            y = 120.0 + gy * 200.0
-            fragmented_strokes.append(_stroke("dian", [[x, y], [x + 16.0, y + 26.0]], r=4.0))
+            x = 80.0 + gx * 185.0
+            y = 80.0 + gy * 185.0
+            fragmented_strokes.append(_stroke("dian", [[x, y], [x + 22.0, y + 28.0]], r=10.0))
     rows = [
         ("quo000000001", "永", [_stroke("heng", [[160., 320.], [500., 310.], [820., 300.]]),
                                   _stroke("shu", [[500., 250.], [500., 520.], [500., 850.]]),
@@ -253,7 +262,7 @@ def test_full_force_ingest_prunes_stale_glyph_rows(tmp_cfg, tmp_repo) -> None:
     )
     repo_iface = Repository(tmp_cfg.paths.db_path, tmp_cfg.paths.os_v2)
     res = ingest_stage2_glyphs(
-        tmp_cfg, repo_iface, scripts=["kai", "running", "cursive", "clerical", "seal"],
+        tmp_cfg, repo_iface, scripts=None,
         force=True, progress=False,
     )
     assert res["persisted"] == 1 and res["glyphs_table_total"] == 1
@@ -277,7 +286,7 @@ def test_full_force_ingest_prunes_stale_glyph_rows(tmp_cfg, tmp_repo) -> None:
     repo_iface.conn.commit()
     assert repo_iface.conn.execute("SELECT COUNT(*) FROM glyphs").fetchone()[0] == 3
     res2 = ingest_stage2_glyphs(
-        tmp_cfg, repo_iface, scripts=["kai", "running", "cursive", "clerical", "seal"],
+        tmp_cfg, repo_iface, scripts=None,
         force=True, progress=False,
     )
     assert res2["pruned_stale"] == 1

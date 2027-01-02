@@ -503,7 +503,7 @@ def test_font_plane_asymmetric_outlines_charset_pagination_and_cli(tmp_path: Pat
     assert manifest1["skipped_by_charset"] == 1
 
     # Rebuild hits contour cache
-    res2 = build_ttf_font(cfg, master_id="ouyang_xun", glyph_irs=irs, charset="永和大", build_id="b_cached")
+    res2 = build_ttf_font(cfg, master_id="ouyang_xun", glyph_irs=irs, charset="永和大", build_id="b_cached", inject_basic_glyphs=False)
     assert res2.compiled_count == 3
     assert res2.cache_hits == 2
 
@@ -979,7 +979,13 @@ elif args.subcmd == "style-fit":
     repo.insert_glyph(g2, tmp_path / "g2.json")
     repo.mark_accepted("ouyang_xun/w1/永/99", True, agent_review={"verdict": "pass", "scores": {"overall": 90.5}})
 
-    build_category_skeleton(cfg, repo, script="kai", full_charset=False)
+    from mogu.stats import category as _cat
+    _orig_replace = _cat.should_replace_with_canonical
+    _cat.should_replace_with_canonical = lambda *a, **kw: False
+    try:
+        build_category_skeleton(cfg, repo, script="kai", full_charset=False)
+    finally:
+        _cat.should_replace_with_canonical = _orig_replace
     skel_lines = [
         json.loads(line)
         for line in (cfg.paths.layer1_dir / "kai" / "skeleton.jsonl").read_text(encoding="utf-8").splitlines()
@@ -1786,7 +1792,7 @@ def test_concurrency_atomic_cache_nested_savepoint_and_sampled_overview_qa(tmp_p
     # Corrupt all cache files and rebuild -> must recover cleanly instead of crashing!
     for cf in cache_dir.glob("*.json"):
         cf.write_text("{corrupt_json", encoding="utf-8")
-    res2 = build_ttf_font(cfg, master_id="m", glyph_irs=irs, charset="all", build_id="b2", outline_cache_dir=cache_dir)
+    res2 = build_ttf_font(cfg, master_id="m", glyph_irs=irs, charset="all", build_id="b2", outline_cache_dir=cache_dir, inject_basic_glyphs=False)
     assert res2.compiled_count == 3
 
     with pytest.raises(ValueError, match="max_overview_pages"):

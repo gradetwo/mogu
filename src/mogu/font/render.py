@@ -106,7 +106,7 @@ def verify_ttf_raster_ink(
     if chars is None:
         tt = TTFont(str(ttf_path))
         cmap = tt.getBestCmap() or {}
-        chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20]
+        chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20 and not chr(cp).isspace()]
         tt.close()
 
     checked = chars if max_check is None else chars[:max_check]
@@ -292,8 +292,8 @@ def render_font_qa_sheets(
     tt = TTFont(str(ttf_path))
     cmap = tt.getBestCmap() or {}
     vert_char_map, vert_alt_cps = _extract_vert_char_map(tt)
-    chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20]
-    base_chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20 and cp not in vert_alt_cps]
+    chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20 and not chr(cp).isspace()]
+    base_chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20 and not chr(cp).isspace() and cp not in vert_alt_cps]
     tt.close()
 
     specimen_chars = base_chars[:max_specimen_chars] if base_chars else (chars[:max_specimen_chars] if chars else ["永"])

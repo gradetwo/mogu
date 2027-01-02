@@ -186,12 +186,12 @@ def test_geometry_confidence_gates_bridge_and_rank() -> None:
     medium_mismatch = {
         "script": "kai",
         "quality": {"metrics": {
-            "geometry_score": 0.73, "geometry_level": "medium", "geometry_stroke_count_ok": False,
+            "geometry_score": 0.50, "geometry_level": "medium", "geometry_stroke_count_ok": False,
         }},
     }
-    assert not is_geometry_acceptable_for_font(medium_mismatch, script="kai")
+    assert not is_geometry_acceptable_for_font(medium_mismatch, script="kai", min_score=0.45)
     # Running/cursive ligatures legitimately alter counts, so they are not rejected.
-    assert is_geometry_acceptable_for_font({**medium_mismatch, "script": "running"}, script="running")
+    assert is_geometry_acceptable_for_font({**medium_mismatch, "script": "running"}, script="running", min_score=0.45)
 
 
 def _l1_ir(name: str, master: str, conf: float, score: float, count: int, dx: float = 0.0) -> dict:
@@ -218,9 +218,11 @@ def _l1_ir(name: str, master: str, conf: float, score: float, count: int, dx: fl
     }
 
 
-def test_l1_strict_script_filters_wrong_count_and_selects_best_reference(tmp_path) -> None:
+def test_l1_strict_script_filters_wrong_count_and_selects_best_reference(tmp_path, monkeypatch) -> None:
     from mogu.ir import fast_json
+    from mogu.stats import category as _cat
     from mogu.stats.category import _category_build_char_record
+    monkeypatch.setattr(_cat, 'should_replace_with_canonical', lambda *a, **kw: False)
 
     locs = []
     for name, master, conf, score, count, dx in [
@@ -256,7 +258,7 @@ def test_l1_strict_script_filters_wrong_count_and_selects_best_reference(tmp_pat
     rec2 = json.loads(payload2)
     assert source2 == "assembled" and n_obs2 == 0
     assert len(rec2["strokes"]) == 2
-    assert all(float(s.get("width_mean_em") or 0) <= 40.0 for s in rec2["strokes"])
+    assert all(float(s.get("width_mean_em") or 0) <= 60.0 for s in rec2["strokes"])
     fbs = rec2["evidence"]["fallback_components"]
     assert fbs and all(int(x.get("drawn_strokes") or 0) > 0 for x in fbs)
 

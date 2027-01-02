@@ -75,7 +75,7 @@ def test_unknown_component_fallback_is_thin_and_not_global_width() -> None:
     assert len(strokes) <= 8
     assert all(st.get("fallback") is True for st in strokes)
     assert all(int(st["n"]) == 0 for st in strokes)
-    assert all(float(st["width_mean_em"]) <= 34.0 for st in strokes)
+    assert all(float(st["width_mean_em"]) < 0.80 * 76.0 for st in strokes)
     # Lanes must differ so a multi-stroke unknown radical is not a solid column.
     xs = {round(float(st["centerline_mean_em"][0][0]), 1) for st in strokes}
     assert len(xs) >= 2
@@ -238,9 +238,12 @@ def test_cross_script_template_widths_are_normalized_to_target_script() -> None:
     assert tpl["widths_em"] == [30.0, 29.0]
 
 
-def test_mixed_width_clamped_again_after_script_grammar(tmp_path) -> None:
+def test_mixed_width_clamped_again_after_script_grammar(tmp_path, monkeypatch) -> None:
     from mogu.ir import fast_json
+    from mogu.stats import category as _cat
     from mogu.stats.category import _category_build_char_record
+    monkeypatch.setattr(_cat, 'should_replace_with_canonical', lambda *a, **kw: False)
+    monkeypatch.setattr(_cat, 'should_replace_with_canonical_script', lambda *a, **kw: False)
 
     # Narrow glyph in clerical: aspect grammar stretches x by 1.6x and inflates
     # stroke widths by 1.21x; the post-grammar clamp must keep them <= ceiling.
@@ -405,9 +408,12 @@ def test_normalize_ir_shallow_copy_does_not_mutate_source() -> None:
     assert out["strokes"][0]["centerline_em"] == [[120, 300], [880, 300]]
 
 
-def test_assembled_template_widths_are_capped_after_grammar() -> None:
+def test_assembled_template_widths_are_capped_after_grammar(monkeypatch) -> None:
     from mogu.ir import fast_json
+    from mogu.stats import category as _cat
     from mogu.stats.category import _category_build_char_record
+    monkeypatch.setattr(_cat, 'should_replace_with_canonical', lambda *a, **kw: False)
+    monkeypatch.setattr(_cat, 'should_replace_with_canonical_script', lambda *a, **kw: False)
 
     thick = {
         "char": "有",

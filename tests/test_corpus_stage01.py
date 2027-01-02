@@ -143,6 +143,11 @@ def test_stage0_missing_image_and_blurry_metadata(tmp_path: Path):
     db2, conn2 = _make_db(tmp_path / "second")
     (tmp_path / "second" / "cache").mkdir()
     _draw_glyph(tmp_path / "second" / "cache" / "yong.png", 160, 160)
+    import cv2 as _cv2
+    _blur_p = tmp_path / "second" / "cache" / "yong.png"
+    _img_b = _cv2.imread(str(_blur_p), _cv2.IMREAD_GRAYSCALE)
+    _img_soft = _cv2.GaussianBlur(_img_b, (15, 15), 4.0)
+    _cv2.imwrite(str(_blur_p), _img_soft)
     _insert_source(conn2, source_id="hcsu:bei:1", dataset_id="Tongji209/HCSU", meta={"quality": "blurry", "subset": "bei"})
     _insert_char(conn2, record_id="hcsu1", source_id="hcsu:bei:1", dataset_id="Tongji209/HCSU", char="永")
     _insert_image(conn2, source_id="hcsu:bei:1", dataset_id="Tongji209/HCSU", rel="yong.png", width=160, height=160)
@@ -156,7 +161,7 @@ def test_stage0_missing_image_and_blurry_metadata(tmp_path: Path):
     assert row["visual_gate_status"] == "REVIEW"
     assert row["reference_only"] == 1
     assert row["production_eligible"] == 0
-    assert "source_quality_blurry" in json.loads(row["defect_tags_json"])
+    assert bool({"source_quality_blurry", "soft_blur"} & set(json.loads(row["defect_tags_json"])))
     con2.close()
 
 

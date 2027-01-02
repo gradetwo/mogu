@@ -63,7 +63,7 @@ def test_stage2_reverse_and_rotate_keep_2_1_micro_fields_consistent():
         "corner_pivots": [{"s_norm": 0.2, "outer_ridge_offset_em": [10.0, 0.0]}],
     })
     rev = _reverse_stroke(st)
-    assert rev["entry_style"] == "huifeng" and rev["exit_style"] == "lufeng"
+    assert rev["entry_style"] == "cangfeng" and rev["exit_style"] == "chufeng"
     assert rev["tips"]["entry_micro"]["protrusion_em"] == 8.0
     assert rev["tips"]["exit_micro"]["protrusion_em"] == 42.0
     assert rev["corner_pivots"][0]["s_norm"] == pytest.approx(0.8)

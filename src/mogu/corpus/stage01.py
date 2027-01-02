@@ -352,7 +352,17 @@ def _select_ink_mask_details(
     if float(mg.max()) - float(mg.min()) < 8.0:
         return mg, np.zeros(mg.shape, dtype=bool), blur, contrast, "flat", {"binarization": "flat"}
     bg_med = _border_background_median(mg)
-    border_pol = "light_ink" if bg_med < 115.0 else ("dark_ink" if bg_med > 150.0 else None)
+    p5_mg, p95_mg = float(np.percentile(mg, 5)), float(np.percentile(mg, 95))
+    # White-on-black stele rubbings have a genuinely dark stone border (bg_med < 70)
+    # or bright carved ink standing strongly above a dark-grey border; aged/laid paper
+    # with tight dark strokes touching the border can have bg_med in 70..115 without
+    # being a light-ink rubbing.
+    if bg_med < 70.0 or (bg_med < 115.0 and (p95_mg - bg_med) > 1.35 * max(1.0, bg_med - p5_mg)):
+        border_pol = "light_ink"
+    elif bg_med > 150.0:
+        border_pol = "dark_ink"
+    else:
+        border_pol = None
     thr_val, _ = cv2.threshold(mg, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     dark = mg <= thr_val
     light = mg > thr_val

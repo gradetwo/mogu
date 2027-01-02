@@ -98,7 +98,7 @@ def _select_chars(ttf_path: Path, chars: Iterable[str] | None, limit: int) -> li
         cmap = tt.getBestCmap() or {}
     finally:
         tt.close()
-    all_chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20]
+    all_chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20 and not chr(cp).isspace()]
     if not all_chars:
         # Never fabricate a sample for an empty font: fitting a missing glyph would
         # produce a bogus score/topology verdict unrelated to the compiled charset.

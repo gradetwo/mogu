@@ -454,6 +454,8 @@ _VERTICAL_FORM_PAIRS: tuple[tuple[int, int], ...] = (
     (0x300F, 0xFE44),  # 』
     (0x3010, 0xFE3B),  # 【
     (0x3011, 0xFE3C),  # 】
+    (0x3014, 0xFE39),  # 〔
+    (0x3015, 0xFE3A),  # 〕
     (0x2014, 0xFE31),  # —
     (0x2015, 0xFE32),  # ―
 )
@@ -501,13 +503,14 @@ def _rotate_contours_for_vertical(
         ]
 
     # Rotate 90 degrees clockwise in IR y-down space around (cx, cy), then center in em box
+    bleed = 4.0 if src_cp in (0x2014, 0x2015) else 0.0
     out: list[list[tuple[float, float]]] = []
     for ring in contours:
         nr = []
         for x, y in ring:
             rx = c - (y - cy)
             ry = c + (x - cx)
-            nr.append((max(0.0, min(float(upm), rx)), max(0.0, min(float(upm), ry))))
+            nr.append((max(-bleed, min(float(upm) + bleed, rx)), max(-bleed, min(float(upm) + bleed, ry))))
         out.append(nr)
     return out
 
@@ -642,9 +645,16 @@ def _inject_basic_glyphs(
             [(float(p[0]), float(p[1])) for p in ring]
             for ring in (spec.get("contours") or [])
         ]
-        ctrs = _adjust_basic_glyph_contours(cp, ctrs)
-        if slender_inset_em > 0.5:
-            ctrs = _thin_basic_glyph_contours(ctrs, slender_inset_em)
+        if cp in (0x2014, 0x2015):
+            # GB/T 15834 seamless 2-em Chinese dash: full-em advance with 4-em overlap bleed
+            # centered at CJK optical midline (y_canvas = upm * 0.5 -> y_tt = ascender - upm * 0.5).
+            half_h = max(16.0, 31.0 - float(slender_inset_em))
+            cy = float(upm) * 0.5
+            ctrs = [[(-4.0, cy - half_h), (float(upm) + 4.0, cy - half_h), (float(upm) + 4.0, cy + half_h), (-4.0, cy + half_h)]]
+        else:
+            ctrs = _adjust_basic_glyph_contours(cp, ctrs)
+            if slender_inset_em > 0.5:
+                ctrs = _thin_basic_glyph_contours(ctrs, slender_inset_em)
         if not ctrs:
             continue
         try:
@@ -653,13 +663,13 @@ def _inject_basic_glyphs(
             continue
         if getattr(ttg, "numberOfContours", 0) <= 0:
             continue
-        adv = int(spec.get("advance") or upm)
+        adv = int(upm) if cp in (0x2014, 0x2015) else int(spec.get("advance") or upm)
         lsb = int(getattr(ttg, "xMin", 0) or 0)
         tsb = int(ascender - int(getattr(ttg, "yMax", ascender) or ascender))
         glyph_order.append(gname)
         glyf_table[gname] = ttg
         hmtx[gname] = (adv, lsb)
-        vmtx[gname] = (adv, tsb)
+        vmtx[gname] = (int(upm), tsb)
         cmap[cp] = gname
         if out_contours is not None:
             out_contours[cp] = ctrs
@@ -699,23 +709,131 @@ def _build_vertical_gsub_features(
         lines.append("feature calt {")
         lines.append("    sub @REPEAT_CHARS @REPEAT_CHARS' by @REPEAT_CHARS_ALT1;")
         lines.append("} calt;")
-    kern_pairs = [
-        ("uni0041", "uni0056", -60), ("uni0041", "uni0059", -40),
-        ("uni0046", "uni0041", -50), ("uni0046", "uni0065", -40),
-        ("uni004C", "uni0054", -60), ("uni0050", "uni0041", -60),
-        ("uni0054", "uni006F", -50), ("uni0056", "uni0041", -70),
-        ("uni0056", "uni0065", -50), ("uni0057", "uni0041", -60),
-        ("uni0059", "uni0061", -40), ("uni0059", "uni006F", -40),
-        ("uni0030", "uni0030", -20),
-    ]
+    kern_map: dict[tuple[str, str], int] = {
+        ("uni0041", "uni0056"): -60, ("uni0041", "uni0059"): -40,
+        ("uni0046", "uni0041"): -50, ("uni0046", "uni0065"): -40,
+        ("uni004C", "uni0054"): -60, ("uni0050", "uni0041"): -60,
+        ("uni0054", "uni006F"): -50, ("uni0056", "uni0041"): -70,
+        ("uni0056", "uni0065"): -50, ("uni0057", "uni0041"): -60,
+        ("uni0059", "uni0061"): -40, ("uni0059", "uni006F"): -40,
+        ("uni0030", "uni0030"): -20,
+    }
+    # CLREQ / GB/T 15834 consecutive CJK punctuation squeezing (avoids double-em gaps)
+    _cjk_stops = ("uni3002", "uniFF0C", "uni3001", "uniFF1A", "uniFF1B", "uniFF01", "uniFF1F")
+    _cjk_open = ("uni201C", "uni2018", "uni300A", "uniFF08", "uni3010", "uni300C", "uni300E")
+    _cjk_close = ("uni201D", "uni2019", "uni300B", "uniFF09", "uni3011", "uni300D", "uni300F")
+    for s in _cjk_stops:
+        for c in ("uni201D", "uni2019"):
+            kern_map[(s, c)] = -450
+        for o in _cjk_open:
+            kern_map[(s, o)] = -360
+    for c in _cjk_close:
+        for s in _cjk_stops:
+            kern_map[(c, s)] = -420
+        for o in _cjk_open:
+            kern_map[(c, o)] = -400
+        for c2 in _cjk_close:
+            kern_map[(c, c2)] = -400
+    for o in _cjk_open:
+        for o2 in _cjk_open:
+            kern_map[(o, o2)] = -360
     present = set(fb.font.getGlyphOrder())
-    valid_kern = [(a, b, v) for a, b, v in kern_pairs if a in present and b in present]
+    cjk_kern_pairs = [
+        (a, b, v) for (a, b), v in kern_map.items()
+        if a in present and b in present and (a in _cjk_stops or a in _cjk_open or a in _cjk_close)
+    ]
+    valid_kern = [(a, b, v) for (a, b), v in kern_map.items() if a in present and b in present]
     if valid_kern:
         lines.append("feature kern {")
         for a, b, v in valid_kern:
             lines.append(f"    pos {a} {b} {v};")
         lines.append("} kern;")
-    if not has_vert and not calt_pairs and not valid_kern:
+    # Geometry-driven OpenType `palt` (proportional horizontal CJK punctuation)
+    # and `vpal` (proportional vertical CJK punctuation) with 80-em optical breathing margin.
+    glyf_tbl = fb.font["glyf"] if "glyf" in fb.font else None
+    upm_val = int(fb.font["head"].unitsPerEm) if "head" in fb.font else 1000
+    asc_val = int(fb.font["hhea"].ascent) if "hhea" in fb.font else 880
+    desc_val = int(fb.font["hhea"].descent) if "hhea" in fb.font else -120
+    palt_rules: list[str] = []
+    vpal_rules: list[str] = []
+    if glyf_tbl is not None:
+        for g in _cjk_open:
+            if g in present and g in glyf_tbl and getattr(glyf_tbl[g], "numberOfContours", 0) > 0:
+                trim_l = max(0, min(420, int(glyf_tbl[g].xMin) - 80))
+                if trim_l >= 60:
+                    palt_rules.append(f"    pos {g} <-{trim_l} 0 -{trim_l} 0>;")
+        for g in (*_cjk_close, *_cjk_stops):
+            if g in present and g in glyf_tbl and getattr(glyf_tbl[g], "numberOfContours", 0) > 0:
+                trim_r = max(0, min(440, (upm_val - int(glyf_tbl[g].xMax)) - 80))
+                if trim_r >= 60:
+                    palt_rules.append(f"    pos {g} <0 0 -{trim_r} 0>;")
+        _vert_open = ("uniFE3D", "uniFE35", "uniFE3B", "uniFE41", "uniFE43", "uniFE39")
+        _vert_close = ("uniFE3E", "uniFE36", "uniFE3C", "uniFE42", "uniFE44", "uniFE3A", "uniFE10", "uniFE11", "uniFE12")
+        for g in _vert_open:
+            if g in present and g in glyf_tbl and getattr(glyf_tbl[g], "numberOfContours", 0) > 0:
+                tsb = asc_val - int(glyf_tbl[g].yMax)
+                trim_t = max(0, min(380, tsb - 80))
+                if trim_t >= 60:
+                    vpal_rules.append(f"    pos {g} <0 {trim_t} 0 -{trim_t}>;")
+        for g in _vert_close:
+            if g in present and g in glyf_tbl and getattr(glyf_tbl[g], "numberOfContours", 0) > 0:
+                bsb = int(glyf_tbl[g].yMin) - desc_val
+                trim_b = max(0, min(380, bsb - 80))
+                if trim_b >= 60:
+                    vpal_rules.append(f"    pos {g} <0 0 0 -{trim_b}>;")
+    halt_rules: list[str] = []
+    vhal_rules: list[str] = []
+    if glyf_tbl is not None:
+        half_em = upm_val // 2
+        for g in _cjk_open:
+            if g in present and g in glyf_tbl and getattr(glyf_tbl[g], "numberOfContours", 0) > 0:
+                if int(glyf_tbl[g].xMin) >= half_em - 40:
+                    halt_rules.append(f"    pos {g} <-{half_em} 0 -{half_em} 0>;")
+        for g in (*_cjk_close, *_cjk_stops):
+            if g in present and g in glyf_tbl and getattr(glyf_tbl[g], "numberOfContours", 0) > 0:
+                if int(glyf_tbl[g].xMax) <= half_em + 40:
+                    halt_rules.append(f"    pos {g} <0 0 -{half_em} 0>;")
+        for g in (*_vert_open, *_vert_close):
+            if g in present and g in glyf_tbl and getattr(glyf_tbl[g], "numberOfContours", 0) > 0:
+                gl = glyf_tbl[g]
+                h = int(gl.yMax) - int(gl.yMin)
+                tsb = asc_val - int(gl.yMax)
+                bsb = int(gl.yMin) - desc_val
+                if bsb >= half_em - 40:
+                    vhal_rules.append(f"    pos {g} <0 0 0 -{half_em}>;")
+                elif tsb >= half_em - 40:
+                    vhal_rules.append(f"    pos {g} <0 {half_em} 0 -{half_em}>;")
+                elif h <= half_em - 20:
+                    dy = max(0, min(half_em, tsb - (half_em - h) // 2))
+                    vhal_rules.append(f"    pos {g} <0 {dy} 0 -{half_em}>;")
+    # Neutralize default CJK punctuation `kern` when `palt` or `halt` is active so HarfBuzz/browsers
+    # (where `kern` is enabled by default) never double-squeeze consecutive punctuation into overlap.
+    cancel_kern_rules = [f"    pos {a} {b} {-v};" for a, b, v in cjk_kern_pairs]
+    if palt_rules:
+        lines.append("feature palt {")
+        lines.extend(palt_rules)
+        if cancel_kern_rules:
+            lines.append("  lookup palt_cancel_cjk_kern {")
+            lines.extend(cancel_kern_rules)
+            lines.append("  } palt_cancel_cjk_kern;")
+        lines.append("} palt;")
+    if vpal_rules:
+        lines.append("feature vpal {")
+        lines.extend(vpal_rules)
+        lines.append("} vpal;")
+    if halt_rules:
+        lines.append("feature halt {")
+        lines.extend(halt_rules)
+        if cancel_kern_rules:
+            lines.append("  lookup halt_cancel_cjk_kern {")
+            lines.extend(cancel_kern_rules)
+            lines.append("  } halt_cancel_cjk_kern;")
+        lines.append("} halt;")
+    if vhal_rules:
+        lines.append("feature vhal {")
+        lines.extend(vhal_rules)
+        lines.append("} vhal;")
+    if not has_vert and not calt_pairs and not valid_kern and not palt_rules and not vpal_rules and not halt_rules and not vhal_rules:
         return []
     addOpenTypeFeaturesFromString(fb.font, "\n".join(lines))
     feats = []
@@ -723,6 +841,14 @@ def _build_vertical_gsub_features(
         feats.extend(["vert", "vrt2"])
     if valid_kern:
         feats.append("kern")
+    if palt_rules:
+        feats.append("palt")
+    if vpal_rules:
+        feats.append("vpal")
+    if halt_rules:
+        feats.append("halt")
+    if vhal_rules:
+        feats.append("vhal")
     return feats
 
 
@@ -2006,6 +2132,7 @@ def build_ttf_font(
     corner_dwell_gain: float = 0.0,
     chisel: Any = None,
     decarve: Any = None,
+    inject_basic_glyphs: bool = True,
 ) -> FontBuildResult:
     """Compile accepted GlyphIR records into a real TTF with vhea/vmtx and manifest.json.
 
@@ -2290,14 +2417,15 @@ def build_ttf_font(
     cache_dir = outline_cache_dir or (cfg.vision.cache_dir.parent / "outline_cache")
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    glyph_order = [".notdef", "space"]
-    cmap: dict[int, str] = {0x20: "space"}
+    glyph_order = [".notdef", "space", "uni3000"]
+    cmap: dict[int, str] = {0x20: "space", 0xA0: "space", 0x3000: "uni3000"}
     glyf_table: dict[str, Any] = {
         ".notdef": _make_notdef_glyph(upm, ascender, descender),
         "space": TTGlyphPen(None).glyph(),
+        "uni3000": TTGlyphPen(None).glyph(),
     }
-    hmtx: dict[str, tuple[int, int]] = {".notdef": (upm, 100), "space": (upm // 2, 0)}
-    vmtx: dict[str, tuple[int, int]] = {".notdef": (upm, ascender), "space": (upm, ascender)}
+    hmtx: dict[str, tuple[int, int]] = {".notdef": (upm, 100), "space": (upm // 2, 0), "uni3000": (upm, 0)}
+    vmtx: dict[str, tuple[int, int]] = {".notdef": (upm, ascender), "space": (upm, ascender), "uni3000": (upm, ascender)}
 
     failed_glyphs: list[dict[str, str]] = []
     skipped_by_charset = 0
@@ -3834,6 +3962,7 @@ def build_ttf_font(
     fb = FontBuilder(upm, isTTF=True)
     calt_pairs: list[tuple[str, str]] = []
     if alt_glyph_irs:
+        _all_primary_ir_hashes = set(chosen_by_cp_hash.values())
         alt_tasks = []
         for alt_ch, alt_ir in alt_glyph_irs.items():
             if not alt_ch or len(alt_ch) != 1:
@@ -3842,8 +3971,13 @@ def build_ttf_font(
             base_gname = cmap.get(cp_alt)
             if not base_gname:
                 continue
-            # An alt variant identical to the primary IR is pure redundancy.
-            if chosen_by_cp_hash.get(cp_alt) and canonical_sha256(alt_ir) == chosen_by_cp_hash.get(cp_alt):
+            # An alt variant identical to the primary IR is pure redundancy; identical to
+            # another character's primary IR is a cross-character outline collision.
+            _alt_ir_hash = canonical_sha256(alt_ir)
+            if chosen_by_cp_hash.get(cp_alt) and _alt_ir_hash == chosen_by_cp_hash.get(cp_alt):
+                continue
+            if _alt_ir_hash in _all_primary_ir_hashes:
+                build_warnings.append(f"alt_global_outline_collision:{alt_ch}")
                 continue
             alt_tasks.append((
                 alt_ch, base_gname, alt_ir,
@@ -3924,11 +4058,15 @@ def build_ttf_font(
     elif _arch_basic == "xiaokai" or (_ms_ink_target is not None and _ms_ink_target <= 0.135):
         _slender_inset_em = 9.0
     _basic_contours: dict[int, list[list[tuple[float, float]]]] = {}
-    basic_glyphs_added = _inject_basic_glyphs(
-        glyph_order, glyf_table, hmtx, vmtx, cmap,
-        ascender=ascender, upm=int(upm),
-        slender_inset_em=_slender_inset_em,
-        out_contours=_basic_contours,
+    basic_glyphs_added = (
+        _inject_basic_glyphs(
+            glyph_order, glyf_table, hmtx, vmtx, cmap,
+            ascender=ascender, upm=int(upm),
+            slender_inset_em=_slender_inset_em,
+            out_contours=_basic_contours,
+        )
+        if inject_basic_glyphs
+        else 0
     )
     # Synthesize vertical presentation forms for injected basic punctuation so
     # GSUB `vert`/`vrt2` actually rotates brackets/dashes/ellipsis and shifts
@@ -3965,7 +4103,7 @@ def build_ttf_font(
             vert_map[src_gname] = dst_gname
             _real_vert_added = True
     # Also wire unencoded vertical quote glyphs (U+2018/2019/201C/201D -> *.vert)
-    for q_cp in (0x2018, 0x2019, 0x201C, 0x201D):
+    for q_cp in (0x2018, 0x2019, 0x201C, 0x201D, 0xFF5E, 0xFF0D):
         src_gname = cmap.get(q_cp)
         src_ctrs = _basic_contours.get(q_cp)
         if not src_gname or not src_ctrs or src_gname in vert_map:
@@ -4037,12 +4175,15 @@ def build_ttf_font(
             "licenseDescription": "MITNC-1.0",
         }
     )
+    _nt = fb.font["name"]
+    _nt.setName(_en_fam, 16, 3, 1, 0x0409)
+    _nt.setName(weight, 17, 3, 1, 0x0409)
     if _zh_fam:
-        _nt = fb.font["name"]
         _nt.setName(_zh_fam, 1, 3, 1, 0x0804)
         _nt.setName(weight, 2, 3, 1, 0x0804)
         _nt.setName(f"{_zh_fam} {weight}", 4, 3, 1, 0x0804)
         _nt.setName(_zh_fam, 16, 3, 1, 0x0804)
+        _nt.setName(weight, 17, 3, 1, 0x0804)
     _WEIGHT_CLASS_MAP = {
         "thin": 100,
         "extralight": 200,
@@ -4065,7 +4206,14 @@ def build_ttf_font(
     win_descent = max(
         [abs(descender)] + [abs(min(0, int(getattr(g, "yMin", descender) or descender))) for g in glyf_table.values() if getattr(g, "numberOfContours", 0) > 0]
     )
+    _h_glyph = glyf_table.get(cmap.get(ord("H"), ""))
+    _x_glyph = glyf_table.get(cmap.get(ord("x"), ""))
+    _cap_height = int(getattr(_h_glyph, "yMax", 0) or 0) if getattr(_h_glyph, "numberOfContours", 0) > 0 else int(round(ascender * 0.82))
+    _x_height = int(getattr(_x_glyph, "yMax", 0) or 0) if getattr(_x_glyph, "numberOfContours", 0) > 0 else int(round(ascender * 0.60))
+    _is_slender = "shoujin" in str(master_id).lower()
+    _rule_thick = 40 if _is_slender else 50
     fb.setupOS2(
+        version=4,
         sTypoAscender=ascender,
         sTypoDescender=descender,
         sTypoLineGap=line_gap,
@@ -4073,19 +4221,54 @@ def build_ttf_font(
         usWinDescent=win_descent,
         usWeightClass=_WEIGHT_CLASS_MAP.get(weight.strip().lower().replace(" ", "").replace("-", ""), 400),
         usWidthClass=5,
+        fsType=0,  # Installable embedding (open-source MITNC-1.0 compliance)
+        yStrikeoutPosition=320,
+        yStrikeoutSize=_rule_thick,
         achVendID="MOGU",
+        fsSelection=(1 << 6) | (1 << 7),  # REGULAR | USE_TYPO_METRICS (cross-platform line height parity)
+        sCapHeight=_cap_height,
+        sxHeight=_x_height,
+        ulCodePageRange1=(1 << 0) | (1 << 18),  # Latin-1 (1252) + Simplified Chinese GB2312 (936)
     )
-    fb.setupPost()
+    try:
+        _pan = fb.font["OS/2"].panose
+        _pan.bFamilyType = 2
+        _pan.bWeight = 4 if _is_slender else 5
+        fb.font["OS/2"].recalcUnicodeRanges(fb.font)
+        fb.font["head"].flags |= 1 << 3  # Force ppem to integer values for crisp CJK rendering
+        fb.font["head"].lowestRecPPEM = 8
+    except Exception:  # noqa: BLE001
+        pass
+    fb.setupPost(underlinePosition=-100, underlineThickness=_rule_thick)
     try:
         from fontTools.ttLib import newTable
+        from fontTools.ttLib.tables import otTables
 
         gasp_tbl = newTable("gasp")
         gasp_tbl.version = 1
         gasp_tbl.gaspRange = {65535: 0x000F}
         fb.font["gasp"] = gasp_tbl
-    except Exception:  # noqa: BLE001 - optional hinting metadata
+
+    except Exception:  # noqa: BLE001 - optional hinting/OpenType metadata
         pass
     vertical_gsub_features = _build_vertical_gsub_features(fb, vert_map, calt_pairs)
+    try:
+        from fontTools.ttLib import newTable
+        from fontTools.ttLib.tables import otTables
+
+        gdef_tbl = newTable("GDEF")
+        gdef_tbl.table = otTables.GDEF()
+        gdef_tbl.table.Version = 0x00010000
+        gdef_tbl.table.GlyphClassDef = otTables.GlyphClassDef()
+        gdef_tbl.table.GlyphClassDef.classDefs = {
+            gn: 1 for gn in fb.font.getGlyphOrder() if gn != ".notdef"
+        }
+        gdef_tbl.table.AttachList = None
+        gdef_tbl.table.LigCaretList = None
+        gdef_tbl.table.MarkAttachClassDef = None
+        fb.font["GDEF"] = gdef_tbl
+    except Exception:  # noqa: BLE001
+        pass
 
     ttf_path = out_dir / f"{master_id}_{weight}.ttf"
     fb.save(str(ttf_path))

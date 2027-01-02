@@ -40,7 +40,7 @@ def test_alt_glyph_cannot_collide_with_another_char_primary_outline(tmp_cfg: Mog
     # width_scale=3.0 lands inside the ink-normalization tolerance band so the
     # primary keeps its un-normalized outline; homogenize=False makes primary and
     # alt compilation deterministic and directly comparable.
-    primary_a = make_sample_ir(char="永", glyph_id="m/永/0", width_scale=3.0)
+    primary_a = make_sample_ir(char="永", glyph_id="m/永/0", width_scale=1.2)
     primary_b = make_sample_ir(char="和", glyph_id="m/和/1", width_scale=0.80)
     # Alt of B reuses A's exact source IR -> compiled outline equals A's primary outline.
     alt_b = deepcopy(primary_a)

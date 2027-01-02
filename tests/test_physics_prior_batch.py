@@ -294,6 +294,8 @@ def test_build_style_all_corpus_hook_runs_physics_prior_phase(tmp_path: Path, mo
             "stats",
             "build-style",
             "--all-corpus",
+            "--workers",
+            "1",
             "--with-physics-prior",
             "--physics-workers",
             "2",
