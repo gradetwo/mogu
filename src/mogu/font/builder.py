@@ -625,16 +625,88 @@ def _middle_dot_contour(upm: float = 1000.0) -> list[list[float]]:
     return pts
 
 
-def _adjust_basic_glyph_contours(cp: int, contours: list[list[tuple[float, float]]]) -> list[list[tuple[float, float]]]:
-    dx = _BASIC_GLYPH_DX.get(cp)
-    if not dx:
+# Symmetric fullwidth CJK brackets whose raw Noto height (~920-956 em) towers over
+# calligraphic ideographs (~680-735 em) in horizontal text; harmonize height to <= 0.78 em.
+_HORIZONTAL_TALL_OPEN_BRACKETS: frozenset[int] = frozenset({
+    0xFF08, 0xFF3B, 0xFF5B, 0x3008, 0x300A, 0x3010, 0x3014,
+})
+_HORIZONTAL_TALL_CLOSE_BRACKETS: frozenset[int] = frozenset({
+    0xFF09, 0xFF3D, 0xFF5D, 0x3009, 0x300B, 0x3011, 0x3015,
+})
+# Optical scale for embedded ASCII Latin & digits so mixed CJK-Latin lines harmonize
+# with calligraphic CJK ideographs (cap height ~674 em vs ~700-735 em CJK body).
+_ASCII_OPTICAL_SCALE: float = 0.92
+
+
+def _adjust_basic_glyph_contours(
+    cp: int,
+    contours: list[list[tuple[float, float]]],
+    *,
+    upm: float = 1000.0,
+    ascender: float = 880.0,
+) -> list[list[tuple[float, float]]]:
+    if not contours:
         return contours
-    return [[(x + dx, y) for x, y in ring] for ring in contours]
+    dx = _BASIC_GLYPH_DX.get(cp)
+    if dx:
+        contours = [[(x + dx, y) for x, y in ring] for ring in contours]
+
+    # 1. Harmonize ASCII Latin & digits around the baseline (y_ir = ascender)
+    if 0x21 <= cp <= 0x7E:
+        s = _ASCII_OPTICAL_SCALE
+        return [
+            [(x * s, ascender + (y - ascender) * s) for x, y in ring]
+            for ring in contours
+        ]
+
+    # 2. Harmonize tall symmetric horizontal CJK brackets to <= 0.78 em centered on midline
+    if cp in _HORIZONTAL_TALL_OPEN_BRACKETS or cp in _HORIZONTAL_TALL_CLOSE_BRACKETS:
+        pts = [pt for ring in contours for pt in ring]
+        xs = [pt[0] for pt in pts]
+        ys = [pt[1] for pt in pts]
+        h = max(1.0, max(ys) - min(ys))
+        scale = min(1.0, (upm * 0.78) / h)
+        anchor_x = max(xs) if cp in _HORIZONTAL_TALL_OPEN_BRACKETS else min(xs)
+        cy_src = 0.5 * (min(ys) + max(ys))
+        cy_dst = upm * 0.5
+        return [
+            [
+                (
+                    anchor_x + (x - anchor_x) * scale,
+                    cy_dst + (y - cy_src) * scale,
+                )
+                for x, y in ring
+            ]
+            for ring in contours
+        ]
+
+    # 3. Keep horizontal fullwidth semicolon (U+FF1B) within descender bounds (<= 0.64 em)
+    if cp == 0xFF1B:
+        pts = [pt for ring in contours for pt in ring]
+        xs = [pt[0] for pt in pts]
+        ys = [pt[1] for pt in pts]
+        h = max(1.0, max(ys) - min(ys))
+        if h > upm * 0.64:
+            scale = (upm * 0.64) / h
+            cx = 0.5 * (min(xs) + max(xs))
+            cy_src = 0.5 * (min(ys) + max(ys))
+            # Keep bottom safely above font descender (y_ir <= upm - 40 => y_tt >= -80)
+            scaled = [
+                [(cx + (x - cx) * scale, cy_src + (y - cy_src) * scale) for x, y in ring]
+                for ring in contours
+            ]
+            s_max_y = max(pt[1] for ring in scaled for pt in ring)
+            dy = min(0.0, (upm - 40.0) - s_max_y)
+            return [[(x, y + dy) for x, y in ring] for ring in scaled]
+
+    return contours
 
 
 def _thin_basic_glyph_contours(
     contours: list[list[tuple[float, float]]],
     inset_em: float,
+    *,
+    preserve_baseline: bool = False,
 ) -> list[list[tuple[float, float]]]:
     """Optically thin basic Latin/digit/punctuation contours for slender calligraphic styles."""
     if inset_em <= 0.5 or not contours:
@@ -643,6 +715,7 @@ def _thin_basic_glyph_contours(
         from shapely.geometry import Polygon
         from shapely.geometry.polygon import orient
 
+        orig_max_y = max(pt[1] for ring in contours for pt in ring)
         geom = None
         for ring in contours:
             if len(ring) < 3:
@@ -673,7 +746,16 @@ def _thin_basic_glyph_contours(
                 hr = [(round(float(x), 2), round(float(y), 2)) for x, y in list(hole.coords)[:-1]]
                 if len(hr) >= 3:
                     out.append(hr)
-        return out if out else contours
+        if not out:
+            return contours
+        if preserve_baseline:
+            # Uniform erosion lifts flat Latin/digit stems off the baseline by ~inset_em;
+            # re-anchor bottom edge back onto the original baseline.
+            new_max_y = max(pt[1] for ring in out for pt in ring)
+            dy = max(0.0, min(float(inset_em) * 1.25, orig_max_y - new_max_y))
+            if dy > 0.1:
+                out = [[(x, round(y + dy, 2)) for x, y in ring] for ring in out]
+        return out
     except Exception:  # noqa: BLE001
         return contours
 
@@ -724,9 +806,13 @@ def _inject_basic_glyphs(
             cy = float(upm) * 0.5
             ctrs = [[(-4.0, cy - half_h), (float(upm) + 4.0, cy - half_h), (float(upm) + 4.0, cy + half_h), (-4.0, cy + half_h)]]
         else:
-            ctrs = _adjust_basic_glyph_contours(cp, ctrs)
+            ctrs = _adjust_basic_glyph_contours(cp, ctrs, upm=float(upm), ascender=float(ascender))
             if slender_inset_em > 0.5:
-                ctrs = _thin_basic_glyph_contours(ctrs, slender_inset_em)
+                ctrs = _thin_basic_glyph_contours(
+                    ctrs,
+                    slender_inset_em,
+                    preserve_baseline=(0x21 <= cp <= 0x7E),
+                )
         if not ctrs:
             continue
         try:
@@ -735,7 +821,8 @@ def _inject_basic_glyphs(
             continue
         if getattr(ttg, "numberOfContours", 0) <= 0:
             continue
-        adv = int(upm) if cp in (0x2014, 0x2015) else int(spec.get("advance") or upm)
+        raw_adv = int(upm) if cp in (0x2014, 0x2015) else int(spec.get("advance") or upm)
+        adv = max(1, int(round(raw_adv * _ASCII_OPTICAL_SCALE))) if (0x21 <= cp <= 0x7E) else raw_adv
         lsb = int(getattr(ttg, "xMin", 0) or 0)
         tsb = int(ascender - int(getattr(ttg, "yMax", ascender) or ascender))
         glyph_order.append(gname)

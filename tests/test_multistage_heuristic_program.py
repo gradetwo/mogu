@@ -977,3 +977,37 @@ def test_vertical_bracket_and_semicolon_clreq_layout() -> None:
     semi_ys = [p[1] for ring in v_semi for p in ring]
     assert max(semi_ys) - min(semi_ys) <= 560.1
     assert abs((min(semi_ys) + max(semi_ys)) / 2.0 - 500.0) <= 1.0
+
+
+def test_horizontal_brackets_semicolon_and_ascii_optical_harmonization() -> None:
+    """Horizontal tall brackets <= 0.78 em, semicolon stays above descender, ASCII scales 0.92x on baseline."""
+    from mogu.font.builder import _adjust_basic_glyph_contours, _thin_basic_glyph_contours
+
+    upm = 1000.0
+    asc = 880.0
+    # Tall horizontal bracket (h=932, y_ir=[34, 966]) -> capped at 780 em, centered at 500
+    tall_open = [[(529.0, 34.0), (963.0, 34.0), (963.0, 966.0), (529.0, 966.0)]]
+    adj_open = _adjust_basic_glyph_contours(0x300A, tall_open, upm=upm, ascender=asc)
+    ys = [p[1] for ring in adj_open for p in ring]
+    xs = [p[0] for ring in adj_open for p in ring]
+    assert max(ys) - min(ys) <= 780.1
+    assert abs((min(ys) + max(ys)) / 2.0 - 500.0) <= 1.0
+    assert abs(max(xs) - 963.0) <= 1.0  # opening bracket stays right-anchored
+
+    # Tall horizontal semicolon dropping below descender (y_ir max=1041 -> y_tt=-161)
+    tall_semi = [[(170.0, 244.0), (340.0, 244.0), (340.0, 1041.0), (170.0, 1041.0)]]
+    adj_semi = _adjust_basic_glyph_contours(0xFF1B, tall_semi, upm=upm, ascender=asc)
+    sys = [p[1] for ring in adj_semi for p in ring]
+    assert max(sys) - min(sys) <= 640.1
+    assert max(sys) <= 960.1  # y_tt >= -80 (safely above -120 descender)
+
+    # ASCII 'H' scaled 0.92x around baseline (y_ir=880 -> y_tt=0), and slender erosion preserves baseline
+    letter_H = [[(100.0, 147.0), (628.0, 147.0), (628.0, 880.0), (100.0, 880.0)]]
+    adj_H = _adjust_basic_glyph_contours(ord("H"), letter_H, upm=upm, ascender=asc)
+    hys = [p[1] for ring in adj_H for p in ring]
+    assert abs(max(hys) - 880.0) <= 0.5  # baseline preserved
+    assert abs((max(hys) - min(hys)) - 733.0 * 0.92) <= 1.0
+
+    thinned_H = _thin_basic_glyph_contours(adj_H, 14.0, preserve_baseline=True)
+    thys = [p[1] for ring in thinned_H for p in ring]
+    assert abs(max(thys) - 880.0) <= 0.5  # slenderized ASCII stays anchored on baseline
