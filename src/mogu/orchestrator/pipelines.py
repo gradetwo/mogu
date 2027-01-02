@@ -1702,7 +1702,7 @@ def _style_fit_ir_cached(
             nprov["style_transfer_strength"] = strength
             if old_prov.get("borrowed_from_master"):
                 nprov["borrowed_from_master"] = old_prov["borrowed_from_master"]
-            for _pk in ("generated_from", "skeleton_source", "canonical_fallback"):
+            for _pk in ("generated_from", "skeleton_source", "canonical_fallback", "skeleton_quality_issue"):
                 if _pk in old_prov:
                     nprov[_pk] = old_prov[_pk]
             cache_root.mkdir(parents=True, exist_ok=True)

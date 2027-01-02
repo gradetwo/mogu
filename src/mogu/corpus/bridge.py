@@ -22,6 +22,7 @@ import re
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import multiprocessing
 from mogu.parallel import resolve_workers
+from mogu.stats.skeleton_quality import skeleton_row_quality_issue
 
 
 def safe_filename(raw: str, max_len: int = 96) -> str:
@@ -810,6 +811,11 @@ def skeleton_row_to_glyph_ir(
             "n_observed_glyphs": int(row.get("n_observed_glyphs") or 0),
             "n_observed_masters": int(row.get("n_observed_masters") or 0),
             "builder_version": str(row.get("builder_version") or ""),
+            **(
+                {"skeleton_quality_issue": _sq_issue}
+                if (_sq_issue := skeleton_row_quality_issue(row))
+                else {}
+            ),
         },
         "strokes": strokes,
         "metrics": {

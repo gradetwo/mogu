@@ -3705,11 +3705,12 @@ def build_ttf_font(
     # caller passes a style_program carrying multistage_priors.recommended_builder_ink_target.
     # Builds without multistage_priors remain 100% bit-for-bit identical to default _INK_NORM_TARGET.
     _eff_script = str(script or _sc_for_prior or "kai").strip().lower()
+    # Default chamfer gate applies to Kai only.  For non-Kai scripts the legacy
+    # canonical reference is raw Kai geometry, so 84-91% of healthy corpus-derived
+    # L1 skeletons exceeded the old 1.48-1.75 thresholds (e.g. running 飞).  Non-Kai
+    # masters keep the guard only when an explicit calibrated profile supplies it.
     _DEFAULT_SCRIPT_CHAMFER_MAX: dict[str, float] = {
         "kai": 1.38,
-        "running": 1.48,
-        "cursive": 1.75,
-        "clerical": 1.55,
     }
     _ms_ink_target: float | None = None
     _ms_chamfer_max: float | None = None
@@ -3764,15 +3765,24 @@ def build_ttf_font(
             )
             _gen_n_st = len((cand.get("ir") or {}).get("strokes") or [])
             _gen_fmax = _INK_NORM_FACTOR_MAX
-            if 1 <= _gen_n_st <= 4:
-                _gen_target *= (0.45 + 0.085 * _gen_n_st)
-                _gen_fmax = min(_gen_fmax, 1.18)
-            elif 5 <= _gen_n_st <= 7:
-                _gen_target *= (0.80 + 0.055 * (_gen_n_st - 4))
-                _gen_fmax = min(_gen_fmax, 1.32)
-            elif _gen_n_st >= 13:
+            if not _is_heavy_script:
+                if _gen_n_st == 1:
+                    # 一/丨 keep a bold horizontal/vertical body; only moderate the
+                    # sparse taper instead of capping growth at 1.18x.
+                    _gen_target *= 0.85
+                elif _gen_n_st == 2:
+                    _gen_target *= 0.70
+                elif 3 <= _gen_n_st <= 4:
+                    _gen_target *= (0.45 + 0.085 * _gen_n_st)
+                    _gen_fmax = min(_gen_fmax, 1.18)
+                elif 5 <= _gen_n_st <= 7:
+                    _gen_target *= (0.80 + 0.055 * (_gen_n_st - 4))
+                    _gen_fmax = min(_gen_fmax, 1.32)
+            if _gen_n_st >= 13:
                 _gen_target *= max(0.84, 1.0 - 0.015 * (_gen_n_st - 12))
-            _check_bb = _is_heavy_script or (_gen_n_st >= 13)
+            # Single/double-stroke glyphs (一/丨/二) always have near-1.0 tight-bbox
+            # ink ratio, so the dense anti-clog cap would block all width scaling.
+            _check_bb = (_is_heavy_script and _gen_n_st >= 3) or (_gen_n_st >= 13)
             _gen_fmin = 0.38 if _is_heavy_script else (0.45 if _gen_n_st >= 13 else _INK_NORM_FACTOR_MIN)
             _gen_bb_cap = 0.38 if _is_heavy_script else (0.42 if _gen_n_st >= 13 else 1.0)
             best_contours = ctrs
@@ -3816,8 +3826,9 @@ def build_ttf_font(
         _arch = str(_mp.get("brush_archetype") or "").strip().lower()
         is_wild_cursive = _arch == "wild_cursive"
         is_kai_uniform = _arch in ("stele_kai", "xiaokai")
-        ultra_slender = (_arch == "shoujin") or (not is_kai_uniform and not is_wild_cursive and _ms_ink_target <= 0.095)
-        slender = ultra_slender or (not is_kai_uniform and not is_wild_cursive and _ms_ink_target < 0.19)
+        _is_heavy_script = _eff_script in ("clerical", "seal")
+        ultra_slender = (not _is_heavy_script) and ((_arch == "shoujin") or (not is_kai_uniform and not is_wild_cursive and _ms_ink_target <= 0.095))
+        slender = (not _is_heavy_script) and (ultra_slender or (not is_kai_uniform and not is_wild_cursive and _ms_ink_target < 0.19))
 
         glyph_target = _ms_ink_target
         if is_wild_cursive:
@@ -3851,7 +3862,14 @@ def build_ttf_font(
             bb_cap = 0.265 if _arch == "xiaokai" else 0.310
         else:
             if 1 <= n_strokes <= 4:
-                glyph_target *= (0.60 + 0.085 * n_strokes) if slender else (0.56 + 0.095 * n_strokes)
+                if _is_heavy_script:
+                    pass  # Seal/Clerical single strokes (一/丨) are intentionally bold.
+                elif n_strokes == 1:
+                    glyph_target *= 0.85
+                elif n_strokes == 2:
+                    glyph_target *= 0.72
+                else:
+                    glyph_target *= (0.60 + 0.085 * n_strokes) if slender else (0.56 + 0.095 * n_strokes)
             elif ultra_slender and n_strokes >= 8:
                 # Medium-to-dense Shoujin glyphs (8+ strokes, e.g. 教/集/象/家/属/确/效/般/验/癫/薇)
                 # need proportionally more total em-ink and a higher width floor so iron-wire
@@ -3866,11 +3884,15 @@ def build_ttf_font(
                 fmin = 0.40
             else:
                 fmin = 0.34 if slender else 0.45
-            if 1 <= n_strokes <= 3:
-                fmax = 1.18 if slender else 1.22
+            if _is_heavy_script:
+                fmax = 1.50
+            elif 1 <= n_strokes <= 3:
+                fmax = 1.50 if n_strokes <= 2 else (1.18 if slender else 1.22)
             else:
                 fmax = 1.45 if slender else 1.38
             bb_cap = 0.285 if slender else 0.385
+            if _is_heavy_script and n_strokes <= 2:
+                bb_cap = 1.0  # sparse horizontal/vertical bars are legitimately solid
         best_contours = ctrs
         best_ratio = ratio
         best_bb = _contour_tight_bbox_ink_ratio(ctrs, float(upm))
@@ -3976,7 +3998,9 @@ def build_ttf_font(
         "vertical_cluster_downgraded": 0,
         "local_blob_downgraded": 0,
         "chamfer_legibility_downgraded": 0,
+        "degenerate_skeleton_downgraded": 0,
         "near_duplicate_repaired": 0,
+        "duplicate_outline_fallback_repaired": 0,
         "canonical_fallbacks_added": 0,
     }
     try:
@@ -4062,9 +4086,30 @@ def build_ttf_font(
             detect_traditional_in_simplified=detect_traditional_in_simplified,
             resources=_guard_resources,
         )
+        _prov_g = ir.get("provenance") if isinstance(ir.get("provenance"), dict) else {}
+        _tier_g = str(_prov_g.get("generation_tier") or "")
+        _observed_g = (
+            _tier_g in ("tier1_authentic", "tier2_borrowed_stylefit")
+            or str(_prov_g.get("provenance_grade") or "") in ("authentic", "calligraphy_observed")
+        )
+        _synthetic_l1_g = (
+            _tier_g == "tier3_l1_stylefit"
+            or str(_prov_g.get("generated_from") or "") == "mogu_l1_category_skeleton"
+            or str(_prov_g.get("skeleton_source") or "") == "l1_skeleton"
+        )
+        if not reason and _synthetic_l1_g:
+            try:
+                from mogu.stats.skeleton_quality import is_degenerate_skeleton_strokes
+
+                _sq_issue = str(_prov_g.get("skeleton_quality_issue") or "")
+                if _sq_issue or is_degenerate_skeleton_strokes(ir.get("strokes") or []):
+                    reason = "degenerate_skeleton_downgraded"
+            except Exception:  # noqa: BLE001
+                pass
         if (
             not reason
             and _ms_chamfer_max is not None
+            and not _observed_g
             and (_ms_chamfer_explicit or not is_l1_fallback)
             and not _is_canonical_fallback(ir)
         ):
@@ -4962,37 +5007,167 @@ def build_ttf_font(
                         f"ink_band_relaxed:{ch_da} ink_area={_contour_net_area_ratio(_ctrs_da, float(upm)):.4f}"
                     )
         if not compiled and deferred_dup:
-            # Cross-character outline collision survived every alternate candidate:
-            # apply a sub-pixel 2 UPM deterministic offset so distinct codepoints never
-            # share byte-identical glyf outlines while remaining visually identical.
+            # Cross-character outline collision survived every alternate candidate
+            # (e.g. corpus 菰 vectorized to the same geometry as 菇).  A 2-UPM nudge
+            # leaves a near-duplicate that fails release QA, so first synthesize a
+            # genuinely different last-resort outline: external native font, then
+            # canonical medians + script topology.
             _dd = deferred_dup[0]
             _cand_dd = _dd["cand"]
             cp_dd = _cand_dd["cp"]
-            dx_dd = 2.0 if (cp_dd & 1) else -2.0
-            _ctrs_dd = _nudge_contours(_dd["contours"], dx_dd, 0.0)
+            ch_dd = str(_cand_dd["char"])
+            _repaired_dup = False
             try:
-                _ttg_dd = _contours_to_ttglyph(_ctrs_dd, ascender=ascender)
-            except OutlineValidationError:
-                _ttg_dd = None
-            if _ttg_dd is not None:
-                ch_dd = _cand_dd["char"]
-                gname_dd = _cand_dd["gname"]
-                seen_codepoints.add(cp_dd)
-                chosen_by_cp[cp_dd] = str(_cand_dd["gid"])
-                chosen_by_cp_hash[cp_dd] = _cand_dd["ir_hash"]
-                chosen_cand_by_char[ch_dd] = _cand_dd
-                compiled_contours[ch_dd] = _ctrs_dd
-                glyph_order.append(gname_dd)
-                cmap[cp_dd] = gname_dd
-                glyf_table[gname_dd] = _ttg_dd
-                lsb = int(getattr(_ttg_dd, "xMin", 0) or 0)
-                tsb = int(ascender - int(getattr(_ttg_dd, "yMax", ascender) or ascender))
-                hmtx[gname_dd] = (upm, lsb)
-                vmtx[gname_dd] = (upm, tsb)
-                source_ir_hashes.append(_cand_dd["ir_hash"])
-                duplicate_nudged_chars.append(ch_dd)
-                compiled = True
-                build_warnings.append(f"duplicate_outline_nudged:{ch_dd} dx={dx_dd}")
+                from mogu.corpus.bridge import skeleton_row_to_glyph_ir as _row_to_ir
+
+                _repair_candidates: list[tuple[str, dict[str, Any] | None]] = []
+                try:
+                    from mogu.stats.script_canonical import external_font_canonical_row
+
+                    _ext_row = external_font_canonical_row(
+                        ch_dd, str(script or _resolved_script or "kai"), cfg.paths.os_v2
+                    )
+                    if isinstance(_ext_row, dict):
+                        _repair_candidates.append(("external_font_canonical", _ext_row))
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    _canon_st = canonical_skeleton_strokes(ch_dd, None, width_scale=1.0)
+                    if _canon_st:
+                        _canon_st = _fit_canonical_strokes_to_em(_canon_st)
+                        _rep_s = str(script or _resolved_script or "kai").strip().lower()
+                        _rep_topo = None
+                        if _rep_s != "kai":
+                            try:
+                                from mogu.stats.script_topology import (
+                                    apply_script_topology_grammar,
+                                    load_topology_profile,
+                                )
+
+                                _p = load_topology_profile(cfg.paths.layer1_dir / _rep_s, _rep_s)
+                                _rec = {
+                                    "char": ch_dd,
+                                    "script": _rep_s,
+                                    "source": "assembled",
+                                    "strokes": _canon_st,
+                                    "layout": {},
+                                    "evidence": {},
+                                }
+                                apply_script_topology_grammar(_rec, profile=_p, force=True)
+                                _canon_st = _rec.get("strokes") or _canon_st
+                                _rep_topo = (_rec.get("evidence") or {}).get("script_topology")
+                            except Exception:  # noqa: BLE001
+                                _rep_topo = None
+                        _repair_candidates.append((
+                            "canonical_medians",
+                            {
+                                "char": ch_dd,
+                                "source": "assembled",
+                                "strokes": _canon_st,
+                                "builder_version": "canonical_medians_collision_repair",
+                                "n_observed_glyphs": 0,
+                                "evidence": {
+                                    "canonical_medians": {"reason": "duplicate_outline_collision_repair"},
+                                    "script_topology": _rep_topo or {"applied": True, "mode": "none"},
+                                    "script_grammar": {"applied": True},
+                                },
+                            },
+                        ))
+                except Exception:  # noqa: BLE001
+                    pass
+                if fallback_glyph_irs is None:
+                    # Low-level builder calls without category/skeleton fallbacks
+                    # retain the legacy deterministic nudge contract (exercised by
+                    # QA tests that construct the near-duplicate record directly).
+                    _repair_candidates = []
+                for _rep_origin, _rep_row in _repair_candidates:
+                    if not isinstance(_rep_row, dict):
+                        continue
+                    _rep_ir, _rr = _row_to_ir(_rep_row, script=script or _resolved_script or "kai")
+                    if not _rep_ir:
+                        continue
+                    try:
+                        _rep_entry = _make_entry(_rep_ir, ch_dd, cp_dd)
+                        _rc = _compile_direct(_rep_ir, ch_dd)
+                        _rc = _finalize_contours(_rc, ch_dd, _rep_ir)
+                        _rc, _rratio, _rnw = _normalize_ink_weight(
+                            _rep_entry, _rc, ch_dd, _contour_net_area_ratio(_rc, float(upm))
+                        )
+                        if _rnw:
+                            build_warnings.append(_rnw)
+                        _rc, _rfg = _guard_fence_artifacts(
+                            _rc, _rep_ir, ch_dd, _compile_direct, _finalize_contours
+                        )
+                        if _rfg:
+                            build_warnings.append(_rfg)
+                        _rsig = _contours_signature(_rc)
+                        _rother = seen_outline_sigs.get(_rsig)
+                        if _rother is not None and _rother != ch_dd:
+                            continue
+                        _rttg = _contours_to_ttglyph(_rc, ascender=ascender)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    seen_outline_sigs[_rsig] = ch_dd
+                    seen_codepoints.add(cp_dd)
+                    chosen_by_cp[cp_dd] = str(_rep_entry["gid"])
+                    chosen_by_cp_hash[cp_dd] = _rep_entry["ir_hash"]
+                    chosen_cand_by_char[ch_dd] = _rep_entry
+                    compiled_contours[ch_dd] = _rc
+                    gname_dd = _rep_entry["gname"]
+                    glyph_order.append(gname_dd)
+                    cmap[cp_dd] = gname_dd
+                    glyf_table[gname_dd] = _rttg
+                    lsb = int(getattr(_rttg, "xMin", 0) or 0)
+                    tsb = int(ascender - int(getattr(_rttg, "yMax", ascender) or ascender))
+                    hmtx[gname_dd] = (upm, lsb)
+                    vmtx[gname_dd] = (upm, tsb)
+                    source_ir_hashes.append(_rep_entry["ir_hash"])
+                    fallback_glyphs.append({
+                        "char": ch_dd,
+                        "primary_glyph_id": str(entry["gid"]),
+                        "selected_glyph_id": str(_rep_entry["gid"]),
+                        "fallback_source": _rep_origin,
+                        "primary_errors": candidate_failures,
+                        "collision_repair": True,
+                    })
+                    candidate_guard_stats["duplicate_outline_fallback_repaired"] += 1
+                    if _rep_origin == "external_font_canonical":
+                        candidate_guard_stats["external_font_canonical_fallbacks_added"] = (
+                            int(candidate_guard_stats.get("external_font_canonical_fallbacks_added", 0)) + 1
+                        )
+                    compiled = True
+                    _repaired_dup = True
+                    build_warnings.append(f"duplicate_outline_repaired:{ch_dd}:{_rep_origin}")
+                    break
+            except Exception:  # noqa: BLE001
+                _repaired_dup = False
+            if not _repaired_dup:
+                # Last resort: deterministic sub-pixel offset so distinct codepoints
+                # never share byte-identical glyf outlines (QA will still report near-dup).
+                dx_dd = 2.0 if (cp_dd & 1) else -2.0
+                _ctrs_dd = _nudge_contours(_dd["contours"], dx_dd, 0.0)
+                try:
+                    _ttg_dd = _contours_to_ttglyph(_ctrs_dd, ascender=ascender)
+                except OutlineValidationError:
+                    _ttg_dd = None
+                if _ttg_dd is not None:
+                    gname_dd = _cand_dd["gname"]
+                    seen_codepoints.add(cp_dd)
+                    chosen_by_cp[cp_dd] = str(_cand_dd["gid"])
+                    chosen_by_cp_hash[cp_dd] = _cand_dd["ir_hash"]
+                    chosen_cand_by_char[ch_dd] = _cand_dd
+                    compiled_contours[ch_dd] = _ctrs_dd
+                    glyph_order.append(gname_dd)
+                    cmap[cp_dd] = gname_dd
+                    glyf_table[gname_dd] = _ttg_dd
+                    lsb = int(getattr(_ttg_dd, "xMin", 0) or 0)
+                    tsb = int(ascender - int(getattr(_ttg_dd, "yMax", ascender) or ascender))
+                    hmtx[gname_dd] = (upm, lsb)
+                    vmtx[gname_dd] = (upm, tsb)
+                    source_ir_hashes.append(_cand_dd["ir_hash"])
+                    duplicate_nudged_chars.append(ch_dd)
+                    compiled = True
+                    build_warnings.append(f"duplicate_outline_nudged:{ch_dd} dx={dx_dd}")
         if not compiled:
             failed_glyphs.extend(candidate_failures)
 
@@ -5005,6 +5180,7 @@ def build_ttf_font(
         "tier3_l1_skeleton_styled": 0,
         "tier4_canonical_styled": 0,
         "style_transfer_failed": 0,
+        "style_transfer_duplicate_rejected": 0,
     }
     if style_transfer_fn is not None and fallback_glyphs:
         for fg in fallback_glyphs:
@@ -5054,6 +5230,24 @@ def build_ttf_font(
                 gname_fb = str(cand_fb.get("gname") or cmap.get(cand_fb["cp"]) or "")
                 if not gname_fb:
                     raise OutlineValidationError(f"missing glyph name for fallback {fg_ch}")
+                new_sig_fb = _contours_signature(new_ctrs)
+                _dup_fb = seen_outline_sigs.get(new_sig_fb)
+                if _dup_fb is not None and _dup_fb != fg_ch:
+                    # Style transfer can collapse two distinct fallback inputs onto the
+                    # same fitted outline (e.g. yanshi returning one shared glyph for
+                    # clerical 菇/菰).  This loop runs after the duplicate gate, so reject
+                    # the collision here and keep the distinct raw fallback contour.
+                    fallback_style_transfer_stats["style_transfer_duplicate_rejected"] += 1
+                    build_warnings.append(
+                        f"fallback_style_transfer_duplicate_rejected:{fg_ch}:{_dup_fb}"
+                    )
+                    continue
+                old_ctrs_fb = compiled_contours.get(fg_ch) or []
+                if old_ctrs_fb:
+                    old_sig_fb = _contours_signature(old_ctrs_fb)
+                    if seen_outline_sigs.get(old_sig_fb) == fg_ch:
+                        seen_outline_sigs.pop(old_sig_fb, None)
+                seen_outline_sigs[new_sig_fb] = fg_ch
                 glyf_table[gname_fb] = new_ttg_fb
                 compiled_contours[fg_ch] = new_ctrs
                 cand_fb["ir"] = styled_ir
@@ -5248,10 +5442,11 @@ def build_ttf_font(
     _mp_basic = (style_program.get("multistage_priors") or {}) if isinstance(style_program, dict) else {}
     _arch_basic = str(_mp_basic.get("brush_archetype") or "").strip().lower()
     _slender_inset_em = 0.0
-    if _arch_basic == "shoujin" or (_ms_ink_target is not None and _ms_ink_target <= 0.095):
-        _slender_inset_em = 14.0
-    elif _arch_basic == "xiaokai" or (_ms_ink_target is not None and _ms_ink_target <= 0.135):
-        _slender_inset_em = 9.0
+    if _eff_script not in ("clerical", "seal"):
+        if _arch_basic == "shoujin" or (_ms_ink_target is not None and _ms_ink_target <= 0.095):
+            _slender_inset_em = 14.0
+        elif _arch_basic == "xiaokai" or (_ms_ink_target is not None and _ms_ink_target <= 0.135):
+            _slender_inset_em = 9.0
     _basic_contours: dict[int, list[list[tuple[float, float]]]] = {}
     basic_glyphs_added = (
         _inject_basic_glyphs(

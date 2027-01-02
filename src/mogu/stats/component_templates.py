@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 from mogu._native import tps_eval_native
+from mogu.stats.skeleton_quality import is_degenerate_skeleton_strokes, is_placeholder_radical
 
 # Kept local to avoid importing category.py (which imports this module).
 OP_SLOT_LAYOUTS: dict[str, list[list[float]]] = {
@@ -341,6 +342,10 @@ def extract_component_templates(
     for slot_val, slot_label, radical, sts in groups:
         if not sts:
             continue
+        # Placeholder component keys (e.g. {24}) and tiny disconnected fragments
+        # (e.g. a poisoned cursive 犭 template) must never enter the template bank.
+        if is_placeholder_radical(radical) or is_degenerate_skeleton_strokes(sts):
+            continue
         all_pts = [p for st in sts for p in _stroke_points(st)]
         if not all_pts:
             continue
@@ -408,6 +413,8 @@ def extract_whole_char_template(
     if not char:
         return None
     strokes = list(ir_norm.get("strokes") or [])
+    if is_degenerate_skeleton_strokes(strokes):
+        return None
     all_pts = [p for st in strokes for p in _stroke_points(st)]
     if not all_pts:
         return None
