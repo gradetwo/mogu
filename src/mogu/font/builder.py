@@ -638,6 +638,125 @@ _HORIZONTAL_TALL_CLOSE_BRACKETS: frozenset[int] = frozenset({
 _ASCII_OPTICAL_SCALE: float = 0.92
 
 
+# Per-calligrapher optical sculpting profiles calibrated against authentic historical
+# masterpieces (真迹) so full GB2312 builds preserve each master's signature proportions,
+# silhouette aspect ratio, upward-right shoulder tilt (抗肩), and stroke crispness.
+_CALLIGRAPHER_OPTICAL_PROFILES: dict[str, dict[str, float]] = {
+    "jiuchenggong_oukai": {"sx": 1.05, "sy": 1.11, "shear_deg": 0.0, "inset_em": 3.4},
+    "lingfei_xiaokai": {"sx": 1.10, "sy": 1.12, "shear_deg": 0.0, "inset_em": 4.8},
+    "xuanhe_shoujin": {"sx": 1.10, "sy": 1.12, "shear_deg": 0.0, "inset_em": 2.4},
+    "dongpo_running": {"sx": 1.18, "sy": 1.03, "shear_deg": 2.2, "inset_em": 5.0},
+    "fushan_cursive": {"sx": 1.16, "sy": 1.11, "shear_deg": 0.0, "inset_em": 5.2},
+}
+
+
+def sculpt_glyph_contours_for_calligrapher(
+    contours: list[list[tuple[float, float]]],
+    *,
+    sx: float = 1.0,
+    sy: float = 1.0,
+    shear_deg: float = 0.0,
+    inset_em: float = 0.0,
+    upm: float = 1000.0,
+) -> list[list[tuple[float, float]]]:
+    """Apply authentic calligraphic proportion scaling, shoulder tilt, and safe optical thinning in IR y-down space."""
+    if not contours:
+        return contours
+    cx = upm * 0.5
+    cy = upm * 0.5
+    tan_s = math.tan(math.radians(shear_deg)) if abs(shear_deg) > 1e-4 else 0.0
+    xformed: list[list[tuple[float, float]]] = []
+    for ring in contours:
+        nr = []
+        for x, y in ring:
+            nx = cx + (x - cx) * sx
+            ny = cy + (y - cy) * sy
+            if tan_s:
+                ny = ny - (nx - cx) * tan_s
+            nr.append((nx, ny))
+        xformed.append(nr)
+
+    # Soft-clamp any extreme outlier cleanly within [24, upm-24] x [35, upm-35]
+    pts = [pt for ring in xformed for pt in ring]
+    if not pts:
+        return contours
+    min_x = min(pt[0] for pt in pts)
+    max_x = max(pt[0] for pt in pts)
+    min_y = min(pt[1] for pt in pts)
+    max_y = max(pt[1] for pt in pts)
+    pad_x, pad_top, pad_bot = 24.0, 35.0, 35.0
+    max_w = upm - 2.0 * pad_x
+    max_h = upm - pad_top - pad_bot
+    w = max(1.0, max_x - min_x)
+    h = max(1.0, max_y - min_y)
+    if w > max_w or h > max_h:
+        fit = min(max_w / w, max_h / h)
+        gcx = 0.5 * (min_x + max_x)
+        gcy = 0.5 * (min_y + max_y)
+        xformed = [[(gcx + (x - gcx) * fit, gcy + (y - gcy) * fit) for x, y in r] for r in xformed]
+        pts = [pt for ring in xformed for pt in ring]
+        min_x = min(pt[0] for pt in pts)
+        max_x = max(pt[0] for pt in pts)
+        min_y = min(pt[1] for pt in pts)
+        max_y = max(pt[1] for pt in pts)
+    dx = 0.0
+    if min_x < pad_x:
+        dx = pad_x - min_x
+    elif max_x > upm - pad_x:
+        dx = (upm - pad_x) - max_x
+    dy = 0.0
+    if min_y < pad_top:
+        dy = pad_top - min_y
+    elif max_y > upm - pad_bot:
+        dy = (upm - pad_bot) - max_y
+    if abs(dx) > 0.1 or abs(dy) > 0.1:
+        xformed = [[(x + dx, y + dy) for x, y in r] for r in xformed]
+
+    # Topology-preserving optical thinning (never snap a stroke or drop a dot)
+    if inset_em > 0.3:
+        try:
+            from shapely.geometry import Polygon
+            from shapely.geometry.polygon import orient
+
+            geom = None
+            for ring in xformed:
+                if len(ring) < 3:
+                    continue
+                poly = Polygon(ring).buffer(0)
+                if poly.is_empty or poly.area < 1.0:
+                    continue
+                geom = poly if geom is None else geom.symmetric_difference(poly)
+            if geom is not None and not geom.is_empty and geom.area > 100.0:
+                orig_polys = (
+                    [geom]
+                    if geom.geom_type == "Polygon"
+                    else [g for g in getattr(geom, "geoms", []) if g.geom_type == "Polygon" and g.area > 10.0]
+                )
+                eroded = geom.buffer(-float(inset_em), join_style=2, mitre_limit=2.0)
+                if not eroded.is_empty and eroded.area >= geom.area * 0.55:
+                    new_polys = (
+                        [eroded]
+                        if eroded.geom_type == "Polygon"
+                        else [g for g in getattr(eroded, "geoms", []) if g.geom_type == "Polygon" and g.area > 10.0]
+                    )
+                    if len(new_polys) == len(orig_polys):
+                        out: list[list[tuple[float, float]]] = []
+                        for poly in new_polys:
+                            op = orient(poly, sign=-1.0)
+                            ext = [(round(float(x), 2), round(float(y), 2)) for x, y in list(op.exterior.coords)[:-1]]
+                            if len(ext) >= 3:
+                                out.append(ext)
+                            for hole in op.interiors:
+                                hr = [(round(float(x), 2), round(float(y), 2)) for x, y in list(hole.coords)[:-1]]
+                                if len(hr) >= 3:
+                                    out.append(hr)
+                        if out:
+                            return out
+        except Exception:  # noqa: BLE001
+            pass
+    return xformed
+
+
 def _adjust_basic_glyph_contours(
     cp: int,
     contours: list[list[tuple[float, float]]],

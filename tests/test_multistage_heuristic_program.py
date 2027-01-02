@@ -1011,3 +1011,33 @@ def test_horizontal_brackets_semicolon_and_ascii_optical_harmonization() -> None
     thinned_H = _thin_basic_glyph_contours(adj_H, 14.0, preserve_baseline=True)
     thys = [p[1] for ring in thinned_H for p in ring]
     assert abs(max(thys) - 880.0) <= 0.5  # slenderized ASCII stays anchored on baseline
+
+
+def test_calligrapher_optical_sculpting_profiles() -> None:
+    """Calligrapher optical sculpting restores authentic aspect ratios, shoulder tilt, and em-box safety."""
+    from mogu.font.builder import (
+        _CALLIGRAPHER_OPTICAL_PROFILES,
+        sculpt_glyph_contours_for_calligrapher,
+    )
+
+    assert set(_CALLIGRAPHER_OPTICAL_PROFILES) >= {
+        "jiuchenggong_oukai",
+        "lingfei_xiaokai",
+        "xuanhe_shoujin",
+        "dongpo_running",
+        "fushan_cursive",
+    }
+    # Square 650x650 stroke box centered at (500, 500)
+    sq = [[(175.0, 175.0), (825.0, 175.0), (825.0, 825.0), (175.0, 825.0)]]
+    # Oukai becomes taller than wide (asp < 1.0)
+    ou = sculpt_glyph_contours_for_calligrapher(sq, **_CALLIGRAPHER_OPTICAL_PROFILES["jiuchenggong_oukai"])
+    ou_w = max(p[0] for r in ou for p in r) - min(p[0] for r in ou for p in r)
+    ou_h = max(p[1] for r in ou for p in r) - min(p[1] for r in ou for p in r)
+    assert ou_w / ou_h < 0.96
+    # Dongpo becomes wider than tall (asp > 1.08, "石压蛤蟆") and stays inside em-box
+    dp = sculpt_glyph_contours_for_calligrapher(sq, **_CALLIGRAPHER_OPTICAL_PROFILES["dongpo_running"])
+    dp_xs = [p[0] for r in dp for p in r]
+    dp_ys = [p[1] for r in dp for p in r]
+    assert (max(dp_xs) - min(dp_xs)) / (max(dp_ys) - min(dp_ys)) > 1.08
+    assert min(dp_xs) >= 23.0 and max(dp_xs) <= 977.0
+    assert min(dp_ys) >= 34.0 and max(dp_ys) <= 966.0
