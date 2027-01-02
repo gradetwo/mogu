@@ -1139,20 +1139,27 @@ def test_calligraphic_scroll_rhythm_proportional_vmtx_and_sway() -> None:
 
 
 def test_equalize_kai_optical_face_reduces_size_variance() -> None:
-    """Kai optical face equalization narrows size spread while leaving flat 1-stroke glyphs untouched."""
+    """Kai optical face equalization applies 疏小密大, narrows spread, and leaves flat 1-stroke glyphs untouched."""
+    import math
     from fontTools.fontBuilder import FontBuilder
     from mogu.font.builder import _contours_to_ttglyph, equalize_kai_optical_face
 
     fb = FontBuilder(1000, isTTF=True)
-    fb.setupGlyphOrder([".notdef", "uni4E00", "uni95F4", "uni6597"])
-    fb.setupCharacterMap({0x4E00: "uni4E00", 0x95F4: "uni95F4", 0x6597: "uni6597"})
-    # '一' is flat (asp > 1.55 -> untouched); '间' is small (580x700); '斗' is huge (760x920)
+    fb.setupGlyphOrder([".notdef", "uni4E00", "uni58C1", "uni6597"])
+    fb.setupCharacterMap({0x4E00: "uni4E00", 0x58C1: "uni58C1", 0x6597: "uni6597"})
+    # '一' is flat (asp > 1.55 -> untouched)
     g_one = _contours_to_ttglyph([[(150.0, 460.0), (850.0, 460.0), (850.0, 540.0), (150.0, 540.0)]], 880, quadratic_bezier=False)
-    g_small = _contours_to_ttglyph([[(210.0, 150.0), (790.0, 150.0), (790.0, 850.0), (210.0, 850.0)]], 880, quadratic_bezier=False)
-    g_large = _contours_to_ttglyph([[(120.0, 40.0), (880.0, 40.0), (880.0, 960.0), (120.0, 960.0)]], 880, quadratic_bezier=False)
-    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4E00": g_one, "uni95F4": g_small, "uni6597": g_large})
-    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 150), "uni95F4": (1000, 210), "uni6597": (1000, 120)})
-    fb.setupVerticalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 460), "uni95F4": (1000, 150), "uni6597": (1000, 40)})
+    # '壁' is dense (6 contours -> high complexity, starts compact 620x740)
+    dense_contours = [
+        [(190.0, 130.0 + i * 138.0), (810.0, 130.0 + i * 138.0), (810.0, 180.0 + i * 138.0), (190.0, 180.0 + i * 138.0)]
+        for i in range(6)
+    ]
+    g_dense = _contours_to_ttglyph(dense_contours, 880, quadratic_bezier=False)
+    # '斗' is sparse (1 simple contour, starts oversized 720x860)
+    g_sparse = _contours_to_ttglyph([[(140.0, 70.0), (860.0, 70.0), (860.0, 930.0), (140.0, 930.0)]], 880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4E00": g_one, "uni58C1": g_dense, "uni6597": g_sparse})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 150), "uni58C1": (1000, 210), "uni6597": (1000, 120)})
+    fb.setupVerticalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 460), "uni58C1": (1000, 150), "uni6597": (1000, 40)})
     fb.setupHorizontalHeader(ascent=880, descent=-120)
     fb.setupVerticalHeader(ascent=500, descent=-500)
     fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
@@ -1160,12 +1167,11 @@ def test_equalize_kai_optical_face_reduces_size_variance() -> None:
     fb.setupPost()
 
     stats = equalize_kai_optical_face(fb.font, "jiuchenggong_oukai")
-    assert stats["adjusted"] == 2.0  # '一' skipped; '间' and '斗' equalized
+    assert stats["adjusted"] == 2.0  # '一' skipped; '壁' and '斗' equalized
     glyf = fb.font["glyf"]
     h_one = glyf["uni4E00"].yMax - glyf["uni4E00"].yMin
-    h_small = glyf["uni95F4"].yMax - glyf["uni95F4"].yMin
-    h_large = glyf["uni6597"].yMax - glyf["uni6597"].yMin
+    s_dense = math.sqrt((glyf["uni58C1"].xMax - glyf["uni58C1"].xMin) * (glyf["uni58C1"].yMax - glyf["uni58C1"].yMin))
+    s_sparse = math.sqrt((glyf["uni6597"].xMax - glyf["uni6597"].xMin) * (glyf["uni6597"].yMax - glyf["uni6597"].yMin))
     assert h_one == 80  # flat '一' untouched
-    assert h_small > 760  # compact glyph lifted
-    assert h_large <= 850  # oversized glyph reigned in
-    assert abs(h_large - h_small) < 90
+    assert s_dense > s_sparse  # 疏小密大: dense multi-stroke glyph fuller than sparse glyph
+    assert s_sparse < 735  # oversized sparse glyph tucked in

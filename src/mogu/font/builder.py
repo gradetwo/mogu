@@ -936,21 +936,81 @@ def apply_calligraphic_scroll_rhythm(
 # Running and cursive scripts (dongpo_running, fushan_cursive) are intentionally excluded
 # so their authentic organic size variation (大小参差) is never flattened.
 _KAI_OPTICAL_FACE_TARGETS: dict[str, dict[str, float]] = {
-    "jiuchenggong_oukai": {"target_s": 742.0, "min_h": 768.0, "max_h": 848.0, "pull": 0.68},
-    "lingfei_xiaokai": {"target_s": 776.0, "min_h": 742.0, "max_h": 818.0, "pull": 0.68},
-    "xuanhe_shoujin": {"target_s": 768.0, "min_h": 786.0, "max_h": 866.0, "pull": 0.68},
+    "jiuchenggong_oukai": {
+        "base_s": 736.0, "target_asp": 0.815, "max_w": 770.0, "max_h": 872.0,
+        "pull_s": 0.88, "pull_asp": 0.42,
+    },
+    "lingfei_xiaokai": {
+        "base_s": 766.0, "target_asp": 0.955, "max_w": 830.0, "max_h": 845.0,
+        "pull_s": 0.88, "pull_asp": 0.42,
+    },
+    "xuanhe_shoujin": {
+        "base_s": 756.0, "target_asp": 0.810, "max_w": 775.0, "max_h": 890.0,
+        "pull_s": 0.88, "pull_asp": 0.42,
+    },
 }
+
+
+def _glyph_complexity_and_centroid(
+    glyf: Any,
+    gname: str,
+) -> tuple[float, float, float] | None:
+    """Return (perimeter_over_diag_complexity, cx_ink, cy_ink) via polygon Green's theorem."""
+    gl = glyf[gname]
+    if getattr(gl, "numberOfContours", 0) <= 0:
+        return None
+    coords, end_pts, _flags = gl.getCoordinates(glyf)
+    n_pts = len(coords)
+    if n_pts < 3:
+        return None
+    area2 = 0.0
+    mx = 0.0
+    my = 0.0
+    perim = 0.0
+    start = 0
+    for ep in end_pts:
+        end = ep + 1
+        cnt = end - start
+        if cnt >= 3:
+            for i in range(cnt):
+                x0, y0 = float(coords[start + i][0]), float(coords[start + i][1])
+                x1, y1 = float(coords[start + ((i + 1) % cnt)][0]), float(coords[start + ((i + 1) % cnt)][1])
+                cross = x0 * y1 - x1 * y0
+                area2 += cross
+                mx += (x0 + x1) * cross
+                my += (y0 + y1) * cross
+                perim += math.hypot(x1 - x0, y1 - y0)
+        start = end
+    w = max(1.0, float(gl.xMax - gl.xMin))
+    h = max(1.0, float(gl.yMax - gl.yMin))
+    s_bb = math.sqrt(w * h)
+    cx_bb = 0.5 * (float(gl.xMin) + float(gl.xMax))
+    cy_bb = 0.5 * (float(gl.yMin) + float(gl.yMax))
+    area = 0.5 * area2
+    if abs(area) > 1e-3:
+        if area < 0.0:
+            area, mx, my = -area, -mx, -my
+        cx_ink = mx / (6.0 * area)
+        cy_ink = my / (6.0 * area)
+    else:
+        cx_ink, cy_ink = cx_bb, cy_bb
+    return (perim / max(s_bb, 1.0), cx_ink, cy_ink)
 
 
 def equalize_kai_optical_face(
     tt: Any,
     style_key: str,
 ) -> dict[str, float]:
-    """Softly equalize optical face size (sqrt(w*h)) and vertical ceiling for Kai/Shoujin scripts.
+    """Equalize optical face size for Kai/Shoujin scripts using classical 疏小密大 + 中宫一线 rules.
 
-    Eliminates jarring size jumps between compact glyphs (间/诵/明/山) and tall glyphs (斗/清/章/壁)
-    while preserving natural structural aspect ratios and leaving flat/narrow 1-3 stroke glyphs
-    (一/二/三/丨/刂) untouched.
+    Applies three coordinated adjustments while leaving flat/narrow 1-3 stroke glyphs (一/二/三/丨/刂)
+    and running/cursive scripts untouched:
+    1. Complexity-weighted optical face target (疏字收紧 -8.5% for 3-5 stroke chars like 上/之/斗/牛,
+       密字放满 +6.0% for 11+ stroke dense chars like 壁/赋/徘/徊/窈/窕).
+    2. Mild aspect harmonization (<= +/-7%) so narrow frames (明/月/间) and wide sweeps (之/兴)
+       sit in a unified column envelope without distorting calligraphic character.
+    3. Optical centroid plumb-line centering (55% ink centroid + 45% bbox center) so vertical
+       columns align cleanly on a straight axis (中宫一线).
     """
     cfg = _KAI_OPTICAL_FACE_TARGETS.get(style_key)
     if not cfg or "glyf" not in tt:
@@ -963,10 +1023,12 @@ def equalize_kai_optical_face(
     vmtx = tt["vmtx"] if "vmtx" in tt else None
     cmap = tt.getBestCmap() or {}
 
-    target_s = cfg["target_s"]
-    min_h = cfg["min_h"]
+    base_s = cfg["base_s"]
+    target_asp = cfg["target_asp"]
+    max_w = cfg["max_w"]
     max_h = cfg["max_h"]
-    pull = cfg["pull"]
+    pull_s = cfg["pull_s"]
+    pull_asp = cfg["pull_asp"]
     cx_dst = upm * 0.5
     cy_dst = asc - upm * 0.5  # TT y-up optical midline (380 for asc=880, upm=1000)
 
@@ -984,28 +1046,64 @@ def equalize_kai_optical_face(
         # Skip naturally flat/narrow 1-3 stroke glyphs (一/二/三/丨/刂)
         if asp > 1.55 or asp < 0.42:
             continue
-        s = math.sqrt(w * h)
-        s_goal = s + pull * (target_s - s)
-        scale = s_goal / s
-        # Enforce soft height band [min_h, max_h] so no Kai glyph towers or shrinks awkwardly
-        new_h = h * scale
-        if new_h > max_h:
-            scale = max_h / h
-        elif new_h < min_h and asp < 1.28:
-            scale = min(1.16, min_h / h)
-        # Never exceed safe horizontal width (upm - 64)
-        if w * scale > upm - 64.0:
-            scale = (upm - 64.0) / w
-        # Clamp per-glyph scale change to conservative range [0.86, 1.16]
-        scale = max(0.86, min(1.16, scale))
+        metrics = _glyph_complexity_and_centroid(glyf, gname)
+        if metrics is None:
+            continue
+        comp, cx_ink, cy_ink = metrics
+        s_bb = math.sqrt(w * h)
 
-        if abs(scale - 1.0) > 0.012:
+        # Classical Kai complexity weighting (疏小密大)
+        if comp < 10.5:
+            factor = 1.0 - 0.085 * min(1.0, (10.5 - comp) / 5.0)
+        else:
+            factor = 1.0 + 0.060 * min(1.0, (comp - 10.5) / 5.0)
+        target_s = base_s * factor
+        s_goal = s_bb + pull_s * (target_s - s_bb)
+        base_scale = s_goal / max(s_bb, 1.0)
+
+        # Mild aspect harmonization (+/-7% max)
+        asp_ratio = (target_asp / max(asp, 0.1)) ** (pull_asp * 0.5)
+        asp_ratio = max(0.93, min(1.07, asp_ratio))
+        sx = base_scale * asp_ratio
+        sy = base_scale / asp_ratio
+
+        if w * sx > max_w:
+            cap = max_w / (w * sx)
+            sx *= cap
+            sy *= max(cap, 0.94)
+        if h * sy > max_h:
+            cap = max_h / (h * sy)
+            sy *= cap
+            sx *= max(cap, 0.94)
+        sx = max(0.84, min(1.16, sx))
+        sy = max(0.84, min(1.16, sy))
+
+        gcx_bb = 0.5 * (float(gl.xMin) + float(gl.xMax))
+        gcy_bb = 0.5 * (float(gl.yMin) + float(gl.yMax))
+        gcx = 0.55 * cx_ink + 0.45 * gcx_bb
+        gcy = 0.55 * cy_ink + 0.45 * gcy_bb
+
+        nx_min = cx_dst + (float(gl.xMin) - gcx) * sx
+        nx_max = cx_dst + (float(gl.xMax) - gcx) * sx
+        ny_min = cy_dst + (float(gl.yMin) - gcy) * sy
+        ny_max = cy_dst + (float(gl.yMax) - gcy) * sy
+        dx_fix = 0.0
+        if nx_min < 48.0:
+            dx_fix = 48.0 - nx_min
+        elif nx_max > upm - 48.0:
+            dx_fix = (upm - 48.0) - nx_max
+        dy_fix = 0.0
+        if ny_min < -96.0:
+            dy_fix = -96.0 - ny_min
+        elif ny_max > asc - 24.0:
+            dy_fix = (asc - 24.0) - ny_max
+
+        shift_mag = max(abs(cx_dst - gcx + dx_fix), abs(cy_dst - gcy + dy_fix))
+        if abs(sx - 1.0) > 0.010 or abs(sy - 1.0) > 0.010 or shift_mag > 4.0:
             coords, _end_pts, _flags = gl.getCoordinates(glyf)
-            gcx = 0.5 * (float(gl.xMin) + float(gl.xMax))
-            gcy = 0.5 * (float(gl.yMin) + float(gl.yMax))
             for i in range(len(coords)):
-                nx = int(round(cx_dst + (coords[i][0] - gcx) * scale))
-                ny = int(round(cy_dst + (coords[i][1] - gcy) * scale))
+                nx = int(round(cx_dst + (coords[i][0] - gcx) * sx + dx_fix))
+                ny = int(round(cy_dst + (coords[i][1] - gcy) * sy + dy_fix))
                 coords[i] = (nx, ny)
             gl.coordinates = coords
             gl.recalcBounds(glyf)
