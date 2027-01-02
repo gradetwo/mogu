@@ -9,17 +9,18 @@
     :root { --bg: #f7f3ea; --ink: #1a1816; --muted: #6b6258; --line: #e2d9c8; --accent: #8c3420; }
     * { box-sizing: border-box; }
     body { margin: 0; background: var(--bg); color: var(--ink); font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", sans-serif; line-height: 1.65; }
-    main { max-width: 960px; margin: 0 auto; padding: 48px 24px 72px; }
-    h1 { margin: 0 0 8px; font-family: "Mogu Shoujin", serif; font-size: 48px; font-weight: 400; letter-spacing: 0.06em; }
+    main { max-width: 980px; margin: 0 auto; padding: 48px 24px 72px; }
+    h1 { margin: 0 0 8px; font-family: "Mogu Shoujin GB2312", serif; font-size: 48px; font-weight: 400; letter-spacing: 0.06em; }
     .sub { color: var(--muted); margin: 0 0 28px; font-size: 15px; }
     .nav { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 32px; }
     .nav a { text-decoration: none; color: var(--ink); border: 1px solid var(--line); background: #fffdf8; padding: 10px 16px; border-radius: 6px; font-size: 14px; transition: border-color 0.15s; }
     .nav a:hover { border-color: var(--accent); color: var(--accent); }
+    .section-title { margin: 32px 0 14px; font-size: 18px; font-weight: 600; color: var(--ink); letter-spacing: 0.02em; }
     .specimen { width: 100%; border: 1px solid var(--line); border-radius: 6px; display: block; margin-bottom: 24px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; margin-bottom: 32px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(270px, 1fr)); gap: 16px; margin-bottom: 32px; }
     .card { background: #fffdf8; border: 1px solid var(--line); border-radius: 6px; padding: 18px 20px; }
     .card h2 { margin: 0 0 6px; font-size: 15px; color: var(--accent); font-weight: 600; }
-    .sample { font-size: 32px; line-height: 1.4; margin: 8px 0 6px; }
+    .sample { font-size: 32px; line-height: 1.45; margin: 8px 0 6px; }
     .meta { font-size: 12px; color: var(--muted); }
     footer { border-top: 1px solid var(--line); padding-top: 20px; font-size: 13px; color: var(--muted); }
     footer a { color: var(--accent); text-decoration: none; }
@@ -28,52 +29,55 @@
 <body>
   <main>
     <h1>墨骨 Mogu</h1>
-    <p class="sub">公版碑帖中文书法笔画骨架库（13 份语料 1,540 字，六大书体）、2,673 条分级源索引、Calligraphy OS 三层风格引擎与 13 款 OpenType 开源字库（v0.0.25）。</p>
+    <p class="sub">公版碑帖中文书法笔画骨架库、Calligraphy OS 三层风格引擎与五大旗舰 GB2312（6,763 汉字）开源书法字库。</p>
     <nav class="nav">
       <a href="./studio/mogu_live_type_studio.html">实时排版工作室（横/竖排）</a>
       <a href="./studio/mogu_brush_studio.html">六体毛笔运笔预览</a>
       <a href="./studio/mogu_bank_selector_studio.html">四层分版与重字异体预览</a>
       <a href="https://github.com/gradetwo/mogu/blob/main/docs/CALLIGRAPHY_OS_SPEC.md">Calligraphy OS 规范</a>
-      <a href="https://github.com/gradetwo/mogu/blob/main/registry/CATALOG.md">碑帖源目录（2,673）</a>
+      <a href="https://github.com/gradetwo/mogu/blob/main/registry/CATALOG.md">碑帖源目录</a>
       <a href="https://github.com/gradetwo/mogu">GitHub 仓库</a>
     </nav>
-    <img class="specimen" src="./assets/mogu_all13_specimen.jpg" alt="Mogu 字体全套样张">
-    <img class="specimen" src="./assets/masters_3new_specimen.jpg" alt="Mogu 新增三款名家字体样张（赤壁赋、快雪时晴帖、乙瑛碑）">
-    <img class="specimen" src="./assets/os_stroke_atom_proof.jpg" alt="Calligraphy OS 笔画原子合成验证图">
+
+    <h2 class="section-title">五大旗舰 GB2312 字库（全量 6,763 汉字）</h2>
+    <img class="specimen" src="./assets/flagship5_specimen.jpg" alt="Mogu 五大旗舰 GB2312 书法字库横排样张">
+    <img class="specimen" src="./assets/flagship5_vertical_scroll.jpg" alt="Mogu 五大旗舰 GB2312 书法字库竖排卷轴样张">
+
     <section class="grid">
       <div class="card">
-        <h2>瘦金 · Reading / Display（含 calt）</h2>
-        <div class="sample mogu-calt" style="font-family:'Mogu Shoujin Reading',serif;">翩翩芳芳 露露丹丹</div>
-        <div class="meta">Light / Regular / Bold / Reading / Display 五版</div>
+        <h2>唐楷 · 九成宫欧楷</h2>
+        <div class="sample" style="font-family:'Mogu Jiuchenggong GB2312',serif;">泉甘而冽，山高水清</div>
+        <div class="meta">欧阳询《九成宫醴泉铭》 · GB2312 全量 6,763 字</div>
       </div>
       <div class="card">
-        <h2>汉隶 · 曹全碑（含 calt）</h2>
-        <div class="sample mogu-calt" style="font-family:'Mogu Caoquan Harmony',serif;">漢王安定 或或分分</div>
-        <div class="meta">Regular / Harmony 双版</div>
+        <h2>小楷 · 灵飞经小楷</h2>
+        <div class="sample" style="font-family:'Mogu Lingfei GB2312',serif;">玉清玄奥，静气凝神</div>
+        <div class="meta">钟绍京《灵飞经》 · GB2312 全量 6,763 字</div>
       </div>
       <div class="card">
-        <h2>唐楷 · 九成宫</h2>
-        <div class="sample" style="font-family:'Mogu Jiuchenggong',serif;">山抗殿絕 水金千巖</div>
-        <div class="meta">欧阳询《九成宫醴泉铭》</div>
+        <h2>瘦金 · 宣和瘦金</h2>
+        <div class="sample" style="font-family:'Mogu Shoujin GB2312',serif;">铁画银钩，瘦硬通神</div>
+        <div class="meta">赵佶《秾芳诗帖》《千字文》 · GB2312 全量 6,763 字</div>
       </div>
       <div class="card">
-        <h2>元行 · 赤壁赋（含 calt）</h2>
-        <div class="sample mogu-calt" style="font-family:'Mogu Chibi',serif;">赤壁賦 壬戌之秋 七月既望</div>
-        <div class="meta">赵孟頫《行书赤壁二赋》（含重字异体）</div>
+        <h2>宋行 · 东坡行书</h2>
+        <div class="sample" style="font-family:'Mogu Dongpo GB2312',serif;">大江东去，清风徐来</div>
+        <div class="meta">苏轼《寒食帖》《赤壁赋》 · GB2312 全量 6,763 字</div>
       </div>
       <div class="card">
-        <h2>晋行 · 快雪时晴帖（含 calt）</h2>
-        <div class="sample mogu-calt" style="font-family:'Mogu Kuaixue',serif;">羲之頓首 快雪時晴佳想安善</div>
-        <div class="meta">王羲之《快雪时晴帖》</div>
-      </div>
-      <div class="card">
-        <h2>汉隶 · 乙瑛碑（含 calt）</h2>
-        <div class="sample mogu-calt" style="font-family:'Mogu Yiying',serif;">司徒臣雄 司空臣戒 稽首言</div>
-        <div class="meta">东汉《乙瑛碑》拓本</div>
+        <h2>明草 · 傅山草书</h2>
+        <div class="sample" style="font-family:'Mogu Fushan GB2312',serif;">宁拙毋巧，笔走龙蛇</div>
+        <div class="meta">傅山草书真迹风格包 · GB2312 全量 6,763 字</div>
       </div>
     </section>
+
+    <h2 class="section-title">历代名碑名帖与笔画原子实验样张</h2>
+    <img class="specimen" src="./assets/mogu_all13_specimen.jpg" alt="Mogu 历代碑帖样张">
+    <img class="specimen" src="./assets/masters_3new_specimen.jpg" alt="Mogu 名家字体样张（赤壁赋、快雪时晴帖、乙瑛碑）">
+    <img class="specimen" src="./assets/os_stroke_atom_proof.jpg" alt="Calligraphy OS 笔画原子合成验证图">
+
     <footer>
-      MIT License · v0.0.25 · <a href="./fonts/mogu.css">fonts/mogu.css</a> · <a href="https://github.com/gradetwo/mogu">gradetwo/mogu</a>
+      MIT License · <a href="./fonts/mogu.css">fonts/mogu.css</a> · <a href="https://github.com/gradetwo/mogu">gradetwo/mogu</a>
     </footer>
   </main>
 </body>

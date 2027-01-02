@@ -1,0 +1,38 @@
+/* Mogu Flagship GB2312 Web Subsets */
+@font-face {
+  font-family: "Mogu Jiuchenggong GB2312";
+  src: url("./hub_woff2/jiuchenggong-hub.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Mogu Lingfei GB2312";
+  src: url("./hub_woff2/lingfei-hub.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Mogu Shoujin GB2312";
+  src: url("./hub_woff2/shoujin-hub.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Mogu Dongpo GB2312";
+  src: url("./hub_woff2/sushi-hub.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Mogu Fushan GB2312";
+  src: url("./hub_woff2/fushan-hub.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+.mogu-calt { font-feature-settings: "calt" 1; }
+.mogu-vert { writing-mode: vertical-rl; font-feature-settings: "vert" 1; }
