@@ -751,3 +751,34 @@ def test_sparse_two_stroke_hanzi_not_dropped(tmp_path: Path) -> None:
     ]
     res = build_ttf_font(cfg, master_id="p", glyph_irs=[ba], build_id="b_sparse_ba", charset="八")
     assert res.compiled_count == 1 and not res.failed_glyphs
+
+
+def test_heal_stroke_pinholes_removes_slits_keeps_real_counters():
+    from shapely.geometry import box
+    from mogu.font.builder import heal_stroke_pinholes
+
+    # Outer 200x200 stroke with one 4x80 dry-brush slit and one 60x60 real counter
+    outer = box(0, 0, 200, 200)
+    slit = box(20, 20, 24, 100)
+    real_counter = box(100, 100, 160, 160)
+    poly = outer.difference(slit).difference(real_counter)
+    healed = heal_stroke_pinholes(poly)
+    assert len(list(healed.interiors)) == 1
+    assert abs(healed.interiors[0].length - 240.0) < 1.0
+
+
+def test_slim_geometry_zero_dead_zone_preserves_medium_stroke_attached_to_thick_blob():
+    from shapely.geometry import box
+    from shapely.ops import unary_union
+    from mogu.font.builder import slim_geometry_zero_dead_zone
+
+    # 120-em thick vertical bar attached to a 32-em medium horizontal bar
+    thick_bar = box(0, 0, 120, 400)
+    med_bar = box(120, 184, 340, 216)
+    g = unary_union([thick_bar, med_bar])
+    slimmed = slim_geometry_zero_dead_zone(g, target_sw=35.0)
+    # Bounding width must remain intact (medium bar not amputated) and stroke width significantly slimmed
+    assert slimmed.bounds[2] - slimmed.bounds[0] >= 325.0
+    sw_before = 2.0 * g.area / g.length
+    sw_after = 2.0 * slimmed.area / slimmed.length
+    assert sw_after < sw_before * 0.65

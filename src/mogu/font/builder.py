@@ -5548,3 +5548,89 @@ def build_ttf_font(
         duplicate_glyphs=duplicate_glyphs,
         fallback_glyphs=fallback_glyphs,
     )
+
+
+def heal_stroke_pinholes(
+    geom: Any,
+    min_hole_area: float = 380.0,
+    min_hole_sw: float = 13.5,
+) -> Any:
+    """Fill tiny stone-grain pinholes and dry-brush slits inside strokes while keeping real counters."""
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+
+    polys = list(geom.geoms) if hasattr(geom, "geoms") else [geom]
+    cleaned = []
+    for p in polys:
+        if p.geom_type != "Polygon" or p.is_empty or p.area < 15.0:
+            continue
+        kept_holes = []
+        for interior in p.interiors:
+            hp = Polygon(interior)
+            h_area = hp.area
+            h_sw = 2.0 * h_area / max(hp.length, 1.0)
+            if h_area >= min_hole_area and h_sw >= min_hole_sw:
+                kept_holes.append(list(interior.coords))
+        cleaned.append(Polygon(p.exterior.coords, kept_holes))
+    return unary_union(cleaned) if cleaned else geom
+
+
+def slim_geometry_zero_dead_zone(
+    geom: Any,
+    target_sw: float,
+    join_style: int = 2,
+    max_passes: int = 6,
+    min_hole_area: float = 380.0,
+    min_hole_sw: float = 13.5,
+) -> Any:
+    """Per-component thickness-selective slimming with zero dead zone.
+
+    Protects strokes narrower than ~1.04*target_sw via morphological opening while
+    iteratively slimming thicker regions by at most 0.24*target_sw per pass so
+    medium strokes never break or disappear.
+    """
+    from shapely.ops import unary_union
+    from shapely.validation import make_valid
+
+    healed = heal_stroke_pinholes(geom, min_hole_area=min_hole_area, min_hole_sw=min_hole_sw)
+    orig_polys = list(healed.geoms) if hasattr(healed, "geoms") else [healed]
+    orig_polys = [p for p in orig_polys if p.geom_type == "Polygon" and p.area >= 15.0]
+    if not orig_polys:
+        return healed
+
+    r_keep = max(12.0, 0.52 * target_sw)
+    max_step = max(4.0, 0.24 * target_sw)
+    out_polys = []
+    for p in orig_polys:
+        cur = p
+        for _ in range(max_passes):
+            sw_c = 2.0 * cur.area / max(cur.length, 1.0)
+            if sw_c <= target_sw * 1.04:
+                break
+            opened = cur.buffer(-r_keep, join_style=1, quad_segs=4).buffer(r_keep, join_style=1, quad_segs=4)
+            if opened.is_empty:
+                break
+            raw_thin = cur.difference(opened)
+            t_list = list(raw_thin.geoms) if hasattr(raw_thin, "geoms") else [raw_thin]
+            t_list = [q for q in t_list if q.geom_type == "Polygon" and q.area >= 45.0]
+            thin_guard = unary_union(t_list) if t_list else None
+            trim = min(max_step, 0.45 * (sw_c - target_sw))
+            if trim < 1.2:
+                break
+            try:
+                eroded = cur.buffer(-trim, join_style=join_style, mitre_limit=3.0, quad_segs=6)
+                if eroded.is_empty:
+                    break
+                if thin_guard is not None and not thin_guard.is_empty:
+                    cand = unary_union([make_valid(eroded), make_valid(thin_guard)])
+                else:
+                    cand = make_valid(eroded)
+            except Exception:
+                break
+            c_list = list(cand.geoms) if hasattr(cand, "geoms") else [cand]
+            c_list = [q for q in c_list if q.geom_type == "Polygon" and q.area >= 20.0]
+            if not c_list:
+                break
+            cur = unary_union(c_list)
+        out_polys.append(cur)
+    return unary_union(out_polys)
