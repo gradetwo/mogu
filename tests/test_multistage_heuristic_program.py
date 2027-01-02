@@ -1136,3 +1136,36 @@ def test_calligraphic_scroll_rhythm_proportional_vmtx_and_sway() -> None:
     v_tall = fb.font["vmtx"].metrics["uni6C38"][0]
     assert v_short < v_tall  # short '一' gets tighter vertical advance than tall '永'
     assert 800 <= v_short <= 1040 and 800 <= v_tall <= 1040
+
+
+def test_equalize_kai_optical_face_reduces_size_variance() -> None:
+    """Kai optical face equalization narrows size spread while leaving flat 1-stroke glyphs untouched."""
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import _contours_to_ttglyph, equalize_kai_optical_face
+
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni4E00", "uni95F4", "uni6597"])
+    fb.setupCharacterMap({0x4E00: "uni4E00", 0x95F4: "uni95F4", 0x6597: "uni6597"})
+    # '一' is flat (asp > 1.55 -> untouched); '间' is small (580x700); '斗' is huge (760x920)
+    g_one = _contours_to_ttglyph([[(150.0, 460.0), (850.0, 460.0), (850.0, 540.0), (150.0, 540.0)]], 880, quadratic_bezier=False)
+    g_small = _contours_to_ttglyph([[(210.0, 150.0), (790.0, 150.0), (790.0, 850.0), (210.0, 850.0)]], 880, quadratic_bezier=False)
+    g_large = _contours_to_ttglyph([[(120.0, 40.0), (880.0, 40.0), (880.0, 960.0), (120.0, 960.0)]], 880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4E00": g_one, "uni95F4": g_small, "uni6597": g_large})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 150), "uni95F4": (1000, 210), "uni6597": (1000, 120)})
+    fb.setupVerticalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 460), "uni95F4": (1000, 150), "uni6597": (1000, 40)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupVerticalHeader(ascent=500, descent=-500)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+
+    stats = equalize_kai_optical_face(fb.font, "jiuchenggong_oukai")
+    assert stats["adjusted"] == 2.0  # '一' skipped; '间' and '斗' equalized
+    glyf = fb.font["glyf"]
+    h_one = glyf["uni4E00"].yMax - glyf["uni4E00"].yMin
+    h_small = glyf["uni95F4"].yMax - glyf["uni95F4"].yMin
+    h_large = glyf["uni6597"].yMax - glyf["uni6597"].yMin
+    assert h_one == 80  # flat '一' untouched
+    assert h_small > 760  # compact glyph lifted
+    assert h_large <= 850  # oversized glyph reigned in
+    assert abs(h_large - h_small) < 90

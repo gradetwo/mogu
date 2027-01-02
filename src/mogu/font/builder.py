@@ -932,6 +932,100 @@ def apply_calligraphic_scroll_rhythm(
     return {"updated_vmtx": updated_vmtx, "swayed": swayed}
 
 
+# Optical face equalization targets for structured regular scripts (Kai / Shoujin).
+# Running and cursive scripts (dongpo_running, fushan_cursive) are intentionally excluded
+# so their authentic organic size variation (大小参差) is never flattened.
+_KAI_OPTICAL_FACE_TARGETS: dict[str, dict[str, float]] = {
+    "jiuchenggong_oukai": {"target_s": 742.0, "min_h": 768.0, "max_h": 848.0, "pull": 0.68},
+    "lingfei_xiaokai": {"target_s": 776.0, "min_h": 742.0, "max_h": 818.0, "pull": 0.68},
+    "xuanhe_shoujin": {"target_s": 768.0, "min_h": 786.0, "max_h": 866.0, "pull": 0.68},
+}
+
+
+def equalize_kai_optical_face(
+    tt: Any,
+    style_key: str,
+) -> dict[str, float]:
+    """Softly equalize optical face size (sqrt(w*h)) and vertical ceiling for Kai/Shoujin scripts.
+
+    Eliminates jarring size jumps between compact glyphs (间/诵/明/山) and tall glyphs (斗/清/章/壁)
+    while preserving natural structural aspect ratios and leaving flat/narrow 1-3 stroke glyphs
+    (一/二/三/丨/刂) untouched.
+    """
+    cfg = _KAI_OPTICAL_FACE_TARGETS.get(style_key)
+    if not cfg or "glyf" not in tt:
+        return {"adjusted": 0.0, "p95_p05_ratio": 0.0}
+
+    upm = float(tt["head"].unitsPerEm)
+    asc = float(tt["hhea"].ascent)
+    glyf = tt["glyf"]
+    hmtx = tt["hmtx"]
+    vmtx = tt["vmtx"] if "vmtx" in tt else None
+    cmap = tt.getBestCmap() or {}
+
+    target_s = cfg["target_s"]
+    min_h = cfg["min_h"]
+    max_h = cfg["max_h"]
+    pull = cfg["pull"]
+    cx_dst = upm * 0.5
+    cy_dst = asc - upm * 0.5  # TT y-up optical midline (380 for asc=880, upm=1000)
+
+    adjusted = 0
+    diags: list[float] = []
+    for cp, gname in cmap.items():
+        if not (0x4E00 <= cp <= 0x9FFF):
+            continue
+        gl = glyf[gname]
+        if getattr(gl, "numberOfContours", 0) <= 0:
+            continue
+        w = max(1.0, float(gl.xMax - gl.xMin))
+        h = max(1.0, float(gl.yMax - gl.yMin))
+        asp = w / h
+        # Skip naturally flat/narrow 1-3 stroke glyphs (一/二/三/丨/刂)
+        if asp > 1.55 or asp < 0.42:
+            continue
+        s = math.sqrt(w * h)
+        s_goal = s + pull * (target_s - s)
+        scale = s_goal / s
+        # Enforce soft height band [min_h, max_h] so no Kai glyph towers or shrinks awkwardly
+        new_h = h * scale
+        if new_h > max_h:
+            scale = max_h / h
+        elif new_h < min_h and asp < 1.28:
+            scale = min(1.16, min_h / h)
+        # Never exceed safe horizontal width (upm - 64)
+        if w * scale > upm - 64.0:
+            scale = (upm - 64.0) / w
+        # Clamp per-glyph scale change to conservative range [0.86, 1.16]
+        scale = max(0.86, min(1.16, scale))
+
+        if abs(scale - 1.0) > 0.012:
+            coords, _end_pts, _flags = gl.getCoordinates(glyf)
+            gcx = 0.5 * (float(gl.xMin) + float(gl.xMax))
+            gcy = 0.5 * (float(gl.yMin) + float(gl.yMax))
+            for i in range(len(coords)):
+                nx = int(round(cx_dst + (coords[i][0] - gcx) * scale))
+                ny = int(round(cy_dst + (coords[i][1] - gcy) * scale))
+                coords[i] = (nx, ny)
+            gl.coordinates = coords
+            gl.recalcBounds(glyf)
+            adv_h, _ = hmtx.metrics[gname]
+            hmtx.metrics[gname] = (adv_h, int(gl.xMin))
+            if vmtx is not None:
+                adv_v, _ = vmtx.metrics.get(gname, (int(upm), 0))
+                vmtx.metrics[gname] = (adv_v, int(asc - gl.yMax))
+            adjusted += 1
+
+        fw = max(1.0, float(gl.xMax - gl.xMin))
+        fh = max(1.0, float(gl.yMax - gl.yMin))
+        diags.append(math.sqrt(fw * fh))
+
+    diags.sort()
+    n = len(diags)
+    ratio = (diags[int(n * 0.95)] / diags[int(n * 0.05)]) if n >= 20 else 1.0
+    return {"adjusted": float(adjusted), "p95_p05_ratio": round(ratio, 3)}
+
+
 def _adjust_basic_glyph_contours(
     cp: int,
     contours: list[list[tuple[float, float]]],
