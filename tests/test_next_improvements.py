@@ -824,3 +824,53 @@ def test_audit_font_visual_harmony_catches_collapsed_low_ink_glyph(tmp_path: Pat
     assert report["low_ink_outliers"] >= 1
     assert any(ch == "着" for ch, _ in report["worst_low_ink"])
     assert report["passed"] is False
+
+
+def test_audit_font_visual_harmony_catches_pinhole_and_oversized():
+    from fontTools.fontBuilder import FontBuilder
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from mogu.font.builder import audit_font_visual_harmony
+
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni4E2D", "uni5929"])
+    fb.setupCharacterMap({0x4E2D: "uni4E2D", 0x5929: "uni5929"})
+
+    def make_rect_glyph(x0, y0, x1, y1, hole=None):
+        pen = TTGlyphPen(None)
+        # CW outer contour
+        pen.moveTo((x0, y0))
+        pen.lineTo((x0, y1))
+        pen.lineTo((x1, y1))
+        pen.lineTo((x1, y0))
+        pen.closePath()
+        if hole is not None:
+            hx0, hy0, hx1, hy1 = hole
+            # CCW hole contour
+            pen.moveTo((hx0, hy0))
+            pen.lineTo((hx1, hy0))
+            pen.lineTo((hx1, hy1))
+            pen.lineTo((hx0, hy1))
+            pen.closePath()
+        return pen.glyph()
+
+    # uni4E2D: normal box with a tiny 10x10 = 100 sq em pinhole (< 220)
+    # uni5929: oversized 960-wide box (> 930)
+    glyphs = {
+        ".notdef": TTGlyphPen(None).glyph(),
+        "uni4E2D": make_rect_glyph(200, 100, 800, 700, hole=(495, 395, 505, 405)),
+        "uni5929": make_rect_glyph(20, 100, 980, 700),
+    }
+    fb.setupGlyf(glyphs)
+    fb.setupHorizontalMetrics({g: (1000, 0) for g in glyphs})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+    tt = fb.font
+    for gname in glyphs:
+        tt["glyf"][gname].recalcBounds(tt["glyf"])
+
+    res = audit_font_visual_harmony(tt, "xuanhe_shoujin")
+    assert res["passed"] is False
+    assert res["tiny_pinhole_outliers"] == 1
+    assert res["oversized_cjk_outliers"] == 1

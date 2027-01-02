@@ -1541,11 +1541,14 @@ def audit_font_visual_harmony(
     bad_hole = 0
     oob = 0
     empty_cjk = 0
+    tiny_pinholes: list[tuple[str, float]] = []
+    thin_fragile: list[tuple[str, float]] = []
+    oversized_cjk: list[tuple[str, int]] = []
     cjk_sws: list[tuple[str, float]] = []
     cjk_areas: list[tuple[str, float]] = []
     cjk_area_map: dict[int, float] = {}
 
-    def _geom_and_winding(gname: str, target_glyf: Any = None) -> tuple[Any, bool, bool]:
+    def _geom_and_winding(gname: str, target_glyf: Any = None) -> tuple[Any, bool, bool, float | None]:
         g_tbl = glyf if target_glyf is None else target_glyf
         gl = g_tbl[gname]
         coords, end_pts, _ = gl.getCoordinates(g_tbl)
@@ -1564,7 +1567,8 @@ def audit_font_visual_harmony(
         rings.sort(key=lambda r: -r[1])
         geom = None
         bo = bh = False
-        for i, (sa, _pa, p) in enumerate(rings):
+        min_hole_area: float | None = None
+        for i, (sa, pa, p) in enumerate(rings):
             pt = p.representative_point()
             depth = sum(1 for j in range(i) if rings[j][2].contains(pt))
             if depth % 2 == 0:
@@ -1574,9 +1578,11 @@ def audit_font_visual_harmony(
             else:
                 if sa < 0:
                     bh = True
+                if 0.0 < pa < 220.0:
+                    min_hole_area = pa if min_hole_area is None else min(min_hole_area, pa)
                 if geom is not None:
                     geom = geom.difference(p)
-        return geom, bo, bh
+        return geom, bo, bh, min_hole_area
 
     for cp, gname in cmap.items():
         if not (0x4E00 <= cp <= 0x9FFF):
@@ -1587,16 +1593,25 @@ def audit_font_visual_harmony(
             continue
         if gl.yMin < -120 or gl.yMax > 880 or gl.xMin < 0 or gl.xMax > 1000:
             oob += 1
-        geom, bo, bh = _geom_and_winding(gname)
+        bw = int(gl.xMax - gl.xMin)
+        bh_box = int(gl.yMax - gl.yMin)
+        if bw > 930 or bh_box > 930:
+            oversized_cjk.append((chr(cp), max(bw, bh_box)))
+        geom, bo, bh, min_hole = _geom_and_winding(gname)
         if bo:
             bad_outer += 1
         if bh:
             bad_hole += 1
+        if min_hole is not None:
+            tiny_pinholes.append((chr(cp), round(min_hole, 1)))
         if geom is not None and not geom.is_empty and geom.length > 1.0:
             ch = chr(cp)
-            cjk_sws.append((ch, 2.0 * geom.area / geom.length))
+            sw_val = 2.0 * geom.area / geom.length
+            cjk_sws.append((ch, sw_val))
             cjk_areas.append((ch, geom.area))
             cjk_area_map[cp] = geom.area
+            if geom.area > 5000.0 and sw_val < 16.0:
+                thin_fragile.append((ch, round(sw_val, 1)))
 
     cjk_sws.sort(key=lambda x: x[1])
     cjk_areas.sort(key=lambda x: x[1])
@@ -1624,7 +1639,7 @@ def audit_font_visual_harmony(
             sg = src_cmap.get(cp)
             if not sg or getattr(src_glyf[sg], "numberOfContours", 0) <= 0:
                 continue
-            s_geom, _, _ = _geom_and_winding(sg, src_glyf)
+            s_geom, _, _, _ = _geom_and_winding(sg, src_glyf)
             if s_geom is not None and not s_geom.is_empty and s_geom.area >= 30000.0:
                 ratio = out_area / s_geom.area
                 if ratio < min_ret:
@@ -1635,10 +1650,14 @@ def audit_font_visual_harmony(
     for ch in "0123456789AHMXYagm":
         gn = cmap.get(ord(ch))
         if gn and getattr(glyf[gn], "numberOfContours", 0) > 0:
-            g, _, _ = _geom_and_winding(gn)
+            g, _, _, _ = _geom_and_winding(gn)
             if g is not None and not g.is_empty and g.length > 1.0:
                 asc_sws.append(2.0 * g.area / g.length)
     ascii_ratio = (sum(asc_sws) / len(asc_sws) / med) if asc_sws else 1.0
+
+    tiny_pinholes.sort(key=lambda x: x[1])
+    thin_fragile.sort(key=lambda x: x[1])
+    oversized_cjk.sort(key=lambda x: -x[1])
 
     passed = (
         bad_outer == 0
@@ -1648,6 +1667,9 @@ def audit_font_visual_harmony(
         and len(thin) == 0
         and len(low_ink) == 0
         and len(source_drops) == 0
+        and len(tiny_pinholes) == 0
+        and len(thin_fragile) == 0
+        and len(oversized_cjk) == 0
     )
     if is_kai:
         passed = passed and (len(heavy) <= max(5, int(len(cjk_sws) * 0.005))) and (ascii_ratio <= 1.50)
@@ -1666,6 +1688,12 @@ def audit_font_visual_harmony(
         "worst_low_ink": low_ink[:8],
         "source_area_drop_outliers": len(source_drops),
         "worst_source_drops": source_drops[:8],
+        "tiny_pinhole_outliers": len(tiny_pinholes),
+        "worst_tiny_pinholes": tiny_pinholes[:8],
+        "thin_fragile_outliers": len(thin_fragile),
+        "worst_thin_fragile": thin_fragile[:8],
+        "oversized_cjk_outliers": len(oversized_cjk),
+        "worst_oversized_cjk": oversized_cjk[:8],
         "worst_heavy": heavy[-6:][::-1],
         "ascii_to_cjk_sw_ratio": round(ascii_ratio, 2),
     }
