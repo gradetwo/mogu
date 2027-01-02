@@ -90,6 +90,16 @@ def render_ttf_glyph_image(ttf_path: str | Path, char: str, out_path: str | Path
     return out_path
 
 
+def _is_cjk_ideograph_cp(cp: int) -> bool:
+    return (
+        0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0x20000 <= cp <= 0x2EBEF
+        or 0x30000 <= cp <= 0x323AF
+    )
+
+
 def _select_chars(ttf_path: Path, chars: Iterable[str] | None, limit: int) -> list[str]:
     if chars:
         return [str(c) for c in chars if c is not None and len(str(c)) == 1][: max(1, int(limit))]
@@ -98,7 +108,10 @@ def _select_chars(ttf_path: Path, chars: Iterable[str] | None, limit: int) -> li
         cmap = tt.getBestCmap() or {}
     finally:
         tt.close()
-    all_chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20 and not chr(cp).isspace()]
+    # Automatic QA sampling must cover real ideographs only: the injected ASCII
+    # '!' and '･' base glyphs otherwise sit at the sorted cmap ends and are sampled
+    # on every font, systematically flagging healthy masters.
+    all_chars = [chr(cp) for cp in sorted(cmap) if cp > 0x20 and _is_cjk_ideograph_cp(cp)]
     if not all_chars:
         # Never fabricate a sample for an empty font: fitting a missing glyph would
         # produce a bogus score/topology verdict unrelated to the compiled charset.

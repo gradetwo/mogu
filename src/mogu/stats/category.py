@@ -41,6 +41,7 @@ from mogu.stats.advanced import (
     ADVANCED_FEATURE_KEYS,
 )
 from mogu.stats.hierarchical import estimate_variance_components, shrink_covariance
+from mogu.stats.skeleton_quality import is_degenerate_skeleton_strokes, is_placeholder_radical
 from mogu.stats.component_templates import (
     adapt_component_cross_slot,
     extract_component_templates,
@@ -890,6 +891,11 @@ def _synthesize_component_template(
     overall_width: float = 24.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
     """Resolve a component from the template bank, falling back to recursive IDS assembly."""
+    # Unencoded/placeholder component labels carry no reliable radical identity;
+    # never borrow a real character's template under a placeholder key (this is how
+    # running 飞 picked up 艮 strokes via '{24}').
+    if is_placeholder_radical(radical):
+        return None
     candidates = template_bank.get(radical) or []
     # Prefer candidates whose stroke count matches the chassis expectation for this
     # radical.  A partial observation cropped from another compound (e.g. 员 observed
@@ -1714,6 +1720,7 @@ def _category_build_char_record(
                     single_obs=_single_obs,
                     template_coverage=_tpl_cov,
                     has_fallback_components=_fallback_comps,
+                    degenerate_geometry=is_degenerate_skeleton_strokes(out_strokes),
                 )
             else:
                 if source in ("observed", "mixed"):
@@ -2273,6 +2280,7 @@ def should_replace_with_canonical_script(
     single_obs: bool = False,
     template_coverage: float = 1.0,
     has_fallback_components: bool = False,
+    degenerate_geometry: bool = False,
 ) -> bool:
     """Script-aware replacement gate for non-Kai L1 skeletons.
 
@@ -2296,13 +2304,12 @@ def should_replace_with_canonical_script(
             aggregation_coverage=aggregation_coverage,
         )
     if source == "assembled":
+        # Placeholder/fallback templates and collapsed geometry invalidate an
+        # assembly even when every component nominally had a template/chassis.
+        if has_fallback_components or template_coverage < 1.0 or degenerate_geometry:
+            return True
         if explicit_ok:
             return False
-        # Assembled rows with full corpus-derived component templates are a
-        # valid per-script canonical source; only incomplete assemblies (missing
-        # components / fallback templates) may be replaced by the legacy scaffold.
-        if has_fallback_components or template_coverage < 1.0:
-            return True
         return False
     if source in ("observed", "mixed"):
         if explicit_ok:

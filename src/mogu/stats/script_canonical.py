@@ -26,6 +26,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from mogu.stats.skeleton_quality import skeleton_row_quality_issue
+
 _INDEX_CACHE: dict[str, tuple[float, dict[str, tuple[int, int, int]]]] = {}
 _FONT_CACHE: dict[str, Any] = {}
 
@@ -60,6 +62,8 @@ def _iter_clean_offsets(path: Path) -> dict[str, tuple[int, int, int]]:
                 # Legacy MakeMeAHanzi-derived replacement: not corpus canonical.
                 continue
             if not isinstance(row.get("strokes"), list) or not row.get("strokes"):
+                continue
+            if skeleton_row_quality_issue(row):
                 continue
             out[ch] = (off, len(line), _row_priority(row))
     return out
@@ -146,6 +150,8 @@ def corpus_canonical_row(
         return None
     ev = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
     if isinstance(ev.get("canonical_medians"), dict):
+        return None
+    if skeleton_row_quality_issue(row):
         return None
     # Cache shape validation per (skeleton file, char) so repeated font builds do
     # not re-rasterize the same medians; mtime/size invalidate after a rebuild.

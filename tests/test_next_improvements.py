@@ -751,3 +751,76 @@ def test_sparse_two_stroke_hanzi_not_dropped(tmp_path: Path) -> None:
     ]
     res = build_ttf_font(cfg, master_id="p", glyph_irs=[ba], build_id="b_sparse_ba", charset="八")
     assert res.compiled_count == 1 and not res.failed_glyphs
+
+
+def test_heal_stroke_pinholes_removes_slits_keeps_real_counters():
+    from shapely.geometry import box
+    from mogu.font.builder import heal_stroke_pinholes
+
+    # Outer 200x200 stroke with one 4x80 dry-brush slit and one 60x60 real counter
+    outer = box(0, 0, 200, 200)
+    slit = box(20, 20, 24, 100)
+    real_counter = box(100, 100, 160, 160)
+    poly = outer.difference(slit).difference(real_counter)
+    healed = heal_stroke_pinholes(poly)
+    assert len(list(healed.interiors)) == 1
+    assert abs(healed.interiors[0].length - 240.0) < 1.0
+
+
+def test_slim_geometry_zero_dead_zone_preserves_medium_stroke_attached_to_thick_blob():
+    from shapely.geometry import box
+    from shapely.ops import unary_union
+    from mogu.font.builder import slim_geometry_zero_dead_zone
+
+    # 120-em thick vertical bar attached to a 32-em medium horizontal bar
+    thick_bar = box(0, 0, 120, 400)
+    med_bar = box(120, 184, 340, 216)
+    g = unary_union([thick_bar, med_bar])
+    slimmed = slim_geometry_zero_dead_zone(g, target_sw=35.0)
+    # Bounding width must remain intact (medium bar not amputated) and stroke width significantly slimmed
+    assert slimmed.bounds[2] - slimmed.bounds[0] >= 325.0
+    sw_before = 2.0 * g.area / g.length
+    sw_after = 2.0 * slimmed.area / slimmed.length
+    assert sw_after < sw_before * 0.65
+
+
+def test_extract_polygons_flattens_nested_geometry_collection():
+    from shapely.geometry import GeometryCollection, LineString, MultiPolygon, box
+    from mogu.font.builder import extract_polygons
+
+    p1 = box(0, 0, 100, 100)
+    p2 = box(200, 0, 320, 120)
+    tiny = box(400, 0, 400.5, 0.5)
+    nested = GeometryCollection([MultiPolygon([p1, p2]), LineString([(0, 0), (50, 50)]), tiny])
+    out = extract_polygons(nested, min_area=1.0)
+    assert len(out) == 2
+    assert round(sum(g.area for g in out)) == round(p1.area + p2.area)
+
+
+def test_audit_font_visual_harmony_catches_collapsed_low_ink_glyph(tmp_path: Path):
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.ttLib import TTFont
+    from mogu.config import load_config
+    from mogu.font.builder import audit_font_visual_harmony, build_ttf_font
+
+    cfg = load_config(root_override=tmp_path)
+    cfg.ensure_dirs()
+    chars = ["家", "着", "后", "否", "被", "速"]
+    irs = [make_sample_ir(char=ch, glyph_id=f"p/w/{ord(ch):x}/0", master="p") for ch in chars]
+    res = build_ttf_font(cfg, master_id="p", glyph_irs=irs, build_id="b_low_ink_gate", charset="".join(chars))
+    tt = TTFont(str(res.ttf_path))
+    # Replace '着' with a collapsed 50x50 speck (area=2500 << 14000)
+    gname = tt.getBestCmap()[ord("着")]
+    pen = TTGlyphPen(tt.getGlyphSet())
+    pen.moveTo((450, 450))
+    pen.lineTo((450, 500))
+    pen.lineTo((500, 500))
+    pen.lineTo((500, 450))
+    pen.closePath()
+    g = pen.glyph()
+    g.recalcBounds(tt["glyf"])
+    tt["glyf"][gname] = g
+    report = audit_font_visual_harmony(tt, "dongpo_running")
+    assert report["low_ink_outliers"] >= 1
+    assert any(ch == "着" for ch, _ in report["worst_low_ink"])
+    assert report["passed"] is False

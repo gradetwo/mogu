@@ -1011,3 +1011,267 @@ def test_horizontal_brackets_semicolon_and_ascii_optical_harmonization() -> None
     thinned_H = _thin_basic_glyph_contours(adj_H, 14.0, preserve_baseline=True)
     thys = [p[1] for ring in thinned_H for p in ring]
     assert abs(max(thys) - 880.0) <= 0.5  # slenderized ASCII stays anchored on baseline
+
+
+def test_calligrapher_optical_sculpting_profiles() -> None:
+    """Calligrapher optical sculpting restores authentic aspect ratios, shoulder tilt, and em-box safety."""
+    from mogu.font.builder import (
+        _CALLIGRAPHER_OPTICAL_PROFILES,
+        sculpt_glyph_contours_for_calligrapher,
+    )
+
+    assert set(_CALLIGRAPHER_OPTICAL_PROFILES) >= {
+        "jiuchenggong_oukai",
+        "lingfei_xiaokai",
+        "xuanhe_shoujin",
+        "dongpo_running",
+        "fushan_cursive",
+    }
+    # Square 650x650 stroke box centered at (500, 500)
+    sq = [[(175.0, 175.0), (825.0, 175.0), (825.0, 825.0), (175.0, 825.0)]]
+    # Oukai becomes taller than wide (asp < 1.0)
+    ou = sculpt_glyph_contours_for_calligrapher(sq, **_CALLIGRAPHER_OPTICAL_PROFILES["jiuchenggong_oukai"])
+    ou_w = max(p[0] for r in ou for p in r) - min(p[0] for r in ou for p in r)
+    ou_h = max(p[1] for r in ou for p in r) - min(p[1] for r in ou for p in r)
+    assert ou_w / ou_h < 0.96
+    # Dongpo becomes wider than tall (asp > 1.08, "石压蛤蟆") and stays inside em-box
+    dp = sculpt_glyph_contours_for_calligrapher(sq, **_CALLIGRAPHER_OPTICAL_PROFILES["dongpo_running"])
+    dp_xs = [p[0] for r in dp for p in r]
+    dp_ys = [p[1] for r in dp for p in r]
+    assert (max(dp_xs) - min(dp_xs)) / (max(dp_ys) - min(dp_ys)) > 1.08
+    assert min(dp_xs) >= 23.0 and max(dp_xs) <= 977.0
+    assert min(dp_ys) >= 34.0 and max(dp_ys) <= 966.0
+
+
+def test_stroke_width_adaptive_optical_sculpting() -> None:
+    """Adaptive thinning skips already-delicate dense strokes and gently trims over-heavy strokes."""
+    from mogu.font.builder import (
+        _measure_ir_stroke_width,
+        sculpt_glyph_contours_for_calligrapher,
+    )
+
+    # Thin 16-em bar (well below target_sw_em=30 * 0.85 = 25.5) -> must NOT be eroded
+    thin_bar = [[(200.0, 492.0), (800.0, 492.0), (800.0, 508.0), (200.0, 508.0)]]
+    sw_before = _measure_ir_stroke_width(thin_bar)
+    out_thin = sculpt_glyph_contours_for_calligrapher(
+        thin_bar, sx=1.0, sy=1.0, inset_em=4.8, target_sw_em=30.0
+    )
+    sw_after_thin = _measure_ir_stroke_width(out_thin)
+    assert abs(sw_after_thin - sw_before) < 0.5  # skipped erosion
+
+    # Thick 60-em bar (well above target_sw_em=30 * 1.25 = 37.5) -> eroded MORE than baseline inset
+    thick_bar = [[(200.0, 470.0), (800.0, 470.0), (800.0, 530.0), (200.0, 530.0)]]
+    out_thick_fixed = sculpt_glyph_contours_for_calligrapher(
+        thick_bar, sx=1.0, sy=1.0, inset_em=4.0, target_sw_em=0.0
+    )
+    out_thick_adapt = sculpt_glyph_contours_for_calligrapher(
+        thick_bar, sx=1.0, sy=1.0, inset_em=4.0, target_sw_em=30.0
+    )
+    assert _measure_ir_stroke_width(out_thick_adapt) < _measure_ir_stroke_width(out_thick_fixed) - 2.0
+
+
+def test_round_brush_terminal_morphology_and_ss01_feature() -> None:
+    """Round brush opening/closing softens sharp corners while preserving counters, and calt emits ss01."""
+    from types import SimpleNamespace
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import (
+        _build_vertical_gsub_features,
+        _contours_to_ttglyph,
+        sculpt_glyph_contours_for_calligrapher,
+    )
+
+    # Sharp L-hook with an interior counter -> round opening/closing keeps outer+hole intact
+    outer = [(200.0, 200.0), (800.0, 200.0), (800.0, 800.0), (200.0, 800.0)]
+    hole = [(360.0, 360.0), (360.0, 640.0), (640.0, 640.0), (640.0, 360.0)]
+    out = sculpt_glyph_contours_for_calligrapher(
+        [outer, hole],
+        sx=1.0,
+        sy=1.0,
+        shear_deg=2.0,
+        round_open_em=10.0,
+        round_close_em=5.0,
+    )
+    assert len(out) == 2  # outer + hole preserved
+    assert len(out[0]) > 4  # sharp 4-vertex corners rounded into multi-vertex arcs
+
+    # Verify ss01 is emitted alongside calt when real calt_pairs are present
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni4E4B", "uni4E4B.alt1"])
+    fb.setupCharacterMap({0x4E4B: "uni4E4B"})
+    g = _contours_to_ttglyph([outer], ascender=880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4E4B": g, "uni4E4B.alt1": g})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4E4B": (1000, 200), "uni4E4B.alt1": (1000, 200)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+    _build_vertical_gsub_features(SimpleNamespace(font=fb.font), {}, calt_pairs=[("uni4E4B", "uni4E4B.alt1")])
+    gsub_tags = {fr.FeatureTag for fr in fb.font["GSUB"].table.FeatureList.FeatureRecord}
+    assert "calt" in gsub_tags and "ss01" in gsub_tags
+
+
+def test_calligraphic_scroll_rhythm_proportional_vmtx_and_sway() -> None:
+    """Running/cursive scroll rhythm assigns proportional vmtx advances and bounded Fu Shan sway."""
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import _contours_to_ttglyph, apply_calligraphic_scroll_rhythm
+
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni4E00", "uni6C38"])
+    fb.setupCharacterMap({0x4E00: "uni4E00", 0x6C38: "uni6C38"})
+    # '一' is short (h=120), '永' is tall (h=780)
+    g_short = _contours_to_ttglyph([[(150.0, 440.0), (850.0, 440.0), (850.0, 560.0), (150.0, 560.0)]], 880, quadratic_bezier=False)
+    g_tall = _contours_to_ttglyph([[(180.0, 110.0), (820.0, 110.0), (820.0, 890.0), (180.0, 890.0)]], 880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4E00": g_short, "uni6C38": g_tall})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 150), "uni6C38": (1000, 180)})
+    fb.setupVerticalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 440), "uni6C38": (1000, 110)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupVerticalHeader(ascent=500, descent=-500)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+
+    stats = apply_calligraphic_scroll_rhythm(fb.font, "fushan_cursive")
+    assert stats["updated_vmtx"] == 2
+    v_short = fb.font["vmtx"].metrics["uni4E00"][0]
+    v_tall = fb.font["vmtx"].metrics["uni6C38"][0]
+    assert v_short < v_tall  # short '一' gets tighter vertical advance than tall '永'
+    assert 800 <= v_short <= 1040 and 800 <= v_tall <= 1040
+
+
+def test_equalize_kai_optical_face_reduces_size_variance() -> None:
+    """Kai optical face equalization applies 疏小密大, narrows spread, and leaves flat 1-stroke glyphs untouched."""
+    import math
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import _contours_to_ttglyph, equalize_kai_optical_face
+
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni4E00", "uni58C1", "uni6597"])
+    fb.setupCharacterMap({0x4E00: "uni4E00", 0x58C1: "uni58C1", 0x6597: "uni6597"})
+    # '一' is flat (asp > 1.55 -> untouched)
+    g_one = _contours_to_ttglyph([[(150.0, 460.0), (850.0, 460.0), (850.0, 540.0), (150.0, 540.0)]], 880, quadratic_bezier=False)
+    # '壁' is dense (6 contours -> high complexity, starts compact 620x740)
+    dense_contours = [
+        [(190.0, 130.0 + i * 138.0), (810.0, 130.0 + i * 138.0), (810.0, 180.0 + i * 138.0), (190.0, 180.0 + i * 138.0)]
+        for i in range(6)
+    ]
+    g_dense = _contours_to_ttglyph(dense_contours, 880, quadratic_bezier=False)
+    # '斗' is sparse (1 simple contour, starts oversized 720x860)
+    g_sparse = _contours_to_ttglyph([[(140.0, 70.0), (860.0, 70.0), (860.0, 930.0), (140.0, 930.0)]], 880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4E00": g_one, "uni58C1": g_dense, "uni6597": g_sparse})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 150), "uni58C1": (1000, 210), "uni6597": (1000, 120)})
+    fb.setupVerticalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 460), "uni58C1": (1000, 150), "uni6597": (1000, 40)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupVerticalHeader(ascent=500, descent=-500)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+
+    stats = equalize_kai_optical_face(fb.font, "jiuchenggong_oukai")
+    assert stats["adjusted"] == 2.0  # '一' skipped; '壁' and '斗' equalized
+    glyf = fb.font["glyf"]
+    h_one = glyf["uni4E00"].yMax - glyf["uni4E00"].yMin
+    s_dense = math.sqrt((glyf["uni58C1"].xMax - glyf["uni58C1"].xMin) * (glyf["uni58C1"].yMax - glyf["uni58C1"].yMin))
+    s_sparse = math.sqrt((glyf["uni6597"].xMax - glyf["uni6597"].xMin) * (glyf["uni6597"].yMax - glyf["uni6597"].yMin))
+    assert h_one == 80  # flat '一' untouched
+    assert s_dense > s_sparse  # 疏小密大: dense multi-stroke glyph fuller than sparse glyph
+    assert s_sparse < 735  # oversized sparse glyph tucked in
+
+
+def test_normalize_glyf_winding_order_fixes_same_sign_counters() -> None:
+    """TrueType winding normalizer enforces CW outer shells and CCW interior holes."""
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import _contours_to_ttglyph, normalize_glyf_winding_order
+
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni4F17"])
+    fb.setupCharacterMap({0x4F17: "uni4F17"})
+    # Deliberately give both outer shell and inner hole the SAME CCW winding in y-up coords
+    outer_ccw_ydown = [(200.0, 200.0), (200.0, 700.0), (700.0, 700.0), (700.0, 200.0)]
+    hole_cw_ydown = [(350.0, 350.0), (550.0, 350.0), (550.0, 550.0), (350.0, 550.0)]
+    gl = _contours_to_ttglyph([outer_ccw_ydown, hole_cw_ydown], 880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4F17": gl})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4F17": (1000, 200)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+
+    res = normalize_glyf_winding_order(fb.font)
+    assert res["glyphs_fixed"] == 1
+    assert res["contours_flipped"] >= 1
+
+    # Verify outer ring is now CW (area < 0) and hole is CCW (area > 0)
+    glyf = fb.font["glyf"]
+    coords, end_pts, _ = glyf["uni4F17"].getCoordinates(glyf)
+    areas = []
+    start = 0
+    for ep in end_pts:
+        ring = coords[start:ep + 1]
+        start = ep + 1
+        a2 = sum(ring[i][0] * ring[(i + 1) % len(ring)][1] - ring[(i + 1) % len(ring)][0] * ring[i][1] for i in range(len(ring)))
+        areas.append(a2 * 0.5)
+    assert areas[0] < 0 and areas[1] > 0
+
+
+def test_harmonize_kai_stroke_weight_outliers_boosts_thin_and_trims_heavy() -> None:
+    """Kai stroke-weight outlier guard rescues faint strokes and trims bloated sparse strokes."""
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import _contours_to_ttglyph, harmonize_kai_stroke_weight_outliers
+
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni4E8C", "uni6F4D"])
+    fb.setupCharacterMap({0x4E8C: "uni4E8C", 0x6F4D: "uni6F4D"})
+    # Heavy sparse bar (thickness 100 em -> sw ~ 87 em > max_sw 58)
+    g_heavy = _contours_to_ttglyph([[(200.0, 350.0), (800.0, 350.0), (800.0, 450.0), (200.0, 450.0)]], 880, quadratic_bezier=False)
+    # Faint thin bar (thickness 14 em -> sw ~ 13.5 em < min_sw 26.5)
+    g_thin = _contours_to_ttglyph([[(200.0, 400.0), (800.0, 400.0), (800.0, 414.0), (200.0, 414.0)]], 880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4E8C": g_heavy, "uni6F4D": g_thin})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4E8C": (1000, 200), "uni6F4D": (1000, 200)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+
+    res = harmonize_kai_stroke_weight_outliers(fb.font, "jiuchenggong_oukai")
+    assert res["boosted"] == 1
+    assert res["trimmed"] == 1
+    glyf = fb.font["glyf"]
+    assert (glyf["uni4E8C"].yMax - glyf["uni4E8C"].yMin) < 100
+    assert (glyf["uni6F4D"].yMax - glyf["uni6F4D"].yMin) > 14
+
+
+def test_audit_font_visual_harmony_and_non_cjk_guard() -> None:
+    """Shift-left visual harmony gate catches bad winding & heavy ASCII and passes after harmonization."""
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import (
+        _contours_to_ttglyph,
+        audit_font_visual_harmony,
+        harmonize_non_cjk_stroke_weight,
+        normalize_glyf_winding_order,
+    )
+
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni6C38", "A"])
+    fb.setupCharacterMap({0x6C38: "uni6C38", 0x0041: "A"})
+    # CJK glyph with normal ~36 em stroke weight (CCW outer -> bad winding initially)
+    g_cjk = _contours_to_ttglyph([[(200.0, 200.0), (200.0, 238.0), (800.0, 238.0), (800.0, 200.0)]], 880, quadratic_bezier=False)
+    # Over-heavy ASCII 'A' bar (~85 em stroke weight > 2x CJK)
+    g_asc = _contours_to_ttglyph([[(200.0, 780.0), (800.0, 780.0), (800.0, 880.0), (200.0, 880.0)]], 880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni6C38": g_cjk, "A": g_asc})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni6C38": (1000, 200), "A": (600, 200)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+
+    before = audit_font_visual_harmony(fb.font, "jiuchenggong_oukai")
+    assert not before["passed"]
+    assert before["bad_outer_winding"] == 1
+    assert before["ascii_to_cjk_sw_ratio"] > 1.8
+
+    normalize_glyf_winding_order(fb.font)
+    res = harmonize_non_cjk_stroke_weight(fb.font, "jiuchenggong_oukai")
+    assert res["ascii_trimmed"] == 1
+    after = audit_font_visual_harmony(fb.font, "jiuchenggong_oukai")
+    assert after["bad_outer_winding"] == 0
+    assert after["ascii_to_cjk_sw_ratio"] < before["ascii_to_cjk_sw_ratio"]
