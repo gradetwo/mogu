@@ -642,12 +642,32 @@ _ASCII_OPTICAL_SCALE: float = 0.92
 # masterpieces (真迹) so full GB2312 builds preserve each master's signature proportions,
 # silhouette aspect ratio, upward-right shoulder tilt (抗肩), and stroke crispness.
 _CALLIGRAPHER_OPTICAL_PROFILES: dict[str, dict[str, float]] = {
-    "jiuchenggong_oukai": {"sx": 1.05, "sy": 1.11, "shear_deg": 0.0, "inset_em": 3.4},
-    "lingfei_xiaokai": {"sx": 1.10, "sy": 1.12, "shear_deg": 0.0, "inset_em": 4.8},
-    "xuanhe_shoujin": {"sx": 1.10, "sy": 1.12, "shear_deg": 0.0, "inset_em": 2.4},
-    "dongpo_running": {"sx": 1.18, "sy": 1.03, "shear_deg": 2.2, "inset_em": 5.0},
-    "fushan_cursive": {"sx": 1.16, "sy": 1.11, "shear_deg": 0.0, "inset_em": 5.2},
+    "jiuchenggong_oukai": {"sx": 1.05, "sy": 1.11, "shear_deg": 0.0, "inset_em": 3.4, "target_sw_em": 40.5},
+    "lingfei_xiaokai": {"sx": 1.10, "sy": 1.12, "shear_deg": 0.0, "inset_em": 4.8, "target_sw_em": 29.5},
+    "xuanhe_shoujin": {"sx": 1.10, "sy": 1.12, "shear_deg": 0.0, "inset_em": 2.4, "target_sw_em": 23.5},
+    "dongpo_running": {"sx": 1.18, "sy": 1.03, "shear_deg": 2.2, "inset_em": 5.0, "target_sw_em": 50.0},
+    "fushan_cursive": {"sx": 1.16, "sy": 1.11, "shear_deg": 0.0, "inset_em": 5.2, "target_sw_em": 57.0},
 }
+
+
+def _measure_ir_stroke_width(contours: list[list[tuple[float, float]]]) -> float:
+    """Estimate effective stroke width (2 * net_area / total_perimeter) in IR coordinates."""
+    net_area = 0.0
+    total_perim = 0.0
+    for ring in contours:
+        n = len(ring)
+        if n < 3:
+            continue
+        a2 = 0.0
+        for i in range(n):
+            x1, y1 = ring[i]
+            x2, y2 = ring[(i + 1) % n]
+            a2 += x1 * y2 - x2 * y1
+            total_perim += math.hypot(x2 - x1, y2 - y1)
+        net_area += a2 * 0.5
+    if total_perim <= 10.0:
+        return 0.0
+    return 2.0 * abs(net_area) / total_perim
 
 
 def sculpt_glyph_contours_for_calligrapher(
@@ -657,6 +677,7 @@ def sculpt_glyph_contours_for_calligrapher(
     sy: float = 1.0,
     shear_deg: float = 0.0,
     inset_em: float = 0.0,
+    target_sw_em: float = 0.0,
     upm: float = 1000.0,
 ) -> list[list[tuple[float, float]]]:
     """Apply authentic calligraphic proportion scaling, shoulder tilt, and safe optical thinning in IR y-down space."""
@@ -712,8 +733,21 @@ def sculpt_glyph_contours_for_calligrapher(
     if abs(dx) > 0.1 or abs(dy) > 0.1:
         xformed = [[(x + dx, y + dy) for x, y in r] for r in xformed]
 
+    # Stroke-width-adaptive optical thinning: skip thinning on already-delicate dense
+    # glyphs (preventing pale/faint 20+ stroke chars) and gently increase inset on
+    # over-heavy sparse glyphs so line-level optical grayness stays unified.
+    eff_inset = float(inset_em)
+    if target_sw_em > 1.0:
+        cur_sw = _measure_ir_stroke_width(xformed)
+        if cur_sw > 0.0:
+            if cur_sw <= target_sw_em * 0.85:
+                eff_inset = 0.0
+            elif cur_sw > target_sw_em * 1.25:
+                extra = (cur_sw - target_sw_em * 1.25) * 0.30
+                eff_inset = min(eff_inset + extra, max(eff_inset * 2.2, 12.0))
+
     # Topology-preserving optical thinning (never snap a stroke or drop a dot)
-    if inset_em > 0.3:
+    if eff_inset > 0.3:
         try:
             from shapely.geometry import Polygon
             from shapely.geometry.polygon import orient
@@ -732,7 +766,7 @@ def sculpt_glyph_contours_for_calligrapher(
                     if geom.geom_type == "Polygon"
                     else [g for g in getattr(geom, "geoms", []) if g.geom_type == "Polygon" and g.area > 10.0]
                 )
-                eroded = geom.buffer(-float(inset_em), join_style=2, mitre_limit=2.0)
+                eroded = geom.buffer(-float(eff_inset), join_style=2, mitre_limit=2.0)
                 if not eroded.is_empty and eroded.area >= geom.area * 0.55:
                     new_polys = (
                         [eroded]

@@ -1041,3 +1041,30 @@ def test_calligrapher_optical_sculpting_profiles() -> None:
     assert (max(dp_xs) - min(dp_xs)) / (max(dp_ys) - min(dp_ys)) > 1.08
     assert min(dp_xs) >= 23.0 and max(dp_xs) <= 977.0
     assert min(dp_ys) >= 34.0 and max(dp_ys) <= 966.0
+
+
+def test_stroke_width_adaptive_optical_sculpting() -> None:
+    """Adaptive thinning skips already-delicate dense strokes and gently trims over-heavy strokes."""
+    from mogu.font.builder import (
+        _measure_ir_stroke_width,
+        sculpt_glyph_contours_for_calligrapher,
+    )
+
+    # Thin 16-em bar (well below target_sw_em=30 * 0.85 = 25.5) -> must NOT be eroded
+    thin_bar = [[(200.0, 492.0), (800.0, 492.0), (800.0, 508.0), (200.0, 508.0)]]
+    sw_before = _measure_ir_stroke_width(thin_bar)
+    out_thin = sculpt_glyph_contours_for_calligrapher(
+        thin_bar, sx=1.0, sy=1.0, inset_em=4.8, target_sw_em=30.0
+    )
+    sw_after_thin = _measure_ir_stroke_width(out_thin)
+    assert abs(sw_after_thin - sw_before) < 0.5  # skipped erosion
+
+    # Thick 60-em bar (well above target_sw_em=30 * 1.25 = 37.5) -> eroded MORE than baseline inset
+    thick_bar = [[(200.0, 470.0), (800.0, 470.0), (800.0, 530.0), (200.0, 530.0)]]
+    out_thick_fixed = sculpt_glyph_contours_for_calligrapher(
+        thick_bar, sx=1.0, sy=1.0, inset_em=4.0, target_sw_em=0.0
+    )
+    out_thick_adapt = sculpt_glyph_contours_for_calligrapher(
+        thick_bar, sx=1.0, sy=1.0, inset_em=4.0, target_sw_em=30.0
+    )
+    assert _measure_ir_stroke_width(out_thick_adapt) < _measure_ir_stroke_width(out_thick_fixed) - 2.0
