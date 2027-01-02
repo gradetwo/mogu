@@ -557,6 +557,52 @@ def _adjust_basic_glyph_contours(cp: int, contours: list[list[tuple[float, float
     return [[(x + dx, y) for x, y in ring] for ring in contours]
 
 
+def _thin_basic_glyph_contours(
+    contours: list[list[tuple[float, float]]],
+    inset_em: float,
+) -> list[list[tuple[float, float]]]:
+    """Optically thin basic Latin/digit/punctuation contours for slender calligraphic styles."""
+    if inset_em <= 0.5 or not contours:
+        return contours
+    try:
+        from shapely.geometry import Polygon
+        from shapely.geometry.polygon import orient
+
+        geom = None
+        for ring in contours:
+            if len(ring) < 3:
+                continue
+            p = Polygon(ring).buffer(0)
+            if p.is_empty or p.area < 1.0:
+                continue
+            geom = p if geom is None else geom.symmetric_difference(p)
+        if geom is None or geom.is_empty or geom.area < 1.0:
+            return contours
+        orig_polys = [geom] if geom.geom_type == "Polygon" else [g for g in getattr(geom, "geoms", []) if g.geom_type == "Polygon" and g.area > 1.0]
+        if not orig_polys:
+            return contours
+        eroded = geom.buffer(-float(inset_em), join_style=2, mitre_limit=2.0)
+        if eroded.is_empty or eroded.area < geom.area * 0.40:
+            return contours
+        new_polys = [eroded] if eroded.geom_type == "Polygon" else [g for g in getattr(eroded, "geoms", []) if g.geom_type == "Polygon" and g.area > 1.0]
+        # Preserve component topology: never snap a stroke in two or drop a dot
+        if len(new_polys) != len(orig_polys):
+            return contours
+        out: list[list[tuple[float, float]]] = []
+        for poly in new_polys:
+            op = orient(poly, sign=-1.0)
+            ext = [(round(float(x), 2), round(float(y), 2)) for x, y in list(op.exterior.coords)[:-1]]
+            if len(ext) >= 3:
+                out.append(ext)
+            for hole in op.interiors:
+                hr = [(round(float(x), 2), round(float(y), 2)) for x, y in list(hole.coords)[:-1]]
+                if len(hr) >= 3:
+                    out.append(hr)
+        return out if out else contours
+    except Exception:  # noqa: BLE001
+        return contours
+
+
 def _inject_basic_glyphs(
     glyph_order: list[str],
     glyf_table: dict[str, Any],
@@ -566,6 +612,7 @@ def _inject_basic_glyphs(
     *,
     ascender: int,
     upm: int,
+    slender_inset_em: float = 0.0,
 ) -> int:
     """Add ASCII and full-width punctuation glyphs so the font is usable in layout."""
     data = _load_basic_glyphs()
@@ -595,6 +642,8 @@ def _inject_basic_glyphs(
             for ring in (spec.get("contours") or [])
         ]
         ctrs = _adjust_basic_glyph_contours(cp, ctrs)
+        if slender_inset_em > 0.5:
+            ctrs = _thin_basic_glyph_contours(ctrs, slender_inset_em)
         if not ctrs:
             continue
         try:
@@ -2395,19 +2444,22 @@ def build_ttf_font(
             elif 5 <= _gen_n_st <= 7:
                 _gen_target *= (0.80 + 0.055 * (_gen_n_st - 4))
                 _gen_fmax = min(_gen_fmax, 1.32)
-            _gen_fmin = 0.38 if _is_heavy_script else _INK_NORM_FACTOR_MIN
-            _gen_bb_cap = 0.38 if _is_heavy_script else 1.0
+            elif _gen_n_st >= 13:
+                _gen_target *= max(0.84, 1.0 - 0.015 * (_gen_n_st - 12))
+            _check_bb = _is_heavy_script or (_gen_n_st >= 13)
+            _gen_fmin = 0.38 if _is_heavy_script else (0.45 if _gen_n_st >= 13 else _INK_NORM_FACTOR_MIN)
+            _gen_bb_cap = 0.38 if _is_heavy_script else (0.42 if _gen_n_st >= 13 else 1.0)
             best_contours = ctrs
             best_ratio = ratio
-            best_bb = _contour_tight_bbox_ink_ratio(ctrs, float(upm)) if _is_heavy_script else 0.0
+            best_bb = _contour_tight_bbox_ink_ratio(ctrs, float(upm)) if _check_bb else 0.0
             if abs(best_ratio - _gen_target) <= _INK_NORM_TOLERANCE and best_bb <= _gen_bb_cap:
                 return ctrs, ratio, None
-            best_score = abs(best_ratio - _gen_target) + (max(0.0, best_bb - _gen_bb_cap) * 2.5 if _is_heavy_script else 0.0)
+            best_score = abs(best_ratio - _gen_target) + (max(0.0, best_bb - _gen_bb_cap) * 2.5 if _check_bb else 0.0)
             cum_factor = 1.0
             used_factor = 1.0
-            for _attempt in range(max(3, _INK_NORM_MAX_RETRIES) if _is_heavy_script else _INK_NORM_MAX_RETRIES):
+            for _attempt in range(max(3, _INK_NORM_MAX_RETRIES) if _check_bb else _INK_NORM_MAX_RETRIES):
                 step = _gen_target / max(1e-4, best_ratio)
-                if _is_heavy_script and best_bb > _gen_bb_cap:
+                if _check_bb and best_bb > _gen_bb_cap:
                     step = min(step, (_gen_bb_cap / max(1e-4, best_bb)) ** 0.85)
                 cum_factor = max(
                     _gen_fmin,
@@ -2418,11 +2470,11 @@ def build_ttf_font(
                     c2 = _compile_direct(adj_ir, ch_val)
                     c2 = _finalize_contours(c2, ch_val, adj_ir)
                     r2 = _contour_net_area_ratio(c2, float(upm))
-                    bb2 = _contour_tight_bbox_ink_ratio(c2, float(upm)) if _is_heavy_script else 0.0
+                    bb2 = _contour_tight_bbox_ink_ratio(c2, float(upm)) if _check_bb else 0.0
                 except Exception:  # noqa: BLE001 - keep the best available outline
                     break
                 used_factor = cum_factor
-                s2 = abs(r2 - _gen_target) + (max(0.0, bb2 - _gen_bb_cap) * 2.5 if _is_heavy_script else 0.0)
+                s2 = abs(r2 - _gen_target) + (max(0.0, bb2 - _gen_bb_cap) * 2.5 if _check_bb else 0.0)
                 if s2 < best_score:
                     best_contours, best_ratio, best_bb, best_score = c2, r2, bb2, s2
                 if abs(best_ratio - _gen_target) <= _INK_NORM_TOLERANCE and best_bb <= _gen_bb_cap:
@@ -3861,9 +3913,17 @@ def build_ttf_font(
         build_warnings.append(f"final_fence_guard:{ch_f}:{n_f}->{n2_f}")
         final_fence_fixed += 1
 
+    _mp_basic = (style_program.get("multistage_priors") or {}) if isinstance(style_program, dict) else {}
+    _arch_basic = str(_mp_basic.get("brush_archetype") or "").strip().lower()
+    _slender_inset_em = 0.0
+    if _arch_basic == "shoujin" or (_ms_ink_target is not None and _ms_ink_target <= 0.095):
+        _slender_inset_em = 14.0
+    elif _arch_basic == "xiaokai" or (_ms_ink_target is not None and _ms_ink_target <= 0.135):
+        _slender_inset_em = 9.0
     basic_glyphs_added = _inject_basic_glyphs(
         glyph_order, glyf_table, hmtx, vmtx, cmap,
         ascender=ascender, upm=int(upm),
+        slender_inset_em=_slender_inset_em,
     )
     fb.setupGlyphOrder(glyph_order)
     fb.setupCharacterMap(cmap)

@@ -751,3 +751,59 @@ def test_generic_sparse_taper_and_fallback_width_alignment(tmp_path):
     bu_em = em_ratio("不")
     chun_em = em_ratio("春")
     assert bu_em <= chun_em * 1.15, f"Sparse fallback '不' bloated: {bu_em:.4f} vs '春' {chun_em:.4f}"
+
+
+def test_slender_archetype_thins_basic_digits_and_preserves_holes(tmp_path):
+    """Shoujin/Xiaokai builds should optically thin Latin/digits/punctuation without breaking holes or dots."""
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+    from fontTools.ttLib import TTFont
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+
+    raw_st = canonical_skeleton_strokes("永") or []
+    ir = {
+        "glyph_id": "uni6C38_t",
+        "char": "永",
+        "script": "kai",
+        "strokes": [
+            {
+                "index": i,
+                "kind": st.get("kind", "heng"),
+                "centerline_em": st.get("centerline_em") or st.get("centerline_mean_em"),
+                "widths_em": [28.0] * len(st.get("centerline_em") or st.get("centerline_mean_em") or []),
+            }
+            for i, st in enumerate(raw_st)
+            if (st.get("centerline_em") or st.get("centerline_mean_em"))
+        ],
+    }
+
+    cfg_reg = load_config(root_override=tmp_path / "reg")
+    res_reg = build_ttf_font(cfg_reg, master_id="m_6b31ef77bbba_kai", glyph_irs=[ir], build_id="reg", charset="永", script="kai")
+
+    cfg_sj = load_config(root_override=tmp_path / "sj")
+    res_sj = build_ttf_font(
+        cfg_sj,
+        master_id="xuanhe_shoujin",
+        glyph_irs=[ir],
+        build_id="sj",
+        charset="永",
+        script="kai",
+        style_program={"multistage_priors": {"brush_archetype": "shoujin", "recommended_builder_ink_target": 0.088}},
+    )
+
+    def ink(ttf_p, ch):
+        fnt = ImageFont.truetype(str(ttf_p), 72)
+        im = Image.new("L", (96, 96), 255)
+        ImageDraw.Draw(im).text((12, 10), ch, fill=0, font=fnt)
+        return float((np.array(im) < 128).mean())
+
+    # Digit '2' and '0' must be noticeably lighter in Shoujin than in generic Regular
+    assert ink(res_sj.ttf_path, "2") < ink(res_reg.ttf_path, "2") * 0.85
+    assert ink(res_sj.ttf_path, "0") < ink(res_reg.ttf_path, "0") * 0.85
+    # Hole inside '0' must be preserved (2 contours)
+    tt_sj = TTFont(str(res_sj.ttf_path))
+    assert tt_sj["glyf"]["uni0030"].numberOfContours == 2
+    assert tt_sj["glyf"]["uniFF01"].numberOfContours == 2  # '！' keeps both bar and dot
+    tt_sj.close()
