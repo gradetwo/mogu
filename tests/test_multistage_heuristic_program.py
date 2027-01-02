@@ -1068,3 +1068,43 @@ def test_stroke_width_adaptive_optical_sculpting() -> None:
         thick_bar, sx=1.0, sy=1.0, inset_em=4.0, target_sw_em=30.0
     )
     assert _measure_ir_stroke_width(out_thick_adapt) < _measure_ir_stroke_width(out_thick_fixed) - 2.0
+
+
+def test_round_brush_terminal_morphology_and_ss01_feature() -> None:
+    """Round brush opening/closing softens sharp corners while preserving counters, and calt emits ss01."""
+    from types import SimpleNamespace
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import (
+        _build_vertical_gsub_features,
+        _contours_to_ttglyph,
+        sculpt_glyph_contours_for_calligrapher,
+    )
+
+    # Sharp L-hook with an interior counter -> round opening/closing keeps outer+hole intact
+    outer = [(200.0, 200.0), (800.0, 200.0), (800.0, 800.0), (200.0, 800.0)]
+    hole = [(360.0, 360.0), (360.0, 640.0), (640.0, 640.0), (640.0, 360.0)]
+    out = sculpt_glyph_contours_for_calligrapher(
+        [outer, hole],
+        sx=1.0,
+        sy=1.0,
+        shear_deg=2.0,
+        round_open_em=10.0,
+        round_close_em=5.0,
+    )
+    assert len(out) == 2  # outer + hole preserved
+    assert len(out[0]) > 4  # sharp 4-vertex corners rounded into multi-vertex arcs
+
+    # Verify ss01 is emitted alongside calt when real calt_pairs are present
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni4E4B", "uni4E4B.alt1"])
+    fb.setupCharacterMap({0x4E4B: "uni4E4B"})
+    g = _contours_to_ttglyph([outer], ascender=880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4E4B": g, "uni4E4B.alt1": g})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4E4B": (1000, 200), "uni4E4B.alt1": (1000, 200)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+    _build_vertical_gsub_features(SimpleNamespace(font=fb.font), {}, calt_pairs=[("uni4E4B", "uni4E4B.alt1")])
+    gsub_tags = {fr.FeatureTag for fr in fb.font["GSUB"].table.FeatureList.FeatureRecord}
+    assert "calt" in gsub_tags and "ss01" in gsub_tags

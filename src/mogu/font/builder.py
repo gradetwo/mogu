@@ -642,11 +642,11 @@ _ASCII_OPTICAL_SCALE: float = 0.92
 # masterpieces (真迹) so full GB2312 builds preserve each master's signature proportions,
 # silhouette aspect ratio, upward-right shoulder tilt (抗肩), and stroke crispness.
 _CALLIGRAPHER_OPTICAL_PROFILES: dict[str, dict[str, float]] = {
-    "jiuchenggong_oukai": {"sx": 1.05, "sy": 1.11, "shear_deg": 0.0, "inset_em": 3.4, "target_sw_em": 40.5},
-    "lingfei_xiaokai": {"sx": 1.10, "sy": 1.12, "shear_deg": 0.0, "inset_em": 4.8, "target_sw_em": 29.5},
-    "xuanhe_shoujin": {"sx": 1.10, "sy": 1.12, "shear_deg": 0.0, "inset_em": 2.4, "target_sw_em": 23.5},
-    "dongpo_running": {"sx": 1.18, "sy": 1.03, "shear_deg": 2.2, "inset_em": 5.0, "target_sw_em": 50.0},
-    "fushan_cursive": {"sx": 1.16, "sy": 1.11, "shear_deg": 0.0, "inset_em": 5.2, "target_sw_em": 57.0},
+    "jiuchenggong_oukai": {"sx": 1.04, "sy": 1.13, "shear_deg": 2.6, "inset_em": 3.4, "target_sw_em": 40.5, "round_open_em": 0.0, "round_close_em": 0.0},
+    "lingfei_xiaokai": {"sx": 1.10, "sy": 1.12, "shear_deg": 2.2, "inset_em": 4.8, "target_sw_em": 29.5, "round_open_em": 0.0, "round_close_em": 0.0},
+    "xuanhe_shoujin": {"sx": 1.08, "sy": 1.15, "shear_deg": 4.0, "inset_em": 2.4, "target_sw_em": 23.5, "round_open_em": 0.0, "round_close_em": 0.0},
+    "dongpo_running": {"sx": 1.19, "sy": 1.02, "shear_deg": 3.8, "inset_em": 5.0, "target_sw_em": 50.0, "round_open_em": 7.0, "round_close_em": 4.0},
+    "fushan_cursive": {"sx": 1.16, "sy": 1.11, "shear_deg": 1.8, "inset_em": 5.2, "target_sw_em": 57.0, "round_open_em": 11.5, "round_close_em": 5.5},
 }
 
 
@@ -678,6 +678,8 @@ def sculpt_glyph_contours_for_calligrapher(
     shear_deg: float = 0.0,
     inset_em: float = 0.0,
     target_sw_em: float = 0.0,
+    round_open_em: float = 0.0,
+    round_close_em: float = 0.0,
     upm: float = 1000.0,
 ) -> list[list[tuple[float, float]]]:
     """Apply authentic calligraphic proportion scaling, shoulder tilt, and safe optical thinning in IR y-down space."""
@@ -786,6 +788,82 @@ def sculpt_glyph_contours_for_calligrapher(
                                     out.append(hr)
                         if out:
                             return out
+        except Exception:  # noqa: BLE001
+            pass
+
+    # Round brush-terminal morphology (篆籀圆转 / 卧笔圆润) for cursive & lush running scripts:
+    # opening (-r then +r with round join_style=1) softens sharp triangular Kai serifs without
+    # shrinking stroke bodies; closing (+r then -r) rounds harsh 90-degree inner Kai corners
+    # while strictly preserving counter count (never clogging holes).
+    if round_open_em > 0.5 or round_close_em > 0.5:
+        try:
+            from shapely.geometry import Polygon
+            from shapely.geometry.polygon import orient
+
+            geom = None
+            for ring in xformed:
+                if len(ring) < 3:
+                    continue
+                poly = Polygon(ring).buffer(0)
+                if poly.is_empty or poly.area < 1.0:
+                    continue
+                geom = poly if geom is None else geom.symmetric_difference(poly)
+            if geom is not None and not geom.is_empty and geom.area > 100.0:
+                orig_polys = (
+                    [geom]
+                    if geom.geom_type == "Polygon"
+                    else [g for g in getattr(geom, "geoms", []) if g.geom_type == "Polygon" and g.area > 10.0]
+                )
+                orig_holes = sum(len(list(p.interiors)) for p in orig_polys)
+                cur = geom
+                if round_open_em > 0.5:
+                    opened = cur.buffer(-float(round_open_em), join_style=1, quad_segs=6).buffer(float(round_open_em), join_style=1, quad_segs=6)
+                    if not opened.is_empty and opened.area >= cur.area * 0.72:
+                        op_polys = (
+                            [opened]
+                            if opened.geom_type == "Polygon"
+                            else [g for g in getattr(opened, "geoms", []) if g.geom_type == "Polygon" and g.area > 10.0]
+                        )
+                        if len(op_polys) == len(orig_polys):
+                            cur = opened
+                        else:
+                            r2 = float(round_open_em) * 0.55
+                            opened2 = cur.buffer(-r2, join_style=1, quad_segs=6).buffer(r2, join_style=1, quad_segs=6)
+                            if not opened2.is_empty and opened2.area >= cur.area * 0.78:
+                                op2 = (
+                                    [opened2]
+                                    if opened2.geom_type == "Polygon"
+                                    else [g for g in getattr(opened2, "geoms", []) if g.geom_type == "Polygon" and g.area > 10.0]
+                                )
+                                if len(op2) == len(orig_polys):
+                                    cur = opened2
+                if round_close_em > 0.5:
+                    closed = cur.buffer(float(round_close_em), join_style=1, quad_segs=6).buffer(-float(round_close_em), join_style=1, quad_segs=6)
+                    if not closed.is_empty:
+                        cl_polys = (
+                            [closed]
+                            if closed.geom_type == "Polygon"
+                            else [g for g in getattr(closed, "geoms", []) if g.geom_type == "Polygon" and g.area > 10.0]
+                        )
+                        if sum(len(list(p.interiors)) for p in cl_polys) >= orig_holes:
+                            cur = closed
+                cur_polys = (
+                    [cur]
+                    if cur.geom_type == "Polygon"
+                    else [g for g in getattr(cur, "geoms", []) if g.geom_type == "Polygon" and g.area > 10.0]
+                )
+                out_r: list[list[tuple[float, float]]] = []
+                for poly in cur_polys:
+                    op = orient(poly, sign=-1.0)
+                    ext = [(round(float(x), 2), round(float(y), 2)) for x, y in list(op.exterior.coords)[:-1]]
+                    if len(ext) >= 3:
+                        out_r.append(ext)
+                    for hole in op.interiors:
+                        hr = [(round(float(x), 2), round(float(y), 2)) for x, y in list(hole.coords)[:-1]]
+                        if len(hr) >= 3:
+                            out_r.append(hr)
+                if out_r:
+                    return out_r
         except Exception:  # noqa: BLE001
             pass
     return xformed
@@ -1021,6 +1099,9 @@ def _build_vertical_gsub_features(
         lines.append("feature calt {")
         lines.append("    sub @REPEAT_CHARS @REPEAT_CHARS' by @REPEAT_CHARS_ALT1;")
         lines.append("} calt;")
+        lines.append("feature ss01 {")
+        lines.append("    sub @REPEAT_CHARS by @REPEAT_CHARS_ALT1;")
+        lines.append("} ss01;")
     kern_map: dict[tuple[str, str], int] = {
         ("uni0041", "uni0056"): -60, ("uni0041", "uni0059"): -40,
         ("uni0046", "uni0041"): -50, ("uni0046", "uni0065"): -40,
