@@ -807,3 +807,43 @@ def test_slender_archetype_thins_basic_digits_and_preserves_holes(tmp_path):
     assert tt_sj["glyf"]["uni0030"].numberOfContours == 2
     assert tt_sj["glyf"]["uniFF01"].numberOfContours == 2  # '！' keeps both bar and dot
     tt_sj.close()
+
+
+def test_basic_punctuation_wires_real_vertical_gsub_mappings(tmp_path):
+    """Basic CJK punctuation injected into a font must populate real vert/vrt2 GSUB substitutions."""
+    from fontTools.ttLib import TTFont
+    from mogu.config import load_config
+    from mogu.font.builder import build_ttf_font
+    from mogu.stats.canonical_medians import canonical_skeleton_strokes
+
+    raw_st = canonical_skeleton_strokes("永") or []
+    ir = {
+        "glyph_id": "uni6C38_v",
+        "char": "永",
+        "script": "kai",
+        "strokes": [
+            {
+                "index": i,
+                "kind": st.get("kind", "heng"),
+                "centerline_em": st.get("centerline_em") or st.get("centerline_mean_em"),
+                "widths_em": [28.0] * len(st.get("centerline_em") or st.get("centerline_mean_em") or []),
+            }
+            for i, st in enumerate(raw_st)
+            if (st.get("centerline_em") or st.get("centerline_mean_em"))
+        ],
+    }
+    cfg = load_config(root_override=tmp_path / "vert_punct")
+    res = build_ttf_font(cfg, master_id="m_6b31ef77bbba_kai", glyph_irs=[ir], build_id="vp", charset="永", script="kai")
+    tt = TTFont(str(res.ttf_path))
+    cmap = tt.getBestCmap() or {}
+    vert_subs = {}
+    for lkp in tt["GSUB"].table.LookupList.Lookup:
+        for st in lkp.SubTable:
+            if hasattr(st, "mapping") and isinstance(st.mapping, dict):
+                vert_subs.update(st.mapping)
+    # Must map core vertical punctuation (not a 1-entry dummy identity rule)
+    assert len(vert_subs) >= 18
+    for ch in "。，、；：？！《》（）【】—…“”":
+        g = cmap.get(ord(ch))
+        assert g in vert_subs and vert_subs[g] != g, f"Missing real vert mapping for '{ch}'"
+    tt.close()

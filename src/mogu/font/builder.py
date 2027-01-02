@@ -613,6 +613,7 @@ def _inject_basic_glyphs(
     ascender: int,
     upm: int,
     slender_inset_em: float = 0.0,
+    out_contours: dict[int, list[list[tuple[float, float]]]] | None = None,
 ) -> int:
     """Add ASCII and full-width punctuation glyphs so the font is usable in layout."""
     data = _load_basic_glyphs()
@@ -660,6 +661,8 @@ def _inject_basic_glyphs(
         hmtx[gname] = (adv, lsb)
         vmtx[gname] = (adv, tsb)
         cmap[cp] = gname
+        if out_contours is not None:
+            out_contours[cp] = ctrs
         added += 1
     return added
 
@@ -3920,11 +3923,77 @@ def build_ttf_font(
         _slender_inset_em = 14.0
     elif _arch_basic == "xiaokai" or (_ms_ink_target is not None and _ms_ink_target <= 0.135):
         _slender_inset_em = 9.0
+    _basic_contours: dict[int, list[list[tuple[float, float]]]] = {}
     basic_glyphs_added = _inject_basic_glyphs(
         glyph_order, glyf_table, hmtx, vmtx, cmap,
         ascender=ascender, upm=int(upm),
         slender_inset_em=_slender_inset_em,
+        out_contours=_basic_contours,
     )
+    # Synthesize vertical presentation forms for injected basic punctuation so
+    # GSUB `vert`/`vrt2` actually rotates brackets/dashes/ellipsis and shifts
+    # commas/stops to upper-right in vertical Chinese typesetting.
+    _real_vert_added = False
+    for src_cp, dst_cp in _VERTICAL_FORM_PAIRS:
+        src_gname = cmap.get(src_cp)
+        if not src_gname or src_gname in vert_map:
+            continue
+        src_ctrs = _basic_contours.get(src_cp)
+        if not src_ctrs:
+            continue
+        dst_gname = cmap.get(dst_cp)
+        if not dst_gname:
+            dst_gname = f"uni{dst_cp:04X}"
+            if dst_gname not in glyf_table:
+                alt_contours = _rotate_contours_for_vertical(src_ctrs, int(upm), src_cp=src_cp)
+                if not alt_contours:
+                    continue
+                try:
+                    alt_glyph = _contours_to_ttglyph(alt_contours, ascender=ascender)
+                except Exception:  # noqa: BLE001
+                    continue
+                if getattr(alt_glyph, "numberOfContours", 0) <= 0:
+                    continue
+                glyph_order.append(dst_gname)
+                glyf_table[dst_gname] = alt_glyph
+                lsb = int(getattr(alt_glyph, "xMin", 0) or 0)
+                tsb = int(ascender - int(getattr(alt_glyph, "yMax", ascender) or ascender))
+                hmtx[dst_gname] = (int(upm), lsb)
+                vmtx[dst_gname] = (int(upm), tsb)
+                cmap[dst_cp] = dst_gname
+        if dst_gname in glyf_table and dst_gname != src_gname:
+            vert_map[src_gname] = dst_gname
+            _real_vert_added = True
+    # Also wire unencoded vertical quote glyphs (U+2018/2019/201C/201D -> *.vert)
+    for q_cp in (0x2018, 0x2019, 0x201C, 0x201D):
+        src_gname = cmap.get(q_cp)
+        src_ctrs = _basic_contours.get(q_cp)
+        if not src_gname or not src_ctrs or src_gname in vert_map:
+            continue
+        dst_gname = f"{src_gname}.vert"
+        if dst_gname not in glyf_table:
+            alt_contours = _rotate_contours_for_vertical(src_ctrs, int(upm), src_cp=q_cp)
+            if not alt_contours:
+                continue
+            try:
+                alt_glyph = _contours_to_ttglyph(alt_contours, ascender=ascender)
+            except Exception:  # noqa: BLE001
+                continue
+            if getattr(alt_glyph, "numberOfContours", 0) <= 0:
+                continue
+            glyph_order.append(dst_gname)
+            glyf_table[dst_gname] = alt_glyph
+            lsb = int(getattr(alt_glyph, "xMin", 0) or 0)
+            tsb = int(ascender - int(getattr(alt_glyph, "yMax", ascender) or ascender))
+            hmtx[dst_gname] = (int(upm), lsb)
+            vmtx[dst_gname] = (int(upm), tsb)
+        if dst_gname in glyf_table:
+            vert_map[src_gname] = dst_gname
+            _real_vert_added = True
+    if _real_vert_added:
+        # Remove any placeholder identity rule now that real vertical mappings exist
+        for _k in [k for k, v in vert_map.items() if k == v]:
+            del vert_map[_k]
     fb.setupGlyphOrder(glyph_order)
     fb.setupCharacterMap(cmap)
     fb.setupGlyf(glyf_table)
