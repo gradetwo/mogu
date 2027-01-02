@@ -1647,13 +1647,25 @@ def audit_font_visual_harmony(
         source_drops.sort(key=lambda x: x[1])
 
     asc_sws = []
-    for ch in "0123456789AHMXYagm":
-        gn = cmap.get(ord(ch))
+    asc_all: list[tuple[str, float]] = []
+    for cp_a in range(0x30, 0x7B):
+        ch_a = chr(cp_a)
+        if not ch_a.isalnum():
+            continue
+        gn = cmap.get(cp_a)
         if gn and getattr(glyf[gn], "numberOfContours", 0) > 0:
             g, _, _, _ = _geom_and_winding(gn)
             if g is not None and not g.is_empty and g.length > 1.0:
-                asc_sws.append(2.0 * g.area / g.length)
+                sw_a = 2.0 * g.area / g.length
+                asc_all.append((ch_a, sw_a))
+                if ch_a in "0123456789AHMXYagm":
+                    asc_sws.append(sw_a)
     ascii_ratio = (sum(asc_sws) / len(asc_sws) / med) if asc_sws else 1.0
+    asc_all_sorted = sorted(asc_all, key=lambda x: x[1])
+    asc_med = asc_all_sorted[len(asc_all_sorted) // 2][1] if asc_all_sorted else 0.0
+    ascii_sw_outliers = [
+        (c, round(s, 1)) for c, s in asc_all_sorted if asc_med > 0 and s > asc_med * 1.32
+    ]
 
     tiny_pinholes.sort(key=lambda x: x[1])
     thin_fragile.sort(key=lambda x: x[1])
@@ -1670,6 +1682,7 @@ def audit_font_visual_harmony(
         and len(tiny_pinholes) == 0
         and len(thin_fragile) == 0
         and len(oversized_cjk) == 0
+        and len(ascii_sw_outliers) == 0
     )
     if is_kai:
         passed = passed and (len(heavy) <= max(5, int(len(cjk_sws) * 0.005))) and (ascii_ratio <= 1.50)
@@ -1696,6 +1709,8 @@ def audit_font_visual_harmony(
         "worst_oversized_cjk": oversized_cjk[:8],
         "worst_heavy": heavy[-6:][::-1],
         "ascii_to_cjk_sw_ratio": round(ascii_ratio, 2),
+        "ascii_sw_outliers": len(ascii_sw_outliers),
+        "worst_ascii_sw": ascii_sw_outliers[-6:][::-1],
     }
 
 
