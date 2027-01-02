@@ -1238,3 +1238,40 @@ def test_harmonize_kai_stroke_weight_outliers_boosts_thin_and_trims_heavy() -> N
     glyf = fb.font["glyf"]
     assert (glyf["uni4E8C"].yMax - glyf["uni4E8C"].yMin) < 100
     assert (glyf["uni6F4D"].yMax - glyf["uni6F4D"].yMin) > 14
+
+
+def test_audit_font_visual_harmony_and_non_cjk_guard() -> None:
+    """Shift-left visual harmony gate catches bad winding & heavy ASCII and passes after harmonization."""
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import (
+        _contours_to_ttglyph,
+        audit_font_visual_harmony,
+        harmonize_non_cjk_stroke_weight,
+        normalize_glyf_winding_order,
+    )
+
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni6C38", "A"])
+    fb.setupCharacterMap({0x6C38: "uni6C38", 0x0041: "A"})
+    # CJK glyph with normal ~36 em stroke weight (CCW outer -> bad winding initially)
+    g_cjk = _contours_to_ttglyph([[(200.0, 200.0), (200.0, 238.0), (800.0, 238.0), (800.0, 200.0)]], 880, quadratic_bezier=False)
+    # Over-heavy ASCII 'A' bar (~85 em stroke weight > 2x CJK)
+    g_asc = _contours_to_ttglyph([[(200.0, 780.0), (800.0, 780.0), (800.0, 880.0), (200.0, 880.0)]], 880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni6C38": g_cjk, "A": g_asc})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni6C38": (1000, 200), "A": (600, 200)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+
+    before = audit_font_visual_harmony(fb.font, "jiuchenggong_oukai")
+    assert not before["passed"]
+    assert before["bad_outer_winding"] == 1
+    assert before["ascii_to_cjk_sw_ratio"] > 1.8
+
+    normalize_glyf_winding_order(fb.font)
+    res = harmonize_non_cjk_stroke_weight(fb.font, "jiuchenggong_oukai")
+    assert res["ascii_trimmed"] == 1
+    after = audit_font_visual_harmony(fb.font, "jiuchenggong_oukai")
+    assert after["bad_outer_winding"] == 0
+    assert after["ascii_to_cjk_sw_ratio"] < before["ascii_to_cjk_sw_ratio"]

@@ -1195,9 +1195,9 @@ def normalize_glyf_winding_order(tt: Any) -> dict[str, int]:
 
 
 _KAI_STROKE_WEIGHT_GUARD: dict[str, dict[str, float]] = {
-    "jiuchenggong_oukai": {"min_sw": 26.5, "max_sw": 58.0, "max_boost": 4.2, "max_trim": 6.5},
-    "lingfei_xiaokai":    {"min_sw": 20.5, "max_sw": 44.0, "max_boost": 4.0, "max_trim": 6.0},
-    "xuanhe_shoujin":     {"min_sw": 18.0, "max_sw": 36.0, "max_boost": 3.5, "max_trim": 5.5},
+    "jiuchenggong_oukai": {"min_sw": 26.5, "max_sw": 49.0, "max_boost": 4.2, "max_trim": 14.0},
+    "lingfei_xiaokai":    {"min_sw": 20.5, "max_sw": 36.0, "max_boost": 4.0, "max_trim": 12.0},
+    "xuanhe_shoujin":     {"min_sw": 18.0, "max_sw": 29.0, "max_boost": 3.5, "max_trim": 14.0},
 }
 
 
@@ -1216,6 +1216,7 @@ def harmonize_kai_stroke_weight_outliers(
 
     from shapely.geometry import Polygon
     from shapely.ops import unary_union
+    from shapely.validation import make_valid
 
     glyf = tt["glyf"]
     hmtx = tt["hmtx"]
@@ -1248,8 +1249,12 @@ def harmonize_kai_stroke_weight_outliers(
             if len(pts) >= 3:
                 poly = Polygon(pts)
                 if not poly.is_valid:
-                    poly = poly.buffer(0)
-                if not poly.is_empty and poly.area > 1.0:
+                    fixed = make_valid(poly)
+                    sub_polys = list(fixed.geoms) if hasattr(fixed, "geoms") else [fixed]
+                    for sp in sub_polys:
+                        if sp.geom_type == "Polygon" and not sp.is_empty and sp.area > 1.0:
+                            rings.append((pts, sp.area, sp))
+                elif not poly.is_empty and poly.area > 1.0:
                     rings.append((pts, poly.area, poly))
         if not rings:
             continue
@@ -1272,30 +1277,76 @@ def harmonize_kai_stroke_weight_outliers(
         if sw < min_sw:
             # Gentle positive boost to rescue faint/pinched dense strokes
             delta = min(max_boost, max(1.5, 0.55 * (min_sw - sw)))
-        elif sw > max_sw:
-            # Gentle negative trim to tame bloated sparse outliers (二/入/radicals)
-            delta = -min(max_trim, max(1.5, 0.45 * (sw - max_sw)))
-        else:
-            continue
-
-        new_geom = geom.buffer(delta, join_style=2, mitre_limit=3.0, quad_segs=6)
-        if new_geom.is_empty:
-            continue
-        # Strip microscopic specks (< 80 em^2) and simplify losslessly
-        polys = list(new_geom.geoms) if hasattr(new_geom, "geoms") else [new_geom]
-        kept = [p.simplify(0.8, preserve_topology=True) for p in polys if p.geom_type == "Polygon" and p.area >= 80.0]
-        if not kept:
-            continue
-        # Safety check: never collapse all strokes on trim, never flood total area > +45% on boost
-        merged = unary_union(kept)
-        if delta < 0 and merged.area < geom.area * 0.45:
-            continue
-        if delta > 0 and merged.area > geom.area * 1.65:
-            new_geom = geom.buffer(delta * 0.55, join_style=2, mitre_limit=3.0, quad_segs=6)
+            new_geom = geom.buffer(delta, join_style=2, mitre_limit=3.0, quad_segs=6)
+            if new_geom.is_empty:
+                continue
             polys = list(new_geom.geoms) if hasattr(new_geom, "geoms") else [new_geom]
             kept = [p.simplify(0.8, preserve_topology=True) for p in polys if p.geom_type == "Polygon" and p.area >= 80.0]
             if not kept:
                 continue
+            merged = unary_union(kept)
+            if merged.area > geom.area * 1.65:
+                new_geom = geom.buffer(delta * 0.55, join_style=2, mitre_limit=3.0, quad_segs=6)
+                polys = list(new_geom.geoms) if hasattr(new_geom, "geoms") else [new_geom]
+                kept = [p.simplify(0.8, preserve_topology=True) for p in polys if p.geom_type == "Polygon" and p.area >= 80.0]
+                if not kept:
+                    continue
+        elif sw > max_sw:
+            # Whisker-free selective thick-core slimming with strict bbox-preservation guard:
+            # Uses round morphological opening (join_style=1) to isolate genuine thin strokes
+            # (discarding tiny corner slivers < 180 em^2) and enforces >= 90% bbox width/height
+            # preservation so delicate left sweeps (人/入/八/心) can NEVER be eroded away.
+            # Always guard against the TRUE original glyph bbox (never post-repair bounds)
+            orig_w = max(1.0, float(gl.xMax - gl.xMin))
+            orig_h = max(1.0, float(gl.yMax - gl.yMin))
+            r_protect = max(8.0, min_sw * 0.48)
+            thick_seed = geom.buffer(-r_protect, join_style=1, quad_segs=8)
+            if thick_seed.is_empty:
+                continue
+            opened_thick = thick_seed.buffer(r_protect + 1.2, join_style=1, quad_segs=8)
+            orig_polys = list(geom.geoms) if hasattr(geom, "geoms") else [geom]
+            orig_n = sum(1 for p in orig_polys if p.geom_type == "Polygon" and p.area >= 80.0)
+            raw_thin = geom.difference(opened_thick)
+            thin_list = list(raw_thin.geoms) if hasattr(raw_thin, "geoms") else ([raw_thin] if not raw_thin.is_empty else [])
+            thin_parts = unary_union([p for p in thin_list if p.geom_type == "Polygon" and p.area >= 60.0])
+
+            best_kept: list[Any] | None = None
+            step = 1.5
+            cum = step
+            while cum <= max_trim + 1e-6:
+                slim_core = geom.buffer(-cum, join_style=1, quad_segs=8)
+                cand = unary_union([slim_core, thin_parts]) if not thin_parts.is_empty else slim_core
+                if cand.is_empty:
+                    break
+                c_polys = list(cand.geoms) if hasattr(cand, "geoms") else [cand]
+                c_kept = [p.simplify(0.8, preserve_topology=True) for p in c_polys if p.geom_type == "Polygon" and p.area >= 80.0]
+                if not c_kept or len(c_kept) != orig_n:
+                    break
+                c_merged = unary_union(c_kept)
+                # Every original stroke component must survive with >= 30% of its original area
+                # (prevents one thin stroke vanishing while another splits and keeping len == orig_n).
+                if any(
+                    c_merged.intersection(op).area < op.area * 0.30
+                    for op in orig_polys
+                    if op.geom_type == "Polygon" and op.area >= 80.0
+                ):
+                    break
+                cb = c_merged.bounds
+                if (cb[2] - cb[0]) < orig_w * 0.88 or (cb[3] - cb[1]) < orig_h * 0.88:
+                    break
+                if c_merged.area < geom.area * 0.35 or c_merged.length <= 1.0:
+                    break
+                best_kept = c_kept
+                c_sw = 2.0 * c_merged.area / c_merged.length
+                if c_sw <= max_sw:
+                    break
+                cum += step
+            if not best_kept:
+                continue
+            kept = best_kept
+            delta = -cum
+        else:
+            continue
 
         # Convert back to TrueType glyph with strict CW outer / CCW hole orientation
         out_contours: list[list[tuple[float, float]]] = []
@@ -1332,6 +1383,237 @@ def harmonize_kai_stroke_weight_outliers(
             trimmed += 1
 
     return {"boosted": boosted, "trimmed": trimmed}
+
+
+_NON_CJK_SW_TARGETS: dict[str, dict[str, float]] = {
+    "jiuchenggong_oukai": {"ascii_max_sw": 52.0, "punct_max_sw": 54.0, "max_trim": 10.0},
+    "lingfei_xiaokai":    {"ascii_max_sw": 38.0, "punct_max_sw": 40.0, "max_trim": 10.0},
+    "xuanhe_shoujin":     {"ascii_max_sw": 31.0, "punct_max_sw": 34.0, "max_trim": 11.0},
+}
+
+
+def harmonize_non_cjk_stroke_weight(
+    tt: Any,
+    style_key: str,
+) -> dict[str, int]:
+    """Slim over-heavy ASCII and CJK punctuation glyphs so they match Kai/Shoujin body stroke weight."""
+    cfg = _NON_CJK_SW_TARGETS.get(style_key)
+    if not cfg or "glyf" not in tt:
+        return {"ascii_trimmed": 0, "punct_trimmed": 0}
+
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+
+    glyf = tt["glyf"]
+    hmtx = tt["hmtx"]
+    vmtx = tt["vmtx"] if "vmtx" in tt else None
+    asc = float(tt["hhea"].ascent)
+    upm = float(tt["head"].unitsPerEm)
+    cmap = tt.getBestCmap() or {}
+
+    punct_cps = {
+        0x3001, 0x3002, 0x300A, 0x300B, 0x300C, 0x300D, 0x300E, 0x300F,
+        0xFF01, 0xFF08, 0xFF09, 0xFF0C, 0xFF1A, 0xFF1B, 0xFF1F,
+        0xFE3D, 0xFE3E, 0xFE3F, 0xFE40, 0xFE10, 0xFE11, 0xFE12, 0xFE13, 0xFE14,
+    }
+    ascii_trimmed = 0
+    punct_trimmed = 0
+
+    for cp, gname in cmap.items():
+        is_ascii = 0x0021 <= cp <= 0x007E
+        is_punct = cp in punct_cps
+        if not (is_ascii or is_punct):
+            continue
+        gl = glyf[gname]
+        if getattr(gl, "numberOfContours", 0) <= 0:
+            continue
+        coords, end_pts, _ = gl.getCoordinates(glyf)
+        rings = []
+        start = 0
+        for ep in end_pts:
+            pts = [(float(coords[i][0]), float(coords[i][1])) for i in range(start, ep + 1)]
+            start = ep + 1
+            if len(pts) >= 3:
+                p = Polygon(pts)
+                if not p.is_valid:
+                    p = p.buffer(0)
+                if not p.is_empty and p.area > 1.0:
+                    rings.append((p.area, p))
+        if not rings:
+            continue
+        rings.sort(key=lambda r: -r[0])
+        geom = None
+        for i, (_, p) in enumerate(rings):
+            pt = p.representative_point()
+            depth = sum(1 for j in range(i) if rings[j][1].contains(pt))
+            geom = (p if geom is None else geom.union(p)) if depth % 2 == 0 else (geom.difference(p) if geom is not None else geom)
+        if geom is None or geom.is_empty or geom.length <= 1.0:
+            continue
+
+        sw = 2.0 * geom.area / geom.length
+        limit = cfg["ascii_max_sw"] if is_ascii else cfg["punct_max_sw"]
+        if sw <= limit:
+            continue
+
+        orig_y_min = float(gl.yMin)
+        orig_polys = list(geom.geoms) if hasattr(geom, "geoms") else [geom]
+        orig_n = sum(1 for p in orig_polys if p.geom_type == "Polygon" and p.area >= 40.0)
+        best_kept = None
+        step = 1.5
+        cum = step
+        while cum <= cfg["max_trim"] + 1e-6:
+            cand = geom.buffer(-cum, join_style=2, mitre_limit=3.0, quad_segs=6)
+            if cand.is_empty:
+                break
+            c_polys = list(cand.geoms) if hasattr(cand, "geoms") else [cand]
+            c_kept = [p.simplify(0.6, preserve_topology=True) for p in c_polys if p.geom_type == "Polygon" and p.area >= 40.0]
+            if not c_kept or len(c_kept) != orig_n:
+                break
+            c_merged = unary_union(c_kept)
+            if c_merged.area < geom.area * 0.35 or c_merged.length <= 1.0:
+                break
+            best_kept = c_kept
+            if (2.0 * c_merged.area / c_merged.length) <= limit:
+                break
+            cum += step
+        if not best_kept:
+            continue
+
+        out_contours = []
+        for p in best_kept:
+            ext = list(p.exterior.coords)[:-1]
+            if len(ext) >= 3:
+                a2 = sum(ext[k][0]*ext[(k+1)%len(ext)][1] - ext[(k+1)%len(ext)][0]*ext[k][1] for k in range(len(ext)))
+                if a2 > 0:
+                    ext = ext[::-1]
+                out_contours.append([(x, asc - y) for x, y in ext])
+            for interior in p.interiors:
+                hole = list(interior.coords)[:-1]
+                if len(hole) >= 3 and Polygon(hole).area >= 30.0:
+                    a2 = sum(hole[k][0]*hole[(k+1)%len(hole)][1] - hole[(k+1)%len(hole)][0]*hole[k][1] for k in range(len(hole)))
+                    if a2 < 0:
+                        hole = hole[::-1]
+                    out_contours.append([(x, asc - y) for x, y in hole])
+        if not out_contours:
+            continue
+
+        new_gl = _contours_to_ttglyph(out_contours, int(asc), quadratic_bezier=True)
+        # Re-anchor ASCII baseline if trimmed so letters/digits never float above y=0
+        if is_ascii and abs(orig_y_min) <= 15.0:
+            new_gl.recalcBounds(glyf)
+            dy = int(round(orig_y_min - float(new_gl.yMin)))
+            if dy != 0:
+                coords_n, _ep_n, _fl_n = new_gl.getCoordinates(glyf)
+                for idx_c in range(len(coords_n)):
+                    coords_n[idx_c] = (coords_n[idx_c][0], coords_n[idx_c][1] + dy)
+                new_gl.coordinates = coords_n
+        glyf[gname] = new_gl
+        new_gl.recalcBounds(glyf)
+        adv_h, _ = hmtx.metrics[gname]
+        hmtx.metrics[gname] = (adv_h, int(new_gl.xMin))
+        if vmtx is not None and gname in vmtx.metrics:
+            adv_v, _ = vmtx.metrics[gname]
+            vmtx.metrics[gname] = (adv_v, int(asc - new_gl.yMax))
+        if is_ascii:
+            ascii_trimmed += 1
+        else:
+            punct_trimmed += 1
+
+    return {"ascii_trimmed": ascii_trimmed, "punct_trimmed": punct_trimmed}
+
+
+def audit_font_visual_harmony(
+    tt: Any,
+    style_key: str,
+) -> dict[str, Any]:
+    """Shift-left visual harmony QA gate across TrueType winding, bounds, and stroke-weight balance."""
+    from shapely.geometry import Polygon
+
+    glyf = tt["glyf"]
+    cmap = tt.getBestCmap() or {}
+    bad_outer = 0
+    bad_hole = 0
+    oob = 0
+    cjk_sws: list[tuple[str, float]] = []
+
+    def _geom_and_winding(gname: str) -> tuple[Any, bool, bool]:
+        gl = glyf[gname]
+        coords, end_pts, _ = gl.getCoordinates(glyf)
+        rings = []
+        start = 0
+        for ep in end_pts:
+            pts = [(float(coords[i][0]), float(coords[i][1])) for i in range(start, ep + 1)]
+            start = ep + 1
+            if len(pts) >= 3:
+                a2 = sum(pts[i][0]*pts[(i+1)%len(pts)][1] - pts[(i+1)%len(pts)][0]*pts[i][1] for i in range(len(pts)))
+                p = Polygon(pts)
+                if not p.is_valid:
+                    p = p.buffer(0)
+                if not p.is_empty and p.area > 1.0:
+                    rings.append((a2 * 0.5, p.area, p))
+        rings.sort(key=lambda r: -r[1])
+        geom = None
+        bo = bh = False
+        for i, (sa, _pa, p) in enumerate(rings):
+            pt = p.representative_point()
+            depth = sum(1 for j in range(i) if rings[j][2].contains(pt))
+            if depth % 2 == 0:
+                if sa > 0:
+                    bo = True
+                geom = p if geom is None else geom.union(p)
+            else:
+                if sa < 0:
+                    bh = True
+                if geom is not None:
+                    geom = geom.difference(p)
+        return geom, bo, bh
+
+    for cp, gname in cmap.items():
+        if not (0x4E00 <= cp <= 0x9FFF):
+            continue
+        gl = glyf[gname]
+        if getattr(gl, "numberOfContours", 0) <= 0:
+            continue
+        if gl.yMin < -120 or gl.yMax > 880 or gl.xMin < 0 or gl.xMax > 1000:
+            oob += 1
+        geom, bo, bh = _geom_and_winding(gname)
+        if bo:
+            bad_outer += 1
+        if bh:
+            bad_hole += 1
+        if geom is not None and not geom.is_empty and geom.length > 1.0:
+            cjk_sws.append((chr(cp), 2.0 * geom.area / geom.length))
+
+    cjk_sws.sort(key=lambda x: x[1])
+    med = cjk_sws[len(cjk_sws) // 2][1] if cjk_sws else 1.0
+    is_kai = style_key in _KAI_STROKE_WEIGHT_GUARD
+    heavy = [(c, round(s, 1)) for c, s in cjk_sws if s > med * 1.42] if is_kai else []
+    thin = [(c, round(s, 1)) for c, s in cjk_sws if s < med * 0.58] if is_kai else []
+
+    asc_sws = []
+    for ch in "0123456789AHMXYagm":
+        gn = cmap.get(ord(ch))
+        if gn and getattr(glyf[gn], "numberOfContours", 0) > 0:
+            g, _, _ = _geom_and_winding(gn)
+            if g is not None and not g.is_empty and g.length > 1.0:
+                asc_sws.append(2.0 * g.area / g.length)
+    ascii_ratio = (sum(asc_sws) / len(asc_sws) / med) if asc_sws else 1.0
+
+    passed = (bad_outer == 0 and bad_hole == 0 and oob == 0 and len(thin) == 0)
+    if is_kai:
+        passed = passed and (len(heavy) <= max(5, int(len(cjk_sws) * 0.005))) and (ascii_ratio <= 1.50)
+
+    return {
+        "passed": passed,
+        "bad_outer_winding": bad_outer,
+        "bad_hole_winding": bad_hole,
+        "out_of_bounds": oob,
+        "cjk_median_sw": round(med, 1),
+        "kai_heavy_outliers": len(heavy),
+        "kai_thin_outliers": len(thin),
+        "worst_heavy": heavy[-6:][::-1],
+        "ascii_to_cjk_sw_ratio": round(ascii_ratio, 2),
+    }
 
 
 def _adjust_basic_glyph_contours(
