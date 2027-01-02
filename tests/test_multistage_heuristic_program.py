@@ -914,3 +914,37 @@ def test_os2_gb2312_codepage_bit_and_cjk_punctuation_kerning(tmp_path):
     name_ids = {(r.nameID, r.langID) for r in tt["name"].names if r.platformID == 3}
     assert (16, 0x0409) in name_ids and (17, 0x0409) in name_ids
     tt.close()
+
+
+def test_outline_pinhole_and_sliver_hygiene_strips_cracks_keeps_real_counters() -> None:
+    from mogu.font.builder import _contours_to_ttglyph
+    from mogu.font.union import union_and_validate_polygons
+
+    # Main 400x400 body (CCW in IR y-down) with:
+    # - a real 100x100 counter (area=10000, eff_w=50 -> MUST keep)
+    # - a microscopic 10x10 pinhole (area=100, eff_w=5 -> MUST drop)
+    # - a 200x2 razor crack (area=400, eff_w=1.98 -> MUST drop)
+    # - a tiny 10x10 outer dust speck (area=100 -> MUST drop)
+    outer = [(100.0, 100.0), (500.0, 100.0), (500.0, 500.0), (100.0, 500.0)]
+    real_hole = [(200.0, 200.0), (200.0, 300.0), (300.0, 300.0), (300.0, 200.0)]
+    pinhole = [(120.0, 120.0), (120.0, 130.0), (130.0, 130.0), (130.0, 120.0)]
+    razor_crack = [(120.0, 420.0), (120.0, 422.0), (320.0, 422.0), (320.0, 420.0)]
+    dust_speck = [(600.0, 600.0), (610.0, 600.0), (610.0, 610.0), (600.0, 610.0)]
+
+    g = _contours_to_ttglyph([outer, real_hole, pinhole, razor_crack, dust_speck], ascender=880, quadratic_bezier=False)
+    assert g.numberOfContours == 2  # only outer + real_hole survive
+
+    # Sole small dot (e.g. period '.') must never be stripped.
+    g_dot = _contours_to_ttglyph([dust_speck], ascender=880, quadratic_bezier=False)
+    assert g_dot.numberOfContours == 1
+
+    # union_and_validate_polygons also strips intersection pinholes while keeping real counters.
+    bar_t = [(100.0, 100.0), (500.0, 100.0), (500.0, 200.0), (100.0, 200.0)]
+    bar_b = [(100.0, 400.0), (500.0, 400.0), (500.0, 500.0), (100.0, 500.0)]
+    bar_l = [(100.0, 100.0), (200.0, 100.0), (200.0, 500.0), (100.0, 500.0)]
+    bar_r = [(400.0, 100.0), (500.0, 100.0), (500.0, 500.0), (400.0, 500.0)]
+    # Two almost-touching strokes leaving a 2px crack inside the top bar
+    crack_a = [(100.0, 100.0), (500.0, 100.0), (500.0, 149.0), (100.0, 149.0)]
+    crack_b = [(100.0, 151.0), (500.0, 151.0), (500.0, 200.0), (100.0, 200.0)]
+    ctrs, _ = union_and_validate_polygons([crack_a, crack_b, bar_b, bar_l, bar_r], cleanup_radius=0.0, upm=1000.0)
+    assert len(ctrs) == 2  # outer + 200x200 real counter; 2px crack dropped

@@ -323,11 +323,19 @@ def _contours_to_ttglyph(
     ascender: int,
     *,
     quadratic_bezier: bool = True,
+    upm: float = 1000.0,
 ) -> Any:
     """Flip Y axis from IR (y-down, CCW outer / CW hole) to TrueType (y-up, CW outer / CCW hole).
     When quadratic_bezier=True, fits cusp-preserving quadratic B-spline contours via qCurveTo.
     """
-    pen = TTGlyphPen(None)
+    scale = max(0.5, float(upm) / 1000.0)
+    hole_area_min = 240.0 * scale * scale
+    hole_eff_w_min = 4.5 * scale
+    outer_area_min = 220.0 * scale * scale
+    outer_eff_w_min = 3.0 * scale
+
+    prepared: list[tuple[list[tuple[int, int]], int, float]] = []
+    max_outer_area = 0.0
     for contour in contours:
         if len(contour) < 3:
             continue
@@ -345,6 +353,25 @@ def _contours_to_ttglyph(
             for i in range(len(dedup))
         )
         if area2 == 0:
+            continue
+        perim = sum(
+            math.hypot(dedup[(i + 1) % len(dedup)][0] - dedup[i][0], dedup[(i + 1) % len(dedup)][1] - dedup[i][1])
+            for i in range(len(dedup))
+        )
+        eff_w = (abs(area2) / perim) if perim > 1e-6 else 0.0
+        if area2 < 0:
+            max_outer_area = max(max_outer_area, 0.5 * abs(area2))
+        prepared.append((dedup, area2, eff_w))
+
+    pen = TTGlyphPen(None)
+    for dedup, area2, eff_w in prepared:
+        area = 0.5 * abs(area2)
+        if area2 > 0:
+            # Drop microscopic boolean-union intersection pinholes / razor cracks.
+            if area < hole_area_min or eff_w < hole_eff_w_min:
+                continue
+        elif max_outer_area >= 4.0 * area and (area < outer_area_min or eff_w < outer_eff_w_min):
+            # Drop microscopic floating outer slivers while preserving sole/primary contours.
             continue
         emitted_q = False
         if quadratic_bezier and len(dedup) >= 6:

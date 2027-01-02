@@ -96,6 +96,9 @@ def _union_via_shapely(
     simplify_tol: float,
     ring_min: float,
     min_island_area: float = 0.0,
+    hole_min: float = 240.0,
+    pinhole_min_w: float = 4.5,
+    sliver_outer_min_w: float = 3.0,
 ) -> list[list[tuple[float, float]]]:
     """Vectorized GEOS C++ boolean union + morphological opening + topology-preserving simplify."""
     raw_polys: list[Any] = []
@@ -158,6 +161,7 @@ def _union_via_shapely(
 
     if not opened_geoms:
         raise OutlineValidationError("Boolean union produced zero non-degenerate contours")
+    max_opened_area = max((float(g.area) for g in opened_geoms), default=0.0)
 
     contours: list[list[tuple[float, float]]] = []
     tol = float(simplify_tol) if simplify_tol and simplify_tol > 0.0 else 0.0
@@ -184,7 +188,15 @@ def _union_via_shapely(
             # orient_polygon(sign=1.0) sets exterior CCW (+) and interiors CW (-).
             spg = orient_polygon(spg, sign=1.0)
             ext = _extract_coords_rounded(spg.exterior)
-            if len(ext) < 3 or abs(_polygon_area(ext)) < ring_min:
+            ext_a = abs(_polygon_area(ext))
+            if len(ext) < 3 or ext_a < ring_min:
+                continue
+            ext_perim = sum(
+                math.hypot(ext[(k + 1) % len(ext)][0] - ext[k][0], ext[(k + 1) % len(ext)][1] - ext[k][1])
+                for k in range(len(ext))
+            )
+            ext_eff_w = (2.0 * ext_a / ext_perim) if ext_perim > 1e-6 else 0.0
+            if max_opened_area >= 4.0 * ext_a and (ext_a < min_island_area or ext_eff_w < sliver_outer_min_w):
                 continue
             if _polygon_area(ext) < 0.0:
                 ext.reverse()
@@ -194,7 +206,15 @@ def _union_via_shapely(
                 if len(h_pts) < 3:
                     continue
                 ha = _polygon_area(h_pts)
-                if abs(ha) < ring_min:
+                ha_abs = abs(ha)
+                if ha_abs < hole_min:
+                    continue
+                h_perim = sum(
+                    math.hypot(h_pts[(k + 1) % len(h_pts)][0] - h_pts[k][0], h_pts[(k + 1) % len(h_pts)][1] - h_pts[k][1])
+                    for k in range(len(h_pts))
+                )
+                h_eff_w = (2.0 * ha_abs / h_perim) if h_perim > 1e-6 else 0.0
+                if h_eff_w < pinhole_min_w:
                     continue
                 if ha > 0.0:
                     h_pts.reverse()
@@ -303,8 +323,10 @@ def union_and_validate_polygons(
     island_min = (
         float(min_island_area)
         if min_island_area is not None and min_island_area >= 0
-        else upm_val * upm_val * 0.00012
+        else upm_val * upm_val * 0.00022
     )
+    hole_min = max(ring_min, upm_val * upm_val * 0.00024)
+    upm_scale = upm_val / 1000.0
 
     try:
         contours = _union_via_shapely(
@@ -313,6 +335,9 @@ def union_and_validate_polygons(
             simplify_tol=simplify_tol,
             ring_min=ring_min,
             min_island_area=island_min,
+            hole_min=hole_min,
+            pinhole_min_w=4.5 * upm_scale,
+            sliver_outer_min_w=3.0 * upm_scale,
         )
     except OutlineValidationError:
         raise
