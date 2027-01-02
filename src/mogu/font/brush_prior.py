@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import math
 import zlib
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -570,6 +571,37 @@ def _kind_prior(
     }
 
 
+def _fast_p10_p90(shape: np.ndarray) -> tuple[float, float]:
+    """Equivalent to np.percentile(shape, 10/90) for 1-D float arrays, ~100x faster.
+
+    Avoids numpy's generic quantile dispatch (issubdtype/ureduce overhead dominates
+    for the tiny 8-64 element profiles reconstructed per stroke).  Uses the same
+    sorted linear interpolation expression as numpy's ``_lerp`` implementation.
+    """
+    vals = shape.tolist()
+    n = len(vals)
+    if n == 1:
+        return float(vals[0]), float(vals[0])
+    vals.sort()
+
+    def _q(p: float) -> float:
+        vi = p * (n - 1)
+        lo = int(math.floor(vi))
+        if lo >= n - 1:
+            return float(vals[n - 1])
+        hi = lo + 1
+        g = vi - lo
+        a = vals[lo]
+        b = vals[hi]
+        diff = b - a
+        # Match numpy's _lerp branch (t >= 0.5 uses b - diff*(1-t)).
+        if g >= 0.5:
+            return float(b - diff * (1.0 - g))
+        return float(a + diff * g)
+
+    return _q(0.10), _q(0.90)
+
+
 def _match_thick_thin_contrast(shape: np.ndarray, target: float | None) -> np.ndarray:
     """Match p10/p90 width contrast to the measured L2/L1 thick-thin ratio.
 
@@ -587,7 +619,8 @@ def _match_thick_thin_contrast(shape: np.ndarray, target: float | None) -> np.nd
         return shape
     if not math.isfinite(t) or not (0.08 <= t <= 1.0):
         return shape
-    cur = float(np.percentile(shape, 10) / max(1e-9, np.percentile(shape, 90)))
+    _p10, _p90 = _fast_p10_p90(shape)
+    cur = float(_p10 / max(1e-9, _p90))
     if not math.isfinite(cur) or cur <= 1e-6:
         return shape
     cur = max(0.12, min(1.0, cur))
@@ -724,13 +757,8 @@ def _legendre_basis(t: np.ndarray, degree: int = 4) -> list[np.ndarray]:
     return basis[: degree + 1]
 
 
-def _reconstruct_profile(coeffs: list[float], n: int, *, exp: bool) -> np.ndarray:
-    if len(coeffs) < 5 or n < 2:
-        # exp=True is a multiplicative width envelope (1.0 = neutral);
-        # exp=False is a signed asymmetry profile (0.0 = centered).  Returning
-        # ones for a missing asymmetry profile shifted every synthetic stroke
-        # completely to the left edge.
-        return np.ones(n, dtype=np.float64) if exp else np.zeros(n, dtype=np.float64)
+@lru_cache(maxsize=1024)
+def _reconstruct_profile_cached(coeffs: tuple[float, ...], n: int, exp: bool) -> np.ndarray:
     t = np.linspace(0.0, 1.0, n, dtype=np.float64)
     basis = _legendre_basis(t, 4)
     c = np.asarray(coeffs[:5], dtype=np.float64) * np.asarray(_LEGENDRE_DAMP, dtype=np.float64)
@@ -738,8 +766,21 @@ def _reconstruct_profile(coeffs: list[float], n: int, *, exp: bool) -> np.ndarra
     for k in range(5):
         val += (c[k] / float(2 * k + 1)) * basis[k]
     if exp:
-        return np.exp(np.clip(val, -0.75, 0.55))
-    return np.clip(val, -0.45, 0.45)
+        out = np.exp(np.clip(val, -0.75, 0.55))
+    else:
+        out = np.clip(val, -0.45, 0.45)
+    out.setflags(write=False)
+    return out
+
+
+def _reconstruct_profile(coeffs: list[float], n: int, *, exp: bool) -> np.ndarray:
+    if len(coeffs) < 5 or n < 2:
+        # exp=True is a multiplicative width envelope (1.0 = neutral);
+        # exp=False is a signed asymmetry profile (0.0 = centered).  Returning
+        # ones for a missing asymmetry profile shifted every synthetic stroke
+        # completely to the left edge.
+        return np.ones(n, dtype=np.float64) if exp else np.zeros(n, dtype=np.float64)
+    return _reconstruct_profile_cached(tuple(float(c) for c in coeffs[:5]), int(n), bool(exp))
 
 
 def _is_synthetic_unstyled_stroke(st: dict[str, Any]) -> bool:
@@ -754,8 +795,9 @@ def _is_synthetic_unstyled_stroke(st: dict[str, Any]) -> bool:
         list_src = [float(wl[i]) + float(wr[i]) for i in range(m)]
     if isinstance(list_src, list) and len(list_src) >= 2:
         try:
-            arr = np.asarray(list_src, dtype=np.float64)
-            if np.nanmax(arr) - np.nanmin(arr) <= 1e-3:
+            vals = [float(v) for v in list_src]
+            finite = [v for v in vals if v == v]
+            if finite and (max(finite) - min(finite)) <= 1e-3:
                 return True
         except (TypeError, ValueError):
             pass
@@ -769,9 +811,11 @@ def _is_synthetic_unstyled_stroke(st: dict[str, Any]) -> bool:
 def _arc_chord_ratio_of(pts: np.ndarray) -> float:
     if pts.ndim != 2 or pts.shape[0] < 2:
         return 1.0
-    seg = np.hypot(np.diff(pts[:, 0]), np.diff(pts[:, 1]))
-    length = float(np.sum(seg))
-    chord = float(np.hypot(pts[-1, 0] - pts[0, 0], pts[-1, 1] - pts[0, 1]))
+    xs = pts[:, 0]
+    ys = pts[:, 1]
+    seg = np.hypot(xs[1:] - xs[:-1], ys[1:] - ys[:-1])
+    length = float(seg.sum())
+    chord = float(np.hypot(xs[-1] - xs[0], ys[-1] - ys[0]))
     if chord <= 1e-6:
         return 1.0
     return max(1.0, length / chord)

@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import json
 import math
 import os
 import sqlite3
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +33,74 @@ from mogu.stats.skeleton_quality import skeleton_row_quality_issue
 
 _INDEX_CACHE: dict[str, tuple[float, dict[str, tuple[int, int, int]]]] = {}
 _FONT_CACHE: dict[str, Any] = {}
+
+_CACHE_VERSION = "v2"
+_DB_CONN_LOCAL = threading.local()
+
+
+def _disk_cache_dir(os_v2_dir: Path | None) -> Path | None:
+    """Persistent cache directory for expensive canonical-row derivations."""
+    if os.environ.get("MOGU_CANONICAL_CACHE_DISABLE"):
+        return None
+    raw = os.environ.get("MOGU_CANONICAL_CACHE_DIR")
+    if raw:
+        d = Path(raw)
+    elif os_v2_dir is not None:
+        d = Path(os_v2_dir) / ".cache" / "mogu_canonical_v1"
+    else:
+        return None
+    try:
+        d.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return d
+
+
+def _cache_read(path: Path) -> Any:
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _cache_write(path: Path, payload: Any) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=".json")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except Exception:  # noqa: BLE001 - cache is best-effort
+        pass
+
+
+def _ro_connection(dbp: Path) -> sqlite3.Connection:
+    """Reuse one read-only SQLite connection per (process, db) instead of reconnecting per char."""
+    key = (str(dbp), os.getpid())
+    cache = getattr(_DB_CONN_LOCAL, "conns", None)
+    if cache is None:
+        cache = {}
+        _DB_CONN_LOCAL.conns = cache
+    con = cache.get(key)
+    if con is not None:
+        return con
+    con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True)
+    try:
+        con.execute("PRAGMA query_only = ON")
+        con.execute("PRAGMA cache_size = -65536")
+        con.execute("PRAGMA mmap_size = 268435456")
+    except Exception:  # noqa: BLE001
+        pass
+    cache[key] = con
+    return con
 
 
 def _layer1_skeleton_path(layer1_dir: Path, script: str) -> Path:
@@ -72,15 +143,28 @@ def _iter_clean_offsets(path: Path) -> dict[str, tuple[int, int, int]]:
 def _clean_index(layer1_dir: Path, script: str) -> dict[str, tuple[int, int, int]]:
     p = _layer1_skeleton_path(layer1_dir, script)
     try:
-        mt = p.stat().st_mtime
+        st = p.stat()
     except OSError:
         return {}
+    mt = st.st_mtime
     key = str(p)
     cached = _INDEX_CACHE.get(key)
     if cached is not None and cached[0] == mt:
         return cached[1]
+    sig = f"{int(st.st_mtime_ns)}|{int(st.st_size)}"
+    cdir = _disk_cache_dir(Path(layer1_dir))
+    cpath = None
+    if cdir is not None:
+        cpath = cdir / f"clean_idx_{hashlib.md5(key.encode('utf-8')).hexdigest()[:12]}.json"
+        doc = _cache_read(cpath)
+        if isinstance(doc, dict) and doc.get("sig") == sig and isinstance(doc.get("idx"), dict):
+            idx = {str(k): (int(v[0]), int(v[1]), int(v[2])) for k, v in doc["idx"].items()}
+            _INDEX_CACHE[key] = (mt, idx)
+            return idx
     idx = _iter_clean_offsets(p)
     _INDEX_CACHE[key] = (mt, idx)
+    if cpath is not None:
+        _cache_write(cpath, {"sig": sig, "idx": {k: [v[0], v[1], v[2]] for k, v in idx.items()}})
     return idx
 
 
@@ -275,14 +359,47 @@ def direct_observed_canonical_row(
     if not dbp.exists():
         return None
     try:
-        con = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True)
+        st = dbp.stat()
+        dsig = f"{int(st.st_mtime_ns)}|{int(st.st_size)}"
+    except OSError:
+        dsig = "0|0"
+    cdir = _disk_cache_dir(os_v2_dir)
+    cpath = None
+    if cdir is not None:
+        cpath = cdir / f"direct_{sc}_{ord(ch):04x}.json"
+        doc = _cache_read(cpath)
+        if (
+            isinstance(doc, dict)
+            and doc.get("version") == _CACHE_VERSION
+            and doc.get("sig") == dsig
+        ):
+            return doc.get("row")
+    row = _direct_observed_canonical_row_compute(ch, script, db_path, os_v2_dir)
+    if cpath is not None:
+        _cache_write(cpath, {"version": _CACHE_VERSION, "sig": dsig, "row": row})
+    return row
+
+
+def _direct_observed_canonical_row_compute(
+    ch: str,
+    script: str,
+    db_path: Path | None,
+    os_v2_dir: Path | None,
+) -> dict[str, Any] | None:
+    if not ch or len(ch) != 1 or db_path is None:
+        return None
+    sc = str(script or "kai").strip().lower()
+    dbp = Path(db_path)
+    if not dbp.exists():
+        return None
+    try:
+        con = _ro_connection(dbp)
         rows = con.execute(
             "SELECT glyph_id, master_id, provenance_grade, ir_path, confidence "
             "FROM glyphs WHERE char=? AND script=? AND accepted=1 "
             "ORDER BY confidence DESC, master_id ASC LIMIT 40",
             (ch, sc),
         ).fetchall()
-        con.close()
     except Exception:  # noqa: BLE001
         return None
     if not rows:
@@ -401,6 +518,16 @@ def _iter_font_files(script: str, os_v2_dir: Path | None) -> list[Path]:
 
 def _font_covers(font_path: Path, ch: str) -> int | None:
     """Return fontNumber (0 for single fonts) covering ``ch`` else None."""
+    try:
+        st = font_path.stat()
+        return _font_covers_cached(str(font_path), int(st.st_mtime_ns), int(st.st_size), ch)
+    except OSError:
+        return _font_covers_cached(str(font_path), 0, 0, ch)
+
+
+@functools.lru_cache(maxsize=8192)
+def _font_covers_cached(path_s: str, mtime_ns: int, size: int, ch: str) -> int | None:
+    font_path = Path(path_s)
     try:
         from fontTools.ttLib import TTFont, TTCollection
     except Exception:  # noqa: BLE001
@@ -641,14 +768,34 @@ def external_font_canonical_row(
     if not ch or len(ch) != 1:
         return None
     sc = str(script or "kai").strip().lower()
+    cdir = _disk_cache_dir(os_v2_dir)
     for fp in _iter_font_files(sc, os_v2_dir):
         idx = _font_covers(fp, ch)
         if idx is None:
             continue
+        try:
+            st = fp.stat()
+            sig = (
+                f"{fp.resolve()}|{int(st.st_mtime_ns)}|{int(st.st_size)}|{int(idx)}"
+                f"|{sc}|{ch}|{_CACHE_VERSION}"
+            )
+        except OSError:
+            sig = f"{fp}|0|0|{int(idx)}|{sc}|{ch}|{_CACHE_VERSION}"
+        cpath = None
+        if cdir is not None:
+            cpath = cdir / f"ext_{sc}_{ord(ch):04x}.json"
+            doc = _cache_read(cpath)
+            if (
+                isinstance(doc, dict)
+                and doc.get("version") == _CACHE_VERSION
+                and doc.get("sig") == sig
+                and isinstance(doc.get("row"), dict)
+            ):
+                return doc["row"]
         strokes = _extract_font_strokes(str(fp), int(idx), ch)
         if not strokes:
             continue
-        return {
+        row = {
             "char": ch,
             "script": sc,
             "ids": ch,
@@ -670,4 +817,7 @@ def external_font_canonical_row(
             },
             "builder_version": "script_canonical_external_font_v1",
         }
+        if cpath is not None:
+            _cache_write(cpath, {"version": _CACHE_VERSION, "sig": sig, "row": row})
+        return row
     return None

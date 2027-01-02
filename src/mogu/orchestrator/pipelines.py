@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import json
 import logging
+import multiprocessing
 import os
 import shutil
 import threading
@@ -1706,7 +1707,20 @@ def _style_fit_ir_cached(
                 if _pk in old_prov:
                     nprov[_pk] = old_prov[_pk]
             cache_root.mkdir(parents=True, exist_ok=True)
-            cfile.write_text(json.dumps(new_ir, ensure_ascii=False), encoding="utf-8")
+            # Atomic write: concurrent transfer workers may finish the same cache
+            # key at once; a half-written JSON would be discarded and recomputed.
+            _payload = json.dumps(new_ir, ensure_ascii=False)
+            _fd, _tmp_name = _tf.mkstemp(dir=str(cache_root), prefix=".tmp_tsf_", suffix=".json")
+            try:
+                with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+                    _fh.write(_payload)
+                os.replace(_tmp_name, cfile)
+            except Exception:
+                try:
+                    os.unlink(_tmp_name)
+                except OSError:
+                    pass
+                raise
             return new_ir, "applied"
     except Exception as exc:  # noqa: BLE001 - additive transfer must not break font build
         logger.debug("tiered style-fit skipped for %s/%s (%s): %s", master_id, ch, tier, exc)
@@ -1843,6 +1857,139 @@ def _resolve_base_style_program(
         logger.debug("base style program resolution skipped: %s", exc)
         return None
 
+_STYLE_TRANSFER_WORKER_STATE: dict[str, Any] = {}
+
+
+def _resolve_style_transfer_workers() -> int:
+    """Worker count for the process-parallel style-transfer stage.
+
+    ``yanshi-fit`` style-fit is an external subprocess (~0.25 s, ~900 MB RSS each)
+    while the main loop around it is serial; a modest process pool keeps memory in
+    check on a shared 88-core server (5 masters build concurrently).  Override with
+    ``MOGU_STYLE_TRANSFER_WORKERS``.
+    """
+    cpu = os.cpu_count() or 1
+    raw = os.environ.get("MOGU_STYLE_TRANSFER_WORKERS", "").strip()
+    if raw:
+        try:
+            n = int(raw)
+            if n > 0:
+                return max(1, min(n, max(1, cpu)))
+        except ValueError:
+            pass
+    if cpu >= 8:
+        return max(2, min(24, cpu // 4))
+    return max(1, cpu)
+
+
+def _style_transfer_worker_init(payload: dict[str, Any]) -> None:
+    """Initialise per-process runner/guard context for style-transfer workers."""
+    cfg = payload["cfg"]
+    master_id = str(payload["master_id"])
+    script = str(payload["script"])
+    style_pack = payload.get("style_pack")
+    if not isinstance(style_pack, dict):
+        style_pack = None
+    runner, cache_root, can_transfer = _prepare_tiered_style_context(
+        cfg,
+        master_id=master_id,
+        style_pack=style_pack,
+        fit_bin=payload.get("fit_bin"),
+        style_transfer_enabled=True,
+    )
+    raw_guard_probe = None
+    if payload.get("guard_probe_enabled"):
+        try:
+            from mogu.font.builder import make_font_guard_probe
+
+            raw_guard_probe = make_font_guard_probe(cfg, script)
+        except Exception:  # noqa: BLE001 - guard probe is best-effort optional
+            raw_guard_probe = None
+
+    def _guard_probe(ir_doc: dict[str, Any], ch: str | None = None) -> bool:
+        if raw_guard_probe is None:
+            return True
+        try:
+            return bool(raw_guard_probe(ir_doc, ch or (str(ir_doc.get("char") or "") or None)))
+        except Exception:  # noqa: BLE001
+            return True
+
+    _STYLE_TRANSFER_WORKER_STATE.clear()
+    _STYLE_TRANSFER_WORKER_STATE.update(
+        {
+            "cfg": cfg,
+            "master_id": master_id,
+            "script": script,
+            "style_pack": style_pack,
+            "runner": runner,
+            "cache_root": cache_root,
+            "can_transfer": can_transfer,
+            "guard_probe": _guard_probe if raw_guard_probe is not None else None,
+            "enable_recovery": bool(payload.get("enable_heuristic_recovery", True)),
+        }
+    )
+
+
+def _style_transfer_worker_chunk(
+    items: list[tuple[int, dict[str, Any]]],
+) -> list[tuple[int, str, str, str | None, dict[str, Any] | None]]:
+    """Run style-fit transfer for one chunk of glyph IRs inside a worker process.
+
+    Returns ``(index, tier, status, recovery_stage, new_ir_or_None)`` records in
+    input order.  Pure per-item work: the cache is shared on disk via atomic
+    replace, and provenance tagging is mirrored from the serial loop.
+    """
+    st = _STYLE_TRANSFER_WORKER_STATE
+    cfg = st["cfg"]
+    master_id = st["master_id"]
+    script = st["script"]
+    style_pack = st["style_pack"]
+    runner = st["runner"]
+    cache_root = st["cache_root"]
+    can_transfer = st["can_transfer"]
+    guard_probe = st["guard_probe"]
+    enable_recovery = st["enable_recovery"]
+    out: list[tuple[int, str, str, str | None, dict[str, Any] | None]] = []
+    for idx, g_ir in items:
+        tier = _classify_generation_tier(g_ir)
+        prov = g_ir.setdefault("provenance", {})
+        prov["generation_tier"] = tier
+        if tier == "tier1_authentic" or not can_transfer or runner is None:
+            out.append((idx, tier, "skipped", None, None))
+            continue
+        new_ir, status = _style_fit_ir_cached(
+            cfg,
+            runner=runner,
+            cache_root=cache_root,
+            master_id=master_id,
+            script=script,
+            style_pack=style_pack,
+            ir_doc=g_ir,
+            tier=tier,
+        )
+        if new_ir is None:
+            out.append((idx, tier, "skipped", None, None))
+            continue
+        rec_stage: str | None = None
+        if enable_recovery and guard_probe is not None and not guard_probe(new_ir):
+            rec_ir, rec_stage_val, _ = _heuristic_recover_style_fit_ir(
+                cfg,
+                runner=runner,
+                cache_root=cache_root,
+                master_id=master_id,
+                script=script,
+                style_pack=style_pack,
+                base_ir=g_ir,
+                tier=tier,
+                guard_probe=guard_probe,
+            )
+            if rec_ir is not None and rec_stage_val is not None:
+                new_ir = rec_ir
+                rec_stage = rec_stage_val
+        out.append((idx, tier, status, rec_stage, new_ir))
+    return out
+
+
 def _apply_tiered_style_transfer_fill(
     cfg: MoguConfig,
     *,
@@ -1929,15 +2076,77 @@ def _apply_tiered_style_transfer_fill(
             style_pack = merge_style_program_into_style_pack(style_pack, prog)
         except Exception as exc:  # noqa: BLE001 - cache artifact must not block pipeline
             logger.debug("style_program compile skipped for %s: %s", master_id, exc)
+    def _record_result(
+        idx_ir: int,
+        status: str,
+        rec_stage: str | None,
+        new_ir: dict[str, Any] | None,
+    ) -> None:
+        if new_ir is None:
+            counts["style_transfer_skipped"] += 1
+            return
+        if rec_stage == "t3_retry":
+            counts["heuristic_t3_recovered"] += 1
+        elif rec_stage == "t4_topo":
+            counts["heuristic_t4_recovered"] += 1
+        glyph_irs[idx_ir] = new_ir
+        if status == "cached":
+            counts["style_transfer_cached"] += 1
+        counts["style_transfer_applied"] += 1
+
+    tiers: list[str] = []
+    pending: list[tuple[int, dict[str, Any]]] = []
     for idx_ir, g_ir in enumerate(glyph_irs):
         tier = _classify_generation_tier(g_ir)
         prov = g_ir.setdefault("provenance", {})
         prov["generation_tier"] = tier
         counts[tier] += 1
+        tiers.append(tier)
         if tier == "tier1_authentic" or not can_transfer or runner is None:
             if tier != "tier1_authentic":
                 counts["style_transfer_skipped"] += 1
             continue
+        pending.append((idx_ir, g_ir))
+
+    workers = _resolve_style_transfer_workers()
+    if pending and workers > 1 and len(pending) >= 16:
+        payload = {
+            "cfg": cfg,
+            "master_id": master_id,
+            "script": script,
+            "style_pack": style_pack if isinstance(style_pack, dict) else None,
+            "fit_bin": fit_bin,
+            "guard_probe_enabled": guard_probe is not None,
+            "enable_heuristic_recovery": bool(enable_heuristic_recovery),
+        }
+        try:
+            chunk_count = max(workers, min(len(pending), workers * 4))
+            chunk_items = [pending[k::chunk_count] for k in range(chunk_count)]
+            chunk_items = [c for c in chunk_items if c]
+            mp_ctx = multiprocessing.get_context("spawn")
+            with ProcessPoolExecutor(
+                max_workers=min(workers, len(chunk_items)),
+                mp_context=mp_ctx,
+                initializer=_style_transfer_worker_init,
+                initargs=(payload,),
+            ) as pool:
+                chunk_results = list(pool.map(_style_transfer_worker_chunk, chunk_items))
+            for chunk in chunk_results:
+                for idx_ir, tier, status, rec_stage, new_ir in chunk:
+                    _record_result(idx_ir, status, rec_stage, new_ir)
+            logger.info(
+                "tiered style transfer: %d glyphs processed by %d worker processes",
+                len(pending), min(workers, len(chunk_items)),
+            )
+            return counts
+        except Exception as exc:  # noqa: BLE001 - fall back to serial deterministically
+            logger.warning(
+                "parallel tiered style transfer failed for %s (%s); falling back to serial",
+                master_id, exc,
+            )
+
+    for idx_ir, g_ir in pending:
+        tier = tiers[idx_ir]
         new_ir, status = _style_fit_ir_cached(
             cfg,
             runner=runner,
@@ -1951,12 +2160,13 @@ def _apply_tiered_style_transfer_fill(
         if new_ir is None:
             counts["style_transfer_skipped"] += 1
             continue
+        rec_stage = None
         if (
             enable_heuristic_recovery
             and guard_probe is not None
             and not guard_probe(new_ir)
         ):
-            rec_ir, rec_stage, _ = _heuristic_recover_style_fit_ir(
+            rec_ir, rec_stage_val, _ = _heuristic_recover_style_fit_ir(
                 cfg,
                 runner=runner,
                 cache_root=cache_root,
@@ -1967,16 +2177,10 @@ def _apply_tiered_style_transfer_fill(
                 tier=tier,
                 guard_probe=guard_probe,
             )
-            if rec_ir is not None and rec_stage is not None:
+            if rec_ir is not None and rec_stage_val is not None:
                 new_ir = rec_ir
-                if rec_stage == "t3_retry":
-                    counts["heuristic_t3_recovered"] += 1
-                elif rec_stage == "t4_topo":
-                    counts["heuristic_t4_recovered"] += 1
-        glyph_irs[idx_ir] = new_ir
-        if status == "cached":
-            counts["style_transfer_cached"] += 1
-        counts["style_transfer_applied"] += 1
+                rec_stage = rec_stage_val
+        _record_result(idx_ir, status, rec_stage, new_ir)
     return counts
 
 

@@ -112,9 +112,14 @@ def decode_canonical(ch: str) -> dict[str, Any] | None:
     return get_db().decode(ch)
 
 
+@lru_cache(maxsize=16384)
 def canonical_centerlines(ch: str) -> list[tuple[int, list[list[float]]]] | None:
     """Return ``(component_slot, centerline_em)`` pairs mapped into the IR safe box."""
-    rec = decode_canonical(ch)
+    rec = (
+        _all_records().get(ch)
+        if _all_records.cache_info().currsize > 0
+        else decode_canonical(ch)
+    )
     if rec is None:
         return None
     out: list[tuple[int, list[list[float]]]] = []
@@ -173,7 +178,7 @@ def canonical_skeleton_strokes(
             "kind": kind,
             "slot": seen_slots[raw_slot],
             "n": 0,
-            "centerline_mean_em": pts,
+            "centerline_mean_em": [list(p) for p in pts],
             "centerline_std_em": 0.0,
             "width_mean_em": round(w, 2),
             "fallback": True,

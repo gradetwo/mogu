@@ -305,6 +305,146 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+_NATIVE_WOFF2_STATE: dict[str, Any] = {"probed": False, "encoder": None}
+
+
+def _load_native_woff2_encoder() -> tuple[Any, Any, Any] | None:
+    """Locate the system libwoff2 encoder (C++ reference implementation) via ctypes.
+
+    fontTools' WOFF2 writer spends roughly half of its wall time in the pure-Python
+    glyf/loca table transform; libwoff2 performs the same transform in C++ and emits
+    a standard WOFF2 stream (~2.2x faster end-to-end on a full GB2312 font).  Returns
+    None when the shared library or its symbols are unavailable so the caller falls
+    back to fontTools.  Set MOGU_WOFF2_ENCODER=fonttools to force the fallback.
+    """
+    if _NATIVE_WOFF2_STATE["probed"]:
+        return _NATIVE_WOFF2_STATE["encoder"]
+    _NATIVE_WOFF2_STATE["probed"] = True
+    if os.environ.get("MOGU_WOFF2_ENCODER", "").strip().lower() in (
+        "fonttools",
+        "python",
+        "off",
+        "0",
+        "false",
+        "no",
+    ):
+        return None
+    try:
+        import ctypes
+        import ctypes.util
+    except Exception:  # noqa: BLE001 - optional accelerated path
+        return None
+    candidates: list[str] = []
+    try:
+        found = ctypes.util.find_library("woff2enc")
+        if found:
+            candidates.append(found)
+    except Exception:  # noqa: BLE001
+        pass
+    candidates.extend(
+        [
+            "libwoff2enc.so.1",
+            "libwoff2enc.so.1.0.2",
+            "libwoff2enc.so",
+            "/lib/x86_64-linux-gnu/libwoff2enc.so.1.0.2",
+            "/usr/lib/x86_64-linux-gnu/libwoff2enc.so.1.0.2",
+            "/usr/lib/libwoff2enc.so.1",
+            "libwoff2enc.dylib",
+            "/opt/homebrew/lib/libwoff2enc.dylib",
+            "/usr/local/lib/libwoff2enc.dylib",
+        ]
+    )
+    max_symbols = (
+        "_ZN5woff222MaxWOFF2CompressedSizeEPKhm",
+        "MaxWOFF2CompressedSize",
+    )
+    conv_symbols = (
+        "_ZN5woff217ConvertTTFToWOFF2EPKhmPhPm",
+        "_ZN5woff217ConvertTTFToWOFF2EPKhmPhPmRKNS_11WOFF2ParamsE",
+        "ConvertTTFToWOFF2",
+    )
+    for cand in candidates:
+        try:
+            lib = ctypes.CDLL(cand)
+        except OSError:
+            continue
+        mx_fn = None
+        cv_fn = None
+        for sym in max_symbols:
+            try:
+                fn = getattr(lib, sym)
+            except AttributeError:
+                continue
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+            fn.restype = ctypes.c_size_t
+            mx_fn = fn
+            break
+        if mx_fn is None:
+            continue
+        for sym in conv_symbols:
+            try:
+                fn = getattr(lib, sym)
+            except AttributeError:
+                continue
+            fn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            fn.restype = ctypes.c_bool
+            cv_fn = fn
+            break
+        if cv_fn is None:
+            continue
+        _NATIVE_WOFF2_STATE["encoder"] = (lib, mx_fn, cv_fn)
+        logger.debug("using native libwoff2 encoder from %s", cand)
+        return _NATIVE_WOFF2_STATE["encoder"]
+    return None
+
+
+def _convert_ttf_to_woff2_native(ttf_path: Path, woff2_path: Path) -> bool:
+    """Convert an already-saved TTF into WOFF2 via libwoff2; False if unavailable/failed."""
+    enc = _load_native_woff2_encoder()
+    if enc is None:
+        return False
+    try:
+        import ctypes
+
+        _lib, mx_fn, cv_fn = enc
+        data = ttf_path.read_bytes()
+        max_size = int(mx_fn(data, len(data)))
+        if max_size <= 0:
+            return False
+        in_buf = ctypes.create_string_buffer(data, len(data))
+        out_buf = ctypes.create_string_buffer(max_size)
+        out_len = ctypes.c_size_t(max_size)
+        ok = bool(
+            cv_fn(
+                ctypes.cast(in_buf, ctypes.c_void_p),
+                len(data),
+                ctypes.cast(out_buf, ctypes.c_void_p),
+                ctypes.byref(out_len),
+            )
+        )
+        if not ok or out_len.value <= 4:
+            return False
+        blob = out_buf.raw[: out_len.value]
+        if blob[:4] != b"wOF2":
+            return False
+        tmp = woff2_path.with_name(woff2_path.name + ".tmp")
+        tmp.write_bytes(blob)
+        os.replace(tmp, woff2_path)
+        return True
+    except Exception as exc:  # noqa: BLE001 - native encoder is an optional fast path
+        logger.debug("native woff2 conversion failed (%s); falling back to fontTools", exc)
+        try:
+            woff2_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
 def _resolve_charset_filter(charset: str | None) -> frozenset[str] | None:
     if not charset or charset.lower() in ("all", "any", "*"):
         return None
@@ -2451,6 +2591,756 @@ def _nudge_contours(
     ]
 
 
+def _builder_effective_min_area(ch_val: str, min_area_ratio: float) -> float:
+    """Effective min ink area for one compiled glyph (shared by serial/worker paths)."""
+    cat = unicodedata.category(ch_val) if len(ch_val) == 1 else ""
+    if cat.startswith(("P", "S")):
+        return min(min_area_ratio, 0.002)
+    return min_area_ratio
+
+
+def _builder_finalize_contours(
+    ctrs: Any,
+    ch_val: str,
+    ir_doc: dict[str, Any],
+    *,
+    upm: float,
+    homogenize: bool,
+) -> Any:
+    """Run homogenisation + safe-box clamp on freshly unioned contours."""
+    if homogenize and ctrs:
+        prov = ir_doc.get("provenance") or {}
+        is_auth = str(prov.get("provenance_grade") or "authentic") in ("authentic", "tracing_copy")
+        n_strokes = len(ir_doc.get("strokes") or []) or 8
+        hom_c = homogenize_glyph_contours(
+            [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in ctrs],
+            char=ch_val,
+            stroke_count=n_strokes,
+            is_authentic=is_auth,
+            target_centroid=(float(upm) * 0.5, float(upm) * 0.5),
+            upm=float(upm),
+        )
+        return [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in hom_c]
+    if ctrs:
+        hom_c = clamp_contours_to_safe_box(
+            [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in ctrs],
+            upm=float(upm),
+        )
+        return [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in hom_c]
+    return ctrs
+
+
+def _builder_compile_direct(
+    ir_doc: dict[str, Any],
+    ch_val: str,
+    *,
+    corner_dwell_gain: float,
+    chisel_cfg: dict[str, Any] | None,
+    decarve_cfg: dict[str, Any] | None,
+    upm: float,
+    min_area_ratio: float,
+    max_area_ratio: float,
+) -> Any:
+    """Stroke-IR -> unioned contour rings (no homogenise step)."""
+    polys = glyph_ir_to_stroke_polygons(
+        ir_doc,
+        corner_dwell_gain=float(corner_dwell_gain),
+        chisel=chisel_cfg,
+        decarve=decarve_cfg,
+        upem=float(upm),
+    )
+    ctrs, _stats = union_and_validate_polygons(
+        polys,
+        min_area_ratio=_builder_effective_min_area(ch_val, min_area_ratio),
+        max_area_ratio=max_area_ratio,
+        upm=float(upm),
+    )
+    return ctrs
+
+
+def _builder_normalize_ink_weight(
+    cand: dict[str, Any],
+    ctrs: Any,
+    ch_val: str,
+    ratio: float,
+    ctx: dict[str, Any],
+) -> tuple[Any, float, str | None]:
+    """Optically pull a CJK glyph's ink ratio toward the active ink target."""
+    upm = float(ctx["upm"])
+    _eff_script = str(ctx.get("eff_script") or "kai")
+    _ms_ink_target = ctx.get("ms_ink_target")
+    style_program = ctx.get("style_program")
+    homogenize = bool(ctx.get("homogenize"))
+    chisel_cfg = ctx.get("chisel_cfg")
+    decarve_cfg = ctx.get("decarve_cfg")
+    corner_dwell_gain = float(ctx.get("corner_dwell_gain") or 0.0)
+    min_area_ratio = float(ctx.get("min_area_ratio", 0.005))
+    max_area_ratio = float(ctx.get("max_area_ratio", 0.95))
+
+    def _finalize_contours(c2, ch2, ir2):
+        return _builder_finalize_contours(c2, ch2, ir2, upm=upm, homogenize=homogenize)
+
+    def _compile_direct(ir2, ch2):
+        return _builder_compile_direct(
+            ir2,
+            ch2,
+            corner_dwell_gain=corner_dwell_gain,
+            chisel_cfg=chisel_cfg,
+            decarve_cfg=decarve_cfg,
+            upm=upm,
+            min_area_ratio=min_area_ratio,
+            max_area_ratio=max_area_ratio,
+        )
+
+    if not _is_cjk_ideograph(ch_val):
+        return ctrs, ratio, None
+    if _ms_ink_target is None:
+        _is_heavy_script = _eff_script in ("clerical", "seal")
+        _gen_target = (
+            _INK_NORM_TARGET * (0.84 if _eff_script == "seal" else 0.88)
+            if _is_heavy_script
+            else _INK_NORM_TARGET
+        )
+        _gen_n_st = len((cand.get("ir") or {}).get("strokes") or [])
+        _gen_fmax = _INK_NORM_FACTOR_MAX
+        if not _is_heavy_script:
+            if _gen_n_st == 1:
+                # 一/丨 keep a bold horizontal/vertical body; only moderate the
+                # sparse taper instead of capping growth at 1.18x.
+                _gen_target *= 0.85
+            elif _gen_n_st == 2:
+                _gen_target *= 0.70
+            elif 3 <= _gen_n_st <= 4:
+                _gen_target *= (0.45 + 0.085 * _gen_n_st)
+                _gen_fmax = min(_gen_fmax, 1.18)
+            elif 5 <= _gen_n_st <= 7:
+                _gen_target *= (0.80 + 0.055 * (_gen_n_st - 4))
+                _gen_fmax = min(_gen_fmax, 1.32)
+        if _gen_n_st >= 13:
+            _gen_target *= max(0.84, 1.0 - 0.015 * (_gen_n_st - 12))
+        # Single/double-stroke glyphs (一/丨/二) always have near-1.0 tight-bbox
+        # ink ratio, so the dense anti-clog cap would block all width scaling.
+        _check_bb = (_is_heavy_script and _gen_n_st >= 3) or (_gen_n_st >= 13)
+        _gen_fmin = 0.38 if _is_heavy_script else (0.45 if _gen_n_st >= 13 else _INK_NORM_FACTOR_MIN)
+        _gen_bb_cap = 0.38 if _is_heavy_script else (0.42 if _gen_n_st >= 13 else 1.0)
+        best_contours = ctrs
+        best_ratio = ratio
+        best_bb = _contour_tight_bbox_ink_ratio(ctrs, float(upm)) if _check_bb else 0.0
+        if abs(best_ratio - _gen_target) <= _INK_NORM_TOLERANCE and best_bb <= _gen_bb_cap:
+            return ctrs, ratio, None
+        best_score = abs(best_ratio - _gen_target) + (max(0.0, best_bb - _gen_bb_cap) * 2.5 if _check_bb else 0.0)
+        cum_factor = 1.0
+        used_factor = 1.0
+        for _attempt in range(max(3, _INK_NORM_MAX_RETRIES) if _check_bb else _INK_NORM_MAX_RETRIES):
+            step = _gen_target / max(1e-4, best_ratio)
+            if _check_bb and best_bb > _gen_bb_cap:
+                step = min(step, (_gen_bb_cap / max(1e-4, best_bb)) ** 0.85)
+            cum_factor = max(
+                _gen_fmin,
+                min(_gen_fmax, cum_factor * step),
+            )
+            try:
+                adj_ir = _scale_stroke_widths_ir(cand.get("ir") or {}, cum_factor)
+                c2 = _compile_direct(adj_ir, ch_val)
+                c2 = _finalize_contours(c2, ch_val, adj_ir)
+                r2 = _contour_net_area_ratio(c2, float(upm))
+                bb2 = _contour_tight_bbox_ink_ratio(c2, float(upm)) if _check_bb else 0.0
+            except Exception:  # noqa: BLE001 - keep the best available outline
+                break
+            used_factor = cum_factor
+            s2 = abs(r2 - _gen_target) + (max(0.0, bb2 - _gen_bb_cap) * 2.5 if _check_bb else 0.0)
+            if s2 < best_score:
+                best_contours, best_ratio, best_bb, best_score = c2, r2, bb2, s2
+            if abs(best_ratio - _gen_target) <= _INK_NORM_TOLERANCE and best_bb <= _gen_bb_cap:
+                break
+        warning = None
+        if abs(best_ratio - _gen_target) > _INK_NORM_TOLERANCE * 2.0 and best_bb <= _gen_bb_cap:
+            warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
+        return best_contours, best_ratio, warning
+
+    # Opt-in multistage calibration path (archetype-aware)
+    n_strokes = len((cand.get("ir") or {}).get("strokes") or [])
+    _mp = (style_program.get("multistage_priors") or {}) if isinstance(style_program, dict) else {}
+    _arch = str(_mp.get("brush_archetype") or "").strip().lower()
+    is_wild_cursive = _arch == "wild_cursive"
+    is_kai_uniform = _arch in ("stele_kai", "xiaokai")
+    _is_heavy_script = _eff_script in ("clerical", "seal")
+    ultra_slender = (not _is_heavy_script) and ((_arch == "shoujin") or (not is_kai_uniform and not is_wild_cursive and _ms_ink_target <= 0.095))
+    slender = (not _is_heavy_script) and (ultra_slender or (not is_kai_uniform and not is_wild_cursive and _ms_ink_target < 0.19))
+
+    glyph_target = _ms_ink_target
+    if is_wild_cursive:
+        # Fu Shan wild cursive: preserve natural light/heavy ink drama (浓淡枯润),
+        # never flatten glyphs into Kai-like uniformity, while capping extreme dense mud.
+        if 1 <= n_strokes <= 3:
+            glyph_target *= (0.58 + 0.10 * n_strokes)
+        elif n_strokes >= 13:
+            glyph_target *= max(0.80, 1.0 - 0.022 * (n_strokes - 12))
+        tol = 0.058
+        fmin, fmax = 0.60, 1.24
+        bb_cap = 0.385
+    elif is_kai_uniform:
+        # Jiuchenggong & Lingfei Kai: monotonic line-level optical grayness harmony.
+        # Prevent 5-7 stroke chars (e.g. 记/旦/充/宁/六/年) from inflating into chubby strokes,
+        # while keeping 12-24 stroke glyphs evenly balanced with 8-11 stroke neighbors.
+        if 1 <= n_strokes <= 4:
+            glyph_target *= (0.58 + 0.068 * n_strokes)   # 0.65..0.85
+        elif 5 <= n_strokes <= 7:
+            glyph_target *= (0.86 + 0.032 * (n_strokes - 4))  # 0.89..0.96
+        elif n_strokes >= 14:
+            glyph_target *= max(0.93, 1.0 - 0.008 * (n_strokes - 13))
+        tol = 0.011
+        fmin = 0.36
+        if n_strokes <= 4:
+            fmax = 1.12
+        elif n_strokes <= 7:
+            fmax = 1.16
+        else:
+            fmax = 1.36
+        bb_cap = 0.265 if _arch == "xiaokai" else 0.310
+    else:
+        if 1 <= n_strokes <= 4:
+            if _is_heavy_script:
+                pass  # Seal/Clerical single strokes (一/丨) are intentionally bold.
+            elif n_strokes == 1:
+                glyph_target *= 0.85
+            elif n_strokes == 2:
+                glyph_target *= 0.72
+            else:
+                glyph_target *= (0.60 + 0.085 * n_strokes) if slender else (0.56 + 0.095 * n_strokes)
+        elif ultra_slender and n_strokes >= 8:
+            # Medium-to-dense Shoujin glyphs (8+ strokes, e.g. 教/集/象/家/属/确/效/般/验/癫/薇)
+            # need proportionally more total em-ink and a higher width floor so iron-wire
+            # strokes stay continuous instead of shattering into hairline speckles.
+            glyph_target *= min(1.42, 1.0 + 0.032 * (n_strokes - 7))
+        elif not slender and n_strokes >= 9:
+            glyph_target *= max(0.84, 1.0 - 0.022 * (n_strokes - 8))
+        tol = 0.022 if slender else _INK_NORM_TOLERANCE
+        if ultra_slender and n_strokes >= 8:
+            fmin = 0.50
+        elif ultra_slender:
+            fmin = 0.40
+        else:
+            fmin = 0.34 if slender else 0.45
+        if _is_heavy_script:
+            fmax = 1.50
+        elif 1 <= n_strokes <= 3:
+            fmax = 1.50 if n_strokes <= 2 else (1.18 if slender else 1.22)
+        else:
+            fmax = 1.45 if slender else 1.38
+        bb_cap = 0.285 if slender else 0.385
+        if _is_heavy_script and n_strokes <= 2:
+            bb_cap = 1.0  # sparse horizontal/vertical bars are legitimately solid
+    best_contours = ctrs
+    best_ratio = ratio
+    best_bb = _contour_tight_bbox_ink_ratio(ctrs, float(upm))
+    if abs(best_ratio - glyph_target) <= tol and best_bb <= bb_cap:
+        return ctrs, ratio, None
+    best_score = abs(best_ratio - glyph_target) + max(0.0, best_bb - bb_cap) * 2.5
+    cum_factor = 1.0
+    used_factor = 1.0
+    for _attempt in range(max(3, _INK_NORM_MAX_RETRIES)):
+        step = glyph_target / max(1e-4, best_ratio)
+        if best_bb > bb_cap:
+            step = min(step, (bb_cap / max(1e-4, best_bb)) ** 0.85)
+        cum_factor = max(fmin, min(fmax, cum_factor * step))
+        try:
+            adj_ir = _scale_stroke_widths_ir(cand.get("ir") or {}, cum_factor)
+            c2 = _compile_direct(adj_ir, ch_val)
+            c2 = _finalize_contours(c2, ch_val, adj_ir)
+            r2 = _contour_net_area_ratio(c2, float(upm))
+            bb2 = _contour_tight_bbox_ink_ratio(c2, float(upm))
+        except Exception:  # noqa: BLE001 - keep the best available outline
+            break
+        used_factor = cum_factor
+        s2 = abs(r2 - glyph_target) + max(0.0, bb2 - bb_cap) * 2.5
+        if s2 < best_score:
+            best_contours, best_ratio, best_bb, best_score = c2, r2, bb2, s2
+        if abs(best_ratio - glyph_target) <= tol and best_bb <= bb_cap:
+            break
+    warning = None
+    if abs(best_ratio - glyph_target) > tol * 2.2 and best_bb <= bb_cap:
+        warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
+    return best_contours, best_ratio, warning
+
+
+
+def _resolve_builder_workers() -> int:
+    """Worker count for process-parallel glyph finalisation/brush-prior stages."""
+    cpu = os.cpu_count() or 1
+    raw = os.environ.get("MOGU_BUILDER_WORKERS", "").strip()
+    if raw:
+        try:
+            n = int(raw)
+            if n > 0:
+                return max(1, min(n, max(1, cpu)))
+        except ValueError:
+            pass
+    if cpu >= 8:
+        return max(2, min(24, cpu // 4))
+    return max(1, cpu)
+
+
+_BRUSH_PRIOR_STATE: dict[str, Any] = {}
+
+
+def _brush_prior_chunk_worker(job: tuple[int, int, int]) -> tuple[int, list[dict[str, Any]]]:
+    """Per-process brush-prior injection for one slice of the inherited IR list."""
+    k, a, b = job
+    from mogu.font.brush_prior import apply_brush_prior_to_glyph_irs
+
+    irs = _BRUSH_PRIOR_STATE["flat"][a:b]
+    return k, apply_brush_prior_to_glyph_irs(irs, _BRUSH_PRIOR_STATE["brush_prior"], _BRUSH_PRIOR_STATE["allowed_chars"])
+
+
+_RAW_L1_GEOM_STATE: dict[str, Any] = {}
+
+
+def _raw_l1_geometry_chunk(
+    job: tuple[int, int, list[dict[str, Any]]],
+) -> tuple[int, int, list[tuple[dict[str, Any], dict[str, Any]]]]:
+    """Apply the master script-geometry grammar to a chunk of raw synthetic IRs."""
+    k, a, irs = job
+    profile = _RAW_L1_GEOM_STATE["profile"]
+    out: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    for ir in irs:
+        out.append(
+            _apply_script_geometry_to_ir(
+                ir, profile, apply_script_width_scale=False, apply_aspect_force=False
+            )
+        )
+    return k, a, out
+
+
+_NEAR_DUP_STATE: dict[str, Any] = {}
+
+
+def _near_dup_mask_chunk(job: tuple[int, int, int]) -> tuple[int, list[tuple[int, Any]]]:
+    """Rasterise 24x24 normalised ink masks for a slice of candidate IRs."""
+    k, a, b = job
+    items = _NEAR_DUP_STATE["items"][a:b]
+    import numpy as _np
+    from PIL import Image as _Image
+
+    out: list[tuple[int, Any]] = []
+    for cp, ir_doc in items:
+        try:
+            m = _stroke_mask(ir_doc, size=64)
+        except Exception:  # noqa: BLE001
+            m = None
+        if m is None:
+            out.append((cp, None))
+            continue
+        arr = _np.asarray(m, dtype=bool)
+        if not arr.any():
+            out.append((cp, None))
+            continue
+        ys, xs = _np.nonzero(arr)
+        crop = (
+            arr[int(ys.min()) : int(ys.max()) + 1, int(xs.min()) : int(xs.max()) + 1] * 255
+        ).astype(_np.uint8)
+        out.append((cp, _np.asarray(_Image.fromarray(crop).resize((24, 24), _Image.BOX)) > 0))
+    return k, out
+
+
+_FIN_PREFETCH_STATE: dict[str, Any] = {}
+
+
+def _finalize_prefetch_worker(job: tuple[int, int, int]) -> tuple[int, list[tuple[int, dict[str, Any]]]]:
+    """Compile (when needed) and finalise every candidate assigned to this slice."""
+    k, a, b = job
+    tasks = _FIN_PREFETCH_STATE["tasks"][a:b]
+    ctx = _FIN_PREFETCH_STATE["ctx"]
+    out: list[tuple[int, dict[str, Any]]] = []
+    for task in tasks:
+        key = int(task["key"])
+        try:
+            contours = task.get("contours")
+            cache_hit = False
+            if contours is None:
+                cfile_s = task.get("cache_file")
+                if cfile_s:
+                    cfile = Path(cfile_s)
+                    if cfile.exists():
+                        try:
+                            cached = json.loads(cfile.read_text(encoding="utf-8"))
+                            contours = [
+                                [(float(p[0]), float(p[1])) for p in ring]
+                                for ring in cached.get("contours", [])
+                            ]
+                            os.utime(cfile, None)
+                            cache_hit = True
+                        except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
+                            cfile.unlink(missing_ok=True)
+                            contours = None
+                    if contours is None:
+                        contours, cerr = _compile_outline_worker(tuple(task["compile_args"]))
+                        if cerr is not None or contours is None:
+                            out.append((key, {"kind": "compile_failed", "reason": cerr or "outline_compile_failed"}))
+                            continue
+            cand = {
+                "char": task["char"],
+                "ir": task["ir"],
+                "gid": task["gid"],
+                "ir_hash": task["ir_hash"],
+            }
+            res = _finalize_glyph_candidate(
+                cand,
+                contours,
+                int(task.get("cand_idx", 0)),
+                int(task["candidates_n"]),
+                ctx,
+                cache_path=task.get("final_cache_path"),
+            )
+            kind = res.get("kind")
+            ir_out = res.get("ir")
+            ir_changed = ir_out is not None and ir_out is not cand.get("ir")
+            compact: dict[str, Any] = {
+                "kind": kind,
+                "warnings": res.get("warnings") or [],
+                "area_ratio": res.get("area_ratio"),
+                "reason": res.get("reason"),
+                "dist": res.get("dist"),
+                "cache_hit": cache_hit,
+                "ir_changed": bool(ir_changed),
+                "cache_path": task.get("final_cache_path"),
+                "is_primary": bool(task.get("is_primary")),
+            }
+            if kind == "deferred_area":
+                compact["contours"] = res.get("contours")
+                if ir_changed:
+                    compact["ir"] = ir_out
+            elif kind == "ok":
+                if task.get("is_primary"):
+                    compact["contours"] = res.get("contours")
+                if ir_changed:
+                    compact["ir"] = ir_out
+            else:
+                if ir_changed:
+                    compact["ir"] = ir_out
+            out.append((key, compact))
+        except Exception as exc:  # noqa: BLE001 - main falls back to inline path
+            out.append((key, {"kind": "exception", "reason": f"{type(exc).__name__}: {exc}"}))
+    return k, out
+
+
+def _read_final_cache_contours(cache_path: Any) -> list[list[tuple[float, float]]] | None:
+    if not cache_path:
+        return None
+    try:
+        data = json.loads(Path(str(cache_path)).read_text(encoding="utf-8"))
+        ctrs = data.get("contours")
+        if not isinstance(ctrs, list) or not ctrs:
+            return None
+        return [[(float(p[0]), float(p[1])) for p in ring] for ring in ctrs]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _is_canonical_fallback_ir(ir_doc: dict[str, Any]) -> bool:
+    prov = ir_doc.get("provenance") or {}
+    return isinstance(prov, dict) and bool(prov.get("canonical_fallback"))
+
+
+def _builder_guard_context(
+    cfg: Any,
+    script: str,
+    ms_chamfer_max: float | None,
+    ms_chamfer_explicit: bool,
+    *,
+    canon_counts: dict[str, int] | None = None,
+    simp_trad_deltas: dict[str, tuple[int, int]] | None = None,
+    canon_ink_proxy: Any | None = None,
+    lr_structure_chars: set[str] | None = None,
+    detect_traditional_in_simplified: Any | None = None,
+    resources: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Self-contained context for the candidate-guard chain (serial + worker)."""
+    res = resources if isinstance(resources, dict) and resources else _guard_canonical_resources()
+    if canon_counts is None:
+        try:
+            canon_counts = res["canonical_stroke_counts"]()
+        except Exception:  # noqa: BLE001
+            canon_counts = {}
+    if simp_trad_deltas is None:
+        try:
+            simp_trad_deltas = res["simplified_traditional_stroke_deltas"]()
+        except Exception:  # noqa: BLE001
+            simp_trad_deltas = {}
+    if canon_ink_proxy is None:
+        canon_ink_proxy = res["canonical_ink_proxy"]
+    if lr_structure_chars is None:
+        try:
+            lr_structure_chars = _load_lr_structure_chars(cfg) if cfg is not None else set()
+        except Exception:  # noqa: BLE001
+            lr_structure_chars = set()
+    if detect_traditional_in_simplified is None:
+        try:
+            from mogu.corpus.bridge import detect_traditional_in_simplified as _detect_fn
+
+            detect_traditional_in_simplified = _detect_fn
+        except Exception:  # noqa: BLE001
+            detect_traditional_in_simplified = lambda *_a, **_k: False  # type: ignore[assignment]
+    return {
+        "cfg": cfg,
+        "script": str(script or "kai"),
+        "canon_counts": canon_counts,
+        "canon_ink_proxy": canon_ink_proxy,
+        "simp_trad_deltas": simp_trad_deltas,
+        "lr_structure_chars": lr_structure_chars,
+        "detect_traditional_in_simplified": detect_traditional_in_simplified,
+        "resources": res,
+        "ms_chamfer_max": ms_chamfer_max,
+        "ms_chamfer_explicit": bool(ms_chamfer_explicit),
+    }
+
+
+def _evaluate_guard_reason_for_ir(
+    ir_doc: dict[str, Any],
+    ch: str,
+    is_l1_fallback: bool,
+    gctx: dict[str, Any],
+) -> str | None:
+    """Evaluate the full guard chain (incl. optional chamfer cap) for one candidate."""
+    reason = evaluate_font_candidate_guard(
+        ir_doc,
+        char=ch,
+        script=str(gctx.get("script") or "kai"),
+        cfg=gctx.get("cfg"),
+        is_l1_fallback=is_l1_fallback,
+        canon_counts=gctx.get("canon_counts"),
+        canon_ink_proxy=gctx.get("canon_ink_proxy"),
+        simp_trad_deltas=gctx.get("simp_trad_deltas"),
+        lr_structure_chars=gctx.get("lr_structure_chars"),
+        detect_traditional_in_simplified=gctx.get("detect_traditional_in_simplified"),
+        resources=gctx.get("resources"),
+    )
+    _prov_g = ir_doc.get("provenance") if isinstance(ir_doc.get("provenance"), dict) else {}
+    _tier_g = str(_prov_g.get("generation_tier") or "")
+    _observed_g = (
+        _tier_g in ("tier1_authentic", "tier2_borrowed_stylefit")
+        or str(_prov_g.get("provenance_grade") or "") in ("authentic", "calligraphy_observed")
+    )
+    _synthetic_l1_g = (
+        _tier_g == "tier3_l1_stylefit"
+        or str(_prov_g.get("generated_from") or "") == "mogu_l1_category_skeleton"
+        or str(_prov_g.get("skeleton_source") or "") == "l1_skeleton"
+    )
+    if not reason and _synthetic_l1_g:
+        try:
+            from mogu.stats.skeleton_quality import is_degenerate_skeleton_strokes
+
+            _sq_issue = str(_prov_g.get("skeleton_quality_issue") or "")
+            if _sq_issue or is_degenerate_skeleton_strokes(ir_doc.get("strokes") or []):
+                reason = "degenerate_skeleton_downgraded"
+        except Exception:  # noqa: BLE001
+            pass
+    if (
+        not reason
+        and gctx.get("ms_chamfer_max") is not None
+        and not _observed_g
+        and (gctx.get("ms_chamfer_explicit") or not is_l1_fallback)
+        and not _is_canonical_fallback_ir(ir_doc)
+    ):
+        try:
+            _cd = gctx["resources"]["canonical_chamfer_distance"](ch, ir_doc.get("strokes") or [])
+            if _cd is not None and float(_cd) > float(gctx["ms_chamfer_max"]):
+                reason = "chamfer_legibility_downgraded"
+        except Exception:  # noqa: BLE001
+            pass
+    return reason
+
+
+_GUARD_WORKER_STATE: dict[str, Any] = {}
+
+
+def _guard_worker_init(_payload: dict[str, Any]) -> None:
+    # Fork workers inherit the parent's already-initialised canonical resources
+    # (copy-on-write); rebuilding them per worker is a large startup regression.
+    return None
+
+
+def _guard_worker_chunk(
+    job: tuple[int, int, list[dict[str, Any]], bool],
+) -> tuple[int, int, list[str | None]]:
+    k, a, irs, is_l1 = job
+    gctx = _GUARD_WORKER_STATE["gctx"]
+    out: list[str | None] = []
+    for ir in irs:
+        out.append(
+            _evaluate_guard_reason_for_ir(ir, str(ir.get("char") or ""), bool(is_l1), gctx)
+        )
+    return k, a, out
+
+
+def _finalize_glyph_candidate(
+    cand: dict[str, Any],
+    contours: Any,
+    cand_idx: int,
+    candidates_n: int,
+    ctx: dict[str, Any],
+    *,
+    cache_path: Any | None = None,
+) -> dict[str, Any]:
+    """Finalise + ink-normalise + fence-guard one candidate outline.
+
+    Pure per-glyph computation shared by the serial builder loop and the process-pool
+    prefetch pass.  Returns a compact result dict instead of mutating builder state.
+    """
+    ch_val = str(cand.get("char") or "")
+    ir_doc = cand.get("ir") or {}
+    upm = float(ctx["upm"])
+    homogenize = bool(ctx.get("homogenize"))
+    warnings: list[str] = []
+    try:
+        contours = _builder_finalize_contours(contours, ch_val, ir_doc, upm=upm, homogenize=homogenize)
+        eff_ir = ir_doc
+        _ir_clean, _rm_frame = _strip_ir_frame_strokes(ir_doc)
+        if _rm_frame:
+            eff_ir = _ir_clean
+            contours = _builder_finalize_contours(
+                _builder_compile_direct(
+                    eff_ir,
+                    ch_val,
+                    corner_dwell_gain=float(ctx.get("corner_dwell_gain") or 0.0),
+                    chisel_cfg=ctx.get("chisel_cfg"),
+                    decarve_cfg=ctx.get("decarve_cfg"),
+                    upm=upm,
+                    min_area_ratio=float(ctx.get("min_area_ratio", 0.005)),
+                    max_area_ratio=float(ctx.get("max_area_ratio", 0.95)),
+                ),
+                ch_val,
+                eff_ir,
+                upm=upm,
+                homogenize=homogenize,
+            )
+            warnings.append(f"frame_stroke_guard:{ch_val}:removed{_rm_frame}")
+        area_ratio = _contour_net_area_ratio(contours, upm)
+        _relaxed_axes = bool(ctx.get("relaxed_axes"))
+        _raster_reason: str | None = None
+        _ir_strokes_n = len(eff_ir.get("strokes") or [])
+        _r_min_area = 0.05 if _relaxed_axes else 0.06
+        if _ir_strokes_n <= 2:
+            _r_min_area = min(_r_min_area, 0.02)
+        _r_max_area = 0.50 if _relaxed_axes else 0.48
+        if _is_cjk_ideograph(ch_val) and _ir_strokes_n >= 2 and (area_ratio < _r_min_area or area_ratio > _r_max_area):
+            _raster_reason = f"raster_ink_area_out_of_range:{area_ratio:.4f}"
+        if _raster_reason is None and _is_cjk_ideograph(ch_val) and candidates_n > 1:
+            try:
+                from mogu.stats.canonical_medians import canonical_bbox as _canonical_bbox
+
+                _cb = _canonical_bbox(ch_val)
+            except Exception:  # noqa: BLE001
+                _cb = None
+            if _cb is not None and contours:
+                _allx = [float(pt[0]) for ring in contours for pt in ring]
+                _ally = [float(pt[1]) for ring in contours for pt in ring]
+                if _allx and _ally:
+                    _cw = max(_allx) - min(_allx)
+                    _chh = max(_ally) - min(_ally)
+                    _refw = _cb[2] - _cb[0]
+                    _refh = _cb[3] - _cb[1]
+                    _r_axis_floor = 0.25 if _relaxed_axes else 0.58
+                    if (_refw >= 250.0 and _cw < _r_axis_floor * _refw) or (_refh >= 250.0 and _chh < _r_axis_floor * _refh):
+                        _raster_reason = f"raster_bbox_incomplete:{_cw:.0f}x{_chh:.0f}"
+        if _raster_reason is not None and candidates_n > 1:
+            return {
+                "kind": "deferred_area",
+                "reason": _raster_reason,
+                "contours": contours,
+                "dist": abs(area_ratio - 0.25),
+                "ir": eff_ir,
+                "warnings": warnings,
+            }
+        if area_ratio < _PREFERRED_AREA_MIN or area_ratio > _PREFERRED_AREA_MAX:
+            reason = f"ink_area_out_of_preferred_range:{area_ratio:.4f}"
+            return {
+                "kind": "deferred_area",
+                "reason": reason,
+                "contours": contours,
+                "dist": abs(area_ratio - 0.25),
+                "ir": eff_ir,
+                "warnings": warnings,
+            }
+        eff_cand = {"ir": eff_ir, "char": ch_val}
+        contours, area_ratio, _nw = _builder_normalize_ink_weight(eff_cand, contours, ch_val, area_ratio, ctx)
+        if _nw:
+            warnings.append(_nw)
+
+        def _compile_direct(ir2, ch2):
+            return _builder_compile_direct(
+                ir2,
+                ch2,
+                corner_dwell_gain=float(ctx.get("corner_dwell_gain") or 0.0),
+                chisel_cfg=ctx.get("chisel_cfg"),
+                decarve_cfg=ctx.get("decarve_cfg"),
+                upm=upm,
+                min_area_ratio=float(ctx.get("min_area_ratio", 0.005)),
+                max_area_ratio=float(ctx.get("max_area_ratio", 0.95)),
+            )
+
+        def _finalize_contours(c2, ch2, ir2):
+            return _builder_finalize_contours(c2, ch2, ir2, upm=upm, homogenize=homogenize)
+
+        contours, _fg = _guard_fence_artifacts(contours, eff_ir, ch_val, _compile_direct, _finalize_contours)
+        if _fg:
+            warnings.append(_fg)
+        area_ratio = _contour_net_area_ratio(contours, upm)
+        if cache_path:
+            try:
+                _warn_join = "|".join(x for x in (_nw, _fg) if x) or None
+                payload = json.dumps(
+                    {
+                        "rev": _FINAL_CACHE_REV,
+                        "contours": contours,
+                        "area_ratio": round(float(area_ratio), 6),
+                        "warnings": [_warn_join] if _warn_join else [],
+                    },
+                    separators=(",", ":"),
+                )
+                _cp = Path(cache_path)
+                _fd, _tmp_name = tempfile.mkstemp(dir=str(_cp.parent), prefix=".tmpf_", suffix=".json")
+                try:
+                    with os.fdopen(_fd, "w", encoding="utf-8") as _fh:
+                        _fh.write(payload)
+                    os.replace(_tmp_name, _cp)
+                except Exception:
+                    try:
+                        os.unlink(_tmp_name)
+                    except OSError:
+                        pass
+                    raise
+            except Exception:  # noqa: BLE001 - cache write must never break build
+                pass
+        return {
+            "kind": "ok",
+            "contours": contours,
+            "area_ratio": area_ratio,
+            "warnings": warnings,
+            "ir": eff_ir,
+        }
+    except OutlineValidationError as exc:
+        return {"kind": "failed", "reason": str(exc), "contours": None, "warnings": warnings}
+
+
+def _finalize_glyph_task_worker(
+    task: dict[str, Any],
+) -> tuple[int, dict[str, Any]]:
+    """Process-pool entry point: finalise one prefetched candidate."""
+    try:
+        res = _finalize_glyph_candidate(
+            task["cand"],
+            task["contours"],
+            int(task.get("cand_idx", 0)),
+            int(task["candidates_n"]),
+            task["ctx"],
+            cache_path=task.get("cache_path"),
+        )
+    except Exception as exc:  # noqa: BLE001 - surfaced to parent as per-glyph failure
+        return int(task["key"]), {"kind": "exception", "reason": f"{type(exc).__name__}: {exc}"}
+    return int(task["key"]), res
+
+
 def _compile_alt_glyph_worker(
     args: tuple[str, str, dict[str, Any], float, float, int, bool, int, float, dict[str, Any] | None, dict[str, Any] | None],
 ) -> tuple[str, str, list[list[tuple[float, float]]]] | None:
@@ -2531,6 +3421,260 @@ def _compile_outline_worker(
 
 
 
+
+
+
+_CANON_FB_STATE: dict[str, Any] = {}
+
+
+def _build_canonical_fallback_ir(
+    ch_k: str, payload: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Build one canonical fallback IR (skeleton selection -> topology -> geometry -> brush prior).
+
+    Used both by the serial path and by forked process-pool workers; all inputs come
+    from ``payload`` so behaviour is identical in parent and worker.
+    """
+    script = payload["script"]
+    layer1_dir = Path(payload["layer1_dir"])
+    db_path = payload["db_path"]
+    os_v2_dir = payload["os_v2_dir"]
+    _script_stroke_stats = payload["script_stroke_stats"]
+    brush_prior = payload["brush_prior"]
+    allowed_chars = payload["allowed_chars"]
+    _script_profile = payload["script_profile"]
+    _profile_source = payload["profile_source"]
+    _primary_w_med = payload["primary_w_med"]
+    physics_prior = payload["physics_prior"]
+    _fallback_script = str(script or "kai").strip().lower()
+
+    _fallback_origin = "canonical_medians"
+    _fallback_source_label = "canonical_medians"
+    _fallback_prov_extra: dict[str, Any] = {}
+    _seed_ch = ch_k
+    _script_topo_ev = None
+    fb_ir = None
+    try:
+        from mogu.stats.canonical_medians import (
+            canonical_skeleton_strokes,
+            canonical_traditional_variants,
+        )
+        from mogu.stats.script_canonical import (
+            corpus_canonical_row,
+            direct_observed_canonical_row,
+            external_font_canonical_row,
+        )
+        from mogu.corpus.bridge import skeleton_row_to_glyph_ir
+
+        _canon_row = corpus_canonical_row(ch_k, str(script or "kai"), layer1_dir)
+        _canon_origin_detail = "l1_corpus_skeleton"
+        if _canon_row is None and direct_observed_canonical_row is not None:
+            _canon_row = direct_observed_canonical_row(
+                ch_k,
+                str(script or "kai"),
+                db_path,
+                os_v2_dir,
+            )
+            if _canon_row is not None:
+                _canon_origin_detail = "corpus_observed_direct"
+        if _canon_row is not None:
+            fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
+                _canon_row, script=script or "kai"
+            )
+            if fb_ir:
+                _fallback_origin = "corpus_canonical"
+                _fallback_source_label = "corpus_canonical"
+                _fallback_prov_extra = {
+                    "corpus_canonical_origin": _canon_origin_detail,
+                    "corpus_canonical_source": str(_canon_row.get("source") or ""),
+                    "corpus_canonical_confidence": _canon_row.get("confidence"),
+                    "corpus_canonical_n_observed": _canon_row.get("n_observed_glyphs"),
+                    "corpus_canonical_n_masters": _canon_row.get("n_observed_masters"),
+                }
+                if _canon_origin_detail == "corpus_observed_direct":
+                    _fallback_prov_extra.update(
+                        (_canon_row.get("evidence") or {}).get("script_canonical") or {}
+                    )
+        if fb_ir is None and external_font_canonical_row is not None:
+            _ext_row = external_font_canonical_row(
+                ch_k, str(script or "kai"), os_v2_dir
+            )
+            if _ext_row is not None:
+                fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
+                    _ext_row, script=script or "kai"
+                )
+                if fb_ir:
+                    _fallback_origin = "external_font_canonical"
+                    _fallback_source_label = "external_font_canonical"
+                    _fallback_prov_extra = dict(
+                        (_ext_row.get("evidence") or {}).get("script_canonical") or {}
+                    )
+        if fb_ir is None:
+            _seed_ch = ch_k
+            if _fallback_script == "seal":
+                try:
+                    _tv = canonical_traditional_variants(ch_k)
+                except Exception:  # noqa: BLE001
+                    _tv = ()
+                if _tv:
+                    _seed_ch = str(_tv[0])
+            canon_strokes = canonical_skeleton_strokes(
+                _seed_ch, _script_stroke_stats, width_scale=1.0
+            )
+            if not canon_strokes:
+                return None
+            canon_strokes = _fit_canonical_strokes_to_em(canon_strokes)
+            _script_topo_ev = None
+            if _fallback_script != "kai":
+                try:
+                    from mogu.stats.script_topology import (
+                        apply_script_topology_grammar,
+                        load_topology_profile,
+                    )
+
+                    _topo_prof = payload.get("_topo_prof")
+                    if not isinstance(_topo_prof, dict):
+                        _topo_prof = load_topology_profile(
+                            layer1_dir / _fallback_script,
+                            _fallback_script,
+                        )
+                    _topo_rec = {
+                        "char": ch_k,
+                        "script": _fallback_script,
+                        "source": "assembled",
+                        "strokes": canon_strokes,
+                        "layout": {},
+                        "evidence": {},
+                    }
+                    apply_script_topology_grammar(
+                        _topo_rec, profile=_topo_prof, force=True
+                    )
+                    canon_strokes = _topo_rec.get("strokes") or canon_strokes
+                    _script_topo_ev = (
+                        (_topo_rec.get("evidence") or {}).get("script_topology")
+                    )
+                except Exception:  # noqa: BLE001 - additive prior
+                    _script_topo_ev = None
+            _bridge_ev = {
+                "canonical_medians": {"reason": "canonical_medians_builder_fallback"},
+                "script_topology": _script_topo_ev or {"applied": True, "mode": "none"},
+                "script_grammar": {"applied": True},
+            }
+            fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
+                {
+                    "char": ch_k,
+                    "source": "assembled",
+                    "strokes": canon_strokes,
+                    "builder_version": "canonical_medians_builder_fallback",
+                    "n_observed_glyphs": 0,
+                    "evidence": _bridge_ev,
+                },
+                script=script or "kai",
+            )
+    except Exception:  # noqa: BLE001
+        fb_ir = None
+        _script_topo_ev = None
+    if not fb_ir:
+        return None
+    if _primary_w_med is not None and _fallback_origin == "canonical_medians":
+        _fb_ws = [
+            float(_w)
+            for _fst in (fb_ir.get("strokes") or [])
+            for _w in (_fst.get("widths_em") or [])
+            if isinstance(_w, (int, float)) and float(_w) > 2.0
+        ]
+        if _fb_ws:
+            _fb_w_med = float(sorted(_fb_ws)[len(_fb_ws) // 2])
+            if _fb_w_med > 2.0:
+                _w_ratio = max(0.58, min(1.32, _primary_w_med / _fb_w_med))
+                if abs(_w_ratio - 1.0) > 0.04:
+                    fb_ir = _scale_stroke_widths_ir(fb_ir, _w_ratio)
+    prov = fb_ir.setdefault("provenance", {})
+    if _fallback_origin == "corpus_canonical":
+        prov["generated_from"] = "mogu_corpus_script_canonical_fallback"
+        prov["skeleton_source"] = f"corpus_canonical_{_fallback_script}"
+    elif _fallback_origin == "external_font_canonical":
+        prov["generated_from"] = "mogu_external_font_canonical_fallback"
+        prov["skeleton_source"] = "external_font_canonical"
+    else:
+        prov["generated_from"] = "mogu_canonical_medians_fallback"
+        prov["skeleton_source"] = "canonical_medians"
+    if _seed_ch != ch_k:
+        prov["canonical_seed_char"] = _seed_ch
+    prov["canonical_fallback"] = True
+    prov["canonical_fallback_origin"] = _fallback_origin
+    if _fallback_prov_extra:
+        prov["canonical_fallback_source_detail"] = _fallback_prov_extra
+    if _script_topo_ev:
+        prov["fallback_script_topology"] = dict(_script_topo_ev)
+    if _fallback_origin in ("corpus_canonical", "external_font_canonical"):
+        fb_ir, _gram = _apply_script_geometry_to_ir(
+            fb_ir,
+            _script_profile,
+            apply_script_width_scale=False,
+            apply_aspect_force=False,
+        )
+    else:
+        fb_ir, _gram = _apply_script_geometry_to_ir(fb_ir, _script_profile)
+        fb_ir = _script_flavor_canonical_ir(fb_ir, script, profile=_script_profile)
+    bp_g = 0
+    bp_s = 0
+    if brush_prior:
+        try:
+            from mogu.font.brush_prior import apply_brush_prior_to_glyph_irs
+
+            fb_ir = apply_brush_prior_to_glyph_irs(
+                [fb_ir], brush_prior, allowed_chars
+            )[0]
+            if (fb_ir.get("provenance") or {}).get("brush_prior_injected"):
+                bp_g = 1
+                bp_s = sum(
+                    1
+                    for _st in (fb_ir.get("strokes") or [])
+                    if isinstance(_st, dict) and _st.get("brush_prior_applied") is True
+                )
+        except Exception:  # noqa: BLE001 - additive prior
+            pass
+        if _fallback_origin != "corpus_canonical" and _fallback_script == "seal" and len(fb_ir.get("strokes") or []) >= 8:
+            try:
+                fb_ir = _scale_stroke_widths_ir(fb_ir, 0.75)
+            except Exception:  # noqa: BLE001
+                pass
+    prov = fb_ir.setdefault("provenance", {})
+    prov["fallback_script_profile"] = {
+        "script": _fallback_script,
+        "source": _profile_source,
+        "aspect_target": _script_profile.get("aspect_target"),
+        "zhonggong": _script_profile.get("zhonggong"),
+        "width_scale": _script_profile.get("width_scale"),
+        "mean_width_em": _script_profile.get("mean_width_em"),
+        "thick_thin_ratio": _script_profile.get("thick_thin_ratio"),
+        "tip_floor": _script_profile.get("tip_floor"),
+        "geometry": _gram,
+    }
+    if physics_prior:
+        try:
+            fb_ir = inject_physics_prior_tips([fb_ir], physics_prior)[0]
+        except Exception:  # noqa: BLE001
+            pass
+    return {
+        "fb_ir": fb_ir,
+        "origin": _fallback_origin,
+        "source_label": _fallback_source_label,
+        "bp_glyphs": bp_g,
+        "bp_strokes": bp_s,
+    }
+
+
+def _canonical_fb_worker_chunk(job: tuple[int, int, list[tuple[int, str]]]) -> tuple[int, int, list[Any]]:
+    _k, _a, items = job
+    out: list[Any] = []
+    for cp, ch_k in items:
+        try:
+            out.append(_build_canonical_fallback_ir(ch_k, _CANON_FB_STATE))
+        except Exception:  # noqa: BLE001
+            out.append(None)
+    return _k, _a, out
 
 
 def inject_physics_prior_tips(
@@ -3396,6 +4540,15 @@ def build_ttf_font(
     # from the real L1 stats + (master or aggregated same-script) L2 style pack so
     # unseen characters ship with real corpus brush dynamics instead of flat lines.
     allowed_chars = _resolve_charset_filter(charset)
+    _prof_enabled = bool(os.environ.get("MOGU_PROFILE_BUILD"))
+    _prof_last = [time.perf_counter()]
+
+    def _prof_mark(label: str) -> None:
+        if not _prof_enabled:
+            return
+        _now = time.perf_counter()
+        print(f"[build_profile] {label}: {_now - _prof_last[0]:.2f}s", flush=True)
+        _prof_last[0] = _now
     brush_prior: dict[str, Any] | None = None
     brush_prior_manifest: dict[str, Any] = {"applied": False}
     synthetic_geometry_manifest: dict[str, Any] = {"applied": False}
@@ -3523,28 +4676,61 @@ def build_ttf_font(
                     return True
 
                 def _apply_raw_l1_geometry(_irs: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-                    _out: list[dict[str, Any]] = []
-                    _n = 0
-                    for _ir in _irs:
+                    _out: list[dict[str, Any]] = list(_irs)
+                    _todo_idx: list[int] = []
+                    _todo: list[dict[str, Any]] = []
+                    for _i, _ir in enumerate(_irs):
                         if not _is_raw_synthetic_l1(_ir):
-                            _out.append(_ir)
                             continue
                         _ch = str(_ir.get("char") or "")
                         if allowed_chars is not None and _ch not in allowed_chars:
-                            _out.append(_ir)
                             continue
-                        _new_ir, _gram = _apply_script_geometry_to_ir(
-                            _ir,
-                            _syn_profile,
-                            apply_script_width_scale=False,
-                            apply_aspect_force=False,
-                        )
+                        _todo_idx.append(_i)
+                        _todo.append(_ir)
+                    if not _todo:
+                        return _out, 0
+                    _results: list[Any] = [None] * len(_todo)
+                    _workers = _resolve_builder_workers()
+                    if _workers > 1 and len(_todo) >= 24:
+                        try:
+                            _n_todo = len(_todo)
+                            _chunk_n = max(_workers, min(_n_todo, max(1, _n_todo // 64)))
+                            _bounds = [(i * _n_todo) // _chunk_n for i in range(_chunk_n + 1)]
+                            _jobs: list[tuple[int, int, list[dict[str, Any]]]] = []
+                            for _ci in range(_chunk_n):
+                                _a, _b = _bounds[_ci], _bounds[_ci + 1]
+                                if _b > _a:
+                                    _jobs.append((len(_jobs), _a, _todo[_a:_b]))
+                            _RAW_L1_GEOM_STATE.clear()
+                            _RAW_L1_GEOM_STATE["profile"] = _syn_profile
+                            _mp_ctx = multiprocessing.get_context("fork")
+                            with ProcessPoolExecutor(
+                                max_workers=min(_workers, len(_jobs)), mp_context=_mp_ctx
+                            ) as _pool:
+                                _outs = list(_pool.map(_raw_l1_geometry_chunk, _jobs, chunksize=1))
+                            for _k, _a, _sub in _outs:
+                                for _off, _val in enumerate(_sub):
+                                    _results[_a + _off] = _val
+                        except Exception as _exc:  # noqa: BLE001 - fall back to serial
+                            logger.warning("parallel raw L1 geometry failed (%s); falling back to serial", _exc)
+                            _results = [None] * len(_todo)
+                    _n = 0
+                    for _j, _i in enumerate(_todo_idx):
+                        _val = _results[_j]
+                        if _val is None:
+                            _val = _apply_script_geometry_to_ir(
+                                _todo[_j],
+                                _syn_profile,
+                                apply_script_width_scale=False,
+                                apply_aspect_force=False,
+                            )
+                        _new_ir, _gram = _val
                         if _gram:
                             _prov = dict(_new_ir.get("provenance") or {})
                             _prov["raw_synthetic_geometry_grammar"] = _gram
                             _new_ir["provenance"] = _prov
                             _n += 1
-                        _out.append(_new_ir)
+                        _out[_i] = _new_ir
                     return _out, _n
 
                 glyph_irs, _syn_geom_n_primary = _apply_raw_l1_geometry(glyph_irs)
@@ -3578,19 +4764,70 @@ def build_ttf_font(
             except Exception as exc:  # noqa: BLE001 - geometry prior is additive
                 logger.debug("raw synthetic L1 geometry prior skipped: %s", exc)
         brush_prior = derive_brush_prior(_sp_for_prior, cfg.paths.layer1_dir, _sc_for_prior)
-        glyph_irs = apply_brush_prior_to_glyph_irs(glyph_irs, brush_prior, allowed_chars)
+
+        def _apply_brush_prior_batches(
+            batches: list[list[dict[str, Any]]],
+        ) -> list[list[dict[str, Any]]]:
+            flat: list[dict[str, Any]] = []
+            slots: list[tuple[int, int]] = []
+            for _b in batches:
+                slots.append((len(flat), len(flat) + len(_b)))
+                flat.extend(_b)
+            if not flat:
+                return [[] for _ in batches]
+            n_flat = len(flat)
+            workers = _resolve_builder_workers()
+            out_flat: list[dict[str, Any]] | None = None
+            if workers > 1 and n_flat >= 32:
+                try:
+                    chunk_n = max(workers, min(n_flat, max(1, n_flat // 64)))
+                    bounds = [(i * n_flat) // chunk_n for i in range(chunk_n + 1)]
+                    jobs: list[tuple[int, int, int]] = []
+                    for k in range(chunk_n):
+                        a, b = bounds[k], bounds[k + 1]
+                        if b > a:
+                            jobs.append((len(jobs), a, b))
+                    _BRUSH_PRIOR_STATE.clear()
+                    _BRUSH_PRIOR_STATE.update(
+                        flat=flat, brush_prior=brush_prior, allowed_chars=allowed_chars
+                    )
+                    mp_ctx = multiprocessing.get_context("fork")
+                    with ProcessPoolExecutor(
+                        max_workers=min(workers, len(jobs)), mp_context=mp_ctx
+                    ) as pool:
+                        outs = list(pool.map(_brush_prior_chunk_worker, jobs, chunksize=1))
+                    out_flat = [None] * n_flat  # type: ignore[list-item]
+                    for _k, _a, _b in jobs:
+                        _o = outs[_k][1]
+                        out_flat[_a:_b] = _o
+                except Exception as exc:  # noqa: BLE001 - fall back to serial
+                    logger.warning("parallel brush prior failed (%s); falling back to serial", exc)
+                    out_flat = None
+            if out_flat is None:
+                out_flat = apply_brush_prior_to_glyph_irs(flat, brush_prior, allowed_chars)
+            return [out_flat[a:b] for a, b in slots]
+
+        _alt_bp_keys = (
+            [ch_k for ch_k in alt_glyph_irs if allowed_chars is None or str(ch_k) in allowed_chars]
+            if alt_glyph_irs
+            else []
+        )
+        _fb_bp_keys = (
+            [ch_k for ch_k in fallback_glyph_irs if allowed_chars is None or str(ch_k) in allowed_chars]
+            if fallback_glyph_irs
+            else []
+        )
+        _bp_batches = [
+            list(glyph_irs),
+            [alt_glyph_irs[k] for k in _alt_bp_keys],
+            [fallback_glyph_irs[k] for k in _fb_bp_keys],
+        ]
+        _bp_out = _apply_brush_prior_batches(_bp_batches)
+        glyph_irs = _bp_out[0]
         if alt_glyph_irs:
-            alt_glyph_irs = {
-                ch_k: apply_brush_prior_to_glyph_irs([ir], brush_prior, allowed_chars)[0]
-                for ch_k, ir in alt_glyph_irs.items()
-                if allowed_chars is None or str(ch_k) in allowed_chars
-            }
+            alt_glyph_irs = {k: v for k, v in zip(_alt_bp_keys, _bp_out[1])}
         if fallback_glyph_irs:
-            fallback_glyph_irs = {
-                ch_k: apply_brush_prior_to_glyph_irs([ir], brush_prior, allowed_chars)[0]
-                for ch_k, ir in fallback_glyph_irs.items()
-                if allowed_chars is None or str(ch_k) in allowed_chars
-            }
+            fallback_glyph_irs = {k: v for k, v in zip(_fb_bp_keys, _bp_out[2])}
 
         def _bp_stats(irs: list[dict[str, Any]]) -> tuple[int, int]:
             g_n = 0
@@ -3625,6 +4862,7 @@ def build_ttf_font(
             "applied": False,
             "error": f"{type(exc).__name__}: {exc}",
         }
+    _prof_mark("brush_prior")
     # After brush priors have shaped synthetic strokes, fill 2.1 tip micro-contours.
     # inject_physics_prior_tips uses setdefault for entry/exit styles, so measured
     # brush-prior styles are preserved while missing tip micro-contours are filled.
@@ -3640,6 +4878,7 @@ def build_ttf_font(
             for ch_k, ir in fallback_glyph_irs.items()
             if isinstance(ir, dict) and len(str(ch_k)) == 1
         }
+    _prof_mark("physics_tips")
     _style_descs = [d for d in (glyph_style_descriptor(g) for g in glyph_irs) if d is not None]
     style_centroid = _style_centroid(_style_descs)
     upm = cfg.fonts.units_per_em
@@ -3673,10 +4912,7 @@ def build_ttf_font(
 
     def _effective_min_area(ch_val: str) -> float:
         # CJK punctuation and symbols (、，。：；·—) legitimately occupy 0.3%–0.9% of the em box.
-        cat = unicodedata.category(ch_val) if len(ch_val) == 1 else ""
-        if cat.startswith(("P", "S")):
-            return min(min_area_ratio, 0.002)
-        return min_area_ratio
+        return _builder_effective_min_area(ch_val, min_area_ratio)
 
     def _compile_outline(
         ir_doc: dict[str, Any], ch_val: str, gid_val: str, ir_hash_val: str, cfile: Path
@@ -3707,42 +4943,19 @@ def build_ttf_font(
 
     def _finalize_contours(ctrs, ch_val: str, ir_doc: dict[str, Any]):
         """Run homogenisation + safe-box clamp on freshly unioned contours."""
-        if homogenize and ctrs:
-            prov = ir_doc.get("provenance") or {}
-            is_auth = str(prov.get("provenance_grade") or "authentic") in ("authentic", "tracing_copy")
-            n_strokes = len(ir_doc.get("strokes") or []) or 8
-            hom_c = homogenize_glyph_contours(
-                [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in ctrs],
-                char=ch_val,
-                stroke_count=n_strokes,
-                is_authentic=is_auth,
-                target_centroid=(float(upm) * 0.5, float(upm) * 0.5),
-                upm=float(upm),
-            )
-            return [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in hom_c]
-        if ctrs:
-            hom_c = clamp_contours_to_safe_box(
-                [[[float(pt[0]), float(pt[1])] for pt in ring] for ring in ctrs],
-                upm=float(upm),
-            )
-            return [[(float(pt[0]), float(pt[1])) for pt in ring] for ring in hom_c]
-        return ctrs
+        return _builder_finalize_contours(ctrs, ch_val, ir_doc, upm=float(upm), homogenize=bool(homogenize))
 
     def _compile_direct(ir_doc: dict[str, Any], ch_val: str):
-        polys = glyph_ir_to_stroke_polygons(
+        return _builder_compile_direct(
             ir_doc,
-            corner_dwell_gain=corner_dwell_gain,
-            chisel=chisel_cfg,
-            decarve=decarve_cfg,
-            upem=float(upm),
-        )
-        ctrs, _stats = union_and_validate_polygons(
-            polys,
-            min_area_ratio=_effective_min_area(ch_val),
-            max_area_ratio=max_area_ratio,
+            ch_val,
+            corner_dwell_gain=float(corner_dwell_gain or 0.0),
+            chisel_cfg=chisel_cfg,
+            decarve_cfg=decarve_cfg,
             upm=float(upm),
+            min_area_ratio=float(min_area_ratio),
+            max_area_ratio=float(max_area_ratio),
         )
-        return ctrs
 
     # Strictly opt-in multistage ink-target calibration: activates ONLY when the
     # caller passes a style_program carrying multistage_priors.recommended_builder_ink_target.
@@ -3790,184 +5003,7 @@ def build_ttf_font(
     def _normalize_ink_weight(
         cand: dict[str, Any], ctrs, ch_val: str, ratio: float
     ) -> tuple[Any, float, str | None]:
-        """Optically pull a CJK glyph's ink ratio toward the active ink target.
-
-        Works by rescaling ribbon widths in a copy of the source IR and recompiling;
-        this preserves stroke topology (dots / counters) unlike outline erosion.
-        When ``_ms_ink_target`` is active (opt-in via multistage style_program),
-        applies stroke-count taper/decay and a 38.5% tight-bbox anti-clog cap.
-        """
-        if not _is_cjk_ideograph(ch_val):
-            return ctrs, ratio, None
-        if _ms_ink_target is None:
-            _is_heavy_script = _eff_script in ("clerical", "seal")
-            _gen_target = (
-                _INK_NORM_TARGET * (0.84 if _eff_script == "seal" else 0.88)
-                if _is_heavy_script
-                else _INK_NORM_TARGET
-            )
-            _gen_n_st = len((cand.get("ir") or {}).get("strokes") or [])
-            _gen_fmax = _INK_NORM_FACTOR_MAX
-            if not _is_heavy_script:
-                if _gen_n_st == 1:
-                    # 一/丨 keep a bold horizontal/vertical body; only moderate the
-                    # sparse taper instead of capping growth at 1.18x.
-                    _gen_target *= 0.85
-                elif _gen_n_st == 2:
-                    _gen_target *= 0.70
-                elif 3 <= _gen_n_st <= 4:
-                    _gen_target *= (0.45 + 0.085 * _gen_n_st)
-                    _gen_fmax = min(_gen_fmax, 1.18)
-                elif 5 <= _gen_n_st <= 7:
-                    _gen_target *= (0.80 + 0.055 * (_gen_n_st - 4))
-                    _gen_fmax = min(_gen_fmax, 1.32)
-            if _gen_n_st >= 13:
-                _gen_target *= max(0.84, 1.0 - 0.015 * (_gen_n_st - 12))
-            # Single/double-stroke glyphs (一/丨/二) always have near-1.0 tight-bbox
-            # ink ratio, so the dense anti-clog cap would block all width scaling.
-            _check_bb = (_is_heavy_script and _gen_n_st >= 3) or (_gen_n_st >= 13)
-            _gen_fmin = 0.38 if _is_heavy_script else (0.45 if _gen_n_st >= 13 else _INK_NORM_FACTOR_MIN)
-            _gen_bb_cap = 0.38 if _is_heavy_script else (0.42 if _gen_n_st >= 13 else 1.0)
-            best_contours = ctrs
-            best_ratio = ratio
-            best_bb = _contour_tight_bbox_ink_ratio(ctrs, float(upm)) if _check_bb else 0.0
-            if abs(best_ratio - _gen_target) <= _INK_NORM_TOLERANCE and best_bb <= _gen_bb_cap:
-                return ctrs, ratio, None
-            best_score = abs(best_ratio - _gen_target) + (max(0.0, best_bb - _gen_bb_cap) * 2.5 if _check_bb else 0.0)
-            cum_factor = 1.0
-            used_factor = 1.0
-            for _attempt in range(max(3, _INK_NORM_MAX_RETRIES) if _check_bb else _INK_NORM_MAX_RETRIES):
-                step = _gen_target / max(1e-4, best_ratio)
-                if _check_bb and best_bb > _gen_bb_cap:
-                    step = min(step, (_gen_bb_cap / max(1e-4, best_bb)) ** 0.85)
-                cum_factor = max(
-                    _gen_fmin,
-                    min(_gen_fmax, cum_factor * step),
-                )
-                try:
-                    adj_ir = _scale_stroke_widths_ir(cand.get("ir") or {}, cum_factor)
-                    c2 = _compile_direct(adj_ir, ch_val)
-                    c2 = _finalize_contours(c2, ch_val, adj_ir)
-                    r2 = _contour_net_area_ratio(c2, float(upm))
-                    bb2 = _contour_tight_bbox_ink_ratio(c2, float(upm)) if _check_bb else 0.0
-                except Exception:  # noqa: BLE001 - keep the best available outline
-                    break
-                used_factor = cum_factor
-                s2 = abs(r2 - _gen_target) + (max(0.0, bb2 - _gen_bb_cap) * 2.5 if _check_bb else 0.0)
-                if s2 < best_score:
-                    best_contours, best_ratio, best_bb, best_score = c2, r2, bb2, s2
-                if abs(best_ratio - _gen_target) <= _INK_NORM_TOLERANCE and best_bb <= _gen_bb_cap:
-                    break
-            warning = None
-            if abs(best_ratio - _gen_target) > _INK_NORM_TOLERANCE * 2.0 and best_bb <= _gen_bb_cap:
-                warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
-            return best_contours, best_ratio, warning
-
-        # Opt-in multistage calibration path (archetype-aware)
-        n_strokes = len((cand.get("ir") or {}).get("strokes") or [])
-        _mp = (style_program.get("multistage_priors") or {}) if isinstance(style_program, dict) else {}
-        _arch = str(_mp.get("brush_archetype") or "").strip().lower()
-        is_wild_cursive = _arch == "wild_cursive"
-        is_kai_uniform = _arch in ("stele_kai", "xiaokai")
-        _is_heavy_script = _eff_script in ("clerical", "seal")
-        ultra_slender = (not _is_heavy_script) and ((_arch == "shoujin") or (not is_kai_uniform and not is_wild_cursive and _ms_ink_target <= 0.095))
-        slender = (not _is_heavy_script) and (ultra_slender or (not is_kai_uniform and not is_wild_cursive and _ms_ink_target < 0.19))
-
-        glyph_target = _ms_ink_target
-        if is_wild_cursive:
-            # Fu Shan wild cursive: preserve natural light/heavy ink drama (浓淡枯润),
-            # never flatten glyphs into Kai-like uniformity, while capping extreme dense mud.
-            if 1 <= n_strokes <= 3:
-                glyph_target *= (0.58 + 0.10 * n_strokes)
-            elif n_strokes >= 13:
-                glyph_target *= max(0.80, 1.0 - 0.022 * (n_strokes - 12))
-            tol = 0.058
-            fmin, fmax = 0.60, 1.24
-            bb_cap = 0.385
-        elif is_kai_uniform:
-            # Jiuchenggong & Lingfei Kai: monotonic line-level optical grayness harmony.
-            # Prevent 5-7 stroke chars (e.g. 记/旦/充/宁/六/年) from inflating into chubby strokes,
-            # while keeping 12-24 stroke glyphs evenly balanced with 8-11 stroke neighbors.
-            if 1 <= n_strokes <= 4:
-                glyph_target *= (0.58 + 0.068 * n_strokes)   # 0.65..0.85
-            elif 5 <= n_strokes <= 7:
-                glyph_target *= (0.86 + 0.032 * (n_strokes - 4))  # 0.89..0.96
-            elif n_strokes >= 14:
-                glyph_target *= max(0.93, 1.0 - 0.008 * (n_strokes - 13))
-            tol = 0.011
-            fmin = 0.36
-            if n_strokes <= 4:
-                fmax = 1.12
-            elif n_strokes <= 7:
-                fmax = 1.16
-            else:
-                fmax = 1.36
-            bb_cap = 0.265 if _arch == "xiaokai" else 0.310
-        else:
-            if 1 <= n_strokes <= 4:
-                if _is_heavy_script:
-                    pass  # Seal/Clerical single strokes (一/丨) are intentionally bold.
-                elif n_strokes == 1:
-                    glyph_target *= 0.85
-                elif n_strokes == 2:
-                    glyph_target *= 0.72
-                else:
-                    glyph_target *= (0.60 + 0.085 * n_strokes) if slender else (0.56 + 0.095 * n_strokes)
-            elif ultra_slender and n_strokes >= 8:
-                # Medium-to-dense Shoujin glyphs (8+ strokes, e.g. 教/集/象/家/属/确/效/般/验/癫/薇)
-                # need proportionally more total em-ink and a higher width floor so iron-wire
-                # strokes stay continuous instead of shattering into hairline speckles.
-                glyph_target *= min(1.42, 1.0 + 0.032 * (n_strokes - 7))
-            elif not slender and n_strokes >= 9:
-                glyph_target *= max(0.84, 1.0 - 0.022 * (n_strokes - 8))
-            tol = 0.022 if slender else _INK_NORM_TOLERANCE
-            if ultra_slender and n_strokes >= 8:
-                fmin = 0.50
-            elif ultra_slender:
-                fmin = 0.40
-            else:
-                fmin = 0.34 if slender else 0.45
-            if _is_heavy_script:
-                fmax = 1.50
-            elif 1 <= n_strokes <= 3:
-                fmax = 1.50 if n_strokes <= 2 else (1.18 if slender else 1.22)
-            else:
-                fmax = 1.45 if slender else 1.38
-            bb_cap = 0.285 if slender else 0.385
-            if _is_heavy_script and n_strokes <= 2:
-                bb_cap = 1.0  # sparse horizontal/vertical bars are legitimately solid
-        best_contours = ctrs
-        best_ratio = ratio
-        best_bb = _contour_tight_bbox_ink_ratio(ctrs, float(upm))
-        if abs(best_ratio - glyph_target) <= tol and best_bb <= bb_cap:
-            return ctrs, ratio, None
-        best_score = abs(best_ratio - glyph_target) + max(0.0, best_bb - bb_cap) * 2.5
-        cum_factor = 1.0
-        used_factor = 1.0
-        for _attempt in range(max(3, _INK_NORM_MAX_RETRIES)):
-            step = glyph_target / max(1e-4, best_ratio)
-            if best_bb > bb_cap:
-                step = min(step, (bb_cap / max(1e-4, best_bb)) ** 0.85)
-            cum_factor = max(fmin, min(fmax, cum_factor * step))
-            try:
-                adj_ir = _scale_stroke_widths_ir(cand.get("ir") or {}, cum_factor)
-                c2 = _compile_direct(adj_ir, ch_val)
-                c2 = _finalize_contours(c2, ch_val, adj_ir)
-                r2 = _contour_net_area_ratio(c2, float(upm))
-                bb2 = _contour_tight_bbox_ink_ratio(c2, float(upm))
-            except Exception:  # noqa: BLE001 - keep the best available outline
-                break
-            used_factor = cum_factor
-            s2 = abs(r2 - glyph_target) + max(0.0, bb2 - bb_cap) * 2.5
-            if s2 < best_score:
-                best_contours, best_ratio, best_bb, best_score = c2, r2, bb2, s2
-            if abs(best_ratio - glyph_target) <= tol and best_bb <= bb_cap:
-                break
-        warning = None
-        if abs(best_ratio - glyph_target) > tol * 2.2 and best_bb <= bb_cap:
-            warning = f"ink_norm_capped:{ch_val}:{best_ratio:.4f}:f{used_factor:.3f}"
-        return best_contours, best_ratio, warning
-
+        return _builder_normalize_ink_weight(cand, ctrs, ch_val, ratio, _fin_ctx)
     def _make_entry(ir_doc: dict[str, Any], ch_val: str, cp_val: int) -> dict[str, Any]:
         gname_val = f"uni{cp_val:04X}"
         ir_hash_val = canonical_sha256(ir_doc)
@@ -4032,6 +5068,19 @@ def build_ttf_font(
     # canonical skeletons even after aspect-ratio normalization.
     _exempt_modern_simp = _resolved_script in ("seal", "cursive")
     _relaxed_axes = _exempt_modern_simp
+    _fin_ctx: dict[str, Any] = {
+        "upm": float(upm),
+        "homogenize": bool(homogenize),
+        "chisel_cfg": chisel_cfg,
+        "decarve_cfg": decarve_cfg,
+        "corner_dwell_gain": float(corner_dwell_gain or 0.0),
+        "min_area_ratio": float(min_area_ratio),
+        "max_area_ratio": float(max_area_ratio),
+        "eff_script": _eff_script,
+        "ms_ink_target": _ms_ink_target,
+        "style_program": style_program if isinstance(style_program, dict) else None,
+        "relaxed_axes": bool(_relaxed_axes),
+    }
     candidate_guard_stats = {
         "trad_downgraded": 0,
         "left_radical_downgraded": 0,
@@ -4113,64 +5162,91 @@ def build_ttf_font(
         "topology_reference_chamfer": topology_reference_chamfer,
     }
 
-    def _apply_candidate_guards(entry: dict[str, Any], *, is_l1_fallback: bool = False) -> None:
-        ch = entry["char"]
-        ir = entry["ir"]
-        reason = evaluate_font_candidate_guard(
-            ir,
-            char=ch,
-            script=_resolved_script,
-            cfg=cfg,
-            is_l1_fallback=is_l1_fallback,
-            canon_counts=_canon_counts,
-            canon_ink_proxy=_canon_ink_proxy,
-            simp_trad_deltas=_simp_trad_deltas,
-            lr_structure_chars=lr_structure_chars,
-            detect_traditional_in_simplified=detect_traditional_in_simplified,
-            resources=_guard_resources,
-        )
-        _prov_g = ir.get("provenance") if isinstance(ir.get("provenance"), dict) else {}
-        _tier_g = str(_prov_g.get("generation_tier") or "")
-        _observed_g = (
-            _tier_g in ("tier1_authentic", "tier2_borrowed_stylefit")
-            or str(_prov_g.get("provenance_grade") or "") in ("authentic", "calligraphy_observed")
-        )
-        _synthetic_l1_g = (
-            _tier_g == "tier3_l1_stylefit"
-            or str(_prov_g.get("generated_from") or "") == "mogu_l1_category_skeleton"
-            or str(_prov_g.get("skeleton_source") or "") == "l1_skeleton"
-        )
-        if not reason and _synthetic_l1_g:
-            try:
-                from mogu.stats.skeleton_quality import is_degenerate_skeleton_strokes
+    _guard_ctx = _builder_guard_context(
+        cfg,
+        _resolved_script,
+        _ms_chamfer_max,
+        _ms_chamfer_explicit,
+        canon_counts=_canon_counts,
+        simp_trad_deltas=_simp_trad_deltas,
+        canon_ink_proxy=_canon_ink_proxy,
+        lr_structure_chars=lr_structure_chars,
+        detect_traditional_in_simplified=detect_traditional_in_simplified,
+        resources=_guard_resources,
+    )
 
-                _sq_issue = str(_prov_g.get("skeleton_quality_issue") or "")
-                if _sq_issue or is_degenerate_skeleton_strokes(ir.get("strokes") or []):
-                    reason = "degenerate_skeleton_downgraded"
-            except Exception:  # noqa: BLE001
-                pass
-        if (
-            not reason
-            and _ms_chamfer_max is not None
-            and not _observed_g
-            and (_ms_chamfer_explicit or not is_l1_fallback)
-            and not _is_canonical_fallback(ir)
-        ):
-            try:
-                _cd = canonical_chamfer_distance(ch, ir.get("strokes") or [])
-                if _cd is not None and float(_cd) > _ms_chamfer_max:
-                    reason = "chamfer_legibility_downgraded"
-            except Exception:  # noqa: BLE001
-                pass
+    def _apply_candidate_guards(
+        entry: dict[str, Any],
+        *,
+        is_l1_fallback: bool = False,
+        reason: str | None = None,
+        reason_precomputed: bool = False,
+    ) -> None:
+        if not reason_precomputed:
+            reason = _evaluate_guard_reason_for_ir(entry["ir"], entry["char"], is_l1_fallback, _guard_ctx)
         if reason:
             entry["selection_key"] = (-10,)
             candidate_guard_stats[reason] = candidate_guard_stats.get(reason, 0) + 1
+
+    def _prefetch_guard_reasons(
+        irs: list[dict[str, Any]], is_l1_fallback: bool
+    ) -> list[str | None]:
+        n = len(irs)
+        if n == 0:
+            return []
+        reasons: list[str | None] = [None] * n
+        done = [False] * n
+        workers = _resolve_builder_workers()
+        if workers > 1 and n >= 24:
+            try:
+                # Warm the canonical / script-topology tables and lazy imports in the
+                # parent before forking.  Otherwise every fork worker rebuilds those
+                # module-level tables on its first guard evaluation (measured as a
+                # ~4x per-worker startup cost that cancels out the parallel speedup).
+                for _wi in range(min(n, 3)):
+                    _wir = irs[_wi]
+                    _evaluate_guard_reason_for_ir(
+                        _wir, str(_wir.get("char") or ""), bool(is_l1_fallback), _guard_ctx
+                    )
+                chunk_n = max(workers, min(n, max(1, n // 64)))
+                bounds = [(i * n) // chunk_n for i in range(chunk_n + 1)]
+                jobs: list[tuple[int, int, list[dict[str, Any]], bool]] = []
+                for k in range(chunk_n):
+                    a, b = bounds[k], bounds[k + 1]
+                    if b > a:
+                        jobs.append((k, a, irs[a:b], bool(is_l1_fallback)))
+                # Fork lets workers reuse the parent's loaded canonical tables
+                # via copy-on-write (no per-worker reload/import).
+                _GUARD_WORKER_STATE.clear()
+                _GUARD_WORKER_STATE.update(gctx=_guard_ctx, is_l1_fallback=bool(is_l1_fallback))
+                mp_ctx = multiprocessing.get_context("fork")
+                with ProcessPoolExecutor(
+                    max_workers=min(workers, len(jobs)),
+                    mp_context=mp_ctx,
+                    initializer=_guard_worker_init,
+                    initargs=({},),
+                ) as pool:
+                    outs = list(pool.map(_guard_worker_chunk, jobs))
+                for _k, a, sub in outs:
+                    for off, reason in enumerate(sub):
+                        reasons[a + off] = reason
+                        done[a + off] = True
+            except Exception as exc:  # noqa: BLE001 - fall back to serial evaluation
+                logger.warning("parallel guard evaluation failed (%s); falling back to serial", exc)
+        for i in range(n):
+            if not done[i]:
+                ir = irs[i]
+                reasons[i] = _evaluate_guard_reason_for_ir(
+                    ir, str(ir.get("char") or ""), is_l1_fallback, _guard_ctx
+                )
+        return reasons
 
     primary_entries: list[dict[str, Any]] = []
     primary_index: dict[int, int] = {}
     duplicate_groups: dict[int, list[dict[str, Any]]] = {}
     fallback_by_cp: dict[int, list[dict[str, Any]]] = {}
-    for ir in glyph_irs:
+    _primary_guard_reasons = _prefetch_guard_reasons(glyph_irs, False)
+    for _gi, ir in enumerate(glyph_irs):
         ch = str(ir.get("char", ""))
         if len(ch) != 1:
             failed_glyphs.append({"glyph_id": str(ir.get("glyph_id", "?")), "char": ch, "reason": "non_single_char"})
@@ -4182,7 +5258,11 @@ def build_ttf_font(
             continue
         cp = ord(ch)
         entry = _make_entry(ir, ch, cp)
-        _apply_candidate_guards(entry)
+        _apply_candidate_guards(
+            entry,
+            reason=_primary_guard_reasons[_gi],
+            reason_precomputed=True,
+        )
         if cp not in primary_index:
             primary_index[cp] = len(primary_entries)
             primary_entries.append(entry)
@@ -4222,14 +5302,26 @@ def build_ttf_font(
     # L1 category skeletons act as last-resort compile fallbacks for observed
     # glyphs whose contour union fails validation (e.g. degenerate ink area),
     # avoiding missing GB2312 codepoints in an otherwise healthy font.
-    for ch_k, fb_ir in (fallback_glyph_irs or {}).items():
-        cp = ord(ch_k)
-        if cp not in primary_index:
-            continue
-        if allowed_chars is not None and ch_k not in allowed_chars:
-            continue
+    _fb_guard_entries = []
+    if fallback_glyph_irs:
+        for ch_k, fb_ir in fallback_glyph_irs.items():
+            cp = ord(ch_k)
+            if cp not in primary_index:
+                continue
+            if allowed_chars is not None and ch_k not in allowed_chars:
+                continue
+            _fb_guard_entries.append((ch_k, cp, fb_ir))
+    _fb_guard_reasons = _prefetch_guard_reasons(
+        [fb_ir for _ch_k, _cp, fb_ir in _fb_guard_entries], True
+    )
+    for _fbi, (ch_k, cp, fb_ir) in enumerate(_fb_guard_entries):
         fb_entry = _make_entry(fb_ir, ch_k, cp)
-        _apply_candidate_guards(fb_entry, is_l1_fallback=True)
+        _apply_candidate_guards(
+            fb_entry,
+            is_l1_fallback=True,
+            reason=_fb_guard_reasons[_fbi],
+            reason_precomputed=True,
+        )
         fb_entry["fallback_source"] = "l1_skeleton"
         fallback_by_cp.setdefault(cp, []).append(fb_entry)
     for cp, lst in fallback_by_cp.items():
@@ -4240,6 +5332,7 @@ def build_ttf_font(
     # only compiled when topology/raster guards reject all higher-ranked candidates
     # (Traditional forms under Simplified codepoints, wrong-char plates, collapsed
     # radicals, sparse dots, ink blobs, or missing major bbox axes).
+    _prof_mark("entries_guards")
     need_canonical: set[int] = set(primary_index) if (_canon_counts and fallback_glyph_irs is not None) else set()
     _canon_bp_glyphs = 0
     _canon_bp_strokes = 0
@@ -4298,248 +5391,93 @@ def build_ttf_font(
                 if len(_primary_w_samples) >= 8
                 else None
             )
+            _fb_items: list[tuple[int, str]] = []
             for cp in sorted(need_canonical):
                 ch_k = chr(cp)
                 if not ch_k or ch_k not in _canon_counts:
                     continue
                 if allowed_chars is not None and ch_k not in allowed_chars:
                     continue
-                _fallback_origin = "canonical_medians"
-                _fallback_source_label = "canonical_medians"
-                _fallback_prov_extra: dict[str, Any] = {}
-                _seed_ch = ch_k
-                _script_topo_ev = None
-                fb_ir = None
-                try:
-                    # Fallback hierarchy: corpus-manufactured per-script canonical
-                    # skeleton first, script-native external fonts second, and the
-                    # legacy MakeMeAHanzi-derived scaffold only as an extreme
-                    # last resort (normally only Kai / missing external assets).
+                _fb_items.append((cp, ch_k))
+            _fb_payload: dict[str, Any] = {
+                "script": script,
+                "layer1_dir": cfg.paths.layer1_dir,
+                "db_path": cfg.paths.db_path,
+                "os_v2_dir": cfg.paths.os_v2,
+                "script_stroke_stats": _script_stroke_stats,
+                "brush_prior": brush_prior,
+                "allowed_chars": allowed_chars,
+                "script_profile": _script_profile,
+                "profile_source": _profile_source,
+                "primary_w_med": _primary_w_med,
+                "physics_prior": physics_prior,
+            }
+            _fb_results: list[Any] = [None] * len(_fb_items)
+            if _fb_items:
+                _fb_workers = _resolve_builder_workers()
+                if _fb_workers > 1 and len(_fb_items) >= 16 and hasattr(os, "fork"):
                     try:
-                        from mogu.stats.script_canonical import (
-                            corpus_canonical_row,
-                            direct_observed_canonical_row,
-                            external_font_canonical_row,
+                        n_fb = len(_fb_items)
+                        _chunk_n = max(_fb_workers, min(n_fb, max(1, n_fb // 64)))
+                        _bounds = [(i * n_fb) // _chunk_n for i in range(_chunk_n + 1)]
+                        _jobs: list[tuple[int, int, list[tuple[int, str]]]] = []
+                        for _ci in range(_chunk_n):
+                            _a, _b = _bounds[_ci], _bounds[_ci + 1]
+                            if _b > _a:
+                                _jobs.append((len(_jobs), _a, _fb_items[_a:_b]))
+                        _CANON_FB_STATE.clear()
+                        _CANON_FB_STATE.update(_fb_payload)
+                        _mp_ctx = multiprocessing.get_context("fork")
+                        with ProcessPoolExecutor(
+                            max_workers=min(_fb_workers, len(_jobs)), mp_context=_mp_ctx
+                        ) as _pool:
+                            _outs = list(_pool.map(_canonical_fb_worker_chunk, _jobs, chunksize=1))
+                        for _k, _a, _sub in _outs:
+                            for _off, _res in enumerate(_sub):
+                                _fb_results[_a + _off] = _res
+                        logger.info(
+                            "canonical fallback stage: %d glyphs processed with %d workers",
+                            len(_fb_items), min(_fb_workers, len(_jobs)),
                         )
-                    except Exception:  # noqa: BLE001
-                        corpus_canonical_row = None  # type: ignore[assignment]
-                        direct_observed_canonical_row = None  # type: ignore[assignment]
-                        external_font_canonical_row = None  # type: ignore[assignment]
-                    _canon_row = (
-                        corpus_canonical_row(ch_k, str(script or "kai"), cfg.paths.layer1_dir)
-                        if corpus_canonical_row is not None
-                        else None
-                    )
-                    _canon_origin_detail = "l1_corpus_skeleton"
-                    if _canon_row is None and direct_observed_canonical_row is not None:
-                        _canon_row = direct_observed_canonical_row(
-                            ch_k,
-                            str(script or "kai"),
-                            cfg.paths.db_path,
-                            cfg.paths.os_v2,
-                        )
-                        if _canon_row is not None:
-                            _canon_origin_detail = "corpus_observed_direct"
-                    if _canon_row is not None:
-                        fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
-                            _canon_row, script=script or "kai"
-                        )
-                        if fb_ir:
-                            _fallback_origin = "corpus_canonical"
-                            _fallback_source_label = "corpus_canonical"
-                            _fallback_prov_extra = {
-                                "corpus_canonical_origin": _canon_origin_detail,
-                                "corpus_canonical_source": str(_canon_row.get("source") or ""),
-                                "corpus_canonical_confidence": _canon_row.get("confidence"),
-                                "corpus_canonical_n_observed": _canon_row.get("n_observed_glyphs"),
-                                "corpus_canonical_n_masters": _canon_row.get("n_observed_masters"),
-                            }
-                            if _canon_origin_detail == "corpus_observed_direct":
-                                _fallback_prov_extra.update(
-                                    (_canon_row.get("evidence") or {}).get("script_canonical") or {}
-                                )
-                    if fb_ir is None and external_font_canonical_row is not None:
-                        _ext_row = external_font_canonical_row(
-                            ch_k, str(script or "kai"), cfg.paths.os_v2
-                        )
-                        if _ext_row is not None:
-                            fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
-                                _ext_row, script=script or "kai"
-                            )
-                            if fb_ir:
-                                _fallback_origin = "external_font_canonical"
-                                _fallback_source_label = "external_font_canonical"
-                                _fallback_prov_extra = dict(
-                                    (_ext_row.get("evidence") or {}).get("script_canonical") or {}
-                                )
-                    if fb_ir is None:
-                        _seed_ch = ch_k
-                        if str(script or "kai").strip().lower() == "seal":
-                            try:
-                                _tv = _guard_resources["canonical_traditional_variants"](ch_k)
-                            except Exception:  # noqa: BLE001
-                                _tv = ()
-                            if _tv:
-                                _seed_ch = str(_tv[0])
-                        canon_strokes = canonical_skeleton_strokes(
-                            _seed_ch, _script_stroke_stats, width_scale=1.0
-                        )
-                        if not canon_strokes:
-                            continue
-                        canon_strokes = _fit_canonical_strokes_to_em(canon_strokes)
-                        _script_topo_ev = None
-                        _fallback_script = str(script or "kai").strip().lower()
-                        if _fallback_script != "kai":
-                            # Replace the MakeMeAHanzi Kai topology with this script's
-                            # topology before bridging: Running ligatures, Cursive
-                            # merges, Clerical wave tails, Seal rounded symmetry.
-                            try:
-                                from mogu.stats.script_topology import (
-                                    apply_script_topology_grammar,
-                                    load_topology_profile,
-                                )
-
-                                _topo_prof = load_topology_profile(
-                                    cfg.paths.layer1_dir / _fallback_script,
-                                    _fallback_script,
-                                )
-                                _topo_rec = {
-                                    "char": ch_k,
-                                    "script": _fallback_script,
-                                    "source": "assembled",
-                                    "strokes": canon_strokes,
-                                    "layout": {},
-                                    "evidence": {},
-                                }
-                                apply_script_topology_grammar(
-                                    _topo_rec, profile=_topo_prof, force=True
-                                )
-                                canon_strokes = _topo_rec.get("strokes") or canon_strokes
-                                _script_topo_ev = (
-                                    (_topo_rec.get("evidence") or {}).get("script_topology")
-                                )
-                            except Exception:  # noqa: BLE001 - additive prior
-                                _script_topo_ev = None
-                        _bridge_ev = {
-                            "canonical_medians": {"reason": "canonical_medians_builder_fallback"},
-                            # The topology pass already ran on L1-style strokes above;
-                            # geometry is applied once with the live style-pack profile
-                            # below, so tell bridge not to repeat either transform.
-                            "script_topology": _script_topo_ev or {"applied": True, "mode": "none"},
-                            "script_grammar": {"applied": True},
-                        }
-                        fb_ir, _fb_reason = skeleton_row_to_glyph_ir(
-                            {
-                                "char": ch_k,
-                                "source": "assembled",
-                                "strokes": canon_strokes,
-                                "builder_version": "canonical_medians_builder_fallback",
-                                "n_observed_glyphs": 0,
-                                "evidence": _bridge_ev,
-                            },
-                            script=script or "kai",
-                        )
-                except Exception:  # noqa: BLE001
-                    fb_ir = None
-                    _script_topo_ev = None
-                if not fb_ir:
-                    continue
-                if _primary_w_med is not None and _fallback_origin == "canonical_medians":
-                    _fb_ws = [
-                        float(_w)
-                        for _fst in (fb_ir.get("strokes") or [])
-                        for _w in (_fst.get("widths_em") or [])
-                        if isinstance(_w, (int, float)) and float(_w) > 2.0
+                    except Exception as exc:  # noqa: BLE001 - fall back to serial
+                        logger.warning("parallel canonical fallback failed (%s); falling back to serial", exc)
+                        _fb_results = [
+                            _build_canonical_fallback_ir(_ch, _fb_payload) for _cp, _ch in _fb_items
+                        ]
+                else:
+                    _fb_results = [
+                        _build_canonical_fallback_ir(_ch, _fb_payload) for _cp, _ch in _fb_items
                     ]
-                    if _fb_ws:
-                        _fb_w_med = float(sorted(_fb_ws)[len(_fb_ws) // 2])
-                        if _fb_w_med > 2.0:
-                            _w_ratio = max(0.58, min(1.32, _primary_w_med / _fb_w_med))
-                            if abs(_w_ratio - 1.0) > 0.04:
-                                fb_ir = _scale_stroke_widths_ir(fb_ir, _w_ratio)
-                prov = fb_ir.setdefault("provenance", {})
-                if _fallback_origin == "corpus_canonical":
-                    prov["generated_from"] = "mogu_corpus_script_canonical_fallback"
-                    prov["skeleton_source"] = f"corpus_canonical_{str(script or 'kai').strip().lower()}"
-                elif _fallback_origin == "external_font_canonical":
-                    prov["generated_from"] = "mogu_external_font_canonical_fallback"
-                    prov["skeleton_source"] = "external_font_canonical"
-                else:
-                    prov["generated_from"] = "mogu_canonical_medians_fallback"
-                    prov["skeleton_source"] = "canonical_medians"
-                if _seed_ch != ch_k:
-                    prov["canonical_seed_char"] = _seed_ch
-                prov["canonical_fallback"] = True
-                prov["canonical_fallback_origin"] = _fallback_origin
-                if _fallback_prov_extra:
-                    prov["canonical_fallback_source_detail"] = _fallback_prov_extra
-                if _script_topo_ev:
-                    prov["fallback_script_topology"] = dict(_script_topo_ev)
-                if _fallback_origin in ("corpus_canonical", "external_font_canonical"):
-                    # Corpus canonical skeletons already carry real script topology
-                    # and proportions; only apply the light geometry grammar (no
-                    # aspect force / width rescale) so the observed structure is kept.
-                    fb_ir, _gram = _apply_script_geometry_to_ir(
-                        fb_ir,
-                        _script_profile,
-                        apply_script_width_scale=False,
-                        apply_aspect_force=False,
-                    )
-                else:
-                    fb_ir, _gram = _apply_script_geometry_to_ir(fb_ir, _script_profile)
-                    fb_ir = _script_flavor_canonical_ir(fb_ir, script, profile=_script_profile)
-                # Canonical fallbacks are synthetic skeletons too: inject the same
-                # measured per-kind width/taper/asymmetry/terminal/dryness priors
-                # before physics tip micro-contours, otherwise full-charset fallback
-                # glyphs ship as flat script-flavored monoline strokes.
-                if brush_prior:
-                    try:
-                        fb_ir = apply_brush_prior_to_glyph_irs(
-                            [fb_ir], brush_prior, allowed_chars
-                        )[0]
-                        if (fb_ir.get("provenance") or {}).get("brush_prior_injected"):
-                            _canon_bp_glyphs += 1
-                            _canon_bp_strokes += sum(
-                                1
-                                for _st in (fb_ir.get("strokes") or [])
-                                if isinstance(_st, dict) and _st.get("brush_prior_applied") is True
-                            )
-                    except Exception as exc:  # noqa: BLE001 - additive prior
-                        logger.debug("canonical fallback brush prior injection skipped for %s: %s", ch_k, exc)
-                    if _fallback_origin != "corpus_canonical" and str(script or "kai").strip().lower() == "seal" and len(fb_ir.get("strokes") or []) >= 8:
-                        # Dense seal fallback (e.g. traditional 書/飛 with 9-10 strokes):
-                        # brush prior restores the pack mean width which fuses adjacent
-                        # seal columns into blobs; keep a readable stroke/gap ratio.
-                        try:
-                            fb_ir = _scale_stroke_widths_ir(fb_ir, 0.75)
-                        except Exception:  # noqa: BLE001
-                            pass
-                prov = fb_ir.setdefault("provenance", {})
-                prov["fallback_script_profile"] = {
-                    "script": str(script or "kai").strip().lower(),
-                    "source": _profile_source,
-                    "aspect_target": _script_profile.get("aspect_target"),
-                    "zhonggong": _script_profile.get("zhonggong"),
-                    "width_scale": _script_profile.get("width_scale"),
-                    "mean_width_em": _script_profile.get("mean_width_em"),
-                    "thick_thin_ratio": _script_profile.get("thick_thin_ratio"),
-                    "tip_floor": _script_profile.get("tip_floor"),
-                    "geometry": _gram,
-                }
-                if physics_prior:
-                    try:
-                        fb_ir = inject_physics_prior_tips([fb_ir], physics_prior)[0]
-                    except Exception:  # noqa: BLE001
-                        pass
-                fb_entry = _make_entry(fb_ir, ch_k, cp)
-                _apply_candidate_guards(fb_entry, is_l1_fallback=True)
+            # Prefetch guard reasons for all canonical fallback IRs in parallel, then
+            # assemble entries deterministically in sorted codepoint order.
+            _fb_guard_irs = [
+                _res["fb_ir"] for _res in _fb_results if isinstance(_res, dict) and _res.get("fb_ir")
+            ]
+            _fb_guard_reasons = _prefetch_guard_reasons(_fb_guard_irs, True) if _fb_guard_irs else []
+            _fb_ri = 0
+            for (_cp, _ch_k), _res in zip(_fb_items, _fb_results):
+                if not isinstance(_res, dict):
+                    continue
+                fb_ir = _res["fb_ir"]
+                _fallback_origin = str(_res["origin"])
+                _fallback_source_label = str(_res["source_label"])
+                _canon_bp_glyphs += int(_res.get("bp_glyphs") or 0)
+                _canon_bp_strokes += int(_res.get("bp_strokes") or 0)
+                fb_entry = _make_entry(fb_ir, _ch_k, _cp)
+                _apply_candidate_guards(
+                    fb_entry,
+                    is_l1_fallback=True,
+                    reason=_fb_guard_reasons[_fb_ri] if _fb_ri < len(_fb_guard_reasons) else None,
+                    reason_precomputed=True,
+                )
+                _fb_ri += 1
                 # Rank canonical repairs above demoted candidates (-10,) but below any
                 # healthy observed/L1 candidate, so it only takes over when guards or
                 # raster validation reject the primary alternatives.
                 fb_entry["selection_key"] = (-1,)
                 fb_entry["fallback_source"] = _fallback_source_label
                 fb_entry["canonical_fallback_origin"] = _fallback_origin
-                fallback_by_cp.setdefault(cp, []).append(fb_entry)
+                fallback_by_cp.setdefault(_cp, []).append(fb_entry)
                 candidate_guard_stats["canonical_fallbacks_added"] += 1
                 if _fallback_origin == "corpus_canonical":
                     candidate_guard_stats["corpus_canonical_fallbacks_added"] = (
@@ -4563,6 +5501,7 @@ def build_ttf_font(
             "strokes": _canon_bp_strokes,
         }
 
+    _prof_mark("canonical_fallbacks")
     # Near-duplicate repair: rare characters sometimes share a mislabelled plate or
     # collapsed L1 median (v18 seal 锎/锏, 荃/莶, 伦/伧 ...; clerical 伙/夥).
     # Detect visually near-identical candidate outlines via 24x24 IoU and, when the
@@ -4621,12 +5560,43 @@ def build_ttf_font(
             if cands:
                 best_by_cp[cp] = cands[0]
         masks: dict[int, Any] = {}
+        _nd_items: list[tuple[int, dict[str, Any]]] = []
         for cp, cand in best_by_cp.items():
             if _is_canonical_fallback(cand.get("ir") or {}):
                 continue
-            m = _candidate_norm_mask(cand.get("ir") or {})
-            if m is not None:
-                masks[cp] = m
+            _nd_items.append((cp, cand.get("ir") or {}))
+        _nd_done = False
+        _nd_workers = _resolve_builder_workers()
+        if _nd_items and _nd_workers > 1 and len(_nd_items) >= 32:
+            try:
+                _n_nd = len(_nd_items)
+                _chunk_n = max(_nd_workers, min(_n_nd, max(1, _n_nd // 64)))
+                _bounds = [(i * _n_nd) // _chunk_n for i in range(_chunk_n + 1)]
+                _nd_jobs: list[tuple[int, int, int]] = []
+                for _ci in range(_chunk_n):
+                    _a, _b = _bounds[_ci], _bounds[_ci + 1]
+                    if _b > _a:
+                        _nd_jobs.append((len(_nd_jobs), _a, _b))
+                _NEAR_DUP_STATE.clear()
+                _NEAR_DUP_STATE["items"] = _nd_items
+                _mp_ctx = multiprocessing.get_context("fork")
+                with ProcessPoolExecutor(
+                    max_workers=min(_nd_workers, len(_nd_jobs)), mp_context=_mp_ctx
+                ) as _pool:
+                    _nd_outs = list(_pool.map(_near_dup_mask_chunk, _nd_jobs, chunksize=1))
+                for _k, _sub in _nd_outs:
+                    for _cp, _m in _sub:
+                        if _m is not None:
+                            masks[_cp] = _m
+                _nd_done = True
+            except Exception as _exc:  # noqa: BLE001 - fall back to serial
+                logger.warning("parallel near-dup masks failed (%s); falling back to serial", _exc)
+                masks = {}
+        if not _nd_done:
+            for cp, ir_doc in _nd_items:
+                m = _candidate_norm_mask(ir_doc)
+                if m is not None:
+                    masks[cp] = m
         buckets: dict[tuple[int, int], list[int]] = {}
         for cp, m in masks.items():
             dh = _mask_dhash(m)
@@ -4707,6 +5677,7 @@ def build_ttf_font(
     except Exception:  # noqa: BLE001 - repair is additive, never break font build
         pass
 
+    _prof_mark("near_dup_repair")
     cold_entries: list[dict[str, Any]] = []
     for entry in primary_entries:
         cfile: Path = entry["cache_file"]
@@ -4747,6 +5718,7 @@ def build_ttf_font(
             entry["contours"] = ctrs
             entry["error"] = err
 
+    _prof_mark("outline_compile")
     seen_codepoints: set[int] = set()
     compiled_contours: dict[str, list[list[tuple[float, float]]]] = {}
     chosen_by_cp: dict[int, str] = {}
@@ -4814,6 +5786,88 @@ def build_ttf_font(
         except Exception:  # noqa: BLE001 - cache write must never break build
             pass
 
+    # Process-parallel prefetch of the per-glyph finalise/normalise/fence stage.
+    # Only pure per-candidate work runs in workers; selection, duplicate detection
+    # and glyph ordering stay sequential and deterministic in this process.
+    _prefetched: dict[int, dict[str, Any]] = {}
+    _pf_tasks: list[dict[str, Any]] = []
+    for _pf_entry in primary_entries:
+        _pf_cands = sorted(
+            [_pf_entry] + list(fallback_by_cp.get(_pf_entry["cp"], [])),
+            key=lambda e: e.get("selection_key") or (),
+            reverse=True,
+        )
+        for _ci, _cand in enumerate(_pf_cands):
+            _is_prim = _cand is _pf_entry
+            if _is_prim and (
+                _cand.get("error") is not None or _cand.get("contours") is None
+            ):
+                continue
+            _pf_cache = _cand.get("final_cache_file")
+            if isinstance(_pf_cache, Path) and _pf_cache.exists():
+                continue
+            _pf_tasks.append(
+                {
+                    "key": id(_cand),
+                    "char": _cand["char"],
+                    "ir": _cand.get("ir"),
+                    "gid": str(_cand.get("gid")),
+                    "ir_hash": _cand.get("ir_hash"),
+                    "contours": _cand.get("contours") if _is_prim else None,
+                    "is_primary": _is_prim,
+                    "cand_idx": _ci,
+                    "candidates_n": len(_pf_cands),
+                    "cache_file": str(_cand.get("cache_file")),
+                    "final_cache_path": str(_pf_cache) if isinstance(_pf_cache, Path) else None,
+                    "compile_args": None
+                    if _is_prim
+                    else (
+                        _cand.get("ir"),
+                        str(_cand.get("gid")),
+                        str(_cand.get("ir_hash")),
+                        str(_cand.get("cache_file")),
+                        _effective_min_area(_cand["char"]),
+                        max_area_ratio,
+                        float(upm),
+                        float(corner_dwell_gain or 0.0),
+                        chisel_cfg,
+                        decarve_cfg,
+                    ),
+                }
+            )
+    _pf_workers = _resolve_builder_workers()
+    if _pf_tasks and _pf_workers > 1 and len(_pf_tasks) >= 8:
+        try:
+            _n_pf = len(_pf_tasks)
+            _chunk_n = max(_pf_workers, min(_n_pf, max(1, _n_pf // 64)))
+            _bounds = [(i * _n_pf) // _chunk_n for i in range(_chunk_n + 1)]
+            _pf_jobs: list[tuple[int, int, int]] = []
+            for _ci in range(_chunk_n):
+                _a, _b = _bounds[_ci], _bounds[_ci + 1]
+                if _b > _a:
+                    _pf_jobs.append((len(_pf_jobs), _a, _b))
+            _FIN_PREFETCH_STATE.clear()
+            _FIN_PREFETCH_STATE["tasks"] = _pf_tasks
+            _FIN_PREFETCH_STATE["ctx"] = _fin_ctx
+            _mp_ctx = multiprocessing.get_context("fork")
+            with ProcessPoolExecutor(
+                max_workers=min(_pf_workers, len(_pf_jobs)), mp_context=_mp_ctx
+            ) as _pool:
+                _pf_done = list(_pool.map(_finalize_prefetch_worker, _pf_jobs, chunksize=1))
+            for _k, _sub in _pf_done:
+                for _key, _res in _sub:
+                    if _res.get("kind") == "exception":
+                        continue
+                    _prefetched[_key] = _res
+            logger.info(
+                "builder finalize prefetch: %d/%d candidates processed with %d workers",
+                len(_prefetched), len(_pf_tasks), min(_pf_workers, len(_pf_jobs)),
+            )
+        except Exception as exc:  # noqa: BLE001 - fall back to inline serial computation
+            logger.warning("builder finalize prefetch failed (%s); computing inline", exc)
+            _prefetched = {}
+
+    _prof_mark("finalize_prefetch")
     for entry in primary_entries:
         candidates = sorted(
             [entry] + list(fallback_by_cp.get(entry["cp"], [])),
@@ -4827,116 +5881,123 @@ def build_ttf_font(
         for cand_idx, cand in enumerate(candidates):
             contours = cand["contours"]
             err = cand["error"]
-            if cand_idx > 0 or contours is None:
-                cfile = cand["cache_file"]
-                if cfile.exists():
-                    try:
-                        cached_data = json.loads(cfile.read_text(encoding="utf-8"))
-                        contours = [
-                            [(float(p[0]), float(p[1])) for p in ring] for ring in cached_data.get("contours", [])
-                        ]
-                        os.utime(cfile, None)  # Refresh mtime for true LRU eviction
-                        cache_hits += 1
-                    except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
-                        cfile.unlink(missing_ok=True)
-                        contours = None
-                if contours is None:
-                    contours, err = _compile_outline(cand["ir"], cand["char"], cand["gid"], cand["ir_hash"], cfile)
-            if err is not None or contours is None:
+            _res_cand = _prefetched.pop(id(cand), None)
+            if _res_cand is not None and _res_cand.get("kind") == "compile_failed":
                 candidate_failures.append(
                     {
                         "glyph_id": str(cand["gid"]),
                         "char": cand["char"],
                         "status": "font_build_failed",
-                        "reason": err or "outline_compile_failed",
+                        "reason": _res_cand.get("reason") or "outline_compile_failed",
                     }
                 )
                 continue
+            if _res_cand is None:
+                if cand_idx > 0 or contours is None:
+                    cfile = cand["cache_file"]
+                    if cfile.exists():
+                        try:
+                            cached_data = json.loads(cfile.read_text(encoding="utf-8"))
+                            contours = [
+                                [(float(p[0]), float(p[1])) for p in ring] for ring in cached_data.get("contours", [])
+                            ]
+                            os.utime(cfile, None)  # Refresh mtime for true LRU eviction
+                            cache_hits += 1
+                        except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
+                            cfile.unlink(missing_ok=True)
+                            contours = None
+                    if contours is None:
+                        contours, err = _compile_outline(cand["ir"], cand["char"], cand["gid"], cand["ir_hash"], cfile)
+                if err is not None or contours is None:
+                    candidate_failures.append(
+                        {
+                            "glyph_id": str(cand["gid"]),
+                            "char": cand["char"],
+                            "status": "font_build_failed",
+                            "reason": err or "outline_compile_failed",
+                        }
+                    )
+                    continue
             try:
                 ch_val = str(cand.get("char") or "")
-                _final_cached = _load_final_outline_cache(cand)
-                if _final_cached is not None:
-                    contours, area_ratio, _nw_list = _final_cached
-                    final_cache_hits += 1
-                    for _nw_cached in _nw_list:
-                        build_warnings.append(_nw_cached)
-                else:
-                    contours = _finalize_contours(contours, ch_val, cand.get("ir") or {})
-                    _ir_clean, _rm_frame = _strip_ir_frame_strokes(cand.get("ir") or {})
-                    if _rm_frame:
-                        # Replace the candidate IR itself so downstream ink-weight
-                        # normalisation cannot reintroduce the stripped border line.
+                if _res_cand is not None:
+                    # Worker already finalised (and cached) this candidate; consume the
+                    # returned result directly instead of re-reading the cache file.
+                    if _res_cand.get("kind") == "failed":
+                        raise OutlineValidationError(str(_res_cand.get("reason") or "outline_finalize_failed"))
+                    if _res_cand.get("warnings"):
+                        build_warnings.extend(_res_cand["warnings"])
+                    if _res_cand.get("ir_changed") and _res_cand.get("ir") is not None:
                         cand = dict(cand)
-                        cand["ir"] = _ir_clean
-                        contours = _finalize_contours(
-                            _compile_direct(_ir_clean, ch_val), ch_val, _ir_clean
+                        cand["ir"] = _res_cand["ir"]
+                    if _res_cand.get("cache_hit"):
+                        cache_hits += 1
+                    if _res_cand.get("kind") == "deferred_area":
+                        candidate_failures.append(
+                            {
+                                "glyph_id": str(cand["gid"]),
+                                "char": cand["char"],
+                                "status": "font_build_skipped",
+                                "reason": _res_cand["reason"],
+                            }
                         )
-                        build_warnings.append(f"frame_stroke_guard:{ch_val}:removed{_rm_frame}")
-                    area_ratio = _contour_net_area_ratio(contours, float(upm))
-                    _raster_reason: str | None = None
-                    _ir_strokes_n = len((cand.get("ir") or {}).get("strokes") or [])
-                    _r_min_area = 0.05 if _relaxed_axes else 0.06
-                    # Genuinely sparse 1-2 stroke glyphs (八/人/入/十/二) sit around
-                    # 3-5% ink area, especially after script topology thinning/rounding.
-                    # Keeping the dense-glyph floor here made canonical 人 fall into
-                    # deferred_area for running/cursive/seal and let a rejected primary
-                    # candidate win the deferred distance tie-break.
-                    if _ir_strokes_n <= 2:
-                        _r_min_area = min(_r_min_area, 0.02)
-                    _r_max_area = 0.50 if _relaxed_axes else 0.48
-                    if _is_cjk_ideograph(ch_val) and _ir_strokes_n >= 2 and (area_ratio < _r_min_area or area_ratio > _r_max_area):
-                        _raster_reason = f"raster_ink_area_out_of_range:{area_ratio:.4f}"
-                    if _raster_reason is None and _is_cjk_ideograph(ch_val) and len(candidates) > 1:
-                        try:
-                            _cb = canonical_bbox(ch_val)
-                        except Exception:  # noqa: BLE001
-                            _cb = None
-                        if _cb is not None and contours:
-                            _allx = [float(pt[0]) for ring in contours for pt in ring]
-                            _ally = [float(pt[1]) for ring in contours for pt in ring]
-                            if _allx and _ally:
-                                _cw = max(_allx) - min(_allx)
-                                _chh = max(_ally) - min(_ally)
-                                _refw = _cb[2] - _cb[0]
-                                _refh = _cb[3] - _cb[1]
-                                _r_axis_floor = 0.25 if _relaxed_axes else 0.58
-                                if (_refw >= 250.0 and _cw < _r_axis_floor * _refw) or (_refh >= 250.0 and _chh < _r_axis_floor * _refh):
-                                    _raster_reason = f"raster_bbox_incomplete:{_cw:.0f}x{_chh:.0f}"
-                    if _raster_reason is not None and len(candidates) > 1:
-                        candidate_failures.append({
-                            "glyph_id": str(cand["gid"]), "char": cand["char"],
-                            "status": "font_build_skipped", "reason": _raster_reason,
-                        })
-                        deferred_area.append({"cand": cand, "contours": contours, "dist": abs(area_ratio - 0.25)})
+                        deferred_area.append(
+                            {
+                                "cand": cand,
+                                "contours": _res_cand["contours"],
+                                "dist": _res_cand["dist"],
+                            }
+                        )
                         continue
-                    if area_ratio < _PREFERRED_AREA_MIN or area_ratio > _PREFERRED_AREA_MAX:
-                        reason = f"ink_area_out_of_preferred_range:{area_ratio:.4f}"
-                        if len(candidates) > 1 and cand_idx < len(candidates) - 1:
-                            candidate_failures.append({
-                                "glyph_id": str(cand["gid"]), "char": cand["char"],
-                                "status": "font_build_skipped", "reason": reason,
-                            })
-                            deferred_area.append({"cand": cand, "contours": contours, "dist": abs(area_ratio - 0.25)})
+                    contours = _res_cand.get("contours")
+                    if contours is None:
+                        contours = _read_final_cache_contours(_res_cand.get("cache_path"))
+                    if contours is None:
+                        _res_cand = None
+                    else:
+                        area_ratio = _res_cand["area_ratio"]
+                if _res_cand is None:
+                    _final_cached = _load_final_outline_cache(cand)
+                    if _final_cached is not None:
+                        contours, area_ratio, _nw_list = _final_cached
+                        final_cache_hits += 1
+                        for _nw_cached in _nw_list:
+                            build_warnings.append(_nw_cached)
+                    else:
+                        _res_cand = _finalize_glyph_candidate(
+                            cand,
+                            contours,
+                            cand_idx,
+                            len(candidates),
+                            _fin_ctx,
+                            cache_path=cand.get("final_cache_file"),
+                        )
+                        if _res_cand.get("kind") == "failed":
+                            raise OutlineValidationError(str(_res_cand.get("reason") or "outline_finalize_failed"))
+                        if _res_cand.get("warnings"):
+                            build_warnings.extend(_res_cand["warnings"])
+                        if _res_cand.get("ir") is not None and _res_cand.get("ir") is not cand.get("ir"):
+                            cand = dict(cand)
+                            cand["ir"] = _res_cand["ir"]
+                        if _res_cand.get("kind") == "deferred_area":
+                            candidate_failures.append(
+                                {
+                                    "glyph_id": str(cand["gid"]),
+                                    "char": cand["char"],
+                                    "status": "font_build_skipped",
+                                    "reason": _res_cand["reason"],
+                                }
+                            )
+                            deferred_area.append(
+                                {
+                                    "cand": cand,
+                                    "contours": _res_cand["contours"],
+                                    "dist": _res_cand["dist"],
+                                }
+                            )
                             continue
-                        deferred_area.append({"cand": cand, "contours": contours, "dist": abs(area_ratio - 0.25)})
-                        candidate_failures.append({
-                            "glyph_id": str(cand["gid"]), "char": cand["char"],
-                            "status": "font_build_skipped", "reason": reason,
-                        })
-                        continue
-                    contours, area_ratio, _nw = _normalize_ink_weight(cand, contours, ch_val, area_ratio)
-                    if _nw:
-                        build_warnings.append(_nw)
-                    contours, _fg = _guard_fence_artifacts(
-                        contours, cand.get("ir") or {}, ch_val, _compile_direct, _finalize_contours
-                    )
-                    if _fg:
-                        build_warnings.append(_fg)
-                    area_ratio = _contour_net_area_ratio(contours, float(upm))
-                    _save_final_outline_cache(
-                        cand, contours, area_ratio,
-                        "|".join(x for x in (_nw, _fg) if x) or None,
-                    )
+                        contours = _res_cand["contours"]
+                        area_ratio = _res_cand["area_ratio"]
                 sig = _contours_signature(contours)
                 other = seen_outline_sigs.get(sig)
                 if other is not None and other != cand["char"]:
@@ -5214,6 +6275,7 @@ def build_ttf_font(
         if not compiled:
             failed_glyphs.extend(candidate_failures)
 
+    _prof_mark("finalize_loop")
     # Tier 3/4 fallback entries (L1 category skeleton / canonical medians) are
     # synthesized inside this builder, after the pipeline's glyph_irs style-transfer
     # pass.  Apply the same real-trace style transfer lazily only to fallback glyphs
@@ -5312,6 +6374,7 @@ def build_ttf_font(
                 build_warnings.append(f"fallback_style_transfer_failed:{fg_ch}:{exc}")
 
     duplicate_glyphs: list[dict[str, Any]] = []
+    _prof_mark("fallback_style_transfer")
     for cp in sorted(duplicate_groups):
         group = duplicate_groups[cp]
         if len(group) <= 1:
@@ -5713,22 +6776,25 @@ def build_ttf_font(
     woff_path = out_dir / f"{master_id}_{weight}.woff"
     woff_sha: str | None = None
     web_font = fb.font
-    try:
-        web_font.flavor = "woff2"
-        web_font.save(str(woff2_path))
+    if _convert_ttf_to_woff2_native(ttf_path, woff2_path):
         woff2_sha = _sha256_file(woff2_path)
-    except Exception:  # noqa: BLE001 - brotli may be absent; fall back to zlib WOFF
-        woff2_path.unlink(missing_ok=True)
-        woff2_path = None
+    else:
         try:
-            web_font.flavor = "woff"
-            web_font.save(str(woff_path))
-            woff_sha = _sha256_file(woff_path)
-        except Exception:  # noqa: BLE001 - optional web export must not break TTF builds
-            woff_path.unlink(missing_ok=True)
-            woff_path = None
-    finally:
-        web_font.flavor = None
+            web_font.flavor = "woff2"
+            web_font.save(str(woff2_path))
+            woff2_sha = _sha256_file(woff2_path)
+        except Exception:  # noqa: BLE001 - brotli may be absent; fall back to zlib WOFF
+            woff2_path.unlink(missing_ok=True)
+            woff2_path = None
+            try:
+                web_font.flavor = "woff"
+                web_font.save(str(woff_path))
+                woff_sha = _sha256_file(woff_path)
+            except Exception:  # noqa: BLE001 - optional web export must not break TTF builds
+                woff_path.unlink(missing_ok=True)
+                woff_path = None
+        finally:
+            web_font.flavor = None
 
     coverage = analyze_ttf_coverage(ttf_path, font=web_font)
     web_font.close()
@@ -5824,6 +6890,7 @@ def build_ttf_font(
     atomic_write_json(manifest_path, manifest)
 
     gc_outline_cache(cache_dir)
+    _prof_mark("assembly_save")
     return FontBuildResult(
         build_id=bid,
         ttf_path=ttf_path,
