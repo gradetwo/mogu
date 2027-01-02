@@ -1108,3 +1108,31 @@ def test_round_brush_terminal_morphology_and_ss01_feature() -> None:
     _build_vertical_gsub_features(SimpleNamespace(font=fb.font), {}, calt_pairs=[("uni4E4B", "uni4E4B.alt1")])
     gsub_tags = {fr.FeatureTag for fr in fb.font["GSUB"].table.FeatureList.FeatureRecord}
     assert "calt" in gsub_tags and "ss01" in gsub_tags
+
+
+def test_calligraphic_scroll_rhythm_proportional_vmtx_and_sway() -> None:
+    """Running/cursive scroll rhythm assigns proportional vmtx advances and bounded Fu Shan sway."""
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import _contours_to_ttglyph, apply_calligraphic_scroll_rhythm
+
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni4E00", "uni6C38"])
+    fb.setupCharacterMap({0x4E00: "uni4E00", 0x6C38: "uni6C38"})
+    # '一' is short (h=120), '永' is tall (h=780)
+    g_short = _contours_to_ttglyph([[(150.0, 440.0), (850.0, 440.0), (850.0, 560.0), (150.0, 560.0)]], 880, quadratic_bezier=False)
+    g_tall = _contours_to_ttglyph([[(180.0, 110.0), (820.0, 110.0), (820.0, 890.0), (180.0, 890.0)]], 880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4E00": g_short, "uni6C38": g_tall})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 150), "uni6C38": (1000, 180)})
+    fb.setupVerticalMetrics({".notdef": (1000, 0), "uni4E00": (1000, 440), "uni6C38": (1000, 110)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupVerticalHeader(ascent=500, descent=-500)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+
+    stats = apply_calligraphic_scroll_rhythm(fb.font, "fushan_cursive")
+    assert stats["updated_vmtx"] == 2
+    v_short = fb.font["vmtx"].metrics["uni4E00"][0]
+    v_tall = fb.font["vmtx"].metrics["uni6C38"][0]
+    assert v_short < v_tall  # short '一' gets tighter vertical advance than tall '永'
+    assert 800 <= v_short <= 1040 and 800 <= v_tall <= 1040

@@ -854,6 +854,9 @@ def sculpt_glyph_contours_for_calligrapher(
                 )
                 out_r: list[list[tuple[float, float]]] = []
                 for poly in cur_polys:
+                    simp = poly.simplify(1.2, preserve_topology=True)
+                    if not simp.is_empty and simp.geom_type == "Polygon" and simp.area >= poly.area * 0.95:
+                        poly = simp
                     op = orient(poly, sign=-1.0)
                     ext = [(round(float(x), 2), round(float(y), 2)) for x, y in list(op.exterior.coords)[:-1]]
                     if len(ext) >= 3:
@@ -867,6 +870,66 @@ def sculpt_glyph_contours_for_calligrapher(
         except Exception:  # noqa: BLE001
             pass
     return xformed
+
+
+def apply_calligraphic_scroll_rhythm(
+    tt: Any,
+    style_key: str,
+) -> dict[str, int]:
+    """Apply authentic vertical scroll rhythm (proportional vmtx advances & organic sway) for running/cursive scripts.
+
+    In historical running/cursive scrolls (《寒食帖》, 《草书孟浩然诗卷》), short glyphs like
+    一/二/三/之/口 nestle closely in vertical columns while tall sweeping glyphs breathe naturally,
+    and Fu Shan cursive exhibits gentle organic centerline sway (倾侧跌宕).
+    """
+    if style_key not in ("dongpo_running", "fushan_cursive"):
+        return {"updated_vmtx": 0, "swayed": 0}
+    if "vmtx" not in tt or "glyf" not in tt:
+        return {"updated_vmtx": 0, "swayed": 0}
+
+    upm = int(tt["head"].unitsPerEm)
+    asc = int(tt["hhea"].ascent)
+    glyf = tt["glyf"]
+    hmtx = tt["hmtx"]
+    vmtx = tt["vmtx"]
+    cmap = tt.getBestCmap() or {}
+
+    if style_key == "dongpo_running":
+        min_vadv, max_vadv, v_pad, sway_amp = 860, 1020, 180, 0
+    else:
+        min_vadv, max_vadv, v_pad, sway_amp = 800, 1040, 175, 16
+
+    updated_vmtx = 0
+    swayed = 0
+    for cp, gname in cmap.items():
+        if not (0x4E00 <= cp <= 0x9FFF):
+            continue
+        gl = glyf[gname]
+        if getattr(gl, "numberOfContours", 0) <= 0:
+            continue
+        # Subtle deterministic centerline sway for Fu Shan cursive (safe inside [24, upm-24])
+        if sway_amp > 0:
+            # Deterministic pseudo-random offset in [-sway_amp, +sway_amp]
+            hval = ((cp * 2654435761) >> 16) & 0xFFFF
+            dx = int(round(((hval / 65535.0) * 2.0 - 1.0) * sway_amp))
+            if dx != 0 and (gl.xMin + dx >= 24) and (gl.xMax + dx <= upm - 24):
+                coords, end_pts, flags = gl.getCoordinates(glyf)
+                for i in range(len(coords)):
+                    coords[i] = (coords[i][0] + dx, coords[i][1])
+                gl.coordinates = coords
+                gl.recalcBounds(glyf)
+                adv_h, _ = hmtx.metrics[gname]
+                hmtx.metrics[gname] = (adv_h, int(gl.xMin))
+                swayed += 1
+
+        h = max(1, int(gl.yMax) - int(gl.yMin))
+        vadv = max(min_vadv, min(max_vadv, h + v_pad))
+        # Center vertical breathing room symmetrically above/below glyph ink
+        tsb = int(round(0.5 * (vadv - h)))
+        vmtx.metrics[gname] = (vadv, tsb)
+        updated_vmtx += 1
+
+    return {"updated_vmtx": updated_vmtx, "swayed": swayed}
 
 
 def _adjust_basic_glyph_contours(
