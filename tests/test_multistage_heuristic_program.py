@@ -1175,3 +1175,66 @@ def test_equalize_kai_optical_face_reduces_size_variance() -> None:
     assert h_one == 80  # flat '一' untouched
     assert s_dense > s_sparse  # 疏小密大: dense multi-stroke glyph fuller than sparse glyph
     assert s_sparse < 735  # oversized sparse glyph tucked in
+
+
+def test_normalize_glyf_winding_order_fixes_same_sign_counters() -> None:
+    """TrueType winding normalizer enforces CW outer shells and CCW interior holes."""
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import _contours_to_ttglyph, normalize_glyf_winding_order
+
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni4F17"])
+    fb.setupCharacterMap({0x4F17: "uni4F17"})
+    # Deliberately give both outer shell and inner hole the SAME CCW winding in y-up coords
+    outer_ccw_ydown = [(200.0, 200.0), (200.0, 700.0), (700.0, 700.0), (700.0, 200.0)]
+    hole_cw_ydown = [(350.0, 350.0), (550.0, 350.0), (550.0, 550.0), (350.0, 550.0)]
+    gl = _contours_to_ttglyph([outer_ccw_ydown, hole_cw_ydown], 880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4F17": gl})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4F17": (1000, 200)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+
+    res = normalize_glyf_winding_order(fb.font)
+    assert res["glyphs_fixed"] == 1
+    assert res["contours_flipped"] >= 1
+
+    # Verify outer ring is now CW (area < 0) and hole is CCW (area > 0)
+    glyf = fb.font["glyf"]
+    coords, end_pts, _ = glyf["uni4F17"].getCoordinates(glyf)
+    areas = []
+    start = 0
+    for ep in end_pts:
+        ring = coords[start:ep + 1]
+        start = ep + 1
+        a2 = sum(ring[i][0] * ring[(i + 1) % len(ring)][1] - ring[(i + 1) % len(ring)][0] * ring[i][1] for i in range(len(ring)))
+        areas.append(a2 * 0.5)
+    assert areas[0] < 0 and areas[1] > 0
+
+
+def test_harmonize_kai_stroke_weight_outliers_boosts_thin_and_trims_heavy() -> None:
+    """Kai stroke-weight outlier guard rescues faint strokes and trims bloated sparse strokes."""
+    from fontTools.fontBuilder import FontBuilder
+    from mogu.font.builder import _contours_to_ttglyph, harmonize_kai_stroke_weight_outliers
+
+    fb = FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder([".notdef", "uni4E8C", "uni6F4D"])
+    fb.setupCharacterMap({0x4E8C: "uni4E8C", 0x6F4D: "uni6F4D"})
+    # Heavy sparse bar (thickness 100 em -> sw ~ 87 em > max_sw 58)
+    g_heavy = _contours_to_ttglyph([[(200.0, 350.0), (800.0, 350.0), (800.0, 450.0), (200.0, 450.0)]], 880, quadratic_bezier=False)
+    # Faint thin bar (thickness 14 em -> sw ~ 13.5 em < min_sw 26.5)
+    g_thin = _contours_to_ttglyph([[(200.0, 400.0), (800.0, 400.0), (800.0, 414.0), (200.0, 414.0)]], 880, quadratic_bezier=False)
+    fb.setupGlyf({".notdef": _contours_to_ttglyph([], 880), "uni4E8C": g_heavy, "uni6F4D": g_thin})
+    fb.setupHorizontalMetrics({".notdef": (1000, 0), "uni4E8C": (1000, 200), "uni6F4D": (1000, 200)})
+    fb.setupHorizontalHeader(ascent=880, descent=-120)
+    fb.setupNameTable({"familyName": "Test", "styleName": "Regular"})
+    fb.setupOS2()
+    fb.setupPost()
+
+    res = harmonize_kai_stroke_weight_outliers(fb.font, "jiuchenggong_oukai")
+    assert res["boosted"] == 1
+    assert res["trimmed"] == 1
+    glyf = fb.font["glyf"]
+    assert (glyf["uni4E8C"].yMax - glyf["uni4E8C"].yMin) < 100
+    assert (glyf["uni6F4D"].yMax - glyf["uni6F4D"].yMin) > 14

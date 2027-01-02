@@ -1124,6 +1124,216 @@ def equalize_kai_optical_face(
     return {"adjusted": float(adjusted), "p95_p05_ratio": round(ratio, 3)}
 
 
+def normalize_glyf_winding_order(tt: Any) -> dict[str, int]:
+    """Enforce TrueType spec contour winding across all glyf outlines (CW shells, CCW holes).
+
+    In TrueType Y-up coordinates, even-depth outer shells must be clockwise (signed area < 0)
+    and odd-depth interior counters/holes must be counter-clockwise (signed area > 0).
+    Reversing a ring preserves quadratic Bezier curves exactly by keeping index 0 fixed and
+    reversing points[1:] and flags[1:] together.
+    """
+    if "glyf" not in tt:
+        return {"glyphs_fixed": 0, "contours_flipped": 0}
+    from shapely.geometry import Polygon
+
+    glyf = tt["glyf"]
+    glyphs_fixed = 0
+    contours_flipped = 0
+    for gname in glyf.keys():
+        gl = glyf[gname]
+        if getattr(gl, "numberOfContours", 0) <= 0:
+            continue
+        coords, end_pts, flags = gl.getCoordinates(glyf)
+        rings: list[tuple[int, int, float, Any]] = []
+        start = 0
+        for ep in end_pts:
+            end = ep + 1
+            cnt = end - start
+            pts = [(float(coords[i][0]), float(coords[i][1])) for i in range(start, end)]
+            if cnt >= 3:
+                a2 = sum(
+                    pts[i][0] * pts[(i + 1) % cnt][1] - pts[(i + 1) % cnt][0] * pts[i][1]
+                    for i in range(cnt)
+                )
+                poly = Polygon(pts)
+                if not poly.is_valid:
+                    poly = poly.buffer(0)
+                rings.append((start, end, a2 * 0.5, poly))
+            else:
+                rings.append((start, end, 0.0, None))
+            start = end
+
+        changed = False
+        for i, (s_i, e_i, area_i, poly_i) in enumerate(rings):
+            if poly_i is None or poly_i.is_empty or abs(area_i) < 1e-3:
+                continue
+            pt_test = poly_i.representative_point()
+            depth = 0
+            for j, (_s_j, _e_j, area_j, poly_j) in enumerate(rings):
+                if i == j or poly_j is None or abs(area_j) <= abs(area_i):
+                    continue
+                if poly_j.contains(pt_test):
+                    depth += 1
+            # TrueType Y-up: even depth -> CW (area < 0); odd depth -> CCW (area > 0)
+            want_negative = (depth % 2 == 0)
+            if (want_negative and area_i > 0.0) or ((not want_negative) and area_i < 0.0):
+                ring_c = [coords[k] for k in range(s_i, e_i)]
+                ring_f = [flags[k] for k in range(s_i, e_i)]
+                ring_c = [ring_c[0]] + ring_c[1:][::-1]
+                ring_f = [ring_f[0]] + ring_f[1:][::-1]
+                for offset, (pt, fl) in enumerate(zip(ring_c, ring_f)):
+                    coords[s_i + offset] = pt
+                    flags[s_i + offset] = fl
+                changed = True
+                contours_flipped += 1
+        if changed:
+            gl.coordinates = coords
+            gl.flags = flags
+            gl.recalcBounds(glyf)
+            glyphs_fixed += 1
+    return {"glyphs_fixed": glyphs_fixed, "contours_flipped": contours_flipped}
+
+
+_KAI_STROKE_WEIGHT_GUARD: dict[str, dict[str, float]] = {
+    "jiuchenggong_oukai": {"min_sw": 26.5, "max_sw": 58.0, "max_boost": 4.2, "max_trim": 6.5},
+    "lingfei_xiaokai":    {"min_sw": 20.5, "max_sw": 44.0, "max_boost": 4.0, "max_trim": 6.0},
+    "xuanhe_shoujin":     {"min_sw": 18.0, "max_sw": 36.0, "max_boost": 3.5, "max_trim": 5.5},
+}
+
+
+def harmonize_kai_stroke_weight_outliers(
+    tt: Any,
+    style_key: str,
+) -> dict[str, int]:
+    """Rescue broken/faint dense outliers and tame bloated sparse outliers in Kai/Shoujin fonts.
+
+    Operates strictly on extreme stroke-width outliers (leaving normal glyphs and running/cursive
+    scripts untouched) and guarantees TrueType CW-outer / CCW-hole winding on every rebuilt glyph.
+    """
+    cfg = _KAI_STROKE_WEIGHT_GUARD.get(style_key)
+    if not cfg or "glyf" not in tt:
+        return {"boosted": 0, "trimmed": 0}
+
+    from shapely.geometry import Polygon
+    from shapely.ops import unary_union
+
+    glyf = tt["glyf"]
+    hmtx = tt["hmtx"]
+    vmtx = tt["vmtx"] if "vmtx" in tt else None
+    asc = float(tt["hhea"].ascent)
+    upm = float(tt["head"].unitsPerEm)
+    cmap = tt.getBestCmap() or {}
+
+    min_sw = cfg["min_sw"]
+    max_sw = cfg["max_sw"]
+    max_boost = cfg["max_boost"]
+    max_trim = cfg["max_trim"]
+
+    boosted = 0
+    trimmed = 0
+
+    for cp, gname in cmap.items():
+        if not (0x4E00 <= cp <= 0x9FFF):
+            continue
+        gl = glyf[gname]
+        if getattr(gl, "numberOfContours", 0) <= 0:
+            continue
+        coords, end_pts, _flags = gl.getCoordinates(glyf)
+        # Reconstruct exact shapely geometry (shells minus holes via even-odd nesting)
+        rings: list[tuple[list[tuple[float, float]], float, Polygon]] = []
+        start = 0
+        for ep in end_pts:
+            pts = [(float(coords[i][0]), float(coords[i][1])) for i in range(start, ep + 1)]
+            start = ep + 1
+            if len(pts) >= 3:
+                poly = Polygon(pts)
+                if not poly.is_valid:
+                    poly = poly.buffer(0)
+                if not poly.is_empty and poly.area > 1.0:
+                    rings.append((pts, poly.area, poly))
+        if not rings:
+            continue
+
+        # Sort largest first to build exact solid shape (even depth add, odd depth subtract)
+        rings.sort(key=lambda r: -r[1])
+        geom = None
+        for i, (_pts, _area, poly_i) in enumerate(rings):
+            pt_test = poly_i.representative_point()
+            depth = sum(1 for j in range(i) if rings[j][2].contains(pt_test))
+            if depth % 2 == 0:
+                geom = poly_i if geom is None else geom.union(poly_i)
+            elif geom is not None:
+                geom = geom.difference(poly_i)
+        if geom is None or geom.is_empty or geom.length <= 1.0:
+            continue
+
+        sw = 2.0 * geom.area / geom.length
+        delta = 0.0
+        if sw < min_sw:
+            # Gentle positive boost to rescue faint/pinched dense strokes
+            delta = min(max_boost, max(1.5, 0.55 * (min_sw - sw)))
+        elif sw > max_sw:
+            # Gentle negative trim to tame bloated sparse outliers (二/入/radicals)
+            delta = -min(max_trim, max(1.5, 0.45 * (sw - max_sw)))
+        else:
+            continue
+
+        new_geom = geom.buffer(delta, join_style=2, mitre_limit=3.0, quad_segs=6)
+        if new_geom.is_empty:
+            continue
+        # Strip microscopic specks (< 80 em^2) and simplify losslessly
+        polys = list(new_geom.geoms) if hasattr(new_geom, "geoms") else [new_geom]
+        kept = [p.simplify(0.8, preserve_topology=True) for p in polys if p.geom_type == "Polygon" and p.area >= 80.0]
+        if not kept:
+            continue
+        # Safety check: never collapse all strokes on trim, never flood total area > +45% on boost
+        merged = unary_union(kept)
+        if delta < 0 and merged.area < geom.area * 0.45:
+            continue
+        if delta > 0 and merged.area > geom.area * 1.65:
+            new_geom = geom.buffer(delta * 0.55, join_style=2, mitre_limit=3.0, quad_segs=6)
+            polys = list(new_geom.geoms) if hasattr(new_geom, "geoms") else [new_geom]
+            kept = [p.simplify(0.8, preserve_topology=True) for p in polys if p.geom_type == "Polygon" and p.area >= 80.0]
+            if not kept:
+                continue
+
+        # Convert back to TrueType glyph with strict CW outer / CCW hole orientation
+        out_contours: list[list[tuple[float, float]]] = []
+        for p in kept:
+            ext = list(p.exterior.coords)[:-1]
+            if len(ext) >= 3:
+                # Ensure CW in Y-up TT coords (signed area < 0)
+                a2 = sum(ext[k][0]*ext[(k+1)%len(ext)][1] - ext[(k+1)%len(ext)][0]*ext[k][1] for k in range(len(ext)))
+                if a2 > 0:
+                    ext = ext[::-1]
+                # _contours_to_ttglyph expects y-down (asc - y_tt)
+                out_contours.append([(x, asc - y) for x, y in ext])
+            for interior in p.interiors:
+                hole = list(interior.coords)[:-1]
+                if len(hole) >= 3 and Polygon(hole).area >= 45.0:
+                    a2 = sum(hole[k][0]*hole[(k+1)%len(hole)][1] - hole[(k+1)%len(hole)][0]*hole[k][1] for k in range(len(hole)))
+                    if a2 < 0:
+                        hole = hole[::-1]
+                    out_contours.append([(x, asc - y) for x, y in hole])
+        if not out_contours:
+            continue
+
+        new_gl = _contours_to_ttglyph(out_contours, int(asc), quadratic_bezier=True)
+        glyf[gname] = new_gl
+        new_gl.recalcBounds(glyf)
+        adv_h, _ = hmtx.metrics[gname]
+        hmtx.metrics[gname] = (adv_h, int(new_gl.xMin))
+        if vmtx is not None:
+            adv_v, _ = vmtx.metrics.get(gname, (int(upm), 0))
+            vmtx.metrics[gname] = (adv_v, int(asc - new_gl.yMax))
+        if delta > 0:
+            boosted += 1
+        else:
+            trimmed += 1
+
+    return {"boosted": boosted, "trimmed": trimmed}
+
+
 def _adjust_basic_glyph_contours(
     cp: int,
     contours: list[list[tuple[float, float]]],
